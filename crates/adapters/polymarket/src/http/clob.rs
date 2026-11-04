@@ -384,9 +384,14 @@ impl PolymarketClobHttpClient {
         }
     }
 
-    /// Returns the CLOB protocol version reported by the venue.
+    /// Returns the CLOB service version reported by the venue.
     pub async fn get_version(&self) -> Result<ClobVersionResponse> {
         self.send_get::<(), _>(PATH_VERSION, None, false).await
+    }
+
+    pub(crate) async fn get_market(&self, condition_id: &str) -> Result<ClobMarketResponse> {
+        let path = format!("/markets/{condition_id}");
+        self.send_get::<(), _>(&path, None, false).await
     }
 
     /// Sends an authenticated order-safety heartbeat.
@@ -646,7 +651,7 @@ impl PolymarketClobHttpClient {
         self.send_get("/tick-size", Some(&params), false).await
     }
 
-    /// Fetches the fee rate (in basis points) for a token from the CLOB API.
+    /// Fetches the legacy base fee in basis points, distinct from the effective taker rate.
     pub async fn get_fee_rate(&self, token_id: &str) -> Result<FeeRateResponse> {
         let params = [("token_id", token_id)];
         self.send_get("/fee-rate", Some(&params), false).await
@@ -731,7 +736,7 @@ impl PolymarketClobPublicClient {
         decode_response(&response)
     }
 
-    /// Fetches the fee rate (in basis points) for a token from the CLOB API.
+    /// Fetches the legacy base fee in basis points, distinct from the effective taker rate.
     pub async fn get_fee_rate(&self, token_id: &str) -> Result<FeeRateResponse> {
         let params = [("token_id", token_id)];
         let url = format!("{}/fee-rate", self.base_url);

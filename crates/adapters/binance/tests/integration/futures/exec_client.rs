@@ -104,6 +104,7 @@ use nautilus_model::{
 use nautilus_network::http::HttpClient;
 use parking_lot::Mutex;
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::json;
 
 fn has_auth_headers(headers: &HeaderMap) -> bool {
@@ -1770,6 +1771,44 @@ async fn test_disconnect_sets_state() {
 
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_disconnect_succeeds_when_listen_key_is_already_absent() {
+    let closes = Arc::new(AtomicUsize::new(0));
+    let close_count = closes.clone();
+    let router = create_exec_test_router().layer(middleware::from_fn(
+        move |request: Request, next: Next| {
+            let count = close_count.clone();
+            async move {
+                if request.method() == Method::DELETE
+                    && request.uri().path() == "/fapi/v1/listenKey"
+                {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"code": -1125, "msg": "This listenKey does not exist."})),
+                    )
+                        .into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut client, _rx, cache) =
+        create_test_execution_client(format!("http://{address}"), format!("ws://{address}/ws"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+    assert!(!client.is_connected());
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 #[rstest]
@@ -6250,6 +6289,7 @@ async fn test_startup_reconciliation_preserves_both_hedge_legs(
     #[case] expected_short_quantity: &str,
     #[case] expected_fill_count: usize,
     #[case] expected_event_count: usize,
+    #[values(false, true)] generate_missing_orders: bool,
 ) {
     let (addr, _captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
@@ -6290,12 +6330,13 @@ async fn test_startup_reconciliation_preserves_both_hedge_legs(
     assert_eq!(mass_status.position_reports()[&instrument_id].len(), 2);
 
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
-    let mut manager = ExecutionManager::new(
-        clock.clone(),
-        cache.clone(),
-        ExecutionManagerConfig::default(),
-    )
-    .unwrap();
+
+    let config = ExecutionManagerConfig {
+        generate_missing_orders,
+        ..Default::default()
+    };
+
+    let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config).unwrap();
     let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
     engine.register_client(Box::new(client)).unwrap();
     engine.register_oms_type(StrategyId::from("EXTERNAL"), OmsType::Hedging);
@@ -6305,6 +6346,34 @@ async fn test_startup_reconciliation_preserves_both_hedge_legs(
 
     let long_position_id = PositionId::from("BTCUSDT-PERP.BINANCE-LONG");
     let short_position_id = PositionId::from("BTCUSDT-PERP.BINANCE-SHORT");
+    let long_qty = Quantity::from("0.005");
+    let short_qty = Quantity::from(expected_short_quantity);
+
+    if !generate_missing_orders {
+        let cache_ref = cache.borrow();
+
+        let expected_unresolved = [
+            (long_position_id, long_qty.as_decimal()),
+            (short_position_id, -short_qty.as_decimal()),
+        ]
+        .map(|(position_id, qty)| {
+            format!(
+                "account={account_id}, instrument={instrument_id}, venue_position_id={:?}, venue_quantity={qty}: generate_missing_orders is disabled",
+                Some(position_id),
+            )
+        });
+
+        assert!(result.events.is_empty());
+        assert!(result.external_orders.is_empty());
+        assert_eq!(
+            cache_ref.orders_total_count(None, None, None, None, None),
+            0
+        );
+        assert!(cache_ref.positions(None, None, None, None, None).is_empty());
+        assert_eq!(result.unresolved_positions, expected_unresolved);
+        return;
+    }
+
     assert_eq!(result.events.len(), expected_event_count);
     assert!(result.unresolved_positions.is_empty());
 
@@ -6318,27 +6387,16 @@ async fn test_startup_reconciliation_preserves_both_hedge_legs(
         assert_eq!(long_position.account_id, account_id);
         assert_eq!(long_position.instrument_id, instrument_id);
         assert_eq!(long_position.side, PositionSide::Long);
-        assert_eq!(long_position.quantity, Quantity::from("0.005"));
-        assert_eq!(
-            long_position.signed_decimal_qty(),
-            rust_decimal_macros::dec!(0.005)
-        );
-        assert_eq!(long_position.avg_px_open, 50000.0);
+        assert_eq!(long_position.quantity, long_qty);
+        assert_eq!(long_position.signed_decimal_qty(), long_qty.as_decimal());
+        assert_eq!(long_position.avg_px_open, dec!(50000));
         assert_eq!(short_position.id, short_position_id);
         assert_eq!(short_position.account_id, account_id);
         assert_eq!(short_position.instrument_id, instrument_id);
         assert_eq!(short_position.side, PositionSide::Short);
-        assert_eq!(
-            short_position.quantity,
-            Quantity::from(expected_short_quantity),
-        );
-        assert_eq!(
-            short_position.signed_decimal_qty(),
-            -expected_short_quantity
-                .parse::<rust_decimal::Decimal>()
-                .unwrap(),
-        );
-        assert_eq!(short_position.avg_px_open, 52000.0);
+        assert_eq!(short_position.quantity, short_qty);
+        assert_eq!(short_position.signed_decimal_qty(), -short_qty.as_decimal());
+        assert_eq!(short_position.avg_px_open, dec!(52000));
 
         if expected_fill_count > 0 {
             assert_eq!(long_position.events[0].trade_id, TradeId::from("12345678"));
@@ -6957,24 +7015,21 @@ fn add_stop_market_order_to_cache(
 }
 
 fn close_position_params() -> Params {
-    let mut params = Params::new();
-    params.insert("close_position".to_string(), json!(true));
-    params
+    Params::new([("close_position".to_string(), json!(true))].into())
 }
 
 fn rpi_params() -> Params {
-    let mut params = Params::new();
-    params.insert("rpi".to_string(), json!(true));
-    params
+    Params::new([("rpi".to_string(), json!(true))].into())
 }
 
 fn algo_order_query_params() -> Params {
-    let mut params = Params::new();
-    params.insert(
-        BINANCE_VENUE_ORDER_ID_IS_ALGO_ID_PARAM.to_string(),
-        json!(true),
-    );
-    params
+    Params::new(
+        [(
+            BINANCE_VENUE_ORDER_ID_IS_ALGO_ID_PARAM.to_string(),
+            json!(true),
+        )]
+        .into(),
+    )
 }
 
 fn add_reduce_only_limit_order_to_cache(
@@ -7921,10 +7976,12 @@ async fn test_submit_order_with_price_match_sends_price_match_and_omits_price() 
         .add_order(order_any.clone(), None, None, false)
         .unwrap();
 
-    let mut params = Params::new();
-    params.insert(
-        "price_match".to_string(),
-        serde_json::Value::String("OPPONENT_5".to_string()),
+    let params = Params::new(
+        [(
+            "price_match".to_string(),
+            serde_json::Value::String("OPPONENT_5".to_string()),
+        )]
+        .into(),
     );
 
     let submit_cmd = SubmitOrder::new(

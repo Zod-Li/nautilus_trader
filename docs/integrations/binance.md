@@ -444,6 +444,11 @@ Spot is unaffected. See the Binance
 | Bracket orders     | -    | -            | -            | *Planned*. Currently denied at submission.   |
 | Conditional orders | ✓    | ✓            | ✓            | Stop and market-if-touched orders.           |
 
+For Binance Global Spot, SBE list-status events supply a missing `OrderAccepted` with the venue order ID
+for tracked children when a list starts executing. A list rejection with a venue reason supplies
+`OrderRejected` for children that have not been accepted or filled. Child execution reports drive fills,
+cancellations, expirations, and other terminal states.
+
 ### Order parameters
 
 Customize individual orders by supplying a `params` dictionary when calling
@@ -542,8 +547,7 @@ that meet its trading rules.
 ```rust tab="Rust"
 use nautilus_core::params::Params;
 
-let mut params = Params::new();
-params.insert("rpi".to_string(), true.into());
+let params = Params::new([("rpi".to_string(), true.into())].into());
 self.submit_order(order, None, None, Some(params))?;
 ```
 
@@ -897,8 +901,8 @@ Spot.
 
 Historical trade requests without bounds use the recent-trades endpoint. A request with time bounds uses
 aggregate trades and accepts at most 1000 records, so the source follows the request rather than a config
-option. Spot passes the supplied bounds to `/api/v3/aggTrades`. Futures accepts either bound within the last
-24 hours. When both are supplied, the range must be shorter than one hour.
+option. Spot passes the supplied bounds to `/api/v3/aggTrades`. Futures requires each supplied bound to be
+within the last 48 hours. When both are supplied, the range must be shorter than one hour.
 
 Historical core bar requests accept externally aggregated time bars and use the corresponding venue kline
 endpoint. Internally aggregated bars are built by the `DataEngine` from raw trade, quote, or source-bar
@@ -1120,11 +1124,14 @@ info (e.g. after delisting or contract expiry), the adapter emits
 
 Status polling does not reload instrument definitions. The separate `instrument_refresh_interval_secs` task
 performs a complete filtered catalog load. It atomically replaces the data-client and WebSocket lookup maps.
-Then it sends the refreshed instruments to the data engine and updates the status snapshot. It also refreshes
+Then it updates the status snapshot and sends the refreshed instruments to the data engine. It also refreshes
 the execution client precision cache.
 
 The default full refresh interval is 3,600 seconds. Set it to `0` to disable it. Disconnect cancels the task,
 and reconnect starts one replacement task with a new cancellation token.
+
+Catalog refreshes and status polls serialize their requests and snapshot updates so overlapping responses
+cannot overwrite newer statuses or duplicate `InstrumentStatus` events. Each task keeps its own polling interval.
 
 ### Status mapping
 

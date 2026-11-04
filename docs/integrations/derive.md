@@ -560,8 +560,10 @@ Single-order and bulk queries return native reports for uncached replacement cha
 restores the chain.
 
 Unbounded reconnect snapshots fail if a source fails, records are lost, or a fill has no matching
-order report. Retained historical rows with inferred precision do not fail these snapshots. Bounded
-snapshots retain valid reports and mark metadata gaps or lost records as incomplete coverage. If the
+order report. Unbounded snapshots stop at the first fill companion unavailable after fallback and
+retain the venue error as the cause, without looking up remaining companions. Retained historical
+rows with inferred precision do not fail these snapshots. Bounded snapshots retain valid reports and
+mark metadata gaps or lost records as incomplete coverage. If the
 venue changes a private history's record or page count during pagination, the adapter discards the scan and restarts it
 at most twice. Further count changes fail the request.
 
@@ -679,9 +681,10 @@ unverified. A successful reconnect or restart does not establish those cases.
 ##### Signature expiry
 
 API v3 accepts order signatures with lifetimes in [10 seconds, 120 days]. MMP orders have a 15-minute maximum.
-The adapter leaves MMP disabled and signs trigger orders with a fixed 31-day expiry. `signature_expiry_secs`
-controls ordinary orders and replacements, and must exceed 10 seconds to allow signing latency, with a maximum
-of 120 days. See [action signing](https://docs.derive.xyz/authentication/action-signing).
+The adapter signs trigger orders with a fixed 31-day expiry and leaves their MMP flag disabled.
+`signature_expiry_secs` controls ordinary orders and replacements. It must exceed 10 seconds to allow signing
+latency, with a maximum of 120 days, or 900 seconds when `cancel_on_disconnect=True`.
+See [action signing](https://docs.derive.xyz/authentication/action-signing).
 
 ##### Supported types
 
@@ -717,6 +720,58 @@ Size the trigger offset to comfortably exceed expected price movement during sub
 (for `ETH-PERP`, tens of dollars rather than a few cents). A too-tight offset produces
 spurious `11051` rejections.
 :::
+
+#### Cancel on disconnect
+
+Set `cancel_on_disconnect=True` to enable
+[cancel-on-disconnect (COD)](https://docs.derive.xyz/trading/cancel-on-disconnect) for resting GTC and
+post-only limit orders, including replacements.
+The session key needs `trade:all` (`Trade(All)`) across all subaccounts. Onboarding keys restricted to
+`trade:orderbook:all` do not qualify.
+
+```python
+from decimal import Decimal
+
+from nautilus_trader.adapters.derive import DeriveEnvironment
+from nautilus_trader.adapters.derive import DeriveExecutionClientConfig
+
+exec_config = DeriveExecutionClientConfig(
+    environment=DeriveEnvironment.TESTNET,
+    max_fee_per_contract=Decimal("1000"),
+    cancel_on_disconnect=True,
+)
+```
+
+With this option enabled:
+
+- **Startup**: the client enables wallet-wide COD, waits up to 30 seconds for account confirmation, and
+  authenticates a fresh execution connection before becoming ready. Setup or login failure closes the
+  connections and fails startup without disabling the wallet setting. Allow the node's connection timeout
+  for confirmation and normal startup; its default is 60 seconds.
+- **Orders**: eligible submissions and replacements carry `mmp: true`. Signature expiry must be at most
+  900 seconds; the default is 600. IOC, FOK, market, and trigger orders keep their existing MMP flags.
+  MMP tags also apply any existing MMP thresholds and freeze rules; the adapter does not configure or reset MMP.
+- **Lifecycle**: the wallet setting persists and applies at login. Automatic reconnect uses that setting
+  without toggling it, and shutdown never disables it. Coordinate clients sharing the wallet; existing
+  connections and orders do not gain protection retroactively.
+
+The default, `False`, leaves the stored wallet setting and order MMP flags unchanged.
+
+:::warning
+COD cancels only the dropped connection's `mmp: true` orders and RFQ quotes, including on graceful server shutdown. Non-MMP, trigger, and algo orders
+remain outside its protection. Retain explicit cancellation and shutdown procedures.
+:::
+
+For manual control, use the low-level Rust `DeriveWebSocketClient::set_cancel_on_disconnect(enabled)`.
+Only `"ok"` confirms success; venue errors and malformed responses propagate. A timeout, lost reply, or
+malformed reply leaves the stored setting uncertain. Coordinate other clients and reassert the intended value:
+
+1. Wait until `private/get_account` reports the acknowledged `cancel_on_disconnect` value within your deadline.
+   Account reads can lag the acknowledgement.
+1. Call `disconnect()` then `connect()` on each affected client. A change does not affect existing connections.
+
+Low-level order conversion leaves MMP disabled. Set `mmp: Some(true)` on eligible payloads sent through
+`execution_handle().submit_order` and sign with a [lifetime of at most 15 minutes](#signature-expiry).
 
 #### Bulk cancellation
 
@@ -785,6 +840,14 @@ exposes post-only as a `time_in_force` value, so `post_only` cannot combine with
 | `AT_THE_OPEN`  | -         | -            | *Not supported by Derive*. |
 | `AT_THE_CLOSE` | -         | -            | *Not supported by Derive*. |
 
+For passive IOC and FOK limits with no liquidity within the limit price, Derive returns
+[`11009: Zero liquidity for market or IOC/FOK order`](https://docs.derive.xyz/error-codes).
+In execution test cases [TC-E14](../developer_guide/spec_exec_testing.md#tc-e14-limit-ioc-passive---no-fill)
+and [TC-E16](../developer_guide/spec_exec_testing.md#tc-e16-limit-fok-no-fill), both Rust and Python must observe
+`OrderInitialized` -> `OrderSubmitted` -> `OrderRejected`, terminal status `Rejected`, zero filled
+quantity, and that exact rejection reason. An unrelated rejection does not pass. The adapter preserves
+the venue rejection without emitting `OrderAccepted` or `OrderCanceled`.
+
 #### Spot reduce-only orders
 
 Derive spot has no position concept, so a reduce-only spot order can never reduce anything. The venue always
@@ -804,9 +867,8 @@ resting `GTC` or post-only limit with `reduce_only` is denied locally before sub
 Direct venue submissions fail with `11024 Reduce only not supported with this time in force`.
 
 :::warning
-A Nautilus bracket whose take-profit leg is a reduce-only `GTC` limit cannot rest on Derive:
-the entry and stop-loss legs submit, but the adapter denies the take-profit locally. Use a reduce-only
-`IOC`/`FOK` close or a non-reduce-only take-profit when targeting Derive.
+If a bracket submitted as an order list contains a reduce-only `GTC` take-profit limit,
+the adapter denies the entire list locally before submitting any leg.
 :::
 
 #### Order rejection semantics
@@ -1138,7 +1200,7 @@ Class/struct: `DeriveDataClientConfig`.
 | `currencies`                       | `[]`      | Currencies to bulk-load on connect. Empty means lazy-load on demand.                        |
 | `include_expired`                  | `false`   | Merge live and expired option listings from `public/get_all_instruments`.                   |
 | `auto_load_missing_instruments`    | `true`    | Lazy-load an unknown instrument before sending a subscribe request.                         |
-| `transport_backend`                | `Sockudo` | WebSocket transport when `transport-sockudo` is enabled.                                    |
+| `transport_backend`                | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
 
 :::important
 **`auto_load_missing_instruments` covers subscribe commands only.** Before requesting quotes,
@@ -1173,13 +1235,13 @@ Class/struct: `DeriveExecutionClientConfig`.
 | `environment`            | `Mainnet` | Network selector (`MAINNET` or `TESTNET` in Python).                                        |
 | `http_timeout_secs`      | `10`      | REST request timeout in seconds.                                                            |
 | `ws_timeout_secs`        | `None`    | Per-operation WebSocket timeout (login, subscribe, read, write) in seconds. Unset uses 10s. |
-| `transport_backend`      | `Sockudo` | WebSocket transport when `transport-sockudo` is enabled.                                    |
+| `transport_backend`      | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
 | `max_retries`            | `3`       | Retry attempts for idempotent REST reads. Order writes are sent once and never replayed.    |
 | `retry_delay_initial_ms` | `100`     | Initial retry delay in milliseconds.                                                        |
 | `retry_delay_max_ms`     | `5,000`   | Maximum backoff delay in milliseconds.                                                      |
 
-The default transport falls back to `Tungstenite` when the build disables the
-`transport-sockudo` feature.
+The adapter always enables `nautilus-network/transport-sockudo`. Set `transport_backend`
+to `Tungstenite` to select the alternative backend.
 
 For HTTP reads, `Retry-After` sets a minimum delay that can exceed `retry_delay_max_ms`.
 If that delay does not fit within the remaining 180-second retry budget, the client returns the
@@ -1192,14 +1254,15 @@ original error without retrying.
 fails before creating venue clients when the field is missing or non-positive.
 :::
 
-| Option                      | Default  | Description                                                                 |
-| --------------------------- | -------- | --------------------------------------------------------------------------- |
-| `max_fee_per_contract`      | Required | Positive per-contract USDC fee cap signed into each order.                  |
-| `domain_separator`          | `None`   | Optional EIP-712 domain separator override.                                 |
-| `action_typehash`           | `None`   | Optional EIP-712 action typehash override.                                  |
-| `trade_module_address`      | `None`   | Optional Trade module contract address override.                            |
-| `signature_expiry_secs`     | `600`    | Order/replace TTL; must be >10s and at most 120 days. Triggers use 31 days. |
-| `market_order_slippage_bps` | `50`     | Slippage bound for market-order limit prices.                               |
+| Option                      | Default  | Description                                                                         |
+| --------------------------- | -------- | ----------------------------------------------------------------------------------- |
+| `max_fee_per_contract`      | Required | Positive per-contract USDC fee cap signed into each order.                          |
+| `domain_separator`          | `None`   | Optional EIP-712 domain separator override.                                         |
+| `action_typehash`           | `None`   | Optional EIP-712 action typehash override.                                          |
+| `trade_module_address`      | `None`   | Optional Trade module contract address override.                                    |
+| `signature_expiry_secs`     | `600`    | Order/replace TTL; see [signature expiry](#signature-expiry). Triggers use 31 days. |
+| `market_order_slippage_bps` | `50`     | Slippage bound for market-order limit prices.                                       |
+| `cancel_on_disconnect`      | `False`  | Protect resting limit orders; see [cancel on disconnect](#cancel-on-disconnect).    |
 
 #### Matching request limits
 

@@ -134,9 +134,11 @@ pub struct Cache {
     client_accounts: AHashMap<ClientId, AccountId>,
     client_routes: AHashMap<Venue, ClientId>,
     default_client_id: Option<ClientId>,
-    external_clients: AHashSet<ClientId>,
+    external_data_clients: AHashSet<ClientId>,
+    external_exec_clients: AHashSet<ClientId>,
     accounts: AHashMap<AccountId, SharedCell<AccountAny>>,
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
+    orders_dispatched: AHashSet<ClientOrderId>,
     order_lists: AHashMap<OrderListId, OrderList>,
     positions: AHashMap<PositionId, SharedCell<Position>>,
     position_snapshots: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
@@ -172,9 +174,11 @@ impl Debug for Cache {
             .field("client_accounts", &self.client_accounts)
             .field("client_routes", &self.client_routes)
             .field("default_client_id", &self.default_client_id)
-            .field("external_clients", &self.external_clients)
+            .field("external_data_clients", &self.external_data_clients)
+            .field("external_exec_clients", &self.external_exec_clients)
             .field("accounts", &self.accounts)
             .field("orders", &self.orders)
+            .field("orders_dispatched", &self.orders_dispatched)
             .field("order_lists", &self.order_lists)
             .field("positions", &self.positions)
             .field("position_snapshots", &self.position_snapshots)
@@ -244,9 +248,11 @@ impl Cache {
             client_accounts: AHashMap::new(),
             client_routes: AHashMap::new(),
             default_client_id: None,
-            external_clients: AHashSet::new(),
+            external_data_clients: AHashSet::new(),
+            external_exec_clients: AHashSet::new(),
             accounts: AHashMap::new(),
             orders: AHashMap::new(),
+            orders_dispatched: AHashSet::new(),
             order_lists: AHashMap::new(),
             positions: AHashMap::new(),
             position_snapshots: AHashMap::new(),
@@ -420,18 +426,32 @@ impl Cache {
         }
     }
 
+    /// Returns whether `client_id` is registered as an external data client, whose commands
+    /// are published for another process to execute.
+    #[must_use]
+    pub fn is_external_data_client(&self, client_id: &ClientId) -> bool {
+        self.external_data_clients.contains(client_id)
+    }
+
+    /// Registers `client_id` as an external data client.
+    ///
+    /// Registrations survive [`Self::clear_index`] and [`Self::reset`].
+    pub fn add_external_data_client(&mut self, client_id: ClientId) {
+        self.external_data_clients.insert(client_id);
+    }
+
     /// Returns whether `client_id` is registered as an external execution client, whose commands
     /// are published for another process to execute.
     #[must_use]
-    pub fn is_external_client(&self, client_id: &ClientId) -> bool {
-        self.external_clients.contains(client_id)
+    pub fn is_external_exec_client(&self, client_id: &ClientId) -> bool {
+        self.external_exec_clients.contains(client_id)
     }
 
     /// Registers `client_id` as an external execution client.
     ///
     /// Registrations survive [`Self::clear_index`] and [`Self::reset`].
-    pub fn add_external_client(&mut self, client_id: ClientId) {
-        self.external_clients.insert(client_id);
+    pub fn add_external_exec_client(&mut self, client_id: ClientId) {
+        self.external_exec_clients.insert(client_id);
     }
 
     /// Sets the cache database adapter for persistence.
@@ -892,8 +912,7 @@ impl Cache {
 
         for position in self.positions.values().map(|cell| cell.borrow()) {
             if !self.index.position_oms.contains_key(&position.id)
-                && position.id.as_str()
-                    == format!("{}-{}", position.instrument_id, position.strategy_id)
+                && resolve_position_oms(&position, OmsType::Unspecified) == OmsType::Netting
             {
                 self.index
                     .position_oms
@@ -1785,11 +1804,9 @@ impl Cache {
     ///
     /// For safety, a position is prevented from being purged if it's open.
     pub fn purge_position(&mut self, position_id: PositionId) {
-        // Snapshot the position so we can release the borrow before mutating indexes.
-        let position = self
-            .positions
-            .get(&position_id)
-            .map(|cell| cell.borrow().clone());
+        // Keep the cell alive during index cleanup without cloning position history
+        let position_cell = self.positions.get(&position_id).cloned();
+        let position = position_cell.as_ref().map(|cell| cell.borrow());
 
         // Prevent purging open positions
         if let Some(ref pos) = position
@@ -2062,6 +2079,7 @@ impl Cache {
         self.bars.clear();
         self.accounts.clear();
         self.orders.clear();
+        self.orders_dispatched.clear();
         self.order_lists.clear();
         self.positions.clear();
         self.position_snapshots.clear();
@@ -3127,6 +3145,9 @@ impl Cache {
 
     /// Adds the `position` to the cache.
     ///
+    /// For [`OmsType::Unspecified`], IDs matching `{instrument_id}-{strategy_id}` resolve to
+    /// [`OmsType::Netting`]. Other IDs retain the supplied OMS type.
+    ///
     /// # Errors
     ///
     /// Returns an error if persisting the position to the backing database fails. After
@@ -3137,6 +3158,8 @@ impl Cache {
     }
 
     /// Adds a position whose opening fill intentionally has no backing order.
+    ///
+    /// Resolves unspecified OMS types as [`Self::add_position`] does.
     ///
     /// # Errors
     ///
@@ -3158,6 +3181,8 @@ impl Cache {
     /// [`Self::add_position_without_order`]. The carry runs under the same borrow as the swap, so a
     /// validation failure cannot leave the prior position stripped of its replay history.
     ///
+    /// Resolves unspecified OMS types as [`Self::add_position`] does.
+    ///
     /// # Errors
     ///
     /// Returns an error if validating or persisting the position fails.
@@ -3178,6 +3203,8 @@ impl Cache {
         index_order: bool,
         carry_replay_state: bool,
     ) -> anyhow::Result<()> {
+        let oms_type = resolve_position_oms(&position, oms_type);
+
         // Validate and serialize the OMS entry up front: both are construction failures, and
         // committing the position before they run would leave the cache mutated by one.
         // The key embeds the position ID, which embeds the instrument ID and venue
@@ -3599,12 +3626,12 @@ impl Cache {
     /// Updates a cached position by applying an order fill in place.
     ///
     /// Returns a transient copy of the updated state without stored history. The canonical cached
-    /// position retains its complete history.
+    /// position retains its complete history. A fill without a position ID uses `position_id`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the position is not already held in the cache, or if updating the
-    /// position in the database fails.
+    /// Returns an error if the position is not cached, the fill fails accounting validation,
+    /// or updating the position in the database fails.
     pub fn update_position_from_fill(
         &mut self,
         position_id: PositionId,
@@ -3614,9 +3641,18 @@ impl Cache {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
 
+        let mut resolved_fill;
+        let fill = if fill.position_id.is_none() {
+            resolved_fill = fill.clone();
+            resolved_fill.position_id = Some(position_id);
+            &resolved_fill
+        } else {
+            fill
+        };
+
         let position = {
             let mut position = position_cell.borrow_mut();
-            position.apply(fill);
+            position.try_apply(fill)?;
             position.clone_without_events()
         };
 
@@ -3648,7 +3684,7 @@ impl Cache {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
 
-        position_cell.borrow_mut().apply_adjustment(adjustment);
+        position_cell.borrow_mut().apply_adjustment(adjustment)?;
         self.refresh_position_indexes(&position_cell.borrow());
 
         if let Some(database) = &mut self.database {
@@ -5031,6 +5067,27 @@ impl Cache {
         }
     }
 
+    /// Records execution client handoffs until their first status transitions.
+    ///
+    /// Records are process-local and may refer to uncached external orders.
+    pub fn mark_orders_dispatched(
+        &mut self,
+        client_order_ids: impl IntoIterator<Item = ClientOrderId>,
+    ) {
+        self.orders_dispatched.extend(client_order_ids);
+    }
+
+    /// Removes the execution dispatch record for an order.
+    pub fn clear_order_dispatch(&mut self, client_order_id: &ClientOrderId) {
+        self.orders_dispatched.remove(client_order_id);
+    }
+
+    /// Returns whether an order was dispatched and awaits its first status transition.
+    #[must_use]
+    pub fn is_order_dispatched(&self, client_order_id: &ClientOrderId) -> bool {
+        self.orders_dispatched.contains(client_order_id)
+    }
+
     /// Returns whether an order with the `client_order_id` exists.
     #[must_use]
     pub fn order_exists(&self, client_order_id: &ClientOrderId) -> bool {
@@ -5590,6 +5647,9 @@ impl Cache {
         let mut flip = None;
         let mut corrected_source = None;
 
+        // Keep ordered fill checks linear in each position's replay history
+        let mut replay_offsets = AHashMap::new();
+
         for event in order.events() {
             let OrderEventAny::Filled(fill) = event else {
                 continue;
@@ -5605,9 +5665,8 @@ impl Cache {
             }
 
             if source.as_ref().is_some_and(|source| {
-                source.replay_events.iter().any(|event| {
-                    matches!(event, PositionReplayEvent::Filled(fragment) if fragment == fill)
-                })
+                let offset = replay_offsets.entry(source_id).or_default();
+                Self::replay_contains_fill(&source.replay_events, fill, offset)
             }) {
                 continue;
             }
@@ -5662,6 +5721,22 @@ impl Cache {
         }
 
         Ok(flip)
+    }
+
+    fn replay_contains_fill(
+        events: &[PositionReplayEvent],
+        fill: &OrderFilled,
+        offset: &mut usize,
+    ) -> bool {
+        let matches_fill = |event: &PositionReplayEvent| matches!(event, PositionReplayEvent::Filled(fragment) if fragment == fill);
+
+        if let Some(index) = events[*offset..].iter().position(matches_fill) {
+            *offset += index + 1;
+            return true;
+        }
+
+        // Repeated or reordered fills can still match before the cursor
+        events[..*offset].iter().any(matches_fill)
     }
 
     fn hedging_flip_destination(
@@ -6992,6 +7067,16 @@ const POSITION_OMS_KEY_PREFIX: &str = "position_oms:";
 
 fn position_oms_key(position_id: PositionId) -> String {
     format!("{POSITION_OMS_KEY_PREFIX}{position_id}")
+}
+
+fn resolve_position_oms(position: &Position, oms_type: OmsType) -> OmsType {
+    if oms_type == OmsType::Unspecified
+        && position.id.as_str() == format!("{}-{}", position.instrument_id, position.strategy_id)
+    {
+        OmsType::Netting
+    } else {
+        oms_type
+    }
 }
 
 /// Inserts `bar` into the newest-first bars deque for a `bar_type`.

@@ -43,14 +43,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    common::urls::gamma_api_url,
+    common::{parse::validate_market_version, urls::gamma_api_url},
     filters::set_market_closed,
     http::{
-        clob::PolymarketClobPublicClient,
         error::{Error, Result, decode_response},
         models::{GammaEvent, GammaMarket, GammaTag, SearchResponse},
         pagination::{Completion, CursorProtocol, FetchOutcome, Paginator, WindowedCollect},
-        parse::{create_instrument_from_def, enrich_market_fee_schedule, parse_gamma_market},
+        parse::{
+            create_instrument_from_def, enrich_market_fee_schedule,
+            parse_gamma_market_with_event_cache,
+        },
         query::{GetGammaEventsParams, GetGammaMarketsParams, GetSearchParams},
         rate_limits::POLYMARKET_GAMMA_REST_QUOTA,
     },
@@ -363,13 +365,21 @@ pub(crate) fn parse_markets_with_transient(
     let mut instruments = Vec::new();
     let mut transient = Vec::new();
 
+    // Parents outlive this batch; pointer keys keep distinct discovery snapshots separate
+    let mut event_metadata = AHashMap::new();
+
     for market in markets {
+        if let Err(e) = validate_market_version(market.version.as_deref()) {
+            log::warn!("Skipping Gamma market {}: {e}", market.condition_id);
+            continue;
+        }
+
         if is_transient_clob_token_ids(&market.clob_token_ids) {
             transient.push(market.condition_id.clone());
             continue;
         }
 
-        match parse_gamma_market(market) {
+        match parse_gamma_market_with_event_cache(market, &mut event_metadata) {
             Ok(defs) => {
                 for def in defs {
                     match create_instrument_from_def(&def, ts_init) {
@@ -393,14 +403,6 @@ pub(crate) fn parse_markets_with_transient(
         );
     }
     (instruments, transient)
-}
-
-// Returns the first usable token ID for fee-rate fallback, if any.
-fn first_token_id(market: &GammaMarket) -> Option<String> {
-    serde_json::from_str::<Vec<String>>(&market.clob_token_ids)
-        .ok()?
-        .into_iter()
-        .find(|token| !token.is_empty())
 }
 
 // Treats bare empty string, encoded empty array, and arrays with empty entries
@@ -446,8 +448,6 @@ pub struct PolymarketGammaHttpClient {
     inner: Arc<PolymarketGammaRawHttpClient>,
     clock: &'static AtomicTime,
     retry_manager: Arc<RetryManager<Error>>,
-    clob_client: Option<PolymarketClobPublicClient>,
-    fee_rate_cache: Arc<tokio::sync::Mutex<AHashMap<String, Decimal>>>,
 }
 
 impl PolymarketGammaHttpClient {
@@ -483,81 +483,7 @@ impl PolymarketGammaHttpClient {
             )?),
             clock: get_atomic_clock_realtime(),
             retry_manager: Arc::new(RetryManager::new(retry_config)),
-            clob_client: None,
-            fee_rate_cache: Arc::new(tokio::sync::Mutex::new(AHashMap::new())),
         })
-    }
-
-    /// Sets the CLOB client used for fee-rate fallback on zero-rate markets.
-    pub fn set_clob_client(&mut self, clob_client: PolymarketClobPublicClient) {
-        self.clob_client = Some(clob_client);
-    }
-
-    /// Returns the configured CLOB client for fee-rate fallback, if any.
-    #[must_use]
-    pub fn clob_client(&self) -> Option<&PolymarketClobPublicClient> {
-        self.clob_client.as_ref()
-    }
-
-    // Enriches fee schedules with category-resolved rebates and fills zero
-    // taker rates from the CLOB fee-rate endpoint when a CLOB client is set.
-    // Fallback runs only for fee-enabled markets with a zero rate; fee-free
-    // and unclassifiable markets keep zero with no request.
-    async fn enrich_markets(&self, markets: &mut [GammaMarket]) {
-        for market in markets.iter_mut() {
-            enrich_market_fee_schedule(market);
-        }
-
-        let Some(clob) = self.clob_client.as_ref() else {
-            return;
-        };
-
-        for market in markets.iter_mut() {
-            let needs_fallback = matches!(
-                &market.fee_schedule,
-                Some(schedule) if schedule.rate.is_zero() && !schedule.rebate_rate.is_zero()
-            );
-
-            if !needs_fallback {
-                continue;
-            }
-
-            let Some(token_id) = first_token_id(market) else {
-                continue;
-            };
-
-            if let Some(cached) = self.fee_rate_cache.lock().await.get(&token_id).copied() {
-                if let Some(schedule) = market.fee_schedule.as_mut() {
-                    schedule.rate = cached;
-                }
-
-                continue;
-            }
-
-            let rate = match clob.get_fee_rate(&token_id).await {
-                Ok(response) => {
-                    let rate = response.to_rate();
-                    if rate < Decimal::ZERO {
-                        log::warn!("Ignoring negative CLOB fee rate {rate} for token {token_id}");
-                        continue;
-                    }
-
-                    self.fee_rate_cache.lock().await.insert(token_id, rate);
-                    rate
-                }
-                Err(e) => {
-                    log::warn!(
-                        "CLOB fee-rate fallback failed for market {}: {e}",
-                        market.id
-                    );
-                    continue;
-                }
-            };
-
-            if let Some(schedule) = market.fee_schedule.as_mut() {
-                schedule.rate = rate;
-            }
-        }
     }
 
     /// Fetches markets from the Gamma API with the given base params, paginating automatically.
@@ -624,7 +550,7 @@ impl PolymarketGammaHttpClient {
     /// Returns an error if the HTTP request or parsing fails.
     pub async fn request_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
         let mut markets = self.fetch_all_gamma_markets().await?;
-        self.enrich_markets(&mut markets).await;
+        enrich_markets(&mut markets);
         let ts_init = self.clock.get_time_ns();
         let instruments = parse_markets_to_instruments(&markets, ts_init);
         log::debug!("Parsed {} instruments from Gamma API", instruments.len());
@@ -677,7 +603,7 @@ impl PolymarketGammaHttpClient {
                 continue;
             }
 
-            self.enrich_markets(&mut markets).await;
+            enrich_markets(&mut markets);
             instruments.extend(parse_markets_to_instruments(&markets, ts_init));
         }
 
@@ -734,7 +660,12 @@ impl PolymarketGammaHttpClient {
                             .flat_map(|(_, markets)| markets)
                             .collect();
 
-                        if parse_markets_to_instruments(&markets, ts_init).is_empty() {
+                        if parse_markets_to_instruments(&markets, ts_init).is_empty()
+                            && (markets.is_empty()
+                                || markets.iter().any(|market| {
+                                    validate_market_version(market.version.as_deref()).is_ok()
+                                }))
+                        {
                             return Err(Error::transport(
                                 "Gamma returned no instruments (indexing lag)",
                             ));
@@ -750,7 +681,7 @@ impl PolymarketGammaHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        self.enrich_markets(&mut markets).await;
+        enrich_markets(&mut markets);
         Ok(parse_markets_to_instruments(&markets, ts_init))
     }
 
@@ -791,7 +722,7 @@ impl PolymarketGammaHttpClient {
                 continue;
             }
 
-            self.enrich_markets(&mut markets).await;
+            enrich_markets(&mut markets);
             instruments.extend(parse_markets_to_instruments(&markets, ts_init));
         }
 
@@ -812,24 +743,36 @@ impl PolymarketGammaHttpClient {
         base_params: GetGammaMarketsParams,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
         let mut markets = self.fetch_gamma_markets_paginated(base_params).await?;
-        self.enrich_markets(&mut markets).await;
+        enrich_markets(&mut markets);
         let ts_init = self.clock.get_time_ns();
         let instruments = parse_markets_to_instruments(&markets, ts_init);
         log::debug!("Parsed {} instruments from params query", instruments.len());
         Ok(instruments)
     }
 
-    /// Same as [`Self::request_instruments_by_params`] but also returns
-    /// condition IDs whose markets came back from Gamma with empty
-    /// `clob_token_ids`. Callers driving auto-load retries use the transient
-    /// list to distinguish "still hydrating in the CLOB" from "absent on the
-    /// venue".
+    /// Fetches supported instruments and condition IDs awaiting CLOB token IDs.
+    ///
+    /// Only market protocol `v1` enters the transient list. Unlike
+    /// [`Self::request_instruments_by_params`], this method errors when every returned
+    /// market uses an unsupported protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or every returned market is unsupported.
     pub async fn request_instruments_by_params_with_transient(
         &self,
         base_params: GetGammaMarketsParams,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<String>)> {
         let mut markets = self.fetch_gamma_markets_paginated(base_params).await?;
-        self.enrich_markets(&mut markets).await;
+        if !markets.is_empty()
+            && markets
+                .iter()
+                .all(|market| validate_market_version(market.version.as_deref()).is_err())
+        {
+            validate_market_version(markets[0].version.as_deref())?;
+        }
+
+        enrich_markets(&mut markets);
         let ts_init = self.clock.get_time_ns();
         let (instruments, transient) = parse_markets_with_transient(&markets, ts_init);
         log::debug!(
@@ -920,7 +863,7 @@ impl PolymarketGammaHttpClient {
             markets.truncate(cap as usize);
         }
 
-        self.enrich_markets(&mut markets).await;
+        enrich_markets(&mut markets);
         let ts_init = self.clock.get_time_ns();
         let instruments = parse_markets_to_instruments(&markets, ts_init);
         log::debug!(
@@ -987,7 +930,7 @@ impl PolymarketGammaHttpClient {
         let total_events = events.len();
         let mut markets = flatten_event_markets(events);
         let total_markets = markets.len();
-        self.enrich_markets(&mut markets).await;
+        enrich_markets(&mut markets);
         let instruments = parse_markets_to_instruments(&markets, ts_init);
         log::debug!(
             "Parsed {} instruments from {total_events} events ({total_markets} markets)",
@@ -1016,13 +959,13 @@ impl PolymarketGammaHttpClient {
 
         if let Some(markets) = response.markets {
             let mut markets = markets;
-            self.enrich_markets(&mut markets).await;
+            enrich_markets(&mut markets);
             instruments.extend(parse_markets_to_instruments(&markets, ts_init));
         }
 
         if let Some(events) = &response.events {
             let mut event_markets = flatten_event_markets(events.clone());
-            self.enrich_markets(&mut event_markets).await;
+            enrich_markets(&mut event_markets);
             instruments.extend(parse_markets_to_instruments(&event_markets, ts_init));
         }
 
@@ -1042,6 +985,12 @@ impl PolymarketGammaHttpClient {
     }
 }
 
+fn enrich_markets(markets: &mut [GammaMarket]) {
+    for market in markets {
+        enrich_market_fee_schedule(market);
+    }
+}
+
 fn parse_gamma_markets_response(raw: &RawValue) -> Result<Vec<GammaMarket>> {
     #[derive(Deserialize)]
     struct MarketsEnvelope {
@@ -1058,62 +1007,18 @@ fn parse_gamma_markets_response(raw: &RawValue) -> Result<Vec<GammaMarket>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
+    use nautilus_common::cache::Cache;
+    use nautilus_model::instruments::Instrument;
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::http::parse::parse_gamma_market;
 
     fn load_fee_market(filename: &str) -> GammaMarket {
         let path = format!("test_data/{filename}");
         let content = std::fs::read_to_string(path).unwrap();
         serde_json::from_str(&content).unwrap()
-    }
-
-    async fn fee_rate_test_client() -> (
-        PolymarketGammaHttpClient,
-        Arc<AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        fee_rate_test_client_with(axum::http::StatusCode::OK, r#"{"base_fee":700}"#).await
-    }
-
-    async fn fee_rate_test_client_with(
-        status: axum::http::StatusCode,
-        body: &'static str,
-    ) -> (
-        PolymarketGammaHttpClient,
-        Arc<AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let asserted = Arc::clone(&calls);
-
-        let router = axum::Router::new().route(
-            "/fee-rate",
-            axum::routing::get(move || {
-                let calls = Arc::clone(&calls);
-
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    (status, body.to_string())
-                }
-            }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-        let clob = PolymarketClobPublicClient::new(Some(format!("http://{address}")), 5).unwrap();
-        let mut client = PolymarketGammaHttpClient::new(None, 5, RetryConfig::default()).unwrap();
-        client.set_clob_client(clob);
-
-        (client, asserted, server)
     }
 
     fn instrument_fee_schedule(instrument: &InstrumentAny) -> crate::http::models::FeeSchedule {
@@ -1124,6 +1029,62 @@ mod tests {
         let info = binary.info.as_ref().unwrap();
         let value = info.get("fee_schedule").unwrap();
         serde_json::from_value(value.clone()).unwrap()
+    }
+
+    #[rstest]
+    #[case(Some("v1"), true)]
+    #[case(Some("v2"), false)]
+    #[case(None, false)]
+    #[case(Some("v3"), false)]
+    #[case(Some("V1"), false)]
+    fn test_market_protocol_controls_discovery(
+        #[case] version: Option<&str>,
+        #[case] supported: bool,
+        #[values("gamma_market_protocol_v1.json", "gamma_market_protocol_v2.json")] fixture: &str,
+        #[values(false, true)] empty_ids: bool,
+    ) {
+        let mut market = load_fee_market(fixture);
+        market.version = version.map(str::to_string);
+        if empty_ids {
+            market.clob_token_ids = "[]".into();
+        }
+
+        let condition_id = market.condition_id.clone();
+        let (instruments, transient) = parse_markets_with_transient(&[market.clone()], 1.into());
+        assert_eq!(
+            instruments.len(),
+            if supported && !empty_ids { 2 } else { 0 }
+        );
+        assert_eq!(
+            transient,
+            if supported && empty_ids {
+                vec![condition_id]
+            } else {
+                vec![]
+            }
+        );
+
+        if supported && !empty_ids {
+            for instrument in instruments {
+                let InstrumentAny::BinaryOption(binary) = instrument else {
+                    panic!("expected binary option")
+                };
+
+                assert_eq!(
+                    binary.info.as_ref().unwrap().get_str("market_version"),
+                    Some("v1")
+                );
+            }
+        } else if !supported {
+            let error = crate::http::parse::parse_gamma_market(&market).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Unsupported Polymarket market protocol {}; only v1 CTF markets are supported",
+                    version.unwrap_or("missing"),
+                )
+            );
+        }
     }
 
     #[rstest]
@@ -1178,7 +1139,10 @@ mod tests {
             let defs = parse_gamma_market(market).unwrap();
             for def in defs {
                 assert_eq!(def.event_id.unwrap().as_str(), parent.id);
-                assert_eq!(def.gamma_event.as_ref(), Some(&parent.raw));
+                assert_eq!(
+                    def.gamma_event.as_ref().unwrap().as_str(),
+                    Some(parent.raw.as_str())
+                );
                 assert_eq!(def.gamma_market, market.raw);
                 let instrument = create_instrument_from_def(&def, 1.into()).unwrap();
 
@@ -1195,6 +1159,96 @@ mod tests {
     }
 
     #[rstest]
+    #[case(1)]
+    #[case(8)]
+    #[case(32)]
+    fn test_event_metadata_shares_storage_across_instruments_and_clones(
+        #[case] market_count: usize,
+    ) {
+        let mut events: Vec<GammaEvent> =
+            serde_json::from_str(include_str!("../../test_data/gamma_event.json")).unwrap();
+        let mut event = events.remove(0);
+        let market = event.markets[0].clone();
+        event.markets = (0..market_count)
+            .map(|index| {
+                let mut market = market.clone();
+                market.id = format!("market-{index}");
+                market.condition_id = format!("condition-{index}");
+                market.clob_token_ids = serde_json::to_string(&[
+                    format!("{}", 2 * index + 1),
+                    format!("{}", 2 * index + 2),
+                ])
+                .unwrap();
+                market
+            })
+            .collect();
+
+        let expected = event.raw.clone();
+        let markets = flatten_event_markets(vec![event]);
+        let (instruments, transient) = parse_markets_with_transient(&markets, 1.into());
+        let event = instruments[0].info().unwrap().get("gamma_event").unwrap();
+        let mut pointers = std::collections::HashSet::new();
+        let mut cache = Cache::default();
+
+        assert_eq!(instruments.len(), 2 * market_count);
+        assert_eq!(transient, Vec::<String>::new());
+        assert_eq!(event.as_str(), Some(expected.as_str()));
+
+        for instrument in &instruments {
+            cache.add_instrument(instrument.clone()).unwrap();
+            let cloned = cache.instrument(&instrument.id()).unwrap().clone();
+            for instrument in [instrument, &cloned] {
+                let info = instrument.info().unwrap();
+                let value = info.get("gamma_event").unwrap();
+                pointers.insert(value.as_str().unwrap().as_ptr());
+                assert!(std::ptr::eq(value, event));
+                assert_eq!(info.get_bool("closed"), Some(false));
+            }
+        }
+
+        assert_eq!(pointers.len(), 1);
+    }
+
+    #[rstest]
+    fn test_event_metadata_keeps_distinct_snapshots_with_the_same_id() {
+        let mut events: Vec<GammaEvent> =
+            serde_json::from_str(include_str!("../../test_data/gamma_event.json")).unwrap();
+        let event = events.remove(0);
+        let mut updated = event.clone();
+        let mut value: Value = serde_json::from_str(&updated.raw).unwrap();
+        value["snapshot"] = Value::String("updated".to_string());
+        updated.raw = serde_json::to_string(&value).unwrap();
+        let original_raw = event.raw.clone();
+        let updated_raw = updated.raw.clone();
+        let markets_per_event = event.markets.len();
+        let markets = flatten_event_markets(vec![event, updated]);
+        let (instruments, transient) = parse_markets_with_transient(&markets, 1.into());
+        let snapshots = instruments
+            .chunks(2 * markets_per_event)
+            .collect::<Vec<_>>();
+
+        assert_eq!(transient, Vec::<String>::new());
+        assert_eq!(snapshots.len(), 2);
+
+        for (snapshot, expected) in snapshots.iter().zip([original_raw, updated_raw]) {
+            let event = snapshot[0].info().unwrap().get("gamma_event").unwrap();
+            assert_eq!(event.as_str(), Some(expected.as_str()));
+
+            for instrument in *snapshot {
+                assert!(std::ptr::eq(
+                    instrument.info().unwrap().get("gamma_event").unwrap(),
+                    event
+                ));
+            }
+        }
+
+        assert!(!std::ptr::eq(
+            snapshots[0][0].info().unwrap().get("gamma_event").unwrap(),
+            snapshots[1][0].info().unwrap().get("gamma_event").unwrap()
+        ));
+    }
+
+    #[rstest]
     #[case("liquidity")]
     #[case("volume")]
     #[case("volume24hr")]
@@ -1204,8 +1258,6 @@ mod tests {
     #[case("volume_1wk")]
     #[tokio::test]
     async fn test_event_sort_preserves_adjacent_decimal_values(#[case] field: &str) {
-        use nautilus_model::instruments::Instrument;
-
         let mut lower: GammaMarket =
             serde_json::from_str(include_str!("../../test_data/gamma_market.json")).unwrap();
         lower.clob_token_ids = serde_json::to_string(&["1", "2"]).unwrap();
@@ -1292,104 +1344,29 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case("gamma_market_fee_crypto.json", false, dec!(0.07), dec!(0.20))]
+    #[case("gamma_market_fee_sports.json", false, dec!(0.05), dec!(0.15))]
+    #[case("gamma_market_fee_politics.json", false, dec!(0.04), dec!(0.25))]
+    #[case("gamma_market_fee_zero_rate.json", false, Decimal::ZERO, dec!(0.20))]
+    #[case("gamma_market_fee_crypto.json", true, Decimal::ZERO, dec!(0.20))]
     #[tokio::test]
-    async fn test_enrich_markets_falls_back_only_for_zero_rate_fee_enabled() {
-        let (client, asserted, server) = fee_rate_test_client().await;
-
-        let mut markets = [
-            "gamma_market_fee_crypto.json",
-            "gamma_market_fee_zero_rate.json",
-            "gamma_market_fee_free.json",
-            "gamma_market_fee_unclassifiable.json",
-        ]
-        .map(load_fee_market);
-
-        client.enrich_markets(&mut markets).await;
-        server.abort();
-
-        assert_eq!(asserted.load(Ordering::SeqCst), 1);
-
-        let crypto = markets[0].fee_schedule.as_ref().unwrap();
-        assert_eq!(crypto.rate, dec!(0.07));
-        assert_eq!(crypto.rebate_rate, dec!(0.20));
-
-        let recovered = markets[1].fee_schedule.as_ref().unwrap();
-        assert_eq!(recovered.rate, dec!(0.07));
-        assert_eq!(recovered.rebate_rate, dec!(0.20));
-
-        assert!(markets[2].fee_schedule.is_none());
-
-        let unknown = markets[3].fee_schedule.as_ref().unwrap();
-        assert_eq!(unknown.rate, Decimal::ZERO);
-        assert_eq!(unknown.rebate_rate, Decimal::ZERO);
-    }
-
-    #[tokio::test]
-    async fn test_enrich_markets_caches_fee_rate_by_token() {
-        let (client, asserted, server) = fee_rate_test_client().await;
-
-        let market = load_fee_market("gamma_market_fee_zero_rate.json");
-        let mut markets = [market.clone(), market];
-
-        client.enrich_markets(&mut markets).await;
-        server.abort();
-
-        assert_eq!(asserted.load(Ordering::SeqCst), 1);
-
-        for market in &markets {
-            let schedule = market.fee_schedule.as_ref().unwrap();
-            assert_eq!(schedule.rate, dec!(0.07));
-            assert_eq!(schedule.rebate_rate, dec!(0.20));
+    async fn test_request_instruments_by_slugs_enriches_fee_schedules(
+        #[case] filename: &str,
+        #[case] missing_schedule: bool,
+        #[case] rate: Decimal,
+        #[case] rebate: Decimal,
+    ) {
+        let mut market = load_fee_market(filename);
+        if missing_schedule {
+            market.fee_schedule = None;
         }
-    }
 
-    #[tokio::test]
-    async fn test_enrich_markets_keeps_zero_rate_when_fee_rate_fails() {
-        let (client, asserted, server) = fee_rate_test_client_with(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"error":"unavailable"}"#,
-        )
-        .await;
-
-        let mut markets = [load_fee_market("gamma_market_fee_zero_rate.json")];
-
-        client.enrich_markets(&mut markets).await;
-        server.abort();
-
-        assert_eq!(asserted.load(Ordering::SeqCst), 1);
-
-        let schedule = markets[0].fee_schedule.as_ref().unwrap();
-        assert_eq!(schedule.rate, Decimal::ZERO);
-        assert_eq!(schedule.rebate_rate, dec!(0.20));
-    }
-
-    #[tokio::test]
-    async fn test_enrich_markets_ignores_negative_fee_rate() {
-        let (client, asserted, server) =
-            fee_rate_test_client_with(axum::http::StatusCode::OK, r#"{"base_fee":-100}"#).await;
-
-        let mut markets = [load_fee_market("gamma_market_fee_zero_rate.json")];
-
-        client.enrich_markets(&mut markets).await;
-        server.abort();
-
-        assert_eq!(asserted.load(Ordering::SeqCst), 1);
-
-        let schedule = markets[0].fee_schedule.as_ref().unwrap();
-        assert_eq!(schedule.rate, Decimal::ZERO);
-        assert_eq!(schedule.rebate_rate, dec!(0.20));
-    }
-
-    #[tokio::test]
-    async fn test_request_instruments_by_slugs_enriches_fee_schedules() {
-        let market = include_str!("../../test_data/gamma_market_fee_crypto.json");
-        let response = format!("[{market}]");
-
+        let response = serde_json::to_string(&vec![market]).unwrap();
         let router = axum::Router::new().route(
             "/markets",
             axum::routing::get(move || {
                 let response = response.clone();
-
                 async move { response }
             }),
         );
@@ -1403,9 +1380,8 @@ mod tests {
             RetryConfig::default(),
         )
         .unwrap();
-
         let instruments = client
-            .request_instruments_by_slugs(vec!["fee-crypto-1".to_string()])
+            .request_instruments_by_slugs(vec!["fee-market".to_string()])
             .await
             .unwrap();
         server.abort();
@@ -1414,8 +1390,10 @@ mod tests {
 
         for instrument in &instruments {
             let schedule = instrument_fee_schedule(instrument);
-            assert_eq!(schedule.rate, dec!(0.07));
-            assert_eq!(schedule.rebate_rate, dec!(0.20));
+            assert_eq!(schedule.rate, rate);
+            assert_eq!(schedule.rebate_rate, rebate);
+            assert_eq!(schedule.exponent, Decimal::ONE);
+            assert!(schedule.taker_only);
         }
     }
 }

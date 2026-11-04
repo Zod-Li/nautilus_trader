@@ -48,7 +48,8 @@ use nautilus_common::{
             InstrumentResponse, RequestCustomData, RequestInstrument,
             RequestOptionChainReferencePrice, SubscribeBars, SubscribeBookDeltas,
             SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices,
-            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, UnsubscribeTrades,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, SubscriptionError,
+            UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -776,8 +777,8 @@ async fn test_option_chain_reference_price_response(
         UnixNanos::from(1_743_120_000_000_000_000),
     );
     let instrument_id = InstrumentId::from("BTC-28MAR25-90000-C.DERIBIT");
-    let mut params = Params::new();
-    params.insert("venue-error".to_string(), json!(venue_error));
+    let params = Params::new([("venue-error".to_string(), json!(venue_error))].into());
+
     let request = RequestOptionChainReferencePrice::new(
         series_id,
         instrument_id,
@@ -932,7 +933,7 @@ async fn test_data_client_connect_disconnect() {
 
 #[rstest]
 #[tokio::test]
-async fn test_data_client_subscribe_trades() {
+async fn test_data_client_subscribe_trades(#[values(false, true)] batch: bool) {
     let (addr, state) = start_test_server().await.unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
@@ -950,8 +951,13 @@ async fn test_data_client_subscribe_trades() {
     while rx.try_recv().is_ok() {}
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+
     let cmd = SubscribeTrades::new(
-        instrument_id,
+        if batch {
+            vec![InstrumentId::from("UNCACHED.DERIBIT"), instrument_id]
+        } else {
+            vec![instrument_id]
+        },
         Some(*DERIBIT_CLIENT_ID),
         None,
         UUID4::new(),
@@ -959,7 +965,17 @@ async fn test_data_client_subscribe_trades() {
         None,
         None,
     );
-    client.subscribe_trades(cmd).unwrap();
+
+    let result = client.subscribe_trades(cmd);
+    if batch {
+        let error = result.unwrap_err();
+        let partial = error.downcast_ref::<SubscriptionError>().unwrap();
+        assert_eq!(partial.instrument_ids_accepted, vec![instrument_id]);
+        assert_eq!(partial.bar_types_accepted, Vec::<BarType>::new());
+        assert!(partial.source.to_string().contains("UNCACHED.DERIBIT"));
+    } else {
+        result.unwrap();
+    }
 
     wait_until_async(
         || async { !state.subscription_events.lock().await.is_empty() },
@@ -1001,8 +1017,7 @@ async fn test_data_client_subscribe_combo_legs_expands_trade_channels() {
     state.subscription_events.lock().await.clear();
 
     let instrument_id = InstrumentId::from("BTC-COMBO-1.DERIBIT");
-    let mut params = Params::new();
-    params.insert("subscribe_combo_legs".to_string(), json!(true));
+    let params = Params::new([("subscribe_combo_legs".to_string(), json!(true))].into());
 
     let subscribe = SubscribeTrades::new(
         instrument_id,
@@ -1069,8 +1084,7 @@ async fn test_data_client_subscribe_combo_legs_delivers_parent_and_leg_trades() 
     state.subscription_events.lock().await.clear();
 
     let instrument_id = InstrumentId::from("BTC-COMBO-1.DERIBIT");
-    let mut params = Params::new();
-    params.insert("subscribe_combo_legs".to_string(), json!(true));
+    let params = Params::new([("subscribe_combo_legs".to_string(), json!(true))].into());
 
     let subscribe = SubscribeTrades::new(
         instrument_id,
@@ -1162,8 +1176,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
     state.subscription_events.lock().await.clear();
 
     let instrument_id = InstrumentId::from("BTC-COMBO-1.DERIBIT");
-    let mut params = Params::new();
-    params.insert("subscribe_combo_legs".to_string(), json!(true));
+    let params = Params::new([("subscribe_combo_legs".to_string(), json!(true))].into());
 
     let first_command_id = UUID4::new();
     let first_subscribe = SubscribeTrades::new(
@@ -1288,11 +1301,9 @@ async fn test_data_client_subscribe_combo_legs_requires_opt_in(#[case] opt_in: O
     state.subscription_events.lock().await.clear();
 
     let instrument_id = InstrumentId::from("BTC-COMBO-1.DERIBIT");
-    let params = opt_in.map(|value| {
-        let mut params = Params::new();
-        params.insert("subscribe_combo_legs".to_string(), json!(value));
-        params
-    });
+
+    let params = opt_in
+        .map(|value| Params::new([("subscribe_combo_legs".to_string(), json!(value))].into()));
 
     let command_id = UUID4::new();
     let subscribe = SubscribeTrades::new(
@@ -1360,8 +1371,7 @@ async fn test_data_client_subscribe_combo_legs_after_lazy_loading_combo() {
     state.subscription_events.lock().await.clear();
 
     let instrument_id = InstrumentId::from("BTC-COMBO-1.DERIBIT");
-    let mut params = Params::new();
-    params.insert("subscribe_combo_legs".to_string(), json!(true));
+    let params = Params::new([("subscribe_combo_legs".to_string(), json!(true))].into());
 
     let subscribe = SubscribeTrades::new(
         instrument_id,
@@ -1940,14 +1950,18 @@ async fn test_data_client_emits_instruments_on_connect() {
 }
 
 fn book_summary_data_type(currency: &str, kind: &str) -> DataType {
-    let mut metadata = Params::new();
-    metadata.insert(
-        "currency".to_string(),
-        serde_json::Value::String(currency.to_string()),
-    );
-    metadata.insert(
-        "kind".to_string(),
-        serde_json::Value::String(kind.to_string()),
+    let metadata = Params::new(
+        [
+            (
+                "currency".to_string(),
+                serde_json::Value::String(currency.to_string()),
+            ),
+            (
+                "kind".to_string(),
+                serde_json::Value::String(kind.to_string()),
+            ),
+        ]
+        .into(),
     );
     DataType::new(
         "DeribitBookSummary",
@@ -2105,10 +2119,12 @@ async fn test_data_client_request_book_summaries_defaults_kind_and_uppercases_cu
     while rx.try_recv().is_ok() {}
 
     // Selector-only: lowercase currency, omit kind, no catalog identifier.
-    let mut metadata = Params::new();
-    metadata.insert(
-        "currency".to_string(),
-        serde_json::Value::String("eth".to_string()),
+    let metadata = Params::new(
+        [(
+            "currency".to_string(),
+            serde_json::Value::String("eth".to_string()),
+        )]
+        .into(),
     );
     let request_data_type = DataType::new("DeribitBookSummary", Some(metadata), None);
 
