@@ -62,6 +62,10 @@ from nautilus_trader.quant.governance.telemetry_actor import (
 from nautilus_trader.quant.nodes.backtest_runner import (
     _create_default_equity,
 )
+from nautilus_trader.quant.nodes.intraday_catalyst_defense import (
+    IntradayCatalystDefenseConsumer,
+    IntradayDefenseConfig,
+)
 from nautilus_trader.quant.strategies.base import (
     BaseArchetypeStrategy,
     required_warmup_bars,
@@ -368,6 +372,7 @@ class SipFeederSubscriptionClient:
         *,
         timeout_secs: float = 5.0,
         max_retries: int = 2,
+        require_configured: bool = False,
     ) -> None:
         resolved = (
             str(base_url).strip()
@@ -377,6 +382,7 @@ class SipFeederSubscriptionClient:
         self._base_url = resolved.rstrip("/")
         self._timeout_secs = max(0.5, float(timeout_secs))
         self._max_retries = max(0, int(max_retries))
+        self._require_configured = bool(require_configured)
 
     @property
     def base_url(self) -> str:
@@ -442,6 +448,10 @@ class SipFeederSubscriptionClient:
             s for s in self.normalize_symbols(remove_symbols) if s not in active_set
         ]
         if not self.is_configured:
+            if self._require_configured:
+                raise RuntimeError(
+                    "SIP_FEEDER_URL is required in live/paper mode (fail-closed)"
+                )
             return {
                 "status": "SKIPPED_UNCONFIGURED",
                 "added": active_list,
@@ -460,6 +470,139 @@ class SipFeederSubscriptionClient:
             "added_view": added_view,
             "removed_view": removed_view,
         }
+
+
+def _record_live_node_critical_alert(
+    dsn: Optional[str],
+    *,
+    event_type: str,
+    title: str,
+    body: str,
+    payload: Mapping[str, Any],
+    dedup_key: str,
+) -> None:
+    dsn_str = str(dsn or "").strip()
+    if not dsn_str.startswith(("postgresql://", "postgres://")):
+        return
+    try:
+        import psycopg2
+
+        with psycopg2.connect(dsn_str, connect_timeout=2) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key)
+                VALUES (%s, 'CRITICAL', 'nautilus:live_node', %s, %s, %s::jsonb, %s)
+                """,
+                (event_type, title, body, json.dumps(dict(payload)), dedup_key),
+            )
+    except Exception as exc:
+        logger.error("Failed persisting %s alert into alert_outbox: %s", event_type, exc)
+
+
+def verify_rust_live_node_contract(node: Any) -> Any:
+    """Verify the target runtime node exposes a compiled cache supporting instrument registration.
+
+    Returns `None` if `.cache` is absent or moved out by an active `LiveNode.run_async()` loop.
+    """
+    try:
+        cache_obj = getattr(node, "cache", None)
+    except RuntimeError:
+        return None
+    if cache_obj is None:
+        return None
+    if not callable(getattr(cache_obj, "add_instrument", None)) or not callable(
+        getattr(cache_obj, "instrument", None)
+    ):
+        raise RuntimeError(
+            f"Rust Cache contract violated on {type(cache_obj).__name__}: "
+            "missing callable add_instrument() or instrument()"
+        )
+    return cache_obj
+
+
+def verify_plan_instruments_ready(
+    cache_obj: Any,
+    items: Sequence[PlanItemContract],
+    resolved_instruments: Mapping[str, "ResolvedInstrumentEntry"],
+    *,
+    pg_backend: Optional[Any] = None,
+    dsn: Optional[str] = None,
+    trading_date: Optional[date] = None,
+    venue: str = "ALPACA",
+) -> None:
+    """Register all resolved plan instruments into Rust `PyCache` and read-back verify every item (fail-closed)."""
+    if cache_obj is None:
+        if items or any(getattr(entry, "instrument", None) is not None for entry in resolved_instruments.values()):
+            msg = "LIVE_NODE_INSTRUMENT_CACHE_UNREADY: node.cache is None"
+            if pg_backend is not None and callable(getattr(pg_backend, "set_entry_freeze", None)):
+                pg_backend.set_entry_freeze(True, reason=msg, updated_by="nautilus:readiness_gate")
+            _record_live_node_critical_alert(
+                dsn,
+                event_type="LIVE_NODE_INSTRUMENT_CACHE_UNREADY",
+                title="LiveNode Startup Readiness Gate Failed (cache=None)",
+                body=msg,
+                payload={"trading_date": trading_date.isoformat() if trading_date else None},
+                dedup_key=f"LIVE_NODE_INSTRUMENT_CACHE_UNREADY:{trading_date.isoformat() if trading_date else 'na'}",
+            )
+            raise RuntimeError(msg)
+        return
+
+    try:
+        if not callable(getattr(cache_obj, "add_instrument", None)) or not callable(
+            getattr(cache_obj, "instrument", None)
+        ):
+            raise RuntimeError(
+                f"Rust PyCache contract missing add_instrument/instrument on {type(cache_obj).__name__}"
+            )
+        for entry in resolved_instruments.values():
+            inst = getattr(entry, "instrument", None)
+            if inst is not None:
+                add_currency = getattr(cache_obj, "add_currency", None)
+                quote_ccy = getattr(inst, "quote_currency", None)
+                if callable(add_currency) and quote_ccy is not None:
+                    cache_obj.add_currency(quote_ccy)
+                cache_obj.add_instrument(inst)
+
+        missing_ids: List[str] = []
+        for item in items:
+            sym = str(getattr(item, "symbol", "") or "").strip().upper()
+            if not sym:
+                continue
+            entry = resolved_instruments.get(sym)
+            inst_obj = getattr(entry, "instrument", None) if entry is not None else None
+            inst_id = getattr(inst_obj, "id", None) if inst_obj is not None else InstrumentId.from_str(f"{sym}.{venue}")
+            cached_inst = cache_obj.instrument(inst_id)
+            if cached_inst is None:
+                missing_ids.append(str(inst_id))
+        if missing_ids:
+            raise RuntimeError(
+                f"Instrument read-back verification failed for Cache: missing {missing_ids}"
+            )
+    except Exception as exc:
+        msg = f"LIVE_NODE_INSTRUMENT_CACHE_UNREADY: {exc}"
+        logger.critical("%s", msg, exc_info=True)
+        if pg_backend is not None and callable(getattr(pg_backend, "set_entry_freeze", None)):
+            try:
+                pg_backend.set_entry_freeze(
+                    True,
+                    reason=msg,
+                    updated_by="nautilus:readiness_gate",
+                )
+            except Exception as freeze_exc:
+                logger.error("Failed latching ENTRY_FREEZE after readiness gate failure: %s", freeze_exc)
+        _record_live_node_critical_alert(
+            dsn,
+            event_type="LIVE_NODE_INSTRUMENT_CACHE_UNREADY",
+            title="LiveNode Instrument Cache Readiness Gate Failed",
+            body=msg,
+            payload={
+                "trading_date": trading_date.isoformat() if trading_date else None,
+                "symbols": [str(i.symbol) for i in items],
+                "error": str(exc),
+            },
+            dedup_key=f"LIVE_NODE_INSTRUMENT_CACHE_UNREADY:{trading_date.isoformat() if trading_date else 'na'}",
+        )
+        raise RuntimeError(msg) from exc
 
 
 @dataclass(frozen=True)
@@ -626,6 +769,7 @@ class AssembledLiveNodeBundle:
     exec_algorithm: Optional[CollaredTwapExecAlgorithm] = None
     reconciler: Optional["DailyPlanReconciler"] = None
     instrument_statuses: Mapping[str, str] = field(default_factory=dict)
+    intraday_catalyst_defense: Optional[IntradayCatalystDefenseConsumer] = None
 
     @property
     def instruments(self) -> Tuple[str, ...]:
@@ -785,6 +929,7 @@ class NautilusLiveNodeAssembler:
         fee_schedule: Optional[IbkrProFeeSchedule] = None,
         instrument_loader: Optional[Callable[..., List[Equity]]] = None,
         resolve_instruments_via_alpaca: Optional[bool] = None,
+        require_sip_feeder_configured: Optional[bool] = None,
     ) -> None:
         resolved_mode = resolve_trading_mode()
         self._dsn = resolve_database_dsn(dsn)
@@ -827,7 +972,12 @@ class NautilusLiveNodeAssembler:
             else bool(historical_bar_loader is not None)
         )
         self._sip_feeder_client = sip_feeder_client or SipFeederSubscriptionClient(
-            base_url=sip_feeder_url
+            base_url=sip_feeder_url,
+            require_configured=(
+                bool(require_sip_feeder_configured)
+                if require_sip_feeder_configured is not None
+                else False
+            ),
         )
         self._system_config = system_config
         self._fee_schedule = fee_schedule or IbkrProFeeSchedule()
@@ -1148,6 +1298,18 @@ class NautilusLiveNodeAssembler:
                     )
                 except Exception:
                     pass
+            _record_live_node_critical_alert(
+                self._dsn,
+                event_type="SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED",
+                title="sip-feeder Subscription Synchronization Failed",
+                body=f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}",
+                payload={
+                    "active_symbols": list(active_symbols),
+                    "remove_symbols": list(remove_symbols),
+                    "error": str(exc),
+                },
+                dedup_key="SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED:startup",
+            )
             return {
                 "status": "ERROR",
                 "error": str(exc),
@@ -1475,19 +1637,6 @@ class NautilusLiveNodeAssembler:
         telemetry_actor: Optional[PostgresTelemetryActor] = None
         pg_backend: Optional[PostgresPlanGateBackend] = None
         try:
-            cache_obj = getattr(node, "cache", None)
-            if cache_obj is not None and hasattr(cache_obj, "add_instrument"):
-                for entry in resolved_instruments.values():
-                    if entry.instrument is not None:
-                        try:
-                            cache_obj.add_instrument(entry.instrument)
-                        except Exception as cache_exc:
-                            logger.warning(
-                                "Failed adding resolved instrument %s to node cache: %s",
-                                entry.symbol,
-                                cache_exc,
-                            )
-
             env_label = "LIVE" if self._environment == Environment.LIVE else "PAPER"
             pg_backend = (
                 plan_gate_backend
@@ -1497,6 +1646,16 @@ class NautilusLiveNodeAssembler:
                     trading_date=td,
                     market=self._market,
                 )
+            )
+            cache_obj = verify_rust_live_node_contract(node)
+            verify_plan_instruments_ready(
+                cache_obj,
+                active_items,
+                resolved_instruments,
+                pg_backend=pg_backend,
+                dsn=self._dsn,
+                trading_date=td,
+                venue=str(getattr(self._datainfra_config, "default_venue", "ALPACA") or "ALPACA"),
             )
             node.set_pre_trade_risk_gate(pg_backend.as_pre_trade_risk_gate())
 
@@ -1550,6 +1709,10 @@ class NautilusLiveNodeAssembler:
                     persist_to_db=bool(persist_telemetry_to_db),
                     enforce_protective_oco_on_position_events=bool(
                         enforce_protective_oco_on_position_events
+                    ),
+                    kafka_brokers=os.environ.get("KAFKA_BROKERS", "").strip() or None,
+                    kafka_execution_topic=os.environ.get(
+                        "KAFKA_EXECUTION_TOPIC", "exec.nautilus.events"
                     ),
                 ),
                 oco_monitor=oco_monitor,
@@ -1732,7 +1895,7 @@ class NautilusLiveNodeAssembler:
             if hasattr(pg_backend, "_close_callbacks"):
                 pg_backend._close_callbacks.append(_clear_reconciler_refs)
 
-            return AssembledLiveNodeBundle(
+            bundle = AssembledLiveNodeBundle(
                 node=node,
                 trading_date=td,
                 plan_items=tuple(active_items),
@@ -1744,6 +1907,12 @@ class NautilusLiveNodeAssembler:
                 reconciler=reconciler,
                 instrument_statuses=instrument_statuses,
             )
+            intraday_defense = self.build_intraday_catalyst_defense(
+                bundle,
+                persist_alerts_to_db=bool(persist_telemetry_to_db),
+            )
+            reconciler.bind_intraday_defense(intraday_defense)
+            return replace(bundle, intraday_catalyst_defense=intraday_defense)
         except Exception:
             if pg_backend is not None and plan_gate_backend is None:
                 try:
@@ -1771,6 +1940,262 @@ class NautilusLiveNodeAssembler:
                 pass
             node = None  # type: ignore[assignment]
             raise
+
+    def build_intraday_catalyst_defense(
+        self,
+        bundle: AssembledLiveNodeBundle,
+        *,
+        persist_alerts_to_db: bool = True,
+        config: Optional[IntradayDefenseConfig] = None,
+    ) -> IntradayCatalystDefenseConsumer:
+        """Builds an exit-only `IntradayCatalystDefenseConsumer` wired to `bundle`."""
+        return build_intraday_catalyst_defense_for_bundle(
+            bundle,
+            reconciler=bundle.reconciler,
+            dsn=self._dsn if persist_alerts_to_db else None,
+            config=config,
+        )
+
+
+def build_intraday_catalyst_defense_for_bundle(
+    bundle: AssembledLiveNodeBundle,
+    *,
+    reconciler: Optional["DailyPlanReconciler"] = None,
+    dsn: Optional[str] = None,
+    config: Optional[IntradayDefenseConfig] = None,
+    calendar_http_get: Optional[Callable[[str, float], Any]] = None,
+    consumer_factory: Optional[Callable[[IntradayDefenseConfig], Any]] = None,
+    message_iterator_factory: Optional[Callable[[], Any]] = None,
+    alert_emitter: Optional[Callable[..., Any]] = None,
+    now_fn: Optional[Callable[[], float]] = None,
+    timer_factory: Optional[Callable[[float, Callable[[], None]], Any]] = None,
+) -> IntradayCatalystDefenseConsumer:
+    """Wires `IntradayCatalystDefenseConsumer` & `MacroCalendarWindowScheduler` to a `LiveNode` bundle.
+
+    Uses weak references for `reconciler`, `node`, `plan_gate_backend`, and initial
+    strategies so cycle teardown & `gc.collect()` never retain `LiveNode` singletons.
+    """
+    eff_reconciler = reconciler or bundle.reconciler
+    weak_reconciler = weakref.ref(eff_reconciler) if eff_reconciler is not None else None
+    node_box: List[Any] = [bundle.node]
+    backend_box: List[Any] = [bundle.plan_gate_backend]
+    fallback_strategies: Dict[str, Any] = {}
+    for strat in bundle.strategies:
+        cfg = getattr(strat, "archetype_config", None)
+        inst_id = getattr(cfg, "instrument_id", None)
+        if inst_id is not None:
+            sym = str(inst_id).split(".", 1)[0].strip().upper()
+            if sym:
+                fallback_strategies[sym] = strat
+
+    def _lookup_strategy(symbol: str) -> Optional[BaseArchetypeStrategy]:
+        norm_sym = str(symbol or "").strip().upper()
+        if not norm_sym:
+            return None
+        rec = weak_reconciler() if weak_reconciler is not None else None
+        if rec is not None:
+            strat_map = getattr(rec, "_strategies_by_symbol", None)
+            if isinstance(strat_map, Mapping) and norm_sym in strat_map:
+                return strat_map[norm_sym]
+        return fallback_strategies.get(norm_sym)
+
+    def _resolve_live_cache_position_qty(
+        inst_id: Any,
+        strategy: Any,
+    ) -> Optional[Decimal]:
+        rec = weak_reconciler() if weak_reconciler is not None else None
+        node_obj = node_box[0] if node_box else None
+        candidates = (
+            getattr(rec, "_node_cache", None) if rec is not None else None,
+            getattr(node_obj, "cache", None) if node_obj is not None else None,
+            getattr(strategy, "cache", None) if strategy is not None else None,
+        )
+        for cache_obj in candidates:
+            if cache_obj is None:
+                continue
+            pos_open_fn = getattr(cache_obj, "positions_open", None)
+            if not callable(pos_open_fn):
+                continue
+            try:
+                open_positions = list(pos_open_fn(instrument_id=inst_id) or [])
+            except (AttributeError, RuntimeError):
+                continue
+            if open_positions:
+                total = Decimal("0")
+                for pos in open_positions:
+                    qty = _to_decimal(getattr(pos, "quantity", 0), "0")
+                    side_str = str(getattr(pos, "side", "LONG")).upper()
+                    if "SHORT" in side_str:
+                        total -= qty
+                    else:
+                        total += qty
+                if total != Decimal("0"):
+                    return total
+            all_pos_fn = getattr(cache_obj, "positions", None)
+            if callable(all_pos_fn):
+                try:
+                    if list(all_pos_fn(instrument_id=inst_id) or []):
+                        return Decimal("0")
+                except (AttributeError, RuntimeError):
+                    pass
+
+        for owner in (node_obj, strategy):
+            if owner is None:
+                continue
+            try:
+                portfolio = getattr(owner, "portfolio", None)
+            except (AttributeError, RuntimeError):
+                portfolio = None
+            net_pos_fn = getattr(portfolio, "net_position", None) if portfolio is not None else None
+            if callable(net_pos_fn):
+                try:
+                    net_val = net_pos_fn(inst_id)
+                    if net_val is not None:
+                        return _to_decimal(net_val, "0")
+                except (AttributeError, RuntimeError):
+                    continue
+        return None
+
+    def _run_on_owner_thread(
+        strategy: Any,
+        owner_fn: Callable[[], Any],
+        timeout_secs: float = 2.0,
+    ) -> Tuple[bool, Any]:
+        rec = weak_reconciler() if weak_reconciler is not None else None
+        is_owner_fn = getattr(strategy, "_is_owner_thread", None)
+        is_owner = (
+            bool(is_owner_fn())
+            if callable(is_owner_fn)
+            else (rec is not None and rec._is_owner_thread())
+        )
+        if is_owner:
+            return True, owner_fn()
+        owner_loop = (
+            getattr(rec, "_event_loop", None) if rec is not None else None
+        ) or getattr(strategy, "_owner_loop", None)
+        if (
+            owner_loop is not None
+            and not owner_loop.is_closed()
+            and owner_loop.is_running()
+        ):
+            fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+            def _eval_owner() -> None:
+                try:
+                    fut.set_result(owner_fn())
+                except Exception as exc:
+                    fut.set_exception(exc)
+
+            owner_loop.call_soon_threadsafe(_eval_owner)
+            return True, fut.result(timeout=float(timeout_secs))
+        return False, None
+
+    def _lookup_held_position_qty(symbol: str, strategy: Any) -> Decimal:
+        if strategy is None:
+            return Decimal("0")
+        cfg = getattr(strategy, "archetype_config", None)
+        inst_id = getattr(cfg, "instrument_id", None)
+
+        def _read_on_owner_thread() -> Decimal:
+            if inst_id is not None:
+                try:
+                    cache_qty = _resolve_live_cache_position_qty(inst_id, strategy)
+                except Exception:
+                    cache_qty = None
+                if cache_qty is not None:
+                    return cache_qty
+            open_qty_fn = getattr(strategy, "_open_position_signed_qty", None)
+            if callable(open_qty_fn):
+                return _to_decimal(open_qty_fn(), "0")
+            tracked = getattr(strategy, "_tracked_signed_qty_by_inst", None)
+            if isinstance(tracked, Mapping) and inst_id is not None:
+                return _to_decimal(tracked.get(str(inst_id), Decimal("0")), "0")
+            return Decimal("0")
+
+        try:
+            executed, result = _run_on_owner_thread(strategy, _read_on_owner_thread, timeout_secs=1.0)
+            if executed:
+                return result
+        except Exception:
+            pass
+
+        open_qty_fn = getattr(strategy, "_open_position_signed_qty", None)
+        if callable(open_qty_fn):
+            return _to_decimal(open_qty_fn(), "0")
+        tracked = getattr(strategy, "_tracked_signed_qty_by_inst", None)
+        if isinstance(tracked, Mapping) and inst_id is not None:
+            return _to_decimal(tracked.get(str(inst_id), Decimal("0")), "0")
+        return Decimal("0")
+
+    def _trigger_exit_on_owner_thread(strategy: Any, reason_tag: str) -> Optional[str]:
+        trigger_fn = getattr(strategy, "trigger_thesis_invalidated_exit", None)
+        if not callable(trigger_fn):
+            return None
+
+        def _invoke() -> Optional[str]:
+            res = trigger_fn(execute_immediately=True, reason_tag=reason_tag)
+            return str(res) if res is not None else None
+
+        executed, result = _run_on_owner_thread(strategy, _invoke, timeout_secs=2.0)
+        if executed:
+            return result
+        return _invoke()
+
+    def _set_entry_freeze(
+        active: bool,
+        *,
+        reason: str = "",
+        updated_by: str = "nautilus:intraday_catalyst_defense",
+    ) -> None:
+        backend = backend_box[0] if backend_box else None
+        if backend is None:
+            return
+        set_fn = getattr(backend, "set_entry_freeze", None)
+        if callable(set_fn):
+            set_fn(bool(active), reason=reason, updated_by=updated_by)
+
+    def _read_backend_freeze_state() -> Tuple[bool, str]:
+        backend = backend_box[0] if backend_box else None
+        if backend is None:
+            return False, ""
+        active = bool(getattr(backend, "entry_freeze", False))
+        reason = str(getattr(backend, "monotonic_freeze_reason", "") or "")
+        return active, reason
+
+    kwargs: Dict[str, Any] = {
+        "config": config or IntradayDefenseConfig.from_env(),
+        "strategy_lookup": _lookup_strategy,
+        "held_position_lookup": _lookup_held_position_qty,
+        "exit_executor": _trigger_exit_on_owner_thread,
+        "set_entry_freeze_fn": _set_entry_freeze,
+        "backend_freeze_state_fn": _read_backend_freeze_state,
+        "dsn": dsn,
+        "calendar_http_get": calendar_http_get,
+        "consumer_factory": consumer_factory,
+        "message_iterator_factory": message_iterator_factory,
+        "alert_emitter": alert_emitter,
+        "timer_factory": timer_factory,
+    }
+    if now_fn is not None:
+        kwargs["now_fn"] = now_fn
+    consumer = IntradayCatalystDefenseConsumer(**kwargs)
+
+    backend = backend_box[0] if backend_box else None
+    if backend is not None and hasattr(backend, "register_external_freeze_guard"):
+        backend.register_external_freeze_guard(
+            consumer.freeze_coordinator.active_managed_reason
+        )
+
+    def _clear_refs() -> None:
+        b_obj = backend_box[0] if backend_box else None
+        if b_obj is not None and hasattr(b_obj, "register_external_freeze_guard"):
+            b_obj.register_external_freeze_guard(None)
+        node_box.clear()
+        backend_box.clear()
+        fallback_strategies.clear()
+
+    consumer.register_cleanup_callback(_clear_refs)
+    return consumer
 
 
 class DailyPlanReconciler:
@@ -1884,16 +2309,23 @@ class DailyPlanReconciler:
         self._owner_thread_id: int = threading.get_ident()
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._pending_node_strategies: List[BaseArchetypeStrategy] = []
+        self._pending_cache_instruments: List[
+            Tuple[Sequence[PlanItemContract], Mapping[str, ResolvedInstrumentEntry], date]
+        ] = []
         self._deferred_sip_sync_args: Optional[Tuple[List[str], List[str]]] = None
         self._deferred_reload_stop: bool = False
         self._defer_reload_stop_during_reconcile: bool = False
         self._node_reload_required: bool = False
         self._stopped_symbols: Set[str] = set()
+        self._intraday_defense_ref: Optional[weakref.ref[Any]] = None
         self._sync_owner_thread_state()
 
     @property
     def node_reload_required(self) -> bool:
         return self._node_reload_required
+
+    def bind_intraday_defense(self, defense: Optional[Any]) -> None:
+        self._intraday_defense_ref = weakref.ref(defense) if defense is not None else None
 
     def close(self) -> None:
         """Clears references to LiveNode, telemetry actor, strategies, and assembler."""
@@ -1906,9 +2338,11 @@ class DailyPlanReconciler:
         self._assembler = None
         self._event_loop = None
         self._pending_node_strategies.clear()
+        self._pending_cache_instruments.clear()
         self._deferred_sip_sync_args = None
         self._deferred_reload_stop = False
         self._defer_reload_stop_during_reconcile = False
+        self._intraday_defense_ref = None
 
     def bind_event_loop(self, loop: Optional[asyncio.AbstractEventLoop]) -> None:
         self._event_loop = loop
@@ -2023,6 +2457,19 @@ class DailyPlanReconciler:
                 except Exception:
                     pass
         if self._is_owner_thread() and self._node is not None:
+            while self._pending_cache_instruments:
+                p_items, p_resolved, p_td = self._pending_cache_instruments.pop(0)
+                cache_obj = self._node_cache or verify_rust_live_node_contract(self._node)
+                if cache_obj is not None:
+                    self._node_cache = cache_obj
+                verify_plan_instruments_ready(
+                    cache_obj,
+                    p_items,
+                    p_resolved,
+                    pg_backend=self._backend,
+                    dsn=getattr(self._assembler, "dsn", None),
+                    trading_date=p_td,
+                )
             while self._pending_node_strategies:
                 pending_strat = self._pending_node_strategies.pop(0)
                 self._mount_strategy_on_node(pending_strat)
@@ -2310,26 +2757,31 @@ class DailyPlanReconciler:
                     trading_date=trading_date,
                 )
 
-            if self._is_owner_thread() and (
-                self._node_cache is not None or self._node is not None
-            ):
-                cache_obj = self._node_cache
-                if cache_obj is None and self._node is not None:
-                    try:
-                        cache_obj = getattr(self._node, "cache", None)
-                    except (AttributeError, RuntimeError):
-                        cache_obj = None
-                if cache_obj is not None and hasattr(cache_obj, "add_instrument"):
-                    for entry in resolved_inst_map.values():
-                        if entry.instrument is not None:
-                            try:
-                                cache_obj.add_instrument(entry.instrument)
-                            except Exception as cache_exc:
-                                logger.warning(
-                                    "Failed adding resolved instrument %s to node cache during rollover: %s",
-                                    entry.symbol,
-                                    cache_exc,
-                                )
+            verifiable_items = [
+                it
+                for it in resolved_items
+                if resolved_inst_map.get(it.symbol) is None
+                or resolved_inst_map[it.symbol].status != "INSTRUMENT_UNRESOLVED"
+            ]
+            needs_cache_verification = bool(resolved_inst_map) or (
+                bool(verifiable_items) and self._assembler is not None
+            )
+            if self._is_owner_thread() and self._node is not None and needs_cache_verification:
+                live_cache = self._node_cache or verify_rust_live_node_contract(self._node)
+                if live_cache is not None:
+                    self._node_cache = live_cache
+                verify_plan_instruments_ready(
+                    live_cache,
+                    verifiable_items,
+                    resolved_inst_map,
+                    pg_backend=self._backend,
+                    dsn=getattr(self._assembler, "dsn", None),
+                    trading_date=trading_date,
+                )
+            elif not self._is_owner_thread() and self._node is not None and needs_cache_verification:
+                self._pending_cache_instruments.append(
+                    (list(verifiable_items), dict(resolved_inst_map), trading_date)
+                )
 
             vetoed_set: Set[str] = {
                 str(s).strip().upper() for s in (vetoed_symbols or ()) if str(s).strip()
@@ -2848,6 +3300,26 @@ class DailyPlanReconciler:
             ):
                 self._telemetry_actor.set_trading_date(trading_date)
 
+            if prior_trading_date is not None and trading_date != prior_trading_date:
+                defense = (
+                    self._intraday_defense_ref()
+                    if self._intraday_defense_ref is not None
+                    else None
+                )
+                if (
+                    defense is not None
+                    and not bool(getattr(defense, "is_stopped", False))
+                    and hasattr(defense, "refresh_macro_calendar_for_date")
+                ):
+                    try:
+                        defense.refresh_macro_calendar_for_date(trading_date)
+                    except Exception as macro_exc:
+                        logger.warning(
+                            "Intraday macro calendar rollover refresh failed for %s: %s",
+                            trading_date.isoformat(),
+                            str(macro_exc),
+                        )
+
             if self._is_owner_thread():
                 self._sync_owner_thread_state()
 
@@ -2947,6 +3419,18 @@ class DailyPlanReconciler:
                     )
                 except Exception:
                     pass
+            _record_live_node_critical_alert(
+                getattr(self._assembler, "dsn", None),
+                event_type="SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED",
+                title="sip-feeder Rollover Subscription Synchronization Failed",
+                body=f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}",
+                payload={
+                    "active_symbols": list(active_syms),
+                    "remove_symbols": list(stale_flat_syms),
+                    "error": str(exc),
+                },
+                dedup_key=f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED:rollover:{self._trading_date.isoformat() if self._trading_date else 'na'}",
+            )
             return {
                 "status": "ERROR",
                 "error": str(exc),
