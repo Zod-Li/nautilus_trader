@@ -52,6 +52,13 @@ from nautilus_trader.quant.governance.bounded_collections import (
     _BoundedFifoList,
     _BoundedFifoSet,
 )
+from nautilus_trader.quant.governance.tca_context import (
+    ArrivalTcaContext,
+    DecisionTcaContext,
+    OrderTcaContextRegistry,
+    build_arrival_context_from_cache,
+    capture_top_of_book,
+)
 from nautilus_trader.trading import Strategy, StrategyConfig
 
 logger = logging.getLogger(__name__)
@@ -818,6 +825,21 @@ class BaseArchetypeStrategy(Strategy):
 
     def _resolve_telemetry_actor(self) -> Optional[Any]:
         return self._telemetry_actor_ref
+
+    def _resolve_tca_registry(self) -> Optional[OrderTcaContextRegistry]:
+        actor = self._resolve_telemetry_actor()
+        reg = getattr(actor, "tca_registry", None) if actor is not None else None
+        return reg if isinstance(reg, OrderTcaContextRegistry) else None
+
+    def _capture_clock_ns(self) -> int:
+        if self._is_owner_thread():
+            try:
+                clk = getattr(self, "clock", None) or getattr(self, "_standalone_clock", None)
+                if clk is not None and hasattr(clk, "timestamp_ns"):
+                    return int(clk.timestamp_ns() or 0)
+            except Exception:
+                pass
+        return 0
 
     def _resolve_execution_spec(self) -> ExecutionSpec:
         env = self._risk_envelope or getattr(
@@ -3599,6 +3621,21 @@ class BaseArchetypeStrategy(Strategy):
             "parent_entry_order_id": parent_entry_cid,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
+        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is not None and hasattr(backend, "get_plan_item"):
+            active_item = backend.get_plan_item(
+                self._symbol_from_instrument_id(instrument_id)
+            )
+            if active_item is not None:
+                active_item_id = str(active_item.item_id)
+                active_plan_id = str(active_item.plan_id)
+        if active_item_id:
+            stop_params["item_id"] = str(active_item_id)
+        if active_plan_id:
+            stop_params["plan_id"] = str(active_plan_id)
         return self._get_order_factory().stop_market(
             instrument_id=instrument_id,
             order_side=stop_side,
@@ -3653,6 +3690,82 @@ class BaseArchetypeStrategy(Strategy):
         active_list = self._active_protective_stops_by_inst.setdefault(inst_key, [])
         if stop_cid not in active_list:
             active_list.append(stop_cid)
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is not None:
+            try:
+                now_ns = self._capture_clock_ns()
+                stop_dec = Decimal(f"{resolved_stop_px:.6f}") if resolved_stop_px > 0.0 else None
+                stop_exec_params = getattr(stop_order, "exec_algorithm_params", None)
+                stop_plan_id: Optional[str] = (
+                    str(stop_exec_params.get("plan_id") or "").strip() or None
+                    if isinstance(stop_exec_params, Mapping)
+                    else None
+                )
+                stop_item_id: Optional[str] = (
+                    str(
+                        stop_exec_params.get("plan_item_id")
+                        or stop_exec_params.get("item_id")
+                        or ""
+                    ).strip()
+                    or None
+                    if isinstance(stop_exec_params, Mapping)
+                    else None
+                )
+                if not stop_plan_id or not stop_item_id:
+                    actor = self._resolve_telemetry_actor()
+                    backend = (
+                        getattr(actor, "_plan_gate_backend", None)
+                        if actor is not None
+                        else None
+                    )
+                    if backend is not None and hasattr(backend, "get_plan_item"):
+                        active_item = backend.get_plan_item(
+                            self._symbol_from_instrument_id(instrument_id)
+                        )
+                        if active_item is not None:
+                            if not stop_plan_id and getattr(active_item, "plan_id", None):
+                                stop_plan_id = str(active_item.plan_id)
+                            if not stop_item_id and getattr(active_item, "item_id", None):
+                                stop_item_id = str(active_item.item_id)
+                if not stop_plan_id:
+                    stop_plan_id = (
+                        str(getattr(self._archetype_config, "_plan_id", "") or "").strip()
+                        or None
+                    )
+                if not stop_item_id:
+                    stop_item_id = (
+                        str(getattr(self._archetype_config, "_plan_item_id", "") or "").strip()
+                        or None
+                    )
+                # Do NOT record entry-time quote as arrival_mid on a deferred STOP_MARKET protective order;
+                # trigger fill TCA anchors against stop_trigger_price when triggered days later.
+                tca_reg.record_decision(
+                    stop_cid,
+                    DecisionTcaContext(
+                        signal_ts_ns=now_ns if now_ns > 0 else None,
+                        intent="PROTECTIVE_STOP",
+                        plan_id=stop_plan_id,
+                        plan_item_id=stop_item_id,
+                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                        parent_original_qty=qty_dec,
+                        stop_trigger_price=stop_dec,
+                        order_type="STOP_MARKET",
+                    ),
+                )
+                tca_reg.record_arrival(
+                    stop_cid,
+                    ArrivalTcaContext(
+                        order_type="STOP_MARKET",
+                        effective_liquidity_role="EFFECTIVE_TAKER",
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort protective stop TCA recording failed for %s (%s): %s",
+                    instrument_id,
+                    stop_cid,
+                    exc,
+                )
         self._submit_order_safely(stop_order)
         cached_stop = self._lookup_order_in_cache(stop_order) or stop_order
         post_status = self._normalized_order_status(cached_stop)
@@ -4340,7 +4453,7 @@ class BaseArchetypeStrategy(Strategy):
         self._unconfirmed_stop_cids.discard(cid)
         self._prior_stop_qty_by_cid.pop(cid, None)
         self._prior_stop_price_by_cid.pop(cid, None)
-        self._attempted_stop_price_by_cid.pop(cid, None)
+        attempted_stop_px = self._attempted_stop_price_by_cid.pop(cid, None)
         venue_id = self._event_get(event, "venue_order_id", None)
         if venue_id is not None:
             self._venue_order_id_by_cid[cid] = venue_id
@@ -4384,14 +4497,28 @@ class BaseArchetypeStrategy(Strategy):
                 self._protective_stop_qty = float(qty_dec)
         trig_ev = self._event_get(event, "trigger_price", None)
         if trig_ev is not None and is_protective_stop:
-            trig_val = (
-                float(trig_ev.as_double())
-                if hasattr(trig_ev, "as_double")
-                else float(_to_decimal(trig_ev, "0"))
+            trig_dec = (
+                Decimal(str(trig_ev.as_decimal()))
+                if hasattr(trig_ev, "as_decimal")
+                else _to_decimal(trig_ev, "0")
             )
-            if trig_val > 0.0:
+            trig_val = float(trig_dec)
+            if trig_dec > Decimal("0"):
                 self._stop_price_by_cid[cid] = trig_val
                 self._stop_price = trig_val
+                tca_reg = self._resolve_tca_registry()
+                if tca_reg is not None:
+                    tca_reg.update_stop_trigger_price(cid, trig_dec)
+        elif (
+            is_protective_stop
+            and attempted_stop_px is not None
+            and float(attempted_stop_px) > 0.0
+        ):
+            tca_reg = self._resolve_tca_registry()
+            if tca_reg is not None:
+                tca_reg.update_stop_trigger_price(
+                    cid, _to_decimal(attempted_stop_px, "0")
+                )
 
         if not is_protective_stop:
             return
@@ -4728,6 +4855,11 @@ class BaseArchetypeStrategy(Strategy):
             self._stop_price_by_cid[cid] = restored_stop_px
             if restored_stop_px > 0.0:
                 self._stop_price = restored_stop_px
+                tca_reg = self._resolve_tca_registry()
+                if tca_reg is not None:
+                    tca_reg.update_stop_trigger_price(
+                        cid, _to_decimal(restored_stop_px, "0")
+                    )
 
         safe_exit_spec = self._pending_safe_exits.get(str(target_inst))
         if safe_exit_spec is not None and cid in safe_exit_spec.get("pending_stop_cids", set()):
@@ -6667,6 +6799,65 @@ class BaseArchetypeStrategy(Strategy):
             "filled_qty_dec": Decimal("0"),
         }
         self._submitted_order_ids.append(cid)
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is not None:
+            try:
+                now_ns = self._capture_clock_ns()
+                cache = getattr(self, "cache", None)
+                snap = capture_top_of_book(cache, target_inst, now_ns=now_ns)
+                armed_raw = getattr(self, "_armed_entry_signal", None)
+                armed_ts_ns = (
+                    int(armed_raw["armed_ts_ns"])
+                    if isinstance(armed_raw, Mapping) and armed_raw.get("armed_ts_ns")
+                    else None
+                )
+                limit_dec = (
+                    limit_px_obj.as_decimal()
+                    if hasattr(limit_px_obj, "as_decimal")
+                    else Decimal(str(limit_px_obj))
+                )
+                ref_dec = Decimal(f"{reference_price:.6f}") if reference_price > 0.0 else None
+                tca_reg.record_decision(
+                    cid,
+                    DecisionTcaContext(
+                        signal_ts_ns=signal_ts_ns if signal_ts_ns > 0 else (now_ns or None),
+                        armed_ts_ns=armed_ts_ns,
+                        decision_bid=snap.bid_px if snap is not None else None,
+                        decision_ask=snap.ask_px if snap is not None else None,
+                        decision_mid=snap.mid_px if snap is not None else None,
+                        decision_spread_bps=snap.spread_bps if snap is not None else None,
+                        decision_quote_ts_ns=snap.quote_ts_ns if snap is not None else None,
+                        reference_price=ref_dec,
+                        intent="ENTRY",
+                        plan_id=str(active_plan_id) if active_plan_id else None,
+                        plan_item_id=str(active_item_id) if active_item_id else None,
+                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                        exec_algorithm=exec_spec.exec_algorithm.value,
+                        trigger_policy=exec_spec.trigger_policy.value,
+                        parent_original_qty=target_qty_dec,
+                        order_type="LIMIT",
+                        limit_price=limit_dec,
+                    ),
+                )
+                if eff_exec_algo_id is None:
+                    tca_reg.record_arrival(
+                        cid,
+                        build_arrival_context_from_cache(
+                            cache,
+                            target_inst,
+                            now_ns=now_ns or signal_ts_ns,
+                            side=order_side,
+                            order_type="LIMIT",
+                            limit_price=limit_dec,
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort entry TCA recording failed for %s (%s): %s",
+                    target_inst,
+                    cid,
+                    exc,
+                )
         self._submit_order_safely(order)
 
         live_order = order
@@ -6951,6 +7142,21 @@ class BaseArchetypeStrategy(Strategy):
             "exit_reason": reason_tag,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
+        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is not None and hasattr(backend, "get_plan_item"):
+            active_item = backend.get_plan_item(
+                self._symbol_from_instrument_id(instrument_id)
+            )
+            if active_item is not None:
+                active_item_id = str(active_item.item_id)
+                active_plan_id = str(active_item.plan_id)
+        if active_item_id:
+            exec_params["item_id"] = str(active_item_id)
+        if active_plan_id:
+            exec_params["plan_id"] = str(active_plan_id)
         order_tags = [reason_tag]
         if signal_tags:
             for tag in signal_tags:
@@ -6971,6 +7177,53 @@ class BaseArchetypeStrategy(Strategy):
         self._active_exit_orders_by_inst[inst_key] = cid
         self._order_side_by_cid[cid] = (inst_key, exit_side)
         self._submitted_order_ids.append(cid)
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is not None:
+            try:
+                now_ns = self._capture_clock_ns()
+                cache = getattr(self, "cache", None)
+                snap = capture_top_of_book(cache, instrument_id, now_ns=now_ns)
+                qty_dec = (
+                    qty_obj.as_decimal()
+                    if hasattr(qty_obj, "as_decimal")
+                    else _to_decimal(qty_obj, "0")
+                )
+                ref_dec = Decimal(f"{reference_price:.6f}") if reference_price > 0.0 else None
+                tca_reg.record_decision(
+                    cid,
+                    DecisionTcaContext(
+                        signal_ts_ns=now_ns if now_ns > 0 else None,
+                        decision_bid=snap.bid_px if snap is not None else None,
+                        decision_ask=snap.ask_px if snap is not None else None,
+                        decision_mid=snap.mid_px if snap is not None else None,
+                        decision_spread_bps=snap.spread_bps if snap is not None else None,
+                        decision_quote_ts_ns=snap.quote_ts_ns if snap is not None else None,
+                        reference_price=ref_dec,
+                        intent="EXIT",
+                        plan_id=str(active_plan_id) if active_plan_id else None,
+                        plan_item_id=str(active_item_id) if active_item_id else None,
+                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                        parent_original_qty=qty_dec,
+                        order_type="MARKET",
+                    ),
+                )
+                tca_reg.record_arrival(
+                    cid,
+                    build_arrival_context_from_cache(
+                        cache,
+                        instrument_id,
+                        now_ns=now_ns,
+                        side=exit_side,
+                        order_type="MARKET",
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort exit TCA recording failed for %s (%s): %s",
+                    instrument_id,
+                    cid,
+                    exc,
+                )
         self._submit_order_safely(order)
         return cid
 

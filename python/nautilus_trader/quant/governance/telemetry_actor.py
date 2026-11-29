@@ -58,6 +58,13 @@ from nautilus_trader.quant.contracts.time_semantics import (
     BAR_FINALIZATION_GRACE_SECS,
     compute_wall_clock_expiry_finalize_ns,
 )
+from nautilus_trader.quant.execution_algorithms.friction import (
+    RoundLotPolicy,
+    _is_sell_side,
+    classify_effective_liquidity_role,
+    compute_shadow_benchmark_fee,
+    resolve_fee_policy,
+)
 from nautilus_trader.quant.governance.bounded_collections import (
     _BoundedFifoDict,
     _BoundedFifoSet,
@@ -70,6 +77,10 @@ from nautilus_trader.quant.governance.execution_event_bus import (
     normalize_execution_event_type,
 )
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.tca_context import (
+    OrderTcaContextRegistry,
+    OrderTcaRecord,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1112,6 +1123,18 @@ class ProtectiveOcoMonitor:
         self._async_writer.submit(_task)
 
 
+def _derive_default_quote_stale_ms() -> int:
+    """Derives the default L1 quote staleness threshold (ms) from `CollaredTwapExecAlgorithmConfig.quote_stale_secs`."""
+    from nautilus_trader.quant.execution_algorithms.collared_twap import (
+        CollaredTwapExecAlgorithmConfig,
+    )
+
+    return max(
+        1,
+        int(round(float(CollaredTwapExecAlgorithmConfig().quote_stale_secs) * 1000.0)),
+    )
+
+
 class PostgresTelemetryActorConfig(DataActorConfig):
     """Configuration for `PostgresTelemetryActor`."""
 
@@ -1126,11 +1149,27 @@ class PostgresTelemetryActorConfig(DataActorConfig):
         connect_timeout_secs: int = 3,
         enforce_protective_oco_on_position_events: bool = True,
         persist_to_db: bool = True,
+        broker_profile: str = "ALPACA_REG_ONLY",
+        shadow_broker_profile: str = "IBKR_PRO_FIXED",
+        quote_stale_ms: Optional[int] = None,
         log_events: bool = True,
         log_commands: bool = True,
         kafka_brokers: Optional[str] = None,
         kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
     ):
+        _ = (
+            dsn,
+            broker,
+            environment,
+            market,
+            trading_date,
+            connect_timeout_secs,
+            enforce_protective_oco_on_position_events,
+            persist_to_db,
+            broker_profile,
+            shadow_broker_profile,
+            quote_stale_ms,
+        )
         resolved_id = (
             actor_id
             if isinstance(actor_id, ActorId)
@@ -1154,6 +1193,9 @@ class PostgresTelemetryActorConfig(DataActorConfig):
         connect_timeout_secs: int = 3,
         enforce_protective_oco_on_position_events: bool = True,
         persist_to_db: bool = True,
+        broker_profile: str = "ALPACA_REG_ONLY",
+        shadow_broker_profile: str = "IBKR_PRO_FIXED",
+        quote_stale_ms: Optional[int] = None,
         log_events: bool = True,
         log_commands: bool = True,
         kafka_brokers: Optional[str] = None,
@@ -1175,6 +1217,13 @@ class PostgresTelemetryActorConfig(DataActorConfig):
         self.kafka_execution_topic = (
             str(kafka_execution_topic or DEFAULT_EXECUTION_EVENT_TOPIC).strip()
             or DEFAULT_EXECUTION_EVENT_TOPIC
+        )
+        self.broker_profile = str(broker_profile or "ALPACA_REG_ONLY").strip().upper()
+        self.shadow_broker_profile = str(shadow_broker_profile or "IBKR_PRO_FIXED").strip().upper()
+        self.quote_stale_ms = (
+            _derive_default_quote_stale_ms()
+            if quote_stale_ms is None
+            else max(1, int(quote_stale_ms))
         )
 
 
@@ -1221,6 +1270,7 @@ class PostgresTelemetryActor(DataActor):
         plan_repo: Optional[PlanContractRepository] = None,
         cancel_symbol_entries_callback: Optional[Callable[[str], Any]] = None,
         execution_publisher: Optional[ExecutionEventPublisher] = None,
+        tca_registry: Optional[OrderTcaContextRegistry] = None,
     ) -> "PostgresTelemetryActor":
         _ = (
             oco_monitor,
@@ -1228,6 +1278,7 @@ class PostgresTelemetryActor(DataActor):
             plan_repo,
             cancel_symbol_entries_callback,
             execution_publisher,
+            tca_registry,
         )
         effective_config = config or PostgresTelemetryActorConfig()
         return super().__new__(cls, effective_config)
@@ -1240,6 +1291,7 @@ class PostgresTelemetryActor(DataActor):
         plan_repo: Optional[PlanContractRepository] = None,
         cancel_symbol_entries_callback: Optional[Callable[[str], Any]] = None,
         execution_publisher: Optional[ExecutionEventPublisher] = None,
+        tca_registry: Optional[OrderTcaContextRegistry] = None,
     ) -> None:
         effective_config = config or PostgresTelemetryActorConfig()
         super().__init__(effective_config)
@@ -1255,6 +1307,17 @@ class PostgresTelemetryActor(DataActor):
         self._market = effective_config.market
         self._trading_date = effective_config.trading_date
         self._connect_timeout_secs = effective_config.connect_timeout_secs
+        self.tca_registry: OrderTcaContextRegistry = tca_registry or OrderTcaContextRegistry()
+        self._fee_policy = resolve_fee_policy(getattr(effective_config, "broker_profile", None))
+        self._shadow_fee_policy = resolve_fee_policy(
+            getattr(effective_config, "shadow_broker_profile", "IBKR_PRO_FIXED")
+        )
+        raw_quote_stale_ms = getattr(effective_config, "quote_stale_ms", None)
+        self._quote_stale_ms = (
+            _derive_default_quote_stale_ms()
+            if raw_quote_stale_ms is None
+            else max(1, int(raw_quote_stale_ms))
+        )
         self._enforce_oco_on_pos = (
             effective_config.enforce_protective_oco_on_position_events
         )
@@ -3235,6 +3298,32 @@ class PostgresTelemetryActor(DataActor):
         stop_loss_px = (
             _to_decimal(stop_loss_raw, "0") if stop_loss_raw is not None else None
         )
+        plan_id_val = (
+            (
+                str(exec_params.get("plan_id") or "").strip()
+                if isinstance(exec_params, Mapping)
+                else ""
+            )
+            or str(prev_meta.get("plan_id") or "").strip()
+            or None
+        )
+        plan_item_id_val = (
+            (
+                str(
+                    exec_params.get("plan_item_id")
+                    or exec_params.get("item_id")
+                    or ""
+                ).strip()
+                if isinstance(exec_params, Mapping)
+                else ""
+            )
+            or str(
+                prev_meta.get("plan_item_id")
+                or prev_meta.get("item_id")
+                or ""
+            ).strip()
+            or None
+        )
         intent_val = ""
         if isinstance(exec_params, dict):
             intent_val = str(
@@ -3314,6 +3403,9 @@ class PostgresTelemetryActor(DataActor):
             "stop_loss_price": stop_loss_px,
             "is_reduce_only": is_reduce_only,
             "parent_order_id": parent_order_id,
+            "plan_id": plan_id_val,
+            "plan_item_id": plan_item_id_val,
+            "item_id": plan_item_id_val,
             "intent": intent_val,
             "signal_ts_ns": signal_ts_ns,
             "gate_admitted_ts_ns": self._positive_ns(prev_meta.get("gate_admitted_ts_ns")),
@@ -3402,6 +3494,32 @@ class PostgresTelemetryActor(DataActor):
             if ev_stop_raw is not None
             else cached_meta.get("stop_loss_price")
         )
+        plan_id_val = (
+            (
+                str(ev_exec_params.get("plan_id") or "").strip()
+                if isinstance(ev_exec_params, Mapping)
+                else ""
+            )
+            or str(cached_meta.get("plan_id") or "").strip()
+            or None
+        )
+        plan_item_id_val = (
+            (
+                str(
+                    ev_exec_params.get("plan_item_id")
+                    or ev_exec_params.get("item_id")
+                    or ""
+                ).strip()
+                if isinstance(ev_exec_params, Mapping)
+                else ""
+            )
+            or str(
+                cached_meta.get("plan_item_id")
+                or cached_meta.get("item_id")
+                or ""
+            ).strip()
+            or None
+        )
         intent_val = str(cached_meta.get("intent") or "").strip().upper()
         if isinstance(ev_exec_params, dict) and not intent_val:
             intent_val = str(
@@ -3452,6 +3570,9 @@ class PostgresTelemetryActor(DataActor):
             "stop_loss_price": stop_loss_px,
             "is_reduce_only": is_reduce_only,
             "parent_order_id": parent_order_id,
+            "plan_id": plan_id_val,
+            "plan_item_id": plan_item_id_val,
+            "item_id": plan_item_id_val,
             "intent": intent_val,
             "signal_ts_ns": signal_ts_ns,
             "gate_admitted_ts_ns": gate_admitted_ts_ns,
@@ -4291,6 +4412,9 @@ class PostgresTelemetryActor(DataActor):
 
         session_trading_date = self._trading_date
         meta_snapshot = dict(meta)
+        tca_record_snapshot = self.tca_registry.get(cid) if cid else None
+        fallback_cum_qty = cum_qty
+        fallback_cum_notional = cum_notional
 
         def _task(cur: Any) -> None:
             cur.execute(
@@ -4355,6 +4479,18 @@ class PostgresTelemetryActor(DataActor):
                     "venue_order_id": vid,
                 },
                 session_trading_date=session_trading_date,
+            )
+            self._upsert_order_execution_tca_in_tx(
+                cur=cur,
+                order_id=order_id,
+                cid=cid,
+                meta=meta_snapshot,
+                side=meta_snapshot["side"],
+                liquidity_side=liquidity_side,
+                fill_ts_ns=ts_event_ns,
+                fallback_cum_qty=fallback_cum_qty,
+                fallback_cum_notional=fallback_cum_notional,
+                tca_record=tca_record_snapshot,
             )
             self._insert_plan_event_in_tx(
                 cur=cur,
@@ -4791,6 +4927,509 @@ class PostgresTelemetryActor(DataActor):
         self._processed_event_ids.add(event_id)
 
     _UNSET_SESSION_DATE: Any = object()
+
+    def _upsert_order_execution_tca_in_tx(
+        self,
+        *,
+        cur: Any,
+        order_id: str,
+        cid: str,
+        meta: Dict[str, Any],
+        side: str,
+        liquidity_side: str,
+        fill_ts_ns: int,
+        fallback_cum_qty: Decimal,
+        fallback_cum_notional: Decimal,
+        tca_record: Optional[OrderTcaRecord],
+    ) -> None:
+        if not order_id:
+            return
+        cur.execute(
+            """
+            SELECT
+                COALESCE(SUM(last_qty), 0) AS cum_qty,
+                COALESCE(SUM(last_qty * last_px), 0) AS cum_notional,
+                MIN(ts_event_ns) AS first_fill_ts_ns,
+                MAX(ts_event_ns) AS last_fill_ts_ns
+            FROM order_fills
+            WHERE client_order_id = %s OR order_id = %s
+            """,
+            (cid or order_id, order_id),
+        )
+        agg = cur.fetchone()
+        db_qty = _to_decimal(
+            (agg["cum_qty"] if isinstance(agg, Mapping) else agg[0]) if agg is not None else None,
+            "0",
+        )
+        db_notional = _to_decimal(
+            (agg["cum_notional"] if isinstance(agg, Mapping) else agg[1]) if agg is not None else None,
+            "0",
+        )
+        if db_qty > Decimal("0") and db_notional > Decimal("0"):
+            cum_qty = db_qty
+            cum_notional = db_notional
+            raw_first = agg["first_fill_ts_ns"] if isinstance(agg, Mapping) else agg[2]
+            raw_last = agg["last_fill_ts_ns"] if isinstance(agg, Mapping) else agg[3]
+            first_fill_ts_ns = int(raw_first) if raw_first else (fill_ts_ns or None)
+            last_fill_ts_ns = int(raw_last) if raw_last else (fill_ts_ns or None)
+        else:
+            cum_qty = fallback_cum_qty
+            cum_notional = fallback_cum_notional
+            first_fill_ts_ns = fill_ts_ns if fill_ts_ns > 0 else None
+            last_fill_ts_ns = fill_ts_ns if fill_ts_ns > 0 else None
+
+        if cum_qty <= Decimal("0") or cum_notional <= Decimal("0"):
+            return
+
+        avg_fill_px = cum_notional / cum_qty
+        dec = tca_record.decision if tca_record is not None else None
+        arr = tca_record.arrival if tca_record is not None else None
+        existing_tca: Optional[Mapping[str, Any]] = None
+        needs_existing_tca = (
+            tca_record is None
+            or dec is None
+            or arr is None
+            or dec.parent_original_qty is None
+            or dec.parent_original_qty <= Decimal("0")
+            or not dec.plan_id
+            or not dec.plan_item_id
+            or not (arr.order_type or dec.order_type)
+            or arr.arrival_mid is None
+        )
+        if needs_existing_tca:
+            cur.execute(
+                """
+                SELECT order_type, parent_original_qty, liquidity_role,
+                       plan_id, item_id,
+                       decision_bid, decision_ask, decision_mid, decision_spread_bps,
+                       arrival_ts_ns, arrival_bid, arrival_ask, arrival_price, arrival_touch,
+                       arrival_spread_bps, quote_quality, quote_age_ms
+                FROM order_execution_tca
+                WHERE order_id = %s
+                """,
+                (order_id,),
+            )
+            existing_row = cur.fetchone()
+            if existing_row is not None:
+                if isinstance(existing_row, Mapping):
+                    existing_tca = existing_row
+                else:
+                    cols = (
+                        "order_type",
+                        "parent_original_qty",
+                        "liquidity_role",
+                        "plan_id",
+                        "item_id",
+                        "decision_bid",
+                        "decision_ask",
+                        "decision_mid",
+                        "decision_spread_bps",
+                        "arrival_ts_ns",
+                        "arrival_bid",
+                        "arrival_ask",
+                        "arrival_price",
+                        "arrival_touch",
+                        "arrival_spread_bps",
+                        "quote_quality",
+                        "quote_age_ms",
+                    )
+                    existing_tca = dict(zip(cols, existing_row))
+
+        def _existing_dec(key: str) -> Optional[Decimal]:
+            if existing_tca is None or existing_tca.get(key) is None:
+                return None
+            val = _to_decimal(existing_tca.get(key), "0")
+            return val if val > Decimal("0") else None
+
+        order_type = (
+            (arr.order_type if arr and arr.order_type else None)
+            or (dec.order_type if dec and dec.order_type else None)
+            or (str(meta.get("order_type")).upper() if meta.get("order_type") else None)
+            or (
+                str(existing_tca.get("order_type")).upper()
+                if existing_tca and existing_tca.get("order_type")
+                else "LIMIT"
+            )
+        )
+        limit_px = (
+            (arr.limit_price if arr and arr.limit_price is not None else None)
+            or (dec.limit_price if dec and dec.limit_price is not None else None)
+            or (
+                _to_decimal(meta.get("limit_price"), "0")
+                if meta.get("limit_price") is not None
+                else None
+            )
+        )
+        stop_trigger_px = (
+            (dec.stop_trigger_price if dec and dec.stop_trigger_price is not None else None)
+            or (
+                _to_decimal(meta.get("trigger_price"), "0")
+                if meta.get("trigger_price") is not None
+                else None
+            )
+        )
+        ref_px = dec.reference_price if dec and dec.reference_price is not None else None
+
+        decision_bid = (
+            dec.decision_bid
+            if (dec and dec.decision_bid is not None)
+            else _existing_dec("decision_bid")
+        )
+        decision_ask = (
+            dec.decision_ask
+            if (dec and dec.decision_ask is not None)
+            else _existing_dec("decision_ask")
+        )
+        decision_mid = (
+            dec.decision_mid
+            if (dec and dec.decision_mid is not None)
+            else _existing_dec("decision_mid")
+        )
+        decision_spread_bps = (
+            dec.decision_spread_bps
+            if (dec and dec.decision_spread_bps is not None)
+            else (
+                _to_decimal(existing_tca.get("decision_spread_bps"), "0")
+                if existing_tca and existing_tca.get("decision_spread_bps") is not None
+                else None
+            )
+        )
+        arrival_bid = (
+            arr.arrival_bid
+            if (arr and arr.arrival_bid is not None)
+            else _existing_dec("arrival_bid")
+        )
+        arrival_ask = (
+            arr.arrival_ask
+            if (arr and arr.arrival_ask is not None)
+            else _existing_dec("arrival_ask")
+        )
+        arrival_spread_bps = (
+            arr.arrival_spread_bps
+            if (arr and arr.arrival_spread_bps is not None)
+            else (
+                _to_decimal(existing_tca.get("arrival_spread_bps"), "0")
+                if existing_tca and existing_tca.get("arrival_spread_bps") is not None
+                else None
+            )
+        )
+        arrival_mid = arr.arrival_mid if (arr and arr.arrival_mid is not None) else None
+        if arrival_mid is None and existing_tca is not None:
+            ex_arr_px = _existing_dec("arrival_price")
+            ex_qq = str(existing_tca.get("quote_quality") or "")
+            if ex_arr_px is not None and (ex_qq != "MISSING_QUOTE" or arrival_spread_bps is not None):
+                arrival_mid = ex_arr_px
+        arrival_ts_ns = (
+            (arr.arrival_ts_ns if arr else None)
+            or self._positive_ns(meta.get("gate_admitted_ts_ns"))
+            or self._positive_ns(meta.get("broker_ack_ts_ns"))
+            or (
+                self._positive_ns(existing_tca.get("arrival_ts_ns"))
+                if existing_tca is not None
+                else None
+            )
+        )
+        arrival_quote_ts_ns = arr.arrival_quote_ts_ns if arr else None
+
+        is_stop_order = "STOP" in str(order_type or "").upper()
+        if is_stop_order and stop_trigger_px is not None and stop_trigger_px > Decimal("0"):
+            # Deferred stop-market orders benchmark trigger execution against stop_trigger_price,
+            # never placement-time entry quotes or stale placement midpoints.
+            decision_mid = stop_trigger_px
+            arrival_price = stop_trigger_px
+            arrival_bid = None
+            arrival_ask = None
+            arrival_mid = None
+            arrival_spread_bps = None
+        else:
+            if decision_mid is None:
+                decision_mid = (
+                    stop_trigger_px
+                    if (stop_trigger_px is not None and stop_trigger_px > Decimal("0"))
+                    else ref_px
+                )
+            arrival_price = (
+                arrival_mid
+                if (arrival_mid is not None and arrival_mid > Decimal("0"))
+                else (
+                    _existing_dec("arrival_price")
+                    if existing_tca is not None and _existing_dec("arrival_price") is not None
+                    else (
+                        decision_mid
+                        if (decision_mid is not None and decision_mid > Decimal("0"))
+                        else avg_fill_px
+                    )
+                )
+            )
+        is_sell = _is_sell_side(side)
+        dir_sign = Decimal("-1") if is_sell else Decimal("1")
+        bps_scale = Decimal("10000")
+
+        arrival_touch: Optional[Decimal] = None
+        if arrival_bid is not None and arrival_ask is not None and arrival_ask >= arrival_bid > Decimal("0"):
+            arrival_touch = arrival_bid if is_sell else arrival_ask
+        elif not is_stop_order and existing_tca is not None:
+            arrival_touch = _existing_dec("arrival_touch")
+
+        quote_age_ms: Optional[int] = None
+        if arrival_ts_ns and arrival_quote_ts_ns and arrival_ts_ns > 0 and arrival_quote_ts_ns > 0:
+            quote_age_ms = max(0, (int(arrival_ts_ns) - int(arrival_quote_ts_ns)) // 1_000_000)
+        elif existing_tca is not None and existing_tca.get("quote_age_ms") is not None:
+            quote_age_ms = int(existing_tca.get("quote_age_ms"))
+
+        has_mem_arrival_quote = bool(
+            arr is not None
+            and (
+                arr.arrival_bid is not None
+                or arr.arrival_ask is not None
+                or arr.arrival_mid is not None
+                or arr.arrival_quote_ts_ns is not None
+            )
+        )
+        if arrival_touch is not None:
+            if existing_tca is not None and not has_mem_arrival_quote and existing_tca.get("quote_quality"):
+                quote_quality = str(existing_tca.get("quote_quality"))
+            else:
+                quote_quality = (
+                    "STALE_QUOTE"
+                    if (quote_age_ms is not None and quote_age_ms > self._quote_stale_ms)
+                    else "VALID_L1_NBBO"
+                )
+        elif existing_tca is not None and not has_mem_arrival_quote and existing_tca.get("quote_quality"):
+            quote_quality = str(existing_tca.get("quote_quality"))
+        else:
+            quote_quality = "MISSING_QUOTE"
+
+        slippage_bps = (
+            dir_sign * ((avg_fill_px - arrival_price) / arrival_price) * bps_scale
+            if arrival_price > Decimal("0")
+            else Decimal("0")
+        )
+        delay_drift_bps = (
+            dir_sign * ((arrival_mid - decision_mid) / decision_mid) * bps_scale
+            if (arrival_mid is not None and decision_mid is not None and arrival_mid > Decimal("0") and decision_mid > Decimal("0"))
+            else Decimal("0")
+        )
+        half_spread_bps = (
+            (arrival_spread_bps / Decimal("2"))
+            if arrival_spread_bps is not None
+            else Decimal("0")
+        )
+        price_improvement_bps = (
+            -dir_sign * ((avg_fill_px - arrival_touch) / arrival_touch) * bps_scale
+            if (arrival_touch is not None and arrival_touch > Decimal("0"))
+            else Decimal("0")
+        )
+        effective_spread_ratio: Optional[float] = None
+        if (
+            arrival_bid is not None
+            and arrival_ask is not None
+            and arrival_mid is not None
+            and arrival_ask > arrival_bid
+            and arrival_mid > Decimal("0")
+        ):
+            effective_spread_ratio = float(
+                (Decimal("2") * dir_sign * (avg_fill_px - arrival_mid)) / (arrival_ask - arrival_bid)
+            )
+
+        routed_order_qty = _to_decimal(meta.get("quantity"), "0")
+        dec_parent_qty = (
+            dec.parent_original_qty
+            if (dec and dec.parent_original_qty is not None and dec.parent_original_qty > Decimal("0"))
+            else Decimal("0")
+        )
+        existing_parent_qty = _existing_dec("parent_original_qty") or Decimal("0")
+        effective_order_qty = max(routed_order_qty, dec_parent_qty, existing_parent_qty, cum_qty)
+        lot_tier_qty = effective_order_qty
+        round_lot_size, lot_tier = RoundLotPolicy.classify_lot_tier(lot_tier_qty, arrival_price)
+        liquidity_role = (
+            arr.effective_liquidity_role
+            if (arr and arr.effective_liquidity_role and arr.effective_liquidity_role != "UNKNOWN")
+            else (
+                str(existing_tca.get("liquidity_role"))
+                if existing_tca and existing_tca.get("liquidity_role") and str(existing_tca.get("liquidity_role")) != "UNKNOWN"
+                else classify_effective_liquidity_role(
+                    order_type=order_type,
+                    side=side,
+                    limit_price=limit_px,
+                    arrival_bid=arrival_bid,
+                    arrival_ask=arrival_ask,
+                    declared_liquidity_side=liquidity_side,
+                )
+            )
+        )
+        costs = compute_shadow_benchmark_fee(
+            side=side,
+            cumulative_qty=cum_qty,
+            avg_fill_px=avg_fill_px,
+            primary_policy=self._fee_policy,
+            shadow_policy=self._shadow_fee_policy,
+            effective_liquidity_role=liquidity_role,
+        )
+        reg_fee_usd = (costs.sec_fee_usd + costs.finra_taf_usd)
+
+        def _maybe_uuid(raw: Optional[str]) -> Optional[str]:
+            if not raw:
+                return None
+            try:
+                return str(UUID(str(raw).strip()))
+            except Exception:
+                return None
+
+        plan_id_val = _maybe_uuid(
+            (dec.plan_id if dec and dec.plan_id else None)
+            or meta.get("plan_id")
+            or (existing_tca.get("plan_id") if existing_tca else None)
+        )
+        item_id_val = _maybe_uuid(
+            (dec.plan_item_id if dec and dec.plan_item_id else None)
+            or meta.get("plan_item_id")
+            or meta.get("item_id")
+            or (existing_tca.get("item_id") if existing_tca else None)
+        )
+        root_cid = (dec.parent_client_order_id if dec and dec.parent_client_order_id else None) or (cid or order_id)
+        decision_ref_id = str(item_id_val or plan_id_val or root_cid)
+        slice_seq = int(dec.slice_index) if (dec and dec.slice_index is not None and dec.slice_index >= 1) else 1
+        parent_orig_qty = (
+            dec.parent_original_qty
+            if (dec and dec.parent_original_qty is not None and dec.parent_original_qty > Decimal("0"))
+            else effective_order_qty
+        )
+        alpha_decision_ts_ns = (dec.armed_ts_ns if dec and dec.armed_ts_ns else None) or (
+            dec.signal_ts_ns if dec and dec.signal_ts_ns else None
+        )
+        decision_ts_ns = (dec.signal_ts_ns if dec and dec.signal_ts_ns else None) or self._positive_ns(
+            meta.get("signal_ts_ns")
+        )
+        routing_regime = (
+            self._environment
+            if self._environment in ("PAPER", "LIVE")
+            else "SIMULATED"
+        )
+        venue_id = str(self._broker or "ALPACA").strip().upper() or "ALPACA"
+        exec_ns = last_fill_ts_ns or fill_ts_ns or 0
+        executed_at = (
+            datetime.fromtimestamp(exec_ns / 1_000_000_000, tz=timezone.utc)
+            if exec_ns > 100_000_000_000_000_000
+            else datetime.now(timezone.utc)
+        )
+
+        cur.execute(
+            """
+            INSERT INTO order_execution_tca (
+                order_id, symbol, side, qty, arrival_price, fill_price, slippage_bps, executed_at,
+                root_client_order_id, decision_ref_id, plan_id, item_id,
+                venue_id, market, order_type, routing_regime,
+                fee_profile_id, liquidity_role, parent_original_qty, slice_seq,
+                lot_tier, round_lot_size,
+                alpha_decision_ts_ns, decision_ts_ns,
+                decision_bid, decision_ask, decision_mid, decision_spread_bps,
+                arrival_ts_ns, arrival_bid, arrival_ask, arrival_touch, arrival_spread_bps,
+                quote_quality, quote_age_ms,
+                delay_drift_bps, half_spread_bps, price_improvement_bps, effective_spread_ratio,
+                broker_commission_usd, min_ticket_surcharge_usd, venue_liquidity_fee_usd,
+                regulatory_and_clearing_fee_usd, reported_total_fee_usd,
+                shadow_benchmark_fee_usd, shadow_fee_profile_id,
+                first_fill_ts_ns, last_fill_ts_ns, markout_status
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s::uuid, %s::uuid,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s,
+                %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s,
+                %s, %s,
+                %s, %s, 'PENDING'
+            )
+            ON CONFLICT (order_id) DO UPDATE SET
+                qty = EXCLUDED.qty,
+                fill_price = EXCLUDED.fill_price,
+                slippage_bps = EXCLUDED.slippage_bps,
+                executed_at = EXCLUDED.executed_at,
+                root_client_order_id = CASE
+                    WHEN order_execution_tca.root_client_order_id = '' THEN EXCLUDED.root_client_order_id
+                    ELSE order_execution_tca.root_client_order_id
+                END,
+                plan_id = COALESCE(order_execution_tca.plan_id, EXCLUDED.plan_id),
+                item_id = COALESCE(order_execution_tca.item_id, EXCLUDED.item_id),
+                liquidity_role = CASE
+                    WHEN order_execution_tca.liquidity_role = 'UNKNOWN' THEN EXCLUDED.liquidity_role
+                    ELSE order_execution_tca.liquidity_role
+                END,
+                lot_tier = EXCLUDED.lot_tier,
+                round_lot_size = EXCLUDED.round_lot_size,
+                delay_drift_bps = EXCLUDED.delay_drift_bps,
+                half_spread_bps = EXCLUDED.half_spread_bps,
+                price_improvement_bps = EXCLUDED.price_improvement_bps,
+                effective_spread_ratio = EXCLUDED.effective_spread_ratio,
+                broker_commission_usd = EXCLUDED.broker_commission_usd,
+                min_ticket_surcharge_usd = EXCLUDED.min_ticket_surcharge_usd,
+                venue_liquidity_fee_usd = EXCLUDED.venue_liquidity_fee_usd,
+                regulatory_and_clearing_fee_usd = EXCLUDED.regulatory_and_clearing_fee_usd,
+                reported_total_fee_usd = EXCLUDED.reported_total_fee_usd,
+                shadow_benchmark_fee_usd = EXCLUDED.shadow_benchmark_fee_usd,
+                shadow_fee_profile_id = EXCLUDED.shadow_fee_profile_id,
+                first_fill_ts_ns = COALESCE(order_execution_tca.first_fill_ts_ns, EXCLUDED.first_fill_ts_ns),
+                last_fill_ts_ns = GREATEST(COALESCE(order_execution_tca.last_fill_ts_ns, 0), COALESCE(EXCLUDED.last_fill_ts_ns, 0)),
+                markout_status = 'PENDING'
+            """,
+            (
+                order_id,
+                meta["symbol"],
+                side,
+                cum_qty,
+                arrival_price,
+                avg_fill_px,
+                slippage_bps.quantize(Decimal("0.0001")),
+                executed_at,
+                root_cid,
+                decision_ref_id,
+                plan_id_val,
+                item_id_val,
+                venue_id,
+                self._market,
+                order_type,
+                routing_regime,
+                costs.broker_profile,
+                liquidity_role,
+                parent_orig_qty,
+                slice_seq,
+                lot_tier,
+                round_lot_size,
+                alpha_decision_ts_ns,
+                decision_ts_ns,
+                decision_bid,
+                decision_ask,
+                decision_mid,
+                decision_spread_bps.quantize(Decimal("0.0001")) if decision_spread_bps is not None else None,
+                arrival_ts_ns,
+                arrival_bid,
+                arrival_ask,
+                arrival_touch,
+                arrival_spread_bps.quantize(Decimal("0.0001")) if arrival_spread_bps is not None else None,
+                quote_quality,
+                quote_age_ms,
+                delay_drift_bps.quantize(Decimal("0.0001")),
+                half_spread_bps.quantize(Decimal("0.0001")),
+                price_improvement_bps.quantize(Decimal("0.0001")),
+                effective_spread_ratio,
+                costs.commission_usd,
+                costs.min_ticket_surcharge_usd,
+                costs.venue_liquidity_fee_usd,
+                reg_fee_usd,
+                costs.total_fee_usd,
+                costs.shadow_total_fee_usd,
+                costs.shadow_broker_profile,
+                first_fill_ts_ns,
+                last_fill_ts_ns,
+            ),
+        )
 
     def _upsert_order_row_in_tx(
         self,

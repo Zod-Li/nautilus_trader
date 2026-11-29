@@ -57,6 +57,9 @@ from nautilus_trader.quant.execution_algorithms.friction import (
 from nautilus_trader.quant.governance.plan_gate_backend import (
     PostgresPlanGateBackend,
 )
+from nautilus_trader.quant.governance.tca_context import (
+    OrderTcaContextRegistry,
+)
 from nautilus_trader.quant.governance.telemetry_actor import (
     PostgresTelemetryActor,
     PostgresTelemetryActorConfig,
@@ -1034,36 +1037,41 @@ class IsomorphicBacktestRunner:
                     updated_by=f"nautilus:protective_oco_monitor:{sym}",
                 ),
             )
+            tca_registry = OrderTcaContextRegistry()
             primary_exec_spec = getattr(cloned_primary, "execution_spec", None)
-            collared_twap = CollaredTwapExecAlgorithm(
-                config=CollaredTwapExecAlgorithmConfig(
-                    exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
-                    horizon_secs=float(
-                        getattr(primary_exec_spec, "twap_horizon_secs", 900) or 900.0
-                    ),
-                    interval_secs=float(
-                        getattr(primary_exec_spec, "twap_interval_secs", 60) or 60.0
-                    ),
-                    default_collar_pct=Decimal(
-                        str(cloned_primary.risk_envelope.collar.limit_collar_pct)
-                    ),
-                    default_collar_atr=Decimal(
-                        str(cloned_primary.risk_envelope.collar.limit_collar_atr)
-                    ),
-                    fee_schedule=self._fee_schedule,
-                    log_events=False,
-                    log_commands=False,
+            twap_config = CollaredTwapExecAlgorithmConfig(
+                exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
+                horizon_secs=float(
+                    getattr(primary_exec_spec, "twap_horizon_secs", 900) or 900.0
                 ),
+                interval_secs=float(
+                    getattr(primary_exec_spec, "twap_interval_secs", 60) or 60.0
+                ),
+                default_collar_pct=Decimal(
+                    str(cloned_primary.risk_envelope.collar.limit_collar_pct)
+                ),
+                default_collar_atr=Decimal(
+                    str(cloned_primary.risk_envelope.collar.limit_collar_atr)
+                ),
+                fee_schedule=self._fee_schedule,
+                tca_registry=tca_registry,
+                log_events=False,
+                log_commands=False,
             )
+            collared_twap = CollaredTwapExecAlgorithm(config=twap_config)
             telemetry_actor = PostgresTelemetryActor(
                 config=PostgresTelemetryActorConfig(
                     dsn=None,
+                    broker_profile="IBKR_PRO_FIXED",
+                    shadow_broker_profile="ALPACA_REG_ONLY",
+                    quote_stale_ms=max(1, int(round(twap_config.quote_stale_secs * 1000.0))),
                     persist_to_db=False,
                     enforce_protective_oco_on_position_events=bool(submit_protective_stop),
                 ),
                 oco_monitor=oco_monitor,
                 plan_gate_backend=snapshot_backend,
                 cancel_symbol_entries_callback=collared_twap.cancel_symbol_entries,
+                tca_registry=tca_registry,
             )
             engine.set_pre_trade_risk_gate(snapshot_backend.as_pre_trade_risk_gate())
             engine.add_actor(telemetry_actor)
@@ -1514,6 +1522,24 @@ class IsomorphicBacktestRunner:
                 )
             else:
                 eff_impact_y = float(self._market_impact_spec.impact_coefficient_y)
+
+        # Upward-only conservative clamping from live-calibrated execution friction (R10 causal loop).
+        cal_hs = sizing_trace.get("calibrated_half_spread_bps")
+        if cal_hs is not None:
+            try:
+                cal_hs_f = float(cal_hs)
+                if math.isfinite(cal_hs_f) and cal_hs_f > 0.0:
+                    eff_half_bps = max(float(eff_half_bps), cal_hs_f)
+            except (TypeError, ValueError):
+                pass
+        cal_y = sizing_trace.get("calibrated_impact_coefficient_y")
+        if cal_y is not None:
+            try:
+                cal_y_f = float(cal_y)
+                if math.isfinite(cal_y_f) and cal_y_f > 0.0:
+                    eff_impact_y = max(float(eff_impact_y), cal_y_f)
+            except (TypeError, ValueError):
+                pass
 
         impact_spec = MarketImpactSpec(
             half_spread_bps=max(0.0, float(eff_half_bps)),

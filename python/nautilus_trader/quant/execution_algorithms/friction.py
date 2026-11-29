@@ -7,10 +7,12 @@ Pure, `BacktestEngine`-independent domain models and vectorized calculators shar
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal
 import math
-from typing import Any, Optional
+import os
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
@@ -109,6 +111,39 @@ class IbkrProFeeSchedule:
         return 2 * self.breakeven_slice_shares
 
 
+def _compute_sell_side_regulatory_components(
+    side: Any,
+    prior_qty: Decimal,
+    prior_notional: Decimal,
+    cum_qty_after: Decimal,
+    cum_notional_after: Decimal,
+    sched: IbkrProFeeSchedule,
+) -> Tuple[Decimal, Decimal]:
+    """Computes incremental `(sec_section_31_delta, finra_taf_delta)` for sell-side fills."""
+    if not _is_sell_side(side) or cum_qty_after <= Decimal("0"):
+        return Decimal("0.00"), Decimal("0.00")
+
+    sec_before = (
+        _ceil_cent(prior_notional * sched.sec_section_31_rate)
+        if prior_qty > Decimal("0")
+        else Decimal("0.00")
+    )
+    sec_after = _ceil_cent(cum_notional_after * sched.sec_section_31_rate)
+    sec_delta = max(Decimal("0.00"), sec_after - sec_before)
+
+    taf_before = (
+        min(sched.finra_taf_max_per_order_usd, _ceil_cent(sched.finra_taf_per_share_usd * prior_qty))
+        if prior_qty > Decimal("0")
+        else Decimal("0.00")
+    )
+    taf_after = min(
+        sched.finra_taf_max_per_order_usd,
+        _ceil_cent(sched.finra_taf_per_share_usd * cum_qty_after),
+    )
+    taf_delta = max(Decimal("0.00"), taf_after - taf_before)
+    return sec_delta, taf_delta
+
+
 def compute_ibkr_pro_fixed_commission(
     side: OrderSide | str,
     quantity: Decimal | int | float | str,
@@ -161,23 +196,9 @@ def compute_ibkr_pro_fixed_commission(
 
     reg_delta = Decimal("0.00")
     if _is_sell_side(side):
-        sec_before = (
-            _ceil_cent(prior_notional * sched.sec_section_31_rate)
-            if prior_q > Decimal("0")
-            else Decimal("0.00")
+        sec_delta, taf_delta = _compute_sell_side_regulatory_components(
+            side, prior_q, prior_notional, cum_q_after, cum_notional_after, sched
         )
-        sec_after = _ceil_cent(cum_notional_after * sched.sec_section_31_rate)
-        sec_delta = max(Decimal("0.00"), sec_after - sec_before)
-        taf_before = (
-            min(sched.finra_taf_max_per_order_usd, _ceil_cent(sched.finra_taf_per_share_usd * prior_q))
-            if prior_q > Decimal("0")
-            else Decimal("0.00")
-        )
-        taf_after = min(
-            sched.finra_taf_max_per_order_usd,
-            _ceil_cent(sched.finra_taf_per_share_usd * cum_q_after),
-        )
-        taf_delta = max(Decimal("0.00"), taf_after - taf_before)
         reg_delta = sec_delta + taf_delta
 
     return (broker_delta + reg_delta).quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN)
@@ -468,3 +489,283 @@ class IbkrProFixedUsEquityFeeModel(FeeModel):
 
         quote_ccy = getattr(instrument, "quote_currency", None) or Currency.from_str("USD")
         return Money.from_decimal(commission_dec, quote_ccy)
+
+
+# ---------------------------------------------------------------------------
+# Broker-Agnostic Execution Fee Policies, SEC MDI Round-Lot & Liquidity Role
+# ---------------------------------------------------------------------------
+
+SUPPORTED_BROKER_PROFILES = ("ALPACA_REG_ONLY", "IBKR_PRO_FIXED")
+SUPPORTED_LOT_TIERS = ("ODD_LOT", "ROUND_LOT", "MIXED_LOT", "UNKNOWN")
+SUPPORTED_LIQUIDITY_ROLES = ("EFFECTIVE_MAKER", "EFFECTIVE_TAKER", "UNKNOWN")
+
+
+@dataclass(frozen=True)
+class UniversalCostBreakdown:
+    """Broker-agnostic cumulative order cost breakdown + shadow benchmark comparison."""
+
+    commission_usd: Decimal
+    sec_fee_usd: Decimal
+    finra_taf_usd: Decimal
+    total_fee_usd: Decimal
+    broker_profile: str
+    effective_liquidity_role: str = "UNKNOWN"
+    min_ticket_surcharge_usd: Decimal = Decimal("0.00")
+    venue_liquidity_fee_usd: Decimal = Decimal("0.00")
+    shadow_commission_usd: Decimal = Decimal("0.00")
+    shadow_total_fee_usd: Decimal = Decimal("0.00")
+    shadow_broker_profile: str = "IBKR_PRO_FIXED"
+
+
+class ExecutionFeePolicy(ABC):
+    """Abstract fee policy enabling seamless cross-broker TCA & fee attribution."""
+
+    profile_name: str = "UNKNOWN"
+
+    @abstractmethod
+    def compute_cumulative_fees(
+        self,
+        *,
+        side: OrderSide | str,
+        cumulative_qty: Decimal | int | float | str,
+        avg_fill_px: Decimal | int | float | str,
+        effective_liquidity_role: str = "UNKNOWN",
+    ) -> UniversalCostBreakdown:
+        """Computes cumulative fees over `(cumulative_qty, avg_fill_px)` for one parent/child order."""
+
+
+class IbkrProFixedFeePolicy(ExecutionFeePolicy):
+    """IBKR Pro Fixed US Equities schedule + statutory SEC Section 31 & FINRA TAF pass-throughs."""
+
+    profile_name: str = "IBKR_PRO_FIXED"
+
+    def __init__(self, schedule: Optional[IbkrProFeeSchedule] = None) -> None:
+        self._schedule = schedule or IbkrProFeeSchedule()
+
+    def compute_cumulative_fees(
+        self,
+        *,
+        side: OrderSide | str,
+        cumulative_qty: Decimal | int | float | str,
+        avg_fill_px: Decimal | int | float | str,
+        effective_liquidity_role: str = "UNKNOWN",
+    ) -> UniversalCostBreakdown:
+        qty = _to_dec(cumulative_qty, "cumulative_qty")
+        px = _to_dec(avg_fill_px, "avg_fill_px")
+        if qty <= Decimal("0") or px <= Decimal("0"):
+            return UniversalCostBreakdown(
+                commission_usd=Decimal("0.00"),
+                sec_fee_usd=Decimal("0.00"),
+                finra_taf_usd=Decimal("0.00"),
+                total_fee_usd=Decimal("0.00"),
+                broker_profile=self.profile_name,
+                effective_liquidity_role=effective_liquidity_role,
+            )
+        notional = qty * px
+        base_per_share = (self._schedule.per_share_usd * qty).quantize(
+            CENT_QUANT, rounding=ROUND_HALF_EVEN
+        )
+        raw_comm = max(self._schedule.min_per_order_usd, self._schedule.per_share_usd * qty)
+        broker_comm = min(self._schedule.max_notional_pct * notional, raw_comm).quantize(
+            CENT_QUANT, rounding=ROUND_HALF_EVEN
+        )
+        min_surcharge = max(Decimal("0.00"), broker_comm - base_per_share).quantize(
+            CENT_QUANT, rounding=ROUND_HALF_EVEN
+        )
+        sec_fee, taf_fee = _compute_sell_side_regulatory_components(
+            side, Decimal("0"), Decimal("0"), qty, notional, self._schedule
+        )
+        total = (broker_comm + sec_fee + taf_fee).quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN)
+        return UniversalCostBreakdown(
+            commission_usd=broker_comm,
+            sec_fee_usd=sec_fee.quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN),
+            finra_taf_usd=taf_fee.quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN),
+            total_fee_usd=total,
+            broker_profile=self.profile_name,
+            effective_liquidity_role=effective_liquidity_role,
+            min_ticket_surcharge_usd=min_surcharge,
+            venue_liquidity_fee_usd=Decimal("0.00"),
+        )
+
+
+class AlpacaRegOnlyFeePolicy(ExecutionFeePolicy):
+    """Zero-commission US Equity API profile incurring statutory SEC/FINRA regulatory fees only."""
+
+    profile_name: str = "ALPACA_REG_ONLY"
+
+    def __init__(self, schedule: Optional[IbkrProFeeSchedule] = None) -> None:
+        self._schedule = schedule or IbkrProFeeSchedule()
+
+    def compute_cumulative_fees(
+        self,
+        *,
+        side: OrderSide | str,
+        cumulative_qty: Decimal | int | float | str,
+        avg_fill_px: Decimal | int | float | str,
+        effective_liquidity_role: str = "UNKNOWN",
+    ) -> UniversalCostBreakdown:
+        qty = _to_dec(cumulative_qty, "cumulative_qty")
+        px = _to_dec(avg_fill_px, "avg_fill_px")
+        if qty <= Decimal("0") or px <= Decimal("0"):
+            return UniversalCostBreakdown(
+                commission_usd=Decimal("0.00"),
+                sec_fee_usd=Decimal("0.00"),
+                finra_taf_usd=Decimal("0.00"),
+                total_fee_usd=Decimal("0.00"),
+                broker_profile=self.profile_name,
+                effective_liquidity_role=effective_liquidity_role,
+            )
+        notional = qty * px
+        sec_fee, taf_fee = _compute_sell_side_regulatory_components(
+            side, Decimal("0"), Decimal("0"), qty, notional, self._schedule
+        )
+        total = (sec_fee + taf_fee).quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN)
+        return UniversalCostBreakdown(
+            commission_usd=Decimal("0.00"),
+            sec_fee_usd=sec_fee.quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN),
+            finra_taf_usd=taf_fee.quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN),
+            total_fee_usd=total,
+            broker_profile=self.profile_name,
+            effective_liquidity_role=effective_liquidity_role,
+        )
+
+
+def resolve_fee_policy(
+    broker_profile: Optional[str] = None,
+    schedule: Optional[IbkrProFeeSchedule] = None,
+) -> ExecutionFeePolicy:
+    """Resolves the canonical `ExecutionFeePolicy` from profile name or environment (fail-closed on unknown)."""
+    raw = (
+        str(broker_profile).strip()
+        if broker_profile is not None and str(broker_profile).strip() != ""
+        else (
+            os.getenv("EXECUTION_BROKER_PROFILE", "").strip()
+            or os.getenv("BROKER_PROFILE", "").strip()
+            or "ALPACA_REG_ONLY"
+        )
+    )
+    norm = raw.upper()
+    if norm in ("ALPACA_REG_ONLY", "ALPACA", "ALPACA_PAPER", "ALPACA_LIVE"):
+        return AlpacaRegOnlyFeePolicy(schedule=schedule)
+    if norm in ("IBKR_PRO_FIXED", "IBKR_PRO", "IBKR"):
+        return IbkrProFixedFeePolicy(schedule=schedule)
+    raise ValueError(f"Unsupported execution broker_profile={broker_profile!r}")
+
+
+def compute_shadow_benchmark_fee(
+    *,
+    side: OrderSide | str,
+    cumulative_qty: Decimal | int | float | str,
+    avg_fill_px: Decimal | int | float | str,
+    primary_policy: Optional[ExecutionFeePolicy] = None,
+    shadow_policy: Optional[ExecutionFeePolicy] = None,
+    effective_liquidity_role: str = "UNKNOWN",
+) -> UniversalCostBreakdown:
+    """Computes primary broker fee plus side-by-side shadow direct-routing benchmark fee (e.g. IBKR Pro)."""
+    primary = primary_policy or resolve_fee_policy()
+    shadow = shadow_policy or IbkrProFixedFeePolicy()
+    actual = primary.compute_cumulative_fees(
+        side=side,
+        cumulative_qty=cumulative_qty,
+        avg_fill_px=avg_fill_px,
+        effective_liquidity_role=effective_liquidity_role,
+    )
+    bench = shadow.compute_cumulative_fees(
+        side=side,
+        cumulative_qty=cumulative_qty,
+        avg_fill_px=avg_fill_px,
+        effective_liquidity_role=effective_liquidity_role,
+    )
+    return UniversalCostBreakdown(
+        commission_usd=actual.commission_usd,
+        sec_fee_usd=actual.sec_fee_usd,
+        finra_taf_usd=actual.finra_taf_usd,
+        total_fee_usd=actual.total_fee_usd,
+        broker_profile=actual.broker_profile,
+        effective_liquidity_role=actual.effective_liquidity_role,
+        min_ticket_surcharge_usd=actual.min_ticket_surcharge_usd,
+        venue_liquidity_fee_usd=actual.venue_liquidity_fee_usd,
+        shadow_commission_usd=bench.commission_usd,
+        shadow_total_fee_usd=bench.total_fee_usd,
+        shadow_broker_profile=bench.broker_profile,
+    )
+
+
+class RoundLotPolicy:
+    """SEC Reg NMS Market Data Infrastructure (MDI) Rule 600(b)(82) statutory round-lot classifier.
+
+    NOTE: Explicitly independent of broker/adapter `Instrument.lot_size` (which Alpaca sets to `1`
+    to represent minimum order quantity increment rather than SIP round-lot protection eligibility).
+    """
+
+    # Statutory SEC Rule 600(b)(82) (17 CFR §242.600(b)(82)) price-band thresholds & lot sizes.
+    _MDI_TIERS: Tuple[Tuple[Decimal, int], ...] = (
+        (Decimal("250.00"), 100),
+        (Decimal("1000.00"), 40),
+        (Decimal("10000.00"), 10),
+    )
+
+    @classmethod
+    def round_lot_size_for_price(cls, price_usd: Decimal | int | float | str) -> int:
+        px = _to_dec(price_usd, "price_usd")
+        if px <= Decimal("0"):
+            raise ValueError(f"price_usd must be > 0 for SEC MDI round-lot classification, got {px}")
+        for max_px, lot_size in cls._MDI_TIERS:
+            if px <= max_px:
+                return lot_size
+        return 1
+
+    @classmethod
+    def classify_lot_tier(
+        cls,
+        qty: Decimal | int | float | str,
+        price_usd: Decimal | int | float | str,
+    ) -> Tuple[int, str]:
+        q = _to_dec(qty, "qty")
+        px = _to_dec(price_usd, "price_usd")
+        if q <= Decimal("0") or px <= Decimal("0"):
+            return 100, "UNKNOWN"
+        lot_size = cls.round_lot_size_for_price(px)
+        if q < Decimal(lot_size):
+            return lot_size, "ODD_LOT"
+        if (q % Decimal(lot_size)) == Decimal("0"):
+            return lot_size, "ROUND_LOT"
+        return lot_size, "MIXED_LOT"
+
+
+def classify_effective_liquidity_role(
+    *,
+    order_type: str,
+    side: OrderSide | str,
+    limit_price: Optional[Decimal | int | float | str] = None,
+    arrival_bid: Optional[Decimal | int | float | str] = None,
+    arrival_ask: Optional[Decimal | int | float | str] = None,
+    declared_liquidity_side: Optional[str] = None,
+) -> str:
+    """Infers true arrival-time liquidity role, overriding broker-adapter `Limit -> Maker` defaults.
+
+    If a BUY limit order arrives with `limit_price >= arrival_ask`, or a SELL limit order arrives with
+    `limit_price <= arrival_bid`, it crosses the spread and must be tagged `EFFECTIVE_TAKER`.
+    """
+    otype = str(order_type or "").strip().upper()
+    if "MARKET" in otype or "STOP" in otype:
+        return "EFFECTIVE_TAKER"
+
+    if "LIMIT" in otype and limit_price is not None:
+        try:
+            lim = _to_dec(limit_price, "limit_price")
+            bid = _to_dec(arrival_bid, "arrival_bid") if arrival_bid is not None else Decimal("0")
+            ask = _to_dec(arrival_ask, "arrival_ask") if arrival_ask is not None else Decimal("0")
+            if lim > Decimal("0") and bid > Decimal("0") and ask >= bid:
+                if _is_sell_side(side):
+                    return "EFFECTIVE_TAKER" if lim <= bid else "EFFECTIVE_MAKER"
+                return "EFFECTIVE_TAKER" if lim >= ask else "EFFECTIVE_MAKER"
+        except Exception:
+            pass
+
+    decl = str(declared_liquidity_side or "").strip().upper()
+    if "TAKER" in decl:
+        return "EFFECTIVE_TAKER"
+    if "MAKER" in decl:
+        return "EFFECTIVE_MAKER"
+    return "UNKNOWN"

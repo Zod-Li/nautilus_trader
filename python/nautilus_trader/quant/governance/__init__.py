@@ -9,6 +9,15 @@ from nautilus_trader.quant.governance.plan_gate_backend import (
     PostgresPlanGateBackend,
     _AsyncPlanGateDbWorker,
 )
+from nautilus_trader.quant.governance.tca_context import (
+    ArrivalTcaContext,
+    DecisionTcaContext,
+    OrderTcaContextRegistry,
+    OrderTcaRecord,
+    QuoteSnapshot,
+    build_arrival_context_from_cache,
+    capture_top_of_book,
+)
 from nautilus_trader.quant.governance.telemetry_actor import (
     Actor,
     ActorConfig,
@@ -24,9 +33,13 @@ __all__ = [
     "ADMISSIBLE_ENTRY_ITEM_STATUSES",
     "Actor",
     "ActorConfig",
+    "ArrivalTcaContext",
     "DEFAULT_TELEMETRY_ACTOR_ID",
+    "DecisionTcaContext",
     "EXIT_INTENT_TAGS",
     "OcoCheckResult",
+    "OrderTcaContextRegistry",
+    "OrderTcaRecord",
     "PlanGateBackend",
     "PlanGateDecision",
     "PlanGateOrderRequest",
@@ -35,5 +48,8 @@ __all__ = [
     "PostgresTelemetryActorConfig",
     "ProtectiveOcoMonitor",
     "ProtectiveOrderCoverage",
+    "QuoteSnapshot",
     "_AsyncPlanGateDbWorker",
+    "build_arrival_context_from_cache",
+    "capture_top_of_book",
 ]

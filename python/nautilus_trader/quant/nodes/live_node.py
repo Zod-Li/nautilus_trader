@@ -54,6 +54,9 @@ from nautilus_trader.quant.execution_algorithms.friction import (
 from nautilus_trader.quant.governance.plan_gate_backend import (
     PostgresPlanGateBackend,
 )
+from nautilus_trader.quant.governance.tca_context import (
+    OrderTcaContextRegistry,
+)
 from nautilus_trader.quant.governance.telemetry_actor import (
     PostgresTelemetryActor,
     PostgresTelemetryActorConfig,
@@ -1688,24 +1691,28 @@ class NautilusLiveNodeAssembler:
                     limit_collar_atr=Decimal(str(exec_cfg.limit_collar_atr)),
                 )
             )
-            collared_twap = CollaredTwapExecAlgorithm(
-                config=CollaredTwapExecAlgorithmConfig(
-                    exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
-                    horizon_secs=float(getattr(first_spec, "twap_horizon_secs", 900) or 900.0),
-                    interval_secs=float(getattr(first_spec, "twap_interval_secs", 60) or 60.0),
-                    default_collar_pct=Decimal(str(first_collar.limit_collar_pct)),
-                    default_collar_atr=Decimal(str(first_collar.limit_collar_atr)),
-                    fee_schedule=self._fee_schedule,
-                    log_events=True,
-                    log_commands=True,
-                )
+            tca_registry = OrderTcaContextRegistry()
+            twap_config = CollaredTwapExecAlgorithmConfig(
+                exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
+                horizon_secs=float(getattr(first_spec, "twap_horizon_secs", 900) or 900.0),
+                interval_secs=float(getattr(first_spec, "twap_interval_secs", 60) or 60.0),
+                default_collar_pct=Decimal(str(first_collar.limit_collar_pct)),
+                default_collar_atr=Decimal(str(first_collar.limit_collar_atr)),
+                fee_schedule=self._fee_schedule,
+                tca_registry=tca_registry,
+                log_events=True,
+                log_commands=True,
             )
+            collared_twap = CollaredTwapExecAlgorithm(config=twap_config)
             telemetry_actor = PostgresTelemetryActor(
                 PostgresTelemetryActorConfig(
                     dsn=self._dsn if persist_telemetry_to_db else None,
                     market=self._market,
                     trading_date=td,
                     environment=env_label,
+                    broker_profile=os.getenv("EXECUTION_BROKER_PROFILE", "ALPACA_REG_ONLY"),
+                    shadow_broker_profile="IBKR_PRO_FIXED",
+                    quote_stale_ms=max(1, int(round(twap_config.quote_stale_secs * 1000.0))),
                     persist_to_db=bool(persist_telemetry_to_db),
                     enforce_protective_oco_on_position_events=bool(
                         enforce_protective_oco_on_position_events
@@ -1719,6 +1726,7 @@ class NautilusLiveNodeAssembler:
                 plan_gate_backend=pg_backend,
                 plan_repo=self._repo,
                 cancel_symbol_entries_callback=collared_twap.cancel_symbol_entries,
+                tca_registry=tca_registry,
             )
             node.add_exec_algorithm(collared_twap)
             node.add_actor(telemetry_actor)
@@ -1864,8 +1872,31 @@ class NautilusLiveNodeAssembler:
                         pass
                 strategies.append(strategy)
 
+            prioritized_active_syms = [
+                item.symbol
+                for item in active_items
+                if (
+                    str(getattr(item, "carry_over_status", None) or item.sizing_trace.get("carry_over_status") or "")
+                    .strip()
+                    .upper()
+                    in ("RENEWED_ACTIVE", "CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT")
+                    or item.sizing_trace.get("carry_over_position_qty") is not None
+                    or item.filled_qty > Decimal("0")
+                )
+            ] + [
+                item.symbol
+                for item in active_items
+                if not (
+                    str(getattr(item, "carry_over_status", None) or item.sizing_trace.get("carry_over_status") or "")
+                    .strip()
+                    .upper()
+                    in ("RENEWED_ACTIVE", "CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT")
+                    or item.sizing_trace.get("carry_over_position_qty") is not None
+                    or item.filled_qty > Decimal("0")
+                )
+            ]
             self._sync_sip_feeder_subscriptions(
-                active_symbols=[item.symbol for item in active_items],
+                active_symbols=prioritized_active_syms,
                 pg_backend=pg_backend,
             )
 
@@ -3323,7 +3354,26 @@ class DailyPlanReconciler:
             if self._is_owner_thread():
                 self._sync_owner_thread_state()
 
-            active_syms = [d.symbol for d in decisions]
+            # Prioritize open/carry-over positions first in SIP quote subscriptions.
+            active_syms = [
+                d.symbol
+                for d in decisions
+                if d.state
+                in (
+                    RolloverLifecycleState.RENEWED_ACTIVE,
+                    RolloverLifecycleState.CARRY_OVER_EXIT_ONLY,
+                    RolloverLifecycleState.THESIS_INVALIDATED_EXIT,
+                )
+            ] + [
+                d.symbol
+                for d in decisions
+                if d.state
+                not in (
+                    RolloverLifecycleState.RENEWED_ACTIVE,
+                    RolloverLifecycleState.CARRY_OVER_EXIT_ONLY,
+                    RolloverLifecycleState.THESIS_INVALIDATED_EXIT,
+                )
+            ]
             prior_tracked = (
                 set(prior_items_by_symbol.keys())
                 | set(self._subscribed_symbols)

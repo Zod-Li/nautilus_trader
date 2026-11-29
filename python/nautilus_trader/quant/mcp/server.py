@@ -819,6 +819,7 @@ class NautilusMcpServer:
         conditional_event_windows: Optional[Sequence[Any]] = None,
         lookback_days: int = 60,
         effective_trials: Optional[int] = None,
+        calibrated_friction: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Executes `StressFalsifier` (`2x` friction, `+1 bar` delay, tail gap shock) on candidate."""
         sym = str(symbol).strip().upper()
@@ -851,10 +852,39 @@ class NautilusMcpServer:
             daily_atr_14=resolved_daily_atr,
             execution_spec=resolved_exec_spec,
         )
+        sizing_trace: Dict[str, Any] = {"source": "nautilus_mcp"}
+        if isinstance(calibrated_friction, Mapping):
+            cal_hs = calibrated_friction.get("half_spread_bps")
+            cal_p85 = calibrated_friction.get("p85_slippage_bps")
+            cal_y = calibrated_friction.get("impact_coefficient_y")
+
+            def _pos_finite_float(raw_val: Any) -> float:
+                try:
+                    if raw_val is not None:
+                        val = float(raw_val)
+                        if math.isfinite(val) and val > 0.0:
+                            return val
+                except (TypeError, ValueError):
+                    pass
+                return 0.0
+
+            hs_val = _pos_finite_float(cal_hs)
+            p85_val = _pos_finite_float(cal_p85)
+            y_val = _pos_finite_float(cal_y)
+            if y_val > 0.0:
+                # Explicit impact coefficient already captures excess slippage;
+                # clamp half-spread to empirical half-spread only to avoid double-counting p85.
+                spread_floor_bps = hs_val
+                sizing_trace["calibrated_impact_coefficient_y"] = y_val
+            else:
+                spread_floor_bps = max(hs_val, p85_val)
+            if spread_floor_bps > 0.0:
+                sizing_trace["calibrated_half_spread_bps"] = spread_floor_bps
         plan_item = self._make_plan_item_contract(
             symbol=sym,
             strategy_config=strat_cfg,
             risk_envelope=env,
+            sizing_trace=sizing_trace,
         )
         eff_trials = self._resolve_effective_trials(
             increment=1,

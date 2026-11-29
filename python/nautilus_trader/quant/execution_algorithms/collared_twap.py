@@ -42,10 +42,15 @@ from nautilus_trader.quant.contracts.models import (
     rule_612_tick_size,
 )
 from nautilus_trader.quant.execution_algorithms.friction import IbkrProFeeSchedule
+from nautilus_trader.quant.governance.tca_context import (
+    DecisionTcaContext,
+    build_arrival_context_from_cache,
+)
 
 logger = logging.getLogger(__name__)
 
 COLLARED_TWAP_EXEC_ALGORITHM_ID = ExecAlgorithmId("COLLARED_TWAP")
+DEFAULT_QUOTE_STALE_SECS: float = 15.0
 
 
 def _to_dec(value: Any, default: str = "0") -> Decimal:
@@ -240,10 +245,11 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
         exec_algorithm_id: Optional[str | ExecAlgorithmId] = None,
         horizon_secs: float = 900.0,
         interval_secs: float = 60.0,
-        quote_stale_secs: float = 15.0,
+        quote_stale_secs: float = DEFAULT_QUOTE_STALE_SECS,
         default_collar_pct: Optional[Decimal | float | str] = None,
         default_collar_atr: Optional[Decimal | float | str] = None,
         fee_schedule: Optional[IbkrProFeeSchedule] = None,
+        tca_registry: Optional[Any] = None,
         log_events: bool = True,
         log_commands: bool = True,
     ):
@@ -254,6 +260,7 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
             default_collar_pct,
             default_collar_atr,
             fee_schedule,
+            tca_registry,
         )
         resolved_id = (
             exec_algorithm_id
@@ -272,10 +279,11 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
         exec_algorithm_id: Optional[str | ExecAlgorithmId] = None,
         horizon_secs: float = 900.0,
         interval_secs: float = 60.0,
-        quote_stale_secs: float = 15.0,
+        quote_stale_secs: float = DEFAULT_QUOTE_STALE_SECS,
         default_collar_pct: Optional[Decimal | float | str] = None,
         default_collar_atr: Optional[Decimal | float | str] = None,
         fee_schedule: Optional[IbkrProFeeSchedule] = None,
+        tca_registry: Optional[Any] = None,
         log_events: bool = True,
         log_commands: bool = True,
     ) -> None:
@@ -306,6 +314,7 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
             else _to_dec(default_collar_atr, "0")
         )
         self.fee_schedule = fee_schedule or IbkrProFeeSchedule()
+        self.tca_registry = tca_registry
 
 
 class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
@@ -326,6 +335,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         super().__init__(effective_config)
         self._algo_config = effective_config
         self._fee_schedule: IbkrProFeeSchedule = effective_config.fee_schedule
+        self._tca_registry = getattr(effective_config, "tca_registry", None)
         self._schedules_by_primary: Dict[str, SliceScheduleState] = {}
         self._primary_by_child: Dict[str, str] = {}
         self._primary_by_timer: Dict[str, str] = {}
@@ -698,7 +708,45 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
 
         return candidate
 
+    def _log_tca_warning(self, message: str) -> None:
+        try:
+            self.log.warning(message)
+        except Exception:
+            logger.warning("%s", message)
+
+    def _record_primary_arrival_tca(self, state: SliceScheduleState, primary: Any, limit_px: Decimal) -> None:
+        if self._tca_registry is None:
+            return
+        try:
+            clk = self._safe_clock()
+            now_ns = int(clk.timestamp_ns()) if clk is not None and hasattr(clk, "timestamp_ns") else 0
+            self._tca_registry.record_decision(
+                state.primary_cid,
+                DecisionTcaContext(
+                    parent_original_qty=state.total_qty,
+                    order_type="LIMIT",
+                    limit_price=limit_px if limit_px > Decimal("0") else None,
+                    slice_index=state.slice_index + 1,
+                ),
+            )
+            arrival_ctx = build_arrival_context_from_cache(
+                getattr(self, "cache", None),
+                state.instrument_id,
+                now_ns=now_ns,
+                side=state.side,
+                order_type="LIMIT",
+                limit_price=limit_px if limit_px > Decimal("0") else None,
+            )
+            self._tca_registry.record_arrival(state.primary_cid, arrival_ctx)
+        except Exception as exc:
+            self._log_tca_warning(
+                f"Best-effort primary TCA recording failed for {state.primary_cid}: {exc}"
+            )
+
     def _submit_final_primary(self, state: SliceScheduleState, primary: Any) -> None:
+        # Snapshot parent_original_qty before any in-place mutation of primary.
+        parent_orig_qty = state.total_qty
+        final_limit_px = _to_dec(getattr(primary, "price", None), "0")
         if hasattr(primary, "price"):
             cur_price_obj = getattr(primary, "price", None)
             cur_px = _to_dec(cur_price_obj, "0")
@@ -728,6 +776,9 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
                         refreshed = cache.order(cid)
                         if refreshed is not None:
                             primary = refreshed
+                final_limit_px = _to_dec(getattr(primary, "price", None), str(target_px))
+        state.total_qty = parent_orig_qty
+        self._record_primary_arrival_tca(state, primary, final_limit_px)
         state.completed = True
         self._primary_by_timer.pop(state.timer_name, None)
         self._cancel_timer_safe(state.timer_name)
@@ -798,6 +849,31 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         state.waiting_for_cancel = False
         state.child_cids.append(child_cid)
         self._primary_by_child[child_cid] = state.primary_cid
+        if self._tca_registry is not None:
+            try:
+                now_ns = int(clk.timestamp_ns()) if clk is not None and hasattr(clk, "timestamp_ns") else 0
+                child_arrival = build_arrival_context_from_cache(
+                    getattr(self, "cache", None),
+                    state.instrument_id,
+                    now_ns=now_ns,
+                    side=state.side,
+                    order_type="LIMIT",
+                    limit_price=dyn_px,
+                )
+                self._tca_registry.propagate_parent_to_child(
+                    state.primary_cid,
+                    child_cid,
+                    slice_index=state.slice_index + 1,
+                    arrival_ctx=child_arrival,
+                    child_limit_price=dyn_px,
+                    child_order_type="LIMIT",
+                    parent_original_qty=state.total_qty,
+                )
+            except Exception as exc:
+                self._log_tca_warning(
+                    f"Best-effort child slice TCA recording failed for {child_cid} "
+                    f"(parent={state.primary_cid}): {exc}"
+                )
         self.submit_order(child)
         self._schedule_next_interval(state)
 
@@ -818,6 +894,17 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
                 "INVALID_LIMIT_PRICE: CollaredTwapExecAlgorithm requires positive limit price",
             )
             return
+
+        if self._tca_registry is not None:
+            try:
+                self._tca_registry.record_decision(
+                    state.primary_cid,
+                    DecisionTcaContext(parent_original_qty=state.total_qty),
+                )
+            except Exception as exc:
+                self._log_tca_warning(
+                    f"Best-effort parent TCA decision recording failed for {state.primary_cid}: {exc}"
+                )
 
         if state.target_slices <= 1:
             self._submit_final_primary(state, order)

@@ -66,7 +66,12 @@ def rolling_std(window: Sequence[float]) -> float:
     return math.sqrt(max(0.0, variance))
 
 
-def rolling_mad_zscore(window: Sequence[float], value: float) -> float:
+def rolling_mad_zscore(
+    window: Sequence[float],
+    value: float,
+    *,
+    mad_scale: float = 1.0,
+) -> float:
     """Non-parametric robust Z-score using Median and Median Absolute Deviation (MAD)."""
     if len(window) < 2:
         return 0.0
@@ -78,7 +83,8 @@ def rolling_mad_zscore(window: Sequence[float], value: float) -> float:
         if std_fallback <= 0.0:
             return 0.0
         return (value - median_val) / std_fallback
-    return (value - median_val) / mad
+    scaled_mad = mad * (float(mad_scale) if float(mad_scale) > 0.0 else 1.0)
+    return (value - median_val) / scaled_mad
 
 
 def compute_true_range(high: float, low: float, prev_close: float) -> float:

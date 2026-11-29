@@ -260,6 +260,10 @@ def get_mcp_tool_input_schemas() -> List[Dict[str, Any]]:
                         "type": "integer",
                         "minimum": 1,
                     },
+                    "calibrated_friction": {
+                        "type": ["object", "null"],
+                        "additionalProperties": True,
+                    },
                 },
             },
         },
