@@ -250,6 +250,9 @@ class NautilusMcpServer:
         sip_feeder_url: Optional[str] = None,
         sip_feeder_client: Optional[SipFeederSubscriptionClient] = None,
         environment: Optional[str] = None,
+        intraday_defense_status_provider: Optional[
+            Callable[[], Mapping[str, Any]]
+        ] = None,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
         self._datainfra_config = datainfra_config
@@ -275,6 +278,9 @@ class NautilusMcpServer:
 
         self._lock = threading.Lock()
         self._runner_lock = threading.RLock()
+        self._intraday_defense_status_provider: Optional[
+            Callable[[], Mapping[str, Any]]
+        ] = intraday_defense_status_provider
         self._max_verified_cache_entries: int = 1024
         self._cumulative_trials: int = 0
         self._verified_backtests: Dict[str, IsomorphicBacktestMetrics] = {}
@@ -319,6 +325,41 @@ class NautilusMcpServer:
     @property
     def allowed_tools(self) -> List[str]:
         return sorted(ALLOWED_MCP_TOOL_NAMES)
+
+    def bind_intraday_defense_status_provider(
+        self,
+        provider: Optional[Callable[[], Mapping[str, Any]]],
+    ) -> None:
+        with self._lock:
+            self._intraday_defense_status_provider = provider
+
+    def get_intraday_defense_status(self) -> Dict[str, Any]:
+        with self._lock:
+            provider = self._intraday_defense_status_provider
+        if provider is None:
+            return {
+                "online": False,
+                "kafka_connected": False,
+                "macro_windows_loaded": False,
+                "active_freeze_reasons": [],
+                "last_event_utc": None,
+                "exits_triggered": 0,
+                "errors_count": 0,
+            }
+        try:
+            raw = provider()
+            return dict(raw) if isinstance(raw, Mapping) else {"online": False}
+        except Exception as exc:
+            return {
+                "online": False,
+                "kafka_connected": False,
+                "macro_windows_loaded": False,
+                "active_freeze_reasons": [],
+                "last_event_utc": None,
+                "exits_triggered": 0,
+                "errors_count": 1,
+                "last_error": str(exc),
+            }
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Returns the 5 MCP tool schemas."""
@@ -1733,11 +1774,16 @@ class NautilusMcpServer:
 
             def do_GET(self) -> None:
                 if self.path in ("/healthz", "/health"):
+                    defense_status = mcp_server.get_intraday_defense_status()
                     body = json.dumps(
                         {
                             "status": "ok",
                             "service": "nautilus-mcp",
                             "tools": mcp_server.allowed_tools,
+                            "intraday_catalyst_defense_online": bool(
+                                defense_status.get("online", False)
+                            ),
+                            "intraday_catalyst_defense": defense_status,
                         }
                     ).encode("utf-8")
                     self.send_response(200)

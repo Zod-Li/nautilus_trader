@@ -790,6 +790,7 @@ class PostgresPlanGateBackend:
         self._freeze_epoch: int = 0
         self._monotonic_freeze_latched: bool = init_freeze
         self._monotonic_freeze_reason: str = init_reason
+        self._external_freeze_guard_fn: Optional[Callable[[], Optional[str]]] = None
         self._db_freeze_persisted: bool = False
         self._known_symbols: set[str] = set()
         self._symbol_by_item_id: Dict[str, str] = {}
@@ -1215,6 +1216,14 @@ class PostgresPlanGateBackend:
         """Explicitly clears the monotonic freeze latch when all async DB writes have succeeded."""
         self.set_entry_freeze(False, reason=reason, updated_by=updated_by)
 
+    def register_external_freeze_guard(
+        self,
+        guard_fn: Optional[Callable[[], Optional[str]]],
+    ) -> None:
+        """Registers a callback returning an active freeze reason that `sync_from_db()` must not clear."""
+        with self._freeze_lock:
+            self._external_freeze_guard_fn = guard_fn
+
     def set_entry_freeze(
         self,
         active: bool,
@@ -1583,18 +1592,44 @@ class PostgresPlanGateBackend:
                         writer_freeze_pending = bool(
                             self._async_writer.has_failed_or_pending_freeze
                         )
-                        if db_freeze_active or writer_freeze_pending:
+                        guard_reason = ""
+                        guard_fn = self._external_freeze_guard_fn
+                        if callable(guard_fn):
+                            try:
+                                guard_reason = str(guard_fn() or "").strip()
+                            except Exception:
+                                guard_reason = ""
+                        if db_freeze_active or writer_freeze_pending or guard_reason:
+                            guard_parts = [
+                                p.strip() for p in guard_reason.split("|") if p.strip()
+                            ]
+                            db_parts = [
+                                p.strip() for p in db_freeze_reason.split("|") if p.strip()
+                            ]
+                            missing_guard_parts = [
+                                p for p in guard_parts if p not in db_parts
+                            ]
+                            if db_freeze_active and guard_parts:
+                                effective_reason = " | ".join(
+                                    dict.fromkeys(db_parts + guard_parts)
+                                )
+                            elif guard_parts:
+                                effective_reason = " | ".join(dict.fromkeys(guard_parts))
+                            else:
+                                effective_reason = (
+                                    (db_freeze_reason if db_freeze_active else "")
+                                    or self._monotonic_freeze_reason
+                                    or "ENTRY_FREEZE"
+                                )
                             self._monotonic_freeze_latched = True
-                            self._monotonic_freeze_reason = (
-                                db_freeze_reason
-                                or self._monotonic_freeze_reason
-                                or "ENTRY_FREEZE"
+                            self._monotonic_freeze_reason = effective_reason
+                            self._db_freeze_persisted = bool(
+                                db_freeze_active and not missing_guard_parts
                             )
-                            self._db_freeze_persisted = bool(db_freeze_active)
                             self._rust_engine.set_entry_freeze(
                                 True, self._monotonic_freeze_reason
                             )
-                            if not db_freeze_active:
+                            if (not db_freeze_active) or bool(missing_guard_parts):
                                 need_persist_latch = True
                                 reason_to_persist = self._monotonic_freeze_reason
                         elif self._monotonic_freeze_latched:

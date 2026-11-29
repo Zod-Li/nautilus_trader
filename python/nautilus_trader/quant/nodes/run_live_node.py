@@ -34,6 +34,7 @@ from nautilus_trader.quant.nodes.live_node import (
     DailyPlanRolloverListener,
     NautilusLiveNodeAssembler,
     build_alpaca_config_from_env,
+    build_intraday_catalyst_defense_for_bundle,
     resolve_trading_mode,
     validate_paper_live_isolation,
 )
@@ -109,6 +110,7 @@ def _run_live_node_cycle(
     active_trading_date: date,
     listen_timeout_secs: float,
     dry_run_build: bool,
+    mcp_server: Optional[object] = None,
 ) -> tuple[bool, Optional[date]]:
     bundle = assembler.build_live_node(
         trading_date=active_trading_date,
@@ -127,6 +129,14 @@ def _run_live_node_cycle(
         bundle,
         assembler=assembler,
     )
+    intraday_defense = getattr(bundle, "intraday_catalyst_defense", None)
+    if intraday_defense is None:
+        intraday_defense = build_intraday_catalyst_defense_for_bundle(
+            bundle,
+            reconciler=reconciler,
+            dsn=dsn,
+        )
+    reconciler.bind_intraday_defense(intraday_defense)
     rollover_listener = DailyPlanRolloverListener(
         dsn=dsn,
         reconciler=reconciler,
@@ -144,25 +154,43 @@ def _run_live_node_cycle(
     try:
         if dry_run_build:
             return False, None
+        if mcp_server is not None and hasattr(
+            mcp_server, "bind_intraday_defense_status_provider"
+        ):
+            mcp_server.bind_intraday_defense_status_provider(  # type: ignore[attr-defined]
+                intraday_defense.status_snapshot
+            )
         if hasattr(bundle.node, "run_async") and callable(bundle.node.run_async):
             async def _drive_live_node(
                 _reconciler: DailyPlanReconciler = reconciler,
                 _listener: DailyPlanRolloverListener = rollover_listener,
+                _defense: object = intraday_defense,
+                _td: date = bundle.trading_date,
                 _node: object = bundle.node,
             ) -> None:
                 _reconciler.bind_event_loop(asyncio.get_running_loop())
+                _defense.start(trading_date=_td)
                 _listener.start_background_listener()
                 await _node.run_async()  # type: ignore[attr-defined]
 
             asyncio.run(_drive_live_node())
         else:
+            intraday_defense.start(trading_date=bundle.trading_date)
             rollover_listener.start_background_listener()
             bundle.node.run()
         reload_required = bool(getattr(reconciler, "node_reload_required", False))
         next_trading_date = reconciler.trading_date or active_trading_date
         return reload_required, next_trading_date
     finally:
+        if mcp_server is not None and hasattr(
+            mcp_server, "bind_intraday_defense_status_provider"
+        ):
+            mcp_server.bind_intraday_defense_status_provider(None)  # type: ignore[attr-defined]
         rollover_listener.stop()
+        reconciler.bind_intraday_defense(None)
+        intraday_defense.stop()
+        if hasattr(bundle.plan_gate_backend, "register_external_freeze_guard"):
+            bundle.plan_gate_backend.register_external_freeze_guard(None)  # type: ignore[attr-defined]
         reconciler.close()
         bundle.plan_gate_backend.close()
         bundle.telemetry_actor.close()
@@ -185,6 +213,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     apply_migrations(dsn)
     trading_date = resolve_trading_date(args.trading_date)
 
+    mcp_server: Optional[object] = None
     mcp_http_server: Optional[ThreadingHTTPServer] = None
     if not args.no_mcp and not args.dry_run_build:
         mcp_server = create_production_mcp_server(dsn=dsn, environment=trading_mode)
@@ -225,6 +254,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 active_trading_date=active_trading_date,
                 listen_timeout_secs=args.listen_timeout_secs,
                 dry_run_build=args.dry_run_build,
+                mcp_server=mcp_server,
             )
             if reload_required:
                 active_trading_date = next_trading_date or active_trading_date

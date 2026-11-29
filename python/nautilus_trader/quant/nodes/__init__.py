@@ -40,8 +40,17 @@ from nautilus_trader.quant.nodes.live_node import (
     RolloverLifecycleState,
     SymbolRolloverDecision,
     build_alpaca_config_from_env,
+    build_intraday_catalyst_defense_for_bundle,
     resolve_trading_mode,
     validate_paper_live_isolation,
+)
+from nautilus_trader.quant.nodes.intraday_catalyst_defense import (
+    FreezeReasonCoordinator,
+    IntradayCatalystClassifier,
+    IntradayCatalystDefenseConsumer,
+    IntradayDefenseConfig,
+    MacroCalendarEvent,
+    MacroCalendarWindowScheduler,
 )
 
 __all__ = [
@@ -52,12 +61,19 @@ __all__ = [
     "DailyPlanRolloverListener",
     "DailyPlanRolloverReport",
     "ExtraVenueClientSpec",
+    "FreezeReasonCoordinator",
     "FrozenRegimeParamRecord",
     "FrozenRegimeParamTable",
+    "IntradayCatalystClassifier",
+    "IntradayCatalystDefenseConsumer",
+    "IntradayDefenseConfig",
     "IsomorphicBacktestMetrics",
     "IsomorphicBacktestRunner",
     "LiqBucket",
     "MAX_LIMIT_COLLAR_MISSED_FILL_RATE",
+    "MacroCalendarEvent",
+    "MacroCalendarWindowScheduler",
+    "build_intraday_catalyst_defense_for_bundle",
     "MIN_POOLED_REGIME_SAMPLE_TRADES",
     "NautilusLiveNodeAssembler",
     "OfflineRegimePanelCalibrator",
