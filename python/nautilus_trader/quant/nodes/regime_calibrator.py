@@ -2236,7 +2236,15 @@ class OfflineRegimePanelCalibrator:
             bar_timeframe=bar_tf,
         )
         raw_exec_list: List[ExecutionSpec] = [h0_spec]
-        for es in (execution_spec_grid or DEFAULT_EXECUTION_SPEC_GRID):
+        # `ALPHA_SWING_EXECUTION` operates strictly on opening-window `H0` (`FIRST_WINDOW_IMMEDIATE`
+        # + `COLLARED_TWAP`) per `ADR-0033`; evaluating intraday breakout/AVWAP specs wastes 5/6 of
+        # CPU time across 100-session `1m` windows and stalls the `3600s` daemon cycle ceiling.
+        default_exec_grid: Sequence[ExecutionSpec] = (
+            (h0_spec,)
+            if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
+            else DEFAULT_EXECUTION_SPEC_GRID
+        )
+        for es in (execution_spec_grid or default_exec_grid):
             norm_es = (
                 replace(es, bar_timeframe=bar_tf)
                 if isinstance(es, ExecutionSpec)
