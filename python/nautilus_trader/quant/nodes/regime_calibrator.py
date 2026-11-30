@@ -9,8 +9,9 @@ regime calibration across 3x2 volatility-liquidity buckets:
   `HIGH_LIQ_TIGHT_SPREAD` (ADV_60d >= median and spread_bps <= median),
   `LOW_LIQ_WIDE_SPREAD` (otherwise).
 - Dominant Style (`dominant_style`):
-  Mapped to the 3 long-only swing archetypes (`TREND_MOMENTUM`, `VOLATILITY_BREAKOUT`,
-  `MEAN_REVERSION`). `STAT_ARB_PAIRS` is physically abolished.
+  Mapped to the 4 pre-audited long-only swing archetypes (`TREND_MOMENTUM`,
+  `VOLATILITY_BREAKOUT`, `MEAN_REVERSION`, `ALPHA_SWING_EXECUTION`).
+  `STAT_ARB_PAIRS` is physically abolished.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from psycopg2.extras import Json
 
 from evolution_engine.alpha.stats_gates import (
     MAX_BY_FDR_Q,
+    MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS,
     apply_benjamini_yekutieli_fdr_gate,
     compute_newey_west_t_stat,
 )
@@ -163,6 +165,8 @@ _STYLE_TO_ARCHETYPE: Dict[str, StrategyArchetypeId] = {
     "MEAN_REVERSION": StrategyArchetypeId.MEAN_REVERSION,
     "REVERSAL": StrategyArchetypeId.MEAN_REVERSION,
     "MEAN_REV": StrategyArchetypeId.MEAN_REVERSION,
+    "ALPHA_SWING_EXECUTION": StrategyArchetypeId.ALPHA_SWING_EXECUTION,
+    "ALPHA_SWING": StrategyArchetypeId.ALPHA_SWING_EXECUTION,
 }
 
 
@@ -514,6 +518,38 @@ DEFAULT_REGIME_CANDIDATE_GRIDS: Dict[StrategyArchetypeId, Tuple[Dict[str, Any], 
             "exit_quantile_threshold": Decimal("0.15"),
             "atr_stop_multiplier": Decimal("3.20"),
             "limit_collar_atr_mult": Decimal("0.10"),
+        },
+    ),
+    StrategyArchetypeId.ALPHA_SWING_EXECUTION: (
+        {
+            "bar_timeframe": "15m",
+            "lookback_window": 26,
+            "fast_window": 2,
+            "slow_window": 20,
+            "entry_quantile_threshold": Decimal("0.80"),
+            "exit_quantile_threshold": Decimal("0.35"),
+            "atr_stop_multiplier": Decimal("3.00"),
+            "limit_collar_atr_mult": Decimal("0.25"),
+        },
+        {
+            "bar_timeframe": "15m",
+            "lookback_window": 26,
+            "fast_window": 2,
+            "slow_window": 20,
+            "entry_quantile_threshold": Decimal("0.80"),
+            "exit_quantile_threshold": Decimal("0.35"),
+            "atr_stop_multiplier": Decimal("2.50"),
+            "limit_collar_atr_mult": Decimal("0.25"),
+        },
+        {
+            "bar_timeframe": "15m",
+            "lookback_window": 26,
+            "fast_window": 2,
+            "slow_window": 20,
+            "entry_quantile_threshold": Decimal("0.80"),
+            "exit_quantile_threshold": Decimal("0.35"),
+            "atr_stop_multiplier": Decimal("3.50"),
+            "limit_collar_atr_mult": Decimal("0.35"),
         },
     ),
 }
@@ -1354,6 +1390,10 @@ class ConditionalSwingEventExtractor:
             q_px = empirical_rank_quantile(closes[-win_n:], closes[-1])
             q_vol = empirical_rank_quantile(vols[-win_n:], vols[-1])
             return q_px + q_vol
+        if archetype_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION:
+            slow_n = min(len(closes), 20)
+            scale = max(rolling_std(closes[-slow_n:]), 1e-6)
+            return (closes[-1] - closes[-slow_n]) / scale
         # MEAN_REVERSION: higher score for deeper oversold residual
         slow_n = min(15, len(closes))
         typ = [(h + lo + c) / 3.0 for h, lo, c in zip(highs[-slow_n:], lows[-slow_n:], closes[-slow_n:])]
@@ -2952,16 +2992,25 @@ class OfflineRegimePanelCalibrator:
         self,
         all_vol_buckets: Sequence[VolBucket],
         all_liq_buckets: Sequence[LiqBucket],
+        target_archetypes: Optional[Sequence[StrategyArchetypeId]] = None,
+        allowed_cells: Optional[set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]]] = None,
     ) -> None:
         if self._param_table is None or not hasattr(self._param_table, "deactivate_cell"):
             return
+        archs = tuple(
+            target_archetypes
+            if target_archetypes is not None
+            else (
+                StrategyArchetypeId.TREND_MOMENTUM,
+                StrategyArchetypeId.VOLATILITY_BREAKOUT,
+                StrategyArchetypeId.MEAN_REVERSION,
+            )
+        )
         for vb in all_vol_buckets:
             for lb in all_liq_buckets:
-                for arch_id in (
-                    StrategyArchetypeId.TREND_MOMENTUM,
-                    StrategyArchetypeId.VOLATILITY_BREAKOUT,
-                    StrategyArchetypeId.MEAN_REVERSION,
-                ):
+                for arch_id in archs:
+                    if allowed_cells is not None and (vb, lb, arch_id) not in allowed_cells:
+                        continue
                     self._param_table.deactivate_cell(vb, lb, arch_id)
 
     def _build_symbol_bars_from_matrices(
@@ -3342,11 +3391,7 @@ class OfflineRegimePanelCalibrator:
             volumes,
             raw_lows,
         ) = partitioned
-        if not candidates_by_cell:
-            if persist:
-                self._deactivate_all_cells(all_vol_buckets, all_liq_buckets)
-            return 0
-
+        eff_horizon_sessions = max(1, int(holding_horizon_sessions))
         allowed_cells: Optional[set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]]] = None
         allowed_buckets: Optional[set[Tuple[VolBucket, LiqBucket]]] = None
         if only_cells is not None:
@@ -3360,6 +3405,31 @@ class OfflineRegimePanelCalibrator:
                 allowed_buckets.add((c_vb, c_lb))
             if not allowed_cells:
                 return 0
+
+        target_panel_archetypes: Tuple[StrategyArchetypeId, ...] = (
+            (StrategyArchetypeId.ALPHA_SWING_EXECUTION,)
+            if eff_horizon_sessions >= int(MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS)
+            and allowed_cells is None
+            else (
+                tuple(StrategyArchetypeId)
+                if allowed_cells is not None
+                else (
+                    StrategyArchetypeId.TREND_MOMENTUM,
+                    StrategyArchetypeId.VOLATILITY_BREAKOUT,
+                    StrategyArchetypeId.MEAN_REVERSION,
+                )
+            )
+        )
+
+        if not candidates_by_cell:
+            if persist:
+                self._deactivate_all_cells(
+                    all_vol_buckets,
+                    all_liq_buckets,
+                    target_archetypes=target_panel_archetypes,
+                    allowed_cells=allowed_cells,
+                )
+            return 0
 
         ts_ns_arr = _build_monotonic_ts_ns(list(timestamps)[-bar_slice:], step_ns=step_ns)
         bucket_bars: Dict[Tuple[VolBucket, LiqBucket], Dict[str, List[Bar]]] = {}
@@ -3476,7 +3546,6 @@ class OfflineRegimePanelCalibrator:
                             alpha_scores_by_sym[norm_s] = pts
 
         persisted_count = 0
-        eff_horizon_sessions = max(1, int(holding_horizon_sessions))
         runner_config = {
             "starting_capital_usd": getattr(self._runner, "_starting_capital_usd", Decimal("100000.00")),
             "effective_trials": getattr(self._runner, "_effective_trials", 1),
@@ -3499,11 +3568,7 @@ class OfflineRegimePanelCalibrator:
                         and self._param_table is not None
                         and hasattr(self._param_table, "deactivate_cell")
                     ):
-                        for arch_id in (
-                            StrategyArchetypeId.TREND_MOMENTUM,
-                            StrategyArchetypeId.VOLATILITY_BREAKOUT,
-                            StrategyArchetypeId.MEAN_REVERSION,
-                        ):
+                        for arch_id in target_panel_archetypes:
                             if allowed_cells is None or (vb, lb, arch_id) in allowed_cells:
                                 self._param_table.deactivate_cell(vb, lb, arch_id)
                     continue
@@ -3530,18 +3595,39 @@ class OfflineRegimePanelCalibrator:
                     else None
                 )
 
-                for arch_id in (
-                    StrategyArchetypeId.TREND_MOMENTUM,
-                    StrategyArchetypeId.VOLATILITY_BREAKOUT,
-                    StrategyArchetypeId.MEAN_REVERSION,
-                ):
-                    if allowed_cells is not None and (vb, lb, arch_id) not in allowed_cells:
+                for arch_id in target_panel_archetypes:
+                    if allowed_cells is not None and (vb, lb, arch_id) in allowed_cells:
+                        pass
+                    elif allowed_cells is not None:
                         continue
                     tf_grid = tuple(
-                        {**cand, "bar_timeframe": tf_norm}
+                        {
+                            **cand,
+                            "bar_timeframe": tf_norm,
+                            **(
+                                {
+                                    "slow_window": max(
+                                        int(cand["fast_window"]) + 1,
+                                        eff_horizon_sessions,
+                                    ),
+                                    "lookback_window": max(
+                                        int(cand["lookback_window"]),
+                                        int(cand["fast_window"]) + 1,
+                                        eff_horizon_sessions,
+                                    ),
+                                }
+                                if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
+                                else {}
+                            ),
+                        }
                         for cand in DEFAULT_REGIME_CANDIDATE_GRIDS[arch_id]
                     )
-                    total_trials_est = TOTAL_3X2_REGIME_CELLS * len(tf_grid) * len(DEFAULT_EXECUTION_SPEC_GRID)
+                    exec_grid_for_arch = (
+                        (H0_EXECUTION_SPEC,)
+                        if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
+                        else DEFAULT_EXECUTION_SPEC_GRID
+                    )
+                    total_trials_est = TOTAL_3X2_REGIME_CELLS * len(tf_grid) * len(exec_grid_for_arch)
                     cell_tasks.append(
                         {
                             "vol_bucket": vb,
@@ -3550,7 +3636,7 @@ class OfflineRegimePanelCalibrator:
                             "symbol_bars": sym_map,
                             "candidate_param_grid": tf_grid,
                             "raw_low_by_symbol_ts_ns": bucket_raw_low,
-                            "execution_spec_grid": DEFAULT_EXECUTION_SPEC_GRID,
+                            "execution_spec_grid": exec_grid_for_arch,
                             "bars_1m_by_symbol": bucket_bars_1m,
                             "bars_1d_by_symbol": bucket_bars_1d,
                             "alpha_scores_by_symbol": bucket_alpha_scores,

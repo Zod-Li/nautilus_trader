@@ -820,6 +820,7 @@ class NautilusMcpServer:
         lookback_days: int = 60,
         effective_trials: Optional[int] = None,
         calibrated_friction: Optional[Dict[str, Any]] = None,
+        verified_alpha_expectancy_pct: Optional[float | str] = None,
     ) -> Dict[str, Any]:
         """Executes `StressFalsifier` (`2x` friction, `+1 bar` delay, tail gap shock) on candidate."""
         sym = str(symbol).strip().upper()
@@ -853,6 +854,12 @@ class NautilusMcpServer:
             execution_spec=resolved_exec_spec,
         )
         sizing_trace: Dict[str, Any] = {"source": "nautilus_mcp"}
+        resolved_verified_alpha_edge = self._resolve_verified_alpha_expectancy_pct(
+            archetype_id=strat_cfg.archetype_id,
+            caller_value=verified_alpha_expectancy_pct,
+        )
+        if resolved_verified_alpha_edge is not None:
+            sizing_trace["verified_alpha_expectancy_pct"] = resolved_verified_alpha_edge
         if isinstance(calibrated_friction, Mapping):
             cal_hs = calibrated_friction.get("half_spread_bps")
             cal_p85 = calibrated_friction.get("p85_slippage_bps")
@@ -906,6 +913,7 @@ class NautilusMcpServer:
                         conditional_event_windows=conditional_event_windows,
                         execution_spec=resolved_exec_spec,
                         daily_atr_14=env.daily_atr_14,
+                        verified_alpha_expectancy_pct=resolved_verified_alpha_edge,
                     )
                 finally:
                     self._clear_runner_last_refs(self._runner)
@@ -926,6 +934,7 @@ class NautilusMcpServer:
                     conditional_event_windows=conditional_event_windows,
                     execution_spec=resolved_exec_spec,
                     daily_atr_14=env.daily_atr_14,
+                    verified_alpha_expectancy_pct=resolved_verified_alpha_edge,
                 )
             finally:
                 self._clear_runner_last_refs(request_runner)
@@ -1919,6 +1928,105 @@ class NautilusMcpServer:
     # Internal Helpers
     # =========================================================================
 
+    _MAX_VERIFIED_ALPHA_EXPECTANCY_PCT: float = 0.50
+
+    def _query_authoritative_pg_alpha_expectancy_pct(self) -> Optional[float]:
+        """Resolves weight-averaged `holdout_expectancy_top5` for active medium-horizon
+        (`1d / h >= 20`) `alpha_factors` directly from PostgreSQL so MCP callers cannot
+        spoof an inflated edge to bypass `ALPHA_SWING_EXECUTION` stress gates.
+        """
+        if not self._dsn:
+            return None
+        from evolution_engine.alpha.shadow_ledger import CUSUM_QUARANTINE_R_H
+        from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
+        import psycopg2
+
+        conn = psycopg2.connect(self._dsn, connect_timeout=5)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT ensemble_weight, holdout_expectancy_top5
+                    FROM alpha_factors
+                    WHERE lifecycle_state = 'ACTIVE'
+                      AND COALESCE(status, 'ACTIVE') = 'ACTIVE'
+                      AND passed_is = TRUE
+                      AND COALESCE(holdout_contaminated, FALSE) = FALSE
+                      AND COALESCE(cusum_neg_drift, 0.0) < %s
+                      AND timeframe = '1d'
+                      AND COALESCE(horizon_bars, 0) >= %s
+                      AND data_source IN ('ALPACA_SIP', 'ALPACA_IEX')
+                    """,
+                    (float(CUSUM_QUARANTINE_R_H), int(MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS)),
+                )
+                rows = cur.fetchall() or []
+        finally:
+            conn.close()
+
+        parsed_rows: List[Tuple[float, float]] = []
+        for raw_w, raw_exp in rows:
+            if raw_exp is None:
+                continue
+            try:
+                exp_f = float(raw_exp)
+                w_f = abs(float(raw_w)) if raw_w is not None else 0.0
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(exp_f) or not math.isfinite(w_f):
+                continue
+            parsed_rows.append((w_f, exp_f))
+        if not parsed_rows:
+            return None
+
+        positive_weight_rows = [(w_f, exp_f) for w_f, exp_f in parsed_rows if w_f > 0.0]
+        if positive_weight_rows:
+            total_w = sum(w_f for w_f, _ in positive_weight_rows)
+            weighted_exp = sum(w_f * exp_f for w_f, exp_f in positive_weight_rows)
+        else:
+            # Uniform fallback ONLY when all qualifying ACTIVE rows carry zero/null `ensemble_weight`.
+            total_w = float(len(parsed_rows))
+            weighted_exp = sum(exp_f for _, exp_f in parsed_rows)
+        if total_w <= 0.0:
+            return None
+        avg_exp = weighted_exp / total_w
+        if not math.isfinite(avg_exp) or not (0.0 < avg_exp <= self._MAX_VERIFIED_ALPHA_EXPECTANCY_PCT):
+            return None
+        return avg_exp
+
+    def _resolve_verified_alpha_expectancy_pct(
+        self,
+        *,
+        archetype_id: StrategyArchetypeId,
+        caller_value: Optional[float | str],
+    ) -> Optional[float]:
+        caller_edge: Optional[float] = None
+        if caller_value is not None and str(caller_value).strip() != "":
+            try:
+                parsed = float(caller_value)
+            except (TypeError, ValueError) as exc:
+                raise McpSecurityViolationError(
+                    f"verified_alpha_expectancy_pct must be a finite number in "
+                    f"(0, {self._MAX_VERIFIED_ALPHA_EXPECTANCY_PCT}], got {caller_value!r}"
+                ) from exc
+            if not math.isfinite(parsed) or not (0.0 < parsed <= self._MAX_VERIFIED_ALPHA_EXPECTANCY_PCT):
+                raise McpSecurityViolationError(
+                    f"verified_alpha_expectancy_pct must be in "
+                    f"(0, {self._MAX_VERIFIED_ALPHA_EXPECTANCY_PCT}], got {caller_value!r}"
+                )
+            caller_edge = parsed
+
+        if archetype_id != StrategyArchetypeId.ALPHA_SWING_EXECUTION:
+            return caller_edge
+
+        if self._dsn:
+            pg_auth_edge = self._query_authoritative_pg_alpha_expectancy_pct()
+            if pg_auth_edge is None:
+                return None
+            if caller_edge is not None:
+                return min(caller_edge, pg_auth_edge)
+            return pg_auth_edge
+        return caller_edge
+
     def _build_strategy_config(
         self,
         symbol: str,
@@ -1960,6 +2068,7 @@ class NautilusMcpServer:
         conditional_event_windows: Optional[Sequence[Any]] = None,
         execution_spec: Optional[ExecutionSpec] = None,
         daily_atr_14: Optional[Decimal] = None,
+        verified_alpha_expectancy_pct: Optional[float] = None,
     ) -> StressFalsificationReport:
         if conditional_event_windows:
             norm_windows: List[Any] = []
@@ -2016,7 +2125,21 @@ class NautilusMcpServer:
                     conditional_event_windows=norm_windows,
                 )
 
-        return falsifier.run_falsification(
+        run_fn = falsifier.run_falsification
+        run_params = inspect.signature(run_fn).parameters
+        if verified_alpha_expectancy_pct is not None and (
+            "verified_alpha_expectancy_pct" in run_params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_params.values())
+        ):
+            return run_fn(
+                plan_item,
+                bars=bars,
+                equities=equities,
+                effective_trials=effective_trials,
+                verified_alpha_expectancy_pct=verified_alpha_expectancy_pct,
+            )
+
+        return run_fn(
             plan_item,
             bars=bars,
             equities=equities,

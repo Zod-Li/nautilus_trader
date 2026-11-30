@@ -1901,6 +1901,8 @@ class BaseArchetypeStrategy(Strategy):
             return "VOL_ADAPTIVE_STOP"
         if archetype_id == StrategyArchetypeId.MEAN_REVERSION:
             return "MEAN_REV_DISASTER_STOP"
+        if archetype_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION:
+            return "ALPHA_SWING_CHANDELIER_STOP"
         return "ATR_TRAILING_STOP"
 
     def _check_and_execute_take_profit_or_corrected_stop(

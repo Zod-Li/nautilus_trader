@@ -39,6 +39,7 @@ from nautilus_trader.quant.contracts.models import (
     PlanItemContract,
     PlanRiskEnvelope,
     PlanSide,
+    StrategyArchetypeId,
     rule_612_tick_size,
 )
 from nautilus_trader.quant.strategies.base import format_datainfra_bar_type
@@ -1888,6 +1889,7 @@ class StressFalsifier:
         execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
         daily_atr_14: Optional[Decimal | float | str] = None,
         impact_spec: Optional[MarketImpactSpec] = None,
+        verified_alpha_expectancy_pct: Optional[float] = None,
     ) -> StressFalsificationReport:
         """Runs baseline + 4 counterfactual stress experiments in `BacktestEngine`."""
         if conditional_event_windows is not None:
@@ -1915,6 +1917,15 @@ class StressFalsifier:
             bar_list = _sort_bars_deterministic(bars)
             equity_list = list(equities) if equities is not None else None
 
+        is_alpha_swing = (
+            plan_item.strategy_config.archetype_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
+        )
+        eff_alpha_edge = self._resolve_verified_alpha_expectancy_pct(
+            plan_item,
+            verified_alpha_expectancy_pct,
+        )
+        primary_inst = plan_item.strategy_config.instrument_id
+
         resolved_date = _resolve_trading_date_from_bars(bar_list)
         baseline = self._runner.run_backtest(
             plan_item,
@@ -1931,140 +1942,276 @@ class StressFalsifier:
         baseline_first_entry = getattr(self._runner, "_last_first_entry_fill", None)
         baseline_trade_cycles = list(getattr(self._runner, "_last_trade_cycles", []) or [])
         baseline_orders = list(getattr(self._runner, "_last_orders", []) or [])
+        delay_orders: List[Any] = []
 
-        # 1. Experiment 1: 2x Friction & Slippage Stress Test across entire horizon
-        friction_metrics = self._runner.run_backtest(
-            plan_item,
-            bars=bar_list,
-            raw_bars=raw_bars,
-            raw_low_by_ts_ns=raw_low_by_ts_ns,
-            raw_high_by_ts_ns=raw_high_by_ts_ns,
-            equities=equity_list,
-            use_limit_orders=use_limit_orders,
-            submit_protective_stop=submit_protective_stop,
-            fee_multiplier=self._friction_multiplier,
-            slippage_multiplier=self._friction_multiplier,
-            fill_model=None,
-            trading_date=resolved_date,
-            effective_trials=effective_trials,
-        )
-        max_budget = float(plan_item.risk_envelope.max_risk_budget_usd)
-        friction_passed = (
-            baseline.net_pnl_usd > 0.0
-            and friction_metrics.filled_orders > 0
-            and friction_metrics.net_pnl_usd > 0.0
-        )
-        friction_reason = (
-            f"2x friction net_pnl_usd={friction_metrics.net_pnl_usd:.2f} within risk envelope (max_budget={max_budget:.2f})"
-            if friction_passed
-            else (
-                f"FAILED 2x friction stress: net_pnl_usd={friction_metrics.net_pnl_usd:.2f} "
-                f"(filled_orders={friction_metrics.filled_orders}, max_budget={max_budget:.2f})"
-            )
-        )
-        double_friction_result = StressExperimentResult(
-            experiment_name="double_friction_stress",
-            passed=friction_passed,
-            metrics=friction_metrics,
-            threshold_description="net_pnl_usd > 0.0 under 2x fees + 2x slippage",
-            observed_value=friction_metrics.net_pnl_usd,
-            reason=friction_reason,
-        )
-
-        # 2. Experiment 2: +1 Bar Signal Execution Latency Stress Test (signal on bar_t -> order submitted on bar_{t+1} -> filled on bar_{t+2})
-        delay_metrics = self._runner.run_backtest(
-            plan_item,
-            bars=bar_list,
-            raw_bars=raw_bars,
-            raw_low_by_ts_ns=raw_low_by_ts_ns,
-            raw_high_by_ts_ns=raw_high_by_ts_ns,
-            equities=equity_list,
-            use_limit_orders=use_limit_orders,
-            submit_protective_stop=submit_protective_stop,
-            execution_delay_bars=1,
-            trading_date=resolved_date,
-            effective_trials=effective_trials,
-        )
-        max_budget = float(plan_item.risk_envelope.max_risk_budget_usd)
-        delay_passed = (
-            delay_metrics.filled_orders > 0
-            and delay_metrics.net_pnl_usd >= -max_budget
-            and abs(min(0.0, delay_metrics.max_single_trade_loss_usd)) <= max_budget
-        )
-        delay_reason = (
-            f"+1 bar delay net_pnl_usd={delay_metrics.net_pnl_usd:.2f} within budget"
-            if delay_passed
-            else (
-                f"FAILED +1 bar signal delay stress: net_pnl_usd={delay_metrics.net_pnl_usd:.2f}, "
-                f"max_single_trade_loss_usd={delay_metrics.max_single_trade_loss_usd:.2f}"
-            )
-        )
-        signal_delay_result = StressExperimentResult(
-            experiment_name="plus_one_bar_delay_stress",
-            passed=delay_passed,
-            metrics=delay_metrics,
-            threshold_description=(
-                f"filled_orders > 0 and net_pnl_usd >= {-max_budget:.2f} and "
-                f"|max_single_trade_loss_usd| <= {max_budget:.2f}"
-            ),
-            observed_value=delay_metrics.net_pnl_usd,
-            reason=delay_reason,
-        )
-
-        # 3. Experiment 3: Empirical Tail Adverse Opening Gap Shock Test
-        shocked_bars = self._inject_tail_adverse_gap_shock(
-            bar_list,
-            plan_item=plan_item,
-            baseline_first_entry=baseline_first_entry,
-        )
-        gap_metrics = self._runner.run_backtest(
-            plan_item,
-            bars=shocked_bars,
-            raw_bars=raw_bars,
-            raw_low_by_ts_ns=raw_low_by_ts_ns,
-            raw_high_by_ts_ns=raw_high_by_ts_ns,
-            equities=equity_list,
-            use_limit_orders=use_limit_orders,
-            submit_protective_stop=submit_protective_stop,
-            trading_date=resolved_date,
-            effective_trials=effective_trials,
-        )
-        observed_worst_loss = max(
-            abs(min(0.0, gap_metrics.max_single_trade_loss_usd)),
-            abs(min(0.0, gap_metrics.net_pnl_usd)),
-        )
-        gap_passed = (
-            gap_metrics.filled_orders > 0
-            and observed_worst_loss <= max_budget
-        )
-        gap_reason = (
-            f"Tail gap shock worst loss ${observed_worst_loss:.2f} <= max_risk_budget_usd ${max_budget:.2f}"
-            if gap_passed
-            else (
-                f"FAILED tail gap shock stress: worst loss ${observed_worst_loss:.2f} "
-                f"exceeds max_risk_budget_usd ${max_budget:.2f}"
-            )
-        )
-        tail_gap_shock_result = StressExperimentResult(
-            experiment_name="tail_gap_shock_stress",
-            passed=gap_passed,
-            metrics=gap_metrics,
-            threshold_description=f"max_loss_usd <= max_risk_budget_usd ({max_budget:.2f} USD)",
-            observed_value=observed_worst_loss,
-            reason=gap_reason,
-        )
-
-        # 4. Experiment 4: Marketable Limit Collar Missed-Fill Stress Test (missed_fill_rate <= 0.35)
         try:
-            limit_collar_missed_fill_result = self._evaluate_limit_collar_missed_fill_stress(
-                plan_item=plan_item,
+            # 1. Experiment 1: 2x Friction & Slippage Stress Test across entire horizon
+            friction_metrics = self._runner.run_backtest(
+                plan_item,
                 bars=bar_list,
-                baseline_metrics=baseline,
-                trade_cycles=baseline_trade_cycles,
-                orders=baseline_orders,
+                raw_bars=raw_bars,
+                raw_low_by_ts_ns=raw_low_by_ts_ns,
+                raw_high_by_ts_ns=raw_high_by_ts_ns,
+                equities=equity_list,
+                use_limit_orders=use_limit_orders,
+                submit_protective_stop=submit_protective_stop,
+                fee_multiplier=self._friction_multiplier,
+                slippage_multiplier=self._friction_multiplier,
+                fill_model=None,
+                trading_date=resolved_date,
+                effective_trials=effective_trials,
             )
+            max_budget = float(plan_item.risk_envelope.max_risk_budget_usd)
+            if is_alpha_swing:
+                total_2x_friction_usd = (
+                    max(0.0, float(friction_metrics.total_commissions_usd))
+                    + max(0.0, float(friction_metrics.estimated_slippage_cost_usd))
+                )
+                traded_notional_usd = (
+                    float(friction_metrics.turnover_ratio)
+                    * float(friction_metrics.starting_capital_usd)
+                )
+                rt_2x_friction_pct = (
+                    (2.0 * total_2x_friction_usd) / traded_notional_usd
+                    if traded_notional_usd > 0.0
+                    else float("inf")
+                )
+                has_valid_edge = (
+                    eff_alpha_edge is not None
+                    and math.isfinite(eff_alpha_edge)
+                    and eff_alpha_edge > 0.0
+                )
+                friction_passed = (
+                    has_valid_edge
+                    and friction_metrics.filled_orders > 0
+                    and traded_notional_usd > 0.0
+                    and math.isfinite(rt_2x_friction_pct)
+                    and rt_2x_friction_pct < float(eff_alpha_edge)
+                    and total_2x_friction_usd <= max_budget
+                )
+                if not has_valid_edge:
+                    friction_reason = (
+                        "FAILED 2x friction stress: missing or non-positive "
+                        "verified_alpha_expectancy_pct for ALPHA_SWING_EXECUTION"
+                    )
+                    edge_desc = "verified_alpha_expectancy_pct > 0"
+                else:
+                    edge_bps = float(eff_alpha_edge) * 10_000.0
+                    drag_bps = rt_2x_friction_pct * 10_000.0 if math.isfinite(rt_2x_friction_pct) else float("inf")
+                    edge_desc = (
+                        f"filled_orders > 0 and round_trip_2x_friction_bps < "
+                        f"verified_alpha_edge ({edge_bps:.1f} bps) and total_2x_friction_usd <= {max_budget:.2f}"
+                    )
+                    friction_reason = (
+                        f"ALPHA_SWING 2x friction drag {drag_bps:.1f} bps < verified edge {edge_bps:.1f} bps "
+                        f"(total_2x_friction=${total_2x_friction_usd:.2f} <= ${max_budget:.2f}, "
+                        f"filled_orders={friction_metrics.filled_orders})"
+                        if friction_passed
+                        else (
+                            f"FAILED ALPHA_SWING 2x friction stress: drag={drag_bps:.1f} bps vs "
+                            f"verified edge={edge_bps:.1f} bps, total_2x_friction=${total_2x_friction_usd:.2f} "
+                            f"(filled_orders={friction_metrics.filled_orders}, max_budget={max_budget:.2f})"
+                        )
+                    )
+                double_friction_result = StressExperimentResult(
+                    experiment_name="double_friction_stress",
+                    passed=friction_passed,
+                    metrics=friction_metrics,
+                    threshold_description=edge_desc,
+                    observed_value=(rt_2x_friction_pct if math.isfinite(rt_2x_friction_pct) else 1.0),
+                    reason=friction_reason,
+                )
+            else:
+                friction_passed = (
+                    baseline.net_pnl_usd > 0.0
+                    and friction_metrics.filled_orders > 0
+                    and friction_metrics.net_pnl_usd > 0.0
+                )
+                friction_reason = (
+                    f"2x friction net_pnl_usd={friction_metrics.net_pnl_usd:.2f} within risk envelope (max_budget={max_budget:.2f})"
+                    if friction_passed
+                    else (
+                        f"FAILED 2x friction stress: net_pnl_usd={friction_metrics.net_pnl_usd:.2f} "
+                        f"(filled_orders={friction_metrics.filled_orders}, max_budget={max_budget:.2f})"
+                    )
+                )
+                double_friction_result = StressExperimentResult(
+                    experiment_name="double_friction_stress",
+                    passed=friction_passed,
+                    metrics=friction_metrics,
+                    threshold_description="net_pnl_usd > 0.0 under 2x fees + 2x slippage",
+                    observed_value=friction_metrics.net_pnl_usd,
+                    reason=friction_reason,
+                )
+
+            # 2. Experiment 2: +1 Bar Signal Execution Latency Stress Test (signal on bar_t -> order submitted on bar_{t+1} -> filled on bar_{t+2})
+            delay_metrics = self._runner.run_backtest(
+                plan_item,
+                bars=bar_list,
+                raw_bars=raw_bars,
+                raw_low_by_ts_ns=raw_low_by_ts_ns,
+                raw_high_by_ts_ns=raw_high_by_ts_ns,
+                equities=equity_list,
+                use_limit_orders=use_limit_orders,
+                submit_protective_stop=submit_protective_stop,
+                execution_delay_bars=1,
+                trading_date=resolved_date,
+                effective_trials=effective_trials,
+            )
+            delay_orders = list(getattr(self._runner, "_last_orders", []) or [])
+            max_budget = float(plan_item.risk_envelope.max_risk_budget_usd)
+            if is_alpha_swing:
+                has_valid_edge = (
+                    eff_alpha_edge is not None
+                    and math.isfinite(eff_alpha_edge)
+                    and eff_alpha_edge > 0.0
+                )
+                adverse_delay_drag_pct, delayed_miss_rate, matched_sessions = (
+                    self._compute_adverse_delay_drag_pct(
+                        baseline_orders=baseline_orders,
+                        delay_orders=delay_orders,
+                        primary_inst=primary_inst,
+                        side=plan_item.risk_envelope.side,
+                    )
+                )
+                single_loss_ok = (
+                    abs(min(0.0, delay_metrics.max_single_trade_loss_usd)) <= max_budget
+                )
+                delay_retention_ok = (
+                    matched_sessions > 0
+                    and delayed_miss_rate <= self._max_missed_fill_rate + 1e-9
+                )
+                delay_passed = (
+                    has_valid_edge
+                    and delay_metrics.filled_orders > 0
+                    and single_loss_ok
+                    and delay_retention_ok
+                    and math.isfinite(adverse_delay_drag_pct)
+                    and adverse_delay_drag_pct < float(eff_alpha_edge)
+                )
+                edge_bps = float(eff_alpha_edge) * 10_000.0 if has_valid_edge else 0.0
+                delay_bps = (
+                    adverse_delay_drag_pct * 10_000.0
+                    if math.isfinite(adverse_delay_drag_pct)
+                    else float("inf")
+                )
+                delay_reason = (
+                    f"ALPHA_SWING +1 bar delay drag {delay_bps:.1f} bps < verified edge {edge_bps:.1f} bps "
+                    f"(matched={matched_sessions}, delayed_miss_rate={delayed_miss_rate:.2%}, "
+                    f"max_single_trade_loss=${abs(min(0.0, delay_metrics.max_single_trade_loss_usd)):.2f} <= ${max_budget:.2f})"
+                    if delay_passed
+                    else (
+                        f"FAILED ALPHA_SWING +1 bar signal delay stress: delay_drag={delay_bps:.1f} bps vs "
+                        f"verified edge={edge_bps:.1f} bps, matched={matched_sessions}, "
+                        f"delayed_miss_rate={delayed_miss_rate:.2%}, filled_orders={delay_metrics.filled_orders}, "
+                        f"max_single_trade_loss_usd={delay_metrics.max_single_trade_loss_usd:.2f}"
+                    )
+                )
+                signal_delay_result = StressExperimentResult(
+                    experiment_name="plus_one_bar_delay_stress",
+                    passed=delay_passed,
+                    metrics=delay_metrics,
+                    threshold_description=(
+                        f"matched_sessions > 0 and delayed_miss_rate <= {self._max_missed_fill_rate:.2f} "
+                        f"and |max_single_trade_loss_usd| <= {max_budget:.2f} "
+                        f"and adverse_delay_drag_bps < {edge_bps:.1f} bps"
+                    ),
+                    observed_value=(
+                        adverse_delay_drag_pct if math.isfinite(adverse_delay_drag_pct) else 1.0
+                    ),
+                    reason=delay_reason,
+                )
+            else:
+                delay_passed = (
+                    delay_metrics.filled_orders > 0
+                    and delay_metrics.net_pnl_usd >= -max_budget
+                    and abs(min(0.0, delay_metrics.max_single_trade_loss_usd)) <= max_budget
+                )
+                delay_reason = (
+                    f"+1 bar delay net_pnl_usd={delay_metrics.net_pnl_usd:.2f} within budget"
+                    if delay_passed
+                    else (
+                        f"FAILED +1 bar signal delay stress: net_pnl_usd={delay_metrics.net_pnl_usd:.2f}, "
+                        f"max_single_trade_loss_usd={delay_metrics.max_single_trade_loss_usd:.2f}"
+                    )
+                )
+                signal_delay_result = StressExperimentResult(
+                    experiment_name="plus_one_bar_delay_stress",
+                    passed=delay_passed,
+                    metrics=delay_metrics,
+                    threshold_description=(
+                        f"filled_orders > 0 and net_pnl_usd >= {-max_budget:.2f} and "
+                        f"|max_single_trade_loss_usd| <= {max_budget:.2f}"
+                    ),
+                    observed_value=delay_metrics.net_pnl_usd,
+                    reason=delay_reason,
+                )
+
+            # 3. Experiment 3: Empirical Tail Adverse Opening Gap Shock Test
+            shocked_bars = self._inject_tail_adverse_gap_shock(
+                bar_list,
+                plan_item=plan_item,
+                baseline_first_entry=baseline_first_entry,
+            )
+            gap_metrics = self._runner.run_backtest(
+                plan_item,
+                bars=shocked_bars,
+                raw_bars=raw_bars,
+                raw_low_by_ts_ns=raw_low_by_ts_ns,
+                raw_high_by_ts_ns=raw_high_by_ts_ns,
+                equities=equity_list,
+                use_limit_orders=use_limit_orders,
+                submit_protective_stop=submit_protective_stop,
+                trading_date=resolved_date,
+                effective_trials=effective_trials,
+            )
+            if is_alpha_swing and gap_metrics.total_positions > 1:
+                observed_worst_loss = abs(min(0.0, gap_metrics.max_single_trade_loss_usd))
+            else:
+                observed_worst_loss = max(
+                    abs(min(0.0, gap_metrics.max_single_trade_loss_usd)),
+                    abs(min(0.0, gap_metrics.net_pnl_usd)),
+                )
+            gap_passed = (
+                gap_metrics.filled_orders > 0
+                and observed_worst_loss <= max_budget
+            )
+            gap_reason = (
+                f"Tail gap shock worst loss ${observed_worst_loss:.2f} <= max_risk_budget_usd ${max_budget:.2f}"
+                if gap_passed
+                else (
+                    f"FAILED tail gap shock stress: worst loss ${observed_worst_loss:.2f} "
+                    f"exceeds max_risk_budget_usd ${max_budget:.2f}"
+                )
+            )
+            tail_gap_shock_result = StressExperimentResult(
+                experiment_name="tail_gap_shock_stress",
+                passed=gap_passed,
+                metrics=gap_metrics,
+                threshold_description=f"max_loss_usd <= max_risk_budget_usd ({max_budget:.2f} USD)",
+                observed_value=observed_worst_loss,
+                reason=gap_reason,
+            )
+
+            # 4. Experiment 4: Marketable Limit Collar Missed-Fill Stress Test (missed_fill_rate <= 0.35)
+            if is_alpha_swing:
+                limit_collar_missed_fill_result = self._evaluate_alpha_swing_missed_fill_stress(
+                    plan_item=plan_item,
+                    bars=bar_list,
+                    baseline_metrics=baseline,
+                    orders=baseline_orders,
+                )
+            else:
+                limit_collar_missed_fill_result = self._evaluate_limit_collar_missed_fill_stress(
+                    plan_item=plan_item,
+                    bars=bar_list,
+                    baseline_metrics=baseline,
+                    trade_cycles=baseline_trade_cycles,
+                    orders=baseline_orders,
+                )
         finally:
             baseline_orders.clear()
+            delay_orders.clear()
 
         failures: List[str] = []
         for res in (
@@ -2086,6 +2233,288 @@ class StressFalsifier:
             tail_gap_shock_result=tail_gap_shock_result,
             limit_collar_missed_fill_result=limit_collar_missed_fill_result,
             failure_reasons=tuple(failures),
+        )
+
+    @staticmethod
+    def _resolve_verified_alpha_expectancy_pct(
+        plan_item: PlanItemContract,
+        explicit_value: Optional[float],
+    ) -> Optional[float]:
+        candidates: List[Any] = [explicit_value]
+        trace = getattr(plan_item, "sizing_trace", None)
+        if isinstance(trace, Mapping):
+            candidates.append(trace.get("verified_alpha_expectancy_pct"))
+        for raw in candidates:
+            if raw is None or str(raw).strip() == "":
+                continue
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _extract_session_entry_prices(
+        orders: Sequence[Any],
+        primary_inst: str,
+    ) -> Tuple[Dict[date, float], float]:
+        per_session_notional: Dict[date, float] = {}
+        per_session_qty: Dict[date, float] = {}
+        total_notional = 0.0
+        total_qty = 0.0
+        for ord_obj in orders:
+            if bool(getattr(ord_obj, "is_reduce_only", False)):
+                continue
+            if str(getattr(ord_obj, "instrument_id", "")) != primary_inst:
+                continue
+            ord_status = getattr(ord_obj, "status", None)
+            filled_qty = _parse_money_float(getattr(ord_obj, "filled_qty", 0))
+            if ord_status != OrderStatus.FILLED and filled_qty <= 0.0:
+                continue
+            qty_f = (
+                filled_qty
+                if filled_qty > 0.0
+                else _parse_money_float(getattr(ord_obj, "quantity", 0))
+            )
+            px_f = _parse_money_float(
+                getattr(ord_obj, "avg_px", None) or getattr(ord_obj, "price", 0)
+            )
+            if qty_f <= 0.0 or px_f <= 0.0:
+                continue
+            total_notional += qty_f * px_f
+            total_qty += qty_f
+            ts_ns = int(
+                getattr(ord_obj, "ts_last", 0) or getattr(ord_obj, "ts_init", 0) or 0
+            )
+            if ts_ns > 100_000_000_000_000_000:
+                sess_d = _ny_date_from_ts_ns(ts_ns)
+                per_session_notional[sess_d] = per_session_notional.get(sess_d, 0.0) + (
+                    qty_f * px_f
+                )
+                per_session_qty[sess_d] = per_session_qty.get(sess_d, 0.0) + qty_f
+        by_sess = {
+            d: per_session_notional[d] / per_session_qty[d]
+            for d in per_session_notional
+            if per_session_qty.get(d, 0.0) > 0.0
+        }
+        overall = (total_notional / total_qty) if total_qty > 0.0 else 0.0
+        return by_sess, overall
+
+    @classmethod
+    def _compute_adverse_delay_drag_pct(
+        cls,
+        *,
+        baseline_orders: Sequence[Any],
+        delay_orders: Sequence[Any],
+        primary_inst: str,
+        side: PlanSide,
+    ) -> Tuple[float, float, int]:
+        """Computes strict same-session matched `+1 bar` adverse entry slippage drag and delayed miss rate.
+
+        Fails closed `(inf, 1.0, 0)` when there are zero matched sessions (never comparing unrelated dates).
+        """
+        base_by_sess, _ = cls._extract_session_entry_prices(
+            baseline_orders, primary_inst
+        )
+        delay_by_sess, _ = cls._extract_session_entry_prices(
+            delay_orders, primary_inst
+        )
+        if not base_by_sess:
+            return float("inf"), 1.0, 0
+        matched_dates = sorted(set(base_by_sess.keys()) & set(delay_by_sess.keys()))
+        if not matched_dates:
+            return float("inf"), 1.0, 0
+        drags: List[float] = []
+        for d in matched_dates:
+            b_px = base_by_sess[d]
+            d_px = delay_by_sess[d]
+            if b_px <= 0.0 or d_px <= 0.0:
+                continue
+            raw_drag = (
+                (d_px - b_px) / b_px
+                if side == PlanSide.LONG
+                else (b_px - d_px) / b_px
+            )
+            drags.append(max(0.0, raw_drag))
+        if not drags:
+            return float("inf"), 1.0, 0
+        delayed_miss_rate = max(
+            0.0, 1.0 - (float(len(drags)) / float(len(base_by_sess)))
+        )
+        return float(statistics.fmean(drags)), delayed_miss_rate, len(drags)
+
+    def _evaluate_alpha_swing_missed_fill_stress(
+        self,
+        *,
+        plan_item: PlanItemContract,
+        bars: Sequence[Bar],
+        baseline_metrics: IsomorphicBacktestMetrics,
+        orders: Sequence[Any],
+    ) -> StressExperimentResult:
+        """Evaluates multi-trial opening entry fill reliability under `MarketableLimitCollar` for `ALPHA_SWING_EXECUTION`.
+
+        Includes `DENIED` / `REJECTED` primary entry attempts as missed fills, accounts for
+        partial `COLLARED_TWAP` slice completion by quantity ratio, and strictly filters
+        reference bars to `primary_inst` primary bars.
+        """
+        primary_inst = plan_item.strategy_config.instrument_id
+        primary_bars = _sort_bars_deterministic(_filter_primary_bars(bars, plan_item))
+        primary_bar_by_ts: Dict[int, Bar] = {
+            int(b.ts_init): b
+            for b in primary_bars
+            if str(b.bar_type.instrument_id) == primary_inst
+        }
+        collar = plan_item.risk_envelope.collar
+        side = plan_item.risk_envelope.side
+        plan_daily_atr = getattr(plan_item.risk_envelope, "daily_atr_14", None)
+        init_stop = float(getattr(plan_item.risk_envelope, "initial_stop_price", 0.0) or 0.0)
+        atr_mult = max(1.0, float(plan_item.strategy_config.atr_stop_multiplier))
+        plan_target_qty = max(0.0, float(plan_item.risk_envelope.target_qty))
+
+        spawns: Dict[str, List[Any]] = {}
+        for ord_obj in orders:
+            if bool(getattr(ord_obj, "is_reduce_only", False)):
+                continue
+            if str(getattr(ord_obj, "instrument_id", "")) != primary_inst:
+                continue
+            spawn_key = str(
+                getattr(ord_obj, "exec_spawn_id", "")
+                or getattr(ord_obj, "client_order_id", "")
+                or ""
+            )
+            if not spawn_key:
+                continue
+            spawns.setdefault(spawn_key, []).append(ord_obj)
+
+        filled_weight = 0.0
+        missed_weight = 0.0
+        for spawn_orders in spawns.values():
+            # Identify leaf/execution orders (excluding parent spawn wrapper when child slices exist)
+            spawn_ids = {
+                str(getattr(o, "exec_spawn_id", "") or "")
+                for o in spawn_orders
+                if str(getattr(o, "exec_spawn_id", "") or "")
+            }
+            leaf_orders = [
+                o
+                for o in spawn_orders
+                if not (
+                    len(spawn_orders) > 1
+                    and str(getattr(o, "client_order_id", "") or "") in spawn_ids
+                )
+            ] or list(spawn_orders)
+
+            requested_qty = sum(
+                max(0.0, _parse_money_float(getattr(o, "quantity", 0)))
+                for o in leaf_orders
+            )
+            eff_target_qty = max(plan_target_qty, requested_qty)
+            valid_filled_qty = 0.0
+
+            for o in leaf_orders:
+                ord_status = getattr(o, "status", None)
+                if ord_status in (OrderStatus.DENIED, OrderStatus.REJECTED):
+                    continue
+                filled_qty = _parse_money_float(getattr(o, "filled_qty", 0))
+                if ord_status != OrderStatus.FILLED and filled_qty <= 0.0:
+                    continue
+                qty_f = (
+                    filled_qty
+                    if filled_qty > 0.0
+                    else _parse_money_float(getattr(o, "quantity", 0))
+                )
+                if qty_f <= 0.0:
+                    continue
+
+                ord_type_str = str(getattr(o, "order_type", "") or "").upper()
+                fill_px = _parse_money_float(getattr(o, "avg_px", None) or getattr(o, "price", 0))
+                limit_px = _parse_money_float(getattr(o, "price", None))
+                order_breached = False
+                if "LIMIT" in ord_type_str and limit_px > 0.0 and fill_px > 0.0:
+                    within_limit = (
+                        fill_px <= limit_px + 1e-9
+                        if side == PlanSide.LONG
+                        else fill_px >= limit_px - 1e-9
+                    )
+                    if not within_limit:
+                        order_breached = True
+                elif fill_px > 0.0 and primary_bars:
+                    ord_ts = int(getattr(o, "ts_init", 0) or 0)
+                    ref_bar = primary_bar_by_ts.get(ord_ts)
+                    if ref_bar is None:
+                        ref_bar = primary_bars[0]
+                        for b in primary_bars:
+                            if int(b.ts_init) <= ord_ts:
+                                ref_bar = b
+                            else:
+                                break
+                    ref_px = float(ref_bar.close)
+                    if plan_daily_atr is not None and float(plan_daily_atr) > 0.0:
+                        atr_val = float(plan_daily_atr)
+                    elif init_stop > 0.0 and ref_px > 0.0 and abs(ref_px - init_stop) > 0.0:
+                        atr_val = abs(ref_px - init_stop) / atr_mult
+                    else:
+                        atr_val = max(float(ref_bar.high) - float(ref_bar.low), 1e-6)
+                    worst_limit_px = float(
+                        collar.compute_worst_limit_price(
+                            side,
+                            Decimal(f"{ref_px:.4f}"),
+                            Decimal(f"{max(atr_val, 1e-6):.4f}"),
+                            daily_atr_14=(
+                                Decimal(f"{float(plan_daily_atr):.4f}")
+                                if plan_daily_atr is not None and float(plan_daily_atr) > 0.0
+                                else None
+                            ),
+                        )
+                    )
+                    order_breached = (
+                        fill_px > worst_limit_px + 1e-9
+                        if side == PlanSide.LONG
+                        else fill_px < worst_limit_px - 1e-9
+                    )
+
+                if not order_breached:
+                    valid_filled_qty += qty_f
+
+            fill_ratio = (
+                min(1.0, max(0.0, valid_filled_qty / eff_target_qty))
+                if eff_target_qty > 0.0
+                else 0.0
+            )
+            filled_weight += fill_ratio
+            missed_weight += 1.0 - fill_ratio
+
+        total_attempts = len(spawns)
+        missed_fill_rate = (
+            float(missed_weight) / float(total_attempts)
+            if total_attempts > 0
+            else 1.0
+        )
+        passed = (
+            filled_weight > 0.0
+            and missed_fill_rate <= self._max_missed_fill_rate + 1e-9
+        )
+        reason = (
+            f"ALPHA_SWING limit collar missed_fill_rate={missed_fill_rate:.4f} <= {self._max_missed_fill_rate:.2f} "
+            f"(missed={missed_weight:.2f}/{total_attempts}, collar_atr={collar.limit_collar_atr})"
+            if passed
+            else (
+                f"FAILED ALPHA_SWING limit collar missed-fill stress: missed_fill_rate={missed_fill_rate:.4f} > "
+                f"{self._max_missed_fill_rate:.2f} (missed={missed_weight:.2f}/{total_attempts}, "
+                f"collar_atr={collar.limit_collar_atr})"
+            )
+        )
+        return StressExperimentResult(
+            experiment_name="limit_collar_missed_fill_stress",
+            passed=passed,
+            metrics=baseline_metrics,
+            threshold_description=(
+                f"filled_weight > 0 and opening_entry_missed_fill_rate <= {self._max_missed_fill_rate:.2f}"
+            ),
+            observed_value=missed_fill_rate,
+            reason=reason,
         )
 
     def _evaluate_limit_collar_missed_fill_stress(

@@ -17,6 +17,10 @@ from nautilus_trader.quant.contracts.models import (
     PlanItemContract,
     StrategyArchetypeId,
 )
+from nautilus_trader.quant.strategies.alpha_swing_execution import (
+    AlphaSwingExecutionConfig,
+    AlphaSwingExecutionStrategy,
+)
 from nautilus_trader.quant.strategies.base import (
     BaseArchetypeStrategy,
     BaseArchetypeStrategyConfig,
@@ -96,6 +100,31 @@ def _default_parameter_bounds() -> Dict[str, Dict[str, Any]]:
     }
 
 
+def _alpha_swing_parameter_bounds() -> Dict[str, Dict[str, Any]]:
+    bounds = _default_parameter_bounds()
+    bounds["lookback_window"] = {
+        **bounds["lookback_window"],
+        "default": 26,
+        "description": "Minimum primary 15m warmup bar count (~1 RTH session) prior to opening-window execution.",
+    }
+    bounds["fast_window"] = {
+        **bounds["fast_window"],
+        "default": 2,
+        "description": "Opening-window primary bar allowance per RTH session (bars 1..fast_window, aligned with entry_ttl_bars).",
+    }
+    bounds["slow_window"] = {
+        **bounds["slow_window"],
+        "default": 20,
+        "description": "Target medium-horizon holding window in distinct NY trading sessions (HORIZON_MATURITY_EXIT).",
+    }
+    bounds["atr_stop_multiplier"] = {
+        **bounds["atr_stop_multiplier"],
+        "default": "3.0",
+        "description": "Horizon-scaled daily_atr_14 multiplier for initial disaster stop and 1m Chandelier ratchet (ADR-0031/ADR-0033).",
+    }
+    return bounds
+
+
 @dataclass(frozen=True)
 class ArchetypeDescriptor:
     """Metadata and constructors for a pre-audited Nautilus `Strategy` archetype."""
@@ -160,6 +189,18 @@ STRATEGY_ARCHETYPE_REGISTRY: Dict[StrategyArchetypeId, ArchetypeDescriptor] = {
         config_cls=MeanReversionConfig,
         strategy_cls=MeanReversionStrategy,
         parameter_bounds=_default_parameter_bounds(),
+    ),
+    StrategyArchetypeId.ALPHA_SWING_EXECUTION: ArchetypeDescriptor(
+        archetype_id=StrategyArchetypeId.ALPHA_SWING_EXECUTION,
+        name="Alpha Swing Execution Strategy",
+        description=(
+            "Medium-horizon (1d / h>=20) cross-sectional alpha execution archetype: "
+            "RTH opening-window COLLARED_TWAP entry with daily_atr_14 Chandelier ratchet "
+            "and horizon-maturity holding lifecycle."
+        ),
+        config_cls=AlphaSwingExecutionConfig,
+        strategy_cls=AlphaSwingExecutionStrategy,
+        parameter_bounds=_alpha_swing_parameter_bounds(),
     ),
 }
 

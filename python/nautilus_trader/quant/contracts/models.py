@@ -125,6 +125,7 @@ class StrategyArchetypeId(str, Enum):
     TREND_MOMENTUM = "TREND_MOMENTUM"
     VOLATILITY_BREAKOUT = "VOLATILITY_BREAKOUT"
     MEAN_REVERSION = "MEAN_REVERSION"
+    ALPHA_SWING_EXECUTION = "ALPHA_SWING_EXECUTION"
 
 
 BREAKOUT_ARCHETYPE_IDS = frozenset(
@@ -133,7 +134,13 @@ BREAKOUT_ARCHETYPE_IDS = frozenset(
         StrategyArchetypeId.VOLATILITY_BREAKOUT,
     }
 )
+ALPHA_SWING_ARCHETYPE_IDS = frozenset(
+    {
+        StrategyArchetypeId.ALPHA_SWING_EXECUTION,
+    }
+)
 BREAKOUT_LIMIT_COLLAR_ATR = Decimal("0.25")
+ALPHA_SWING_LIMIT_COLLAR_ATR = Decimal("0.25")
 MEAN_REVERSION_LIMIT_COLLAR_ATR = Decimal("0.10")
 
 
@@ -142,6 +149,7 @@ def default_limit_collar_atr_for_archetype(
 ) -> Decimal:
     """Returns the canonical limit collar ATR multiplier for `archetype_id`:
     - `0.25` for breakout/momentum archetypes (`TREND_MOMENTUM`, `VOLATILITY_BREAKOUT`)
+      and medium-horizon swing execution (`ALPHA_SWING_EXECUTION`)
     - `0.10` for mean reversion (`MEAN_REVERSION`)
     """
     resolved = (
@@ -151,6 +159,8 @@ def default_limit_collar_atr_for_archetype(
     )
     if resolved in BREAKOUT_ARCHETYPE_IDS:
         return BREAKOUT_LIMIT_COLLAR_ATR
+    if resolved in ALPHA_SWING_ARCHETYPE_IDS:
+        return ALPHA_SWING_LIMIT_COLLAR_ATR
     return MEAN_REVERSION_LIMIT_COLLAR_ATR
 
 

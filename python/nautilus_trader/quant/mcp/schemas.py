@@ -264,6 +264,11 @@ def get_mcp_tool_input_schemas() -> List[Dict[str, Any]]:
                         "type": ["object", "null"],
                         "additionalProperties": True,
                     },
+                    "verified_alpha_expectancy_pct": {
+                        "type": ["number", "null"],
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 0.5,
+                    },
                 },
             },
         },

@@ -1,5 +1,9 @@
 """Pre-audited Nautilus v2 strategy archetypes and registry (`nautilus_trader.quant.strategies`)."""
 
+from nautilus_trader.quant.strategies.alpha_swing_execution import (
+    AlphaSwingExecutionConfig,
+    AlphaSwingExecutionStrategy,
+)
 from nautilus_trader.quant.strategies.base import (
     TIMEFRAME_TO_BAR_SPEC,
     BaseArchetypeStrategy,
@@ -42,6 +46,8 @@ from nautilus_trader.quant.strategies.volatility_breakout import (
 )
 
 __all__ = [
+    "AlphaSwingExecutionConfig",
+    "AlphaSwingExecutionStrategy",
     "ArchetypeDescriptor",
     "BaseArchetypeStrategy",
     "BaseArchetypeStrategyConfig",
