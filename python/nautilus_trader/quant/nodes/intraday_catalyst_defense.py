@@ -1398,6 +1398,25 @@ class IntradayCatalystDefenseConsumer:
             if not bool(self._kafka_liveness_check_fn(consumer)):
                 raise ConnectionError("Kafka news consumer liveness check failed")
             return
+        # In kafka-python-ng, `bootstrap-0` is intentionally closed once cluster metadata resolves
+        # and real broker/coordinator sockets (`node_id=1`, `coordinator-1`) take over; checking
+        # `bootstrap_connected()` alone false-positives every health interval on healthy sessions.
+        client = getattr(consumer, "_client", None)
+        conns = getattr(client, "_conns", None) if client is not None else None
+        if isinstance(conns, Mapping):
+            client_lock = getattr(client, "_lock", None)
+            if client_lock is not None and hasattr(client_lock, "__enter__") and hasattr(client_lock, "__exit__"):
+                with client_lock:
+                    conn_snapshot = list(conns.values())
+            else:
+                conn_snapshot = list(conns.values())
+            if conn_snapshot:
+                if any(
+                    callable(getattr(c, "connected", None)) and bool(c.connected())
+                    for c in conn_snapshot
+                ):
+                    return
+                raise ConnectionError("Kafka news consumer lost all broker connections")
         conn_fn = getattr(consumer, "bootstrap_connected", None)
         if callable(conn_fn) and not bool(conn_fn()):
             raise ConnectionError("Kafka news consumer lost bootstrap broker connection")

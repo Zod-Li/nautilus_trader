@@ -34,6 +34,7 @@ from nautilus_trader.quant.strategies.empirical import (
     rolling_atr,
 )
 from nautilus_trader.model import (
+    AggregationSource,
     Bar,
     BarType,
     ClientOrderId,
@@ -1637,6 +1638,20 @@ class BaseArchetypeStrategy(Strategy):
         if eff_stop is None or eff_stop <= Decimal("0"):
             return None
         entry_side = OrderSide.BUY if signed_pos > Decimal("0") else OrderSide.SELL
+        is_long_pos = signed_pos > Decimal("0")
+        breached, eff_market_px = self._check_protective_stop_already_breached(
+            target_inst,
+            float(eff_stop),
+            is_long=is_long_pos,
+        )
+        if breached:
+            return self._submit_breached_stop_immediate_exit(
+                inst_id=target_inst,
+                is_long=is_long_pos,
+                quantity=abs_pos,
+                reference_price=eff_market_px,
+                reason_tag="CARRY_OVER_STOP_BREACHED_IMMEDIATE_EXIT",
+            )
         qty_obj = self._format_quantity(abs_pos, target_inst)
         new_cid = self._create_and_submit_protective_stop(
             instrument_id=target_inst,
@@ -3933,6 +3948,153 @@ class BaseArchetypeStrategy(Strategy):
         sym = self._symbol_from_instrument_id(target_inst)
         return target_inst, target_qty, target_stop_px, f"cancel-replace-{sym}"
 
+    def _check_protective_stop_already_breached(
+        self,
+        inst_id: InstrumentId,
+        stop_px: float,
+        *,
+        is_long: bool,
+        fill_price: Optional[float] = None,
+        fill_ts_ns: Optional[int] = None,
+    ) -> Tuple[bool, float]:
+        """Return `(already_breached, effective_market_px)` without mixing stale quotes/bars into fresh fills."""
+        if stop_px <= 0.0 or not math.isfinite(float(stop_px)):
+            return False, 0.0
+        fill_px = self._extract_price_float(fill_price) if fill_price is not None else 0.0
+        eff_fill_ts = int(fill_ts_ns or 0) if fill_ts_ns is not None else 0
+        if fill_px > 0.0:
+            eff_market_px = fill_px
+            # Only tighten against a live venue QuoteTick strictly at/after the fill timestamp
+            # (never against a stale prior-session cached quote on a healthy gap-up/down entry).
+            if self._is_owner_thread() and self._is_trader_registered():
+                try:
+                    qt = self.cache.quote(inst_id) if hasattr(self.cache, "quote") else None
+                except Exception:
+                    qt = None
+                if qt is not None:
+                    # Prefer venue event timestamp over local ingest ts_init so late-arriving
+                    # or reconnect-replayed pre-fill quotes cannot defeat the freshness guard.
+                    qt_ts = int(getattr(qt, "ts_event", 0) or 0) or int(
+                        getattr(qt, "ts_init", 0) or 0
+                    )
+                    quote_is_fresh = False
+                    if qt_ts > 0:
+                        if eff_fill_ts > 0:
+                            quote_is_fresh = qt_ts >= eff_fill_ts
+                        else:
+                            latest_bar_ts = 0
+                            if inst_id == self._archetype_config.instrument_id:
+                                latest_bar_ts = max(
+                                    int(getattr(self, "_last_exec_bar_ts_ns", 0) or 0),
+                                    int(getattr(self, "_last_bar_ts_ns", 0) or 0),
+                                )
+                            bar_types_to_check: List[Any] = []
+                            if inst_id == self._archetype_config.instrument_id:
+                                for cfg_bt in (
+                                    getattr(self._archetype_config, "bar_type", None),
+                                    getattr(self._archetype_config, "execution_bar_type", None),
+                                ):
+                                    if cfg_bt is not None and cfg_bt not in bar_types_to_check:
+                                        bar_types_to_check.append(cfg_bt)
+                            if hasattr(self.cache, "bar_types"):
+                                for agg_src in (
+                                    AggregationSource.EXTERNAL,
+                                    AggregationSource.INTERNAL,
+                                ):
+                                    try:
+                                        found_bts = self.cache.bar_types(
+                                            agg_src,
+                                            instrument_id=inst_id,
+                                        )
+                                        for fbt in found_bts or ():
+                                            if fbt not in bar_types_to_check:
+                                                bar_types_to_check.append(fbt)
+                                    except Exception:
+                                        continue
+                            if hasattr(self.cache, "bar"):
+                                for bt in bar_types_to_check:
+                                    try:
+                                        lb = self.cache.bar(bt)
+                                    except Exception:
+                                        lb = None
+                                    if lb is not None:
+                                        lb_ts = int(getattr(lb, "ts_event", 0) or 0) or int(
+                                            getattr(lb, "ts_init", 0) or 0
+                                        )
+                                        latest_bar_ts = max(latest_bar_ts, lb_ts)
+                            # Fail-safe to fill_px when no bar timestamp anchor exists rather than
+                            # trusting an unanchored cached quote.
+                            quote_is_fresh = latest_bar_ts > 0 and qt_ts >= latest_bar_ts
+                    if quote_is_fresh:
+                        live_quote_px = self._extract_price_float(
+                            getattr(qt, "bid_price" if is_long else "ask_price", None)
+                        )
+                        if live_quote_px > 0.0:
+                            eff_market_px = (
+                                min(eff_market_px, live_quote_px)
+                                if is_long
+                                else max(eff_market_px, live_quote_px)
+                            )
+        else:
+            eff_market_px = self._resolve_latest_market_price(inst_id)
+        if eff_market_px <= 0.0:
+            return False, 0.0
+        fmt_stop_px = float(self._format_price(float(stop_px), inst_id).as_double())
+        already_breached = (
+            (is_long and fmt_stop_px >= eff_market_px - 1e-9)
+            or (not is_long and fmt_stop_px <= eff_market_px + 1e-9)
+        )
+        return already_breached, eff_market_px
+
+    def _submit_breached_stop_immediate_exit(
+        self,
+        *,
+        inst_id: InstrumentId,
+        is_long: bool,
+        quantity: Decimal | float,
+        reference_price: float,
+        reason_tag: str,
+    ) -> Optional[str]:
+        """Fail-closed immediate exit when protective stop is already in-market; cancels open entries first."""
+        sym = self._symbol_from_instrument_id(inst_id)
+        inst_key = str(inst_id)
+        logger.warning(
+            "Protective stop already breached/in-market for %s (is_long=%s, ref_px=%.4f, qty=%s, reason=%s); "
+            "canceling open entries and submitting immediate fail-closed exit instead of rejected STOP_MARKET",
+            inst_id,
+            is_long,
+            float(reference_price),
+            quantity,
+            reason_tag,
+        )
+        self._cancel_open_entry_orders_for_symbol(inst_id)
+        self._notify_safe_exit_begin(sym)
+        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
+        exit_cid = self._submit_plan_gated_exit(
+            exit_side=exit_side,
+            quantity=quantity,
+            reference_price=reference_price,
+            reason_tag=reason_tag,
+            instrument_id=inst_id,
+            reason=reason_tag,
+            signal_tags=["STOP_LOSS", "PROTECTIVE_STOP"],
+        )
+        if (
+            not exit_cid
+            and inst_key not in self._pending_safe_exits
+            and not self._active_exit_orders_by_inst.get(inst_key)
+        ):
+            self._notify_safe_exit_end(sym)
+            self._fail_closed_unprotected_position(
+                target_inst=inst_id,
+                cid=None,
+                reason=f"{reason_tag}_EXIT_SUPPRESSED",
+                pos_qty=_to_decimal(quantity, "0"),
+                reference_price=float(reference_price),
+            )
+            return None
+        return exit_cid or reason_tag
+
     def _submit_deferred_replacement_stop(
         self,
         *,
@@ -3941,6 +4103,8 @@ class BaseArchetypeStrategy(Strategy):
         target_stop_px: float,
         parent_entry_cid: str,
         fail_reason_prefix: str,
+        fill_price: Optional[float] = None,
+        fill_ts_ns: Optional[int] = None,
     ) -> None:
         pos_qty = self._current_position_qty(target_inst)
         if pos_qty <= 0.0 or target_stop_px <= 0.0:
@@ -3948,6 +4112,23 @@ class BaseArchetypeStrategy(Strategy):
         eff_qty = pos_qty
         signed_pos = self._open_position_signed_qty(target_inst)
         entry_side = self._infer_entry_side_for_position(signed_pos)
+        is_long_pos = entry_side == OrderSide.BUY
+        breached, eff_market_px = self._check_protective_stop_already_breached(
+            target_inst,
+            float(target_stop_px),
+            is_long=is_long_pos,
+            fill_price=fill_price,
+            fill_ts_ns=fill_ts_ns,
+        )
+        if breached:
+            self._submit_breached_stop_immediate_exit(
+                inst_id=target_inst,
+                is_long=is_long_pos,
+                quantity=Decimal(f"{eff_qty:.6f}"),
+                reference_price=eff_market_px,
+                reason_tag="DEFERRED_STOP_BREACHED_IMMEDIATE_EXIT",
+            )
+            return
         sym = self._symbol_from_instrument_id(target_inst)
         new_stop_cid: Optional[str] = None
         try:
@@ -3998,6 +4179,8 @@ class BaseArchetypeStrategy(Strategy):
         *,
         spec: Dict[str, Any],
         new_covered_dec: Decimal,
+        fill_price: Optional[float] = None,
+        fill_ts_ns: Optional[int] = None,
     ) -> Optional[str]:
         """Synchronizes protective `STOP_MARKET` (`GTC`, `reduce_only=True`) to full open position."""
         inst_id: InstrumentId = spec["instrument_id"]
@@ -4025,31 +4208,27 @@ class BaseArchetypeStrategy(Strategy):
                 )
 
         if target_stop_px > 0.0:
-            latest_px = self._resolve_latest_market_price(inst_id)
-            fmt_stop_px = float(self._format_price(target_stop_px, inst_id).as_double())
             entry_side = spec.get("entry_side")
             is_long_entry = (
                 entry_side == OrderSide.BUY
                 if entry_side is not None
                 else self._archetype_config.plan_side == PlanSide.LONG
             )
-            already_breached = latest_px > 0.0 and (
-                (is_long_entry and fmt_stop_px >= latest_px - 1e-9)
-                or (not is_long_entry and fmt_stop_px <= latest_px + 1e-9)
+            already_breached, eff_market_px = self._check_protective_stop_already_breached(
+                inst_id,
+                target_stop_px,
+                is_long=is_long_entry,
+                fill_price=fill_price,
+                fill_ts_ns=fill_ts_ns,
             )
             if already_breached:
-                self._notify_safe_exit_begin(sym)
-                exit_side = OrderSide.SELL if is_long_entry else OrderSide.BUY
-                exit_cid = self._submit_plan_gated_exit(
-                    exit_side=exit_side,
+                return self._submit_breached_stop_immediate_exit(
+                    inst_id=inst_id,
+                    is_long=is_long_entry,
                     quantity=desired_stop_qty,
-                    reference_price=latest_px,
+                    reference_price=eff_market_px,
                     reason_tag="FILL_BAR_STOP_BREACHED_IMMEDIATE_EXIT",
-                    instrument_id=inst_id,
-                    reason="FILL_BAR_STOP_BREACHED_IMMEDIATE_EXIT",
-                    signal_tags=["STOP_LOSS", "PROTECTIVE_STOP"],
                 )
-                return exit_cid or "FILL_BAR_STOP_BREACHED_IMMEDIATE_EXIT"
 
         open_stops = self._get_open_protective_stop_orders(inst_id)
         if len(open_stops) == 1:
@@ -5163,12 +5342,22 @@ class BaseArchetypeStrategy(Strategy):
             if consumed is not None:
                 t_inst, _t_qty, t_stop_px, p_entry_cid = consumed
                 if self._current_position_qty(t_inst) > 0.0 and not self._get_open_protective_stop_orders(t_inst):
+                    ev_def_fill_px = self._extract_price_float(
+                        self._event_get(event, "last_px", None)
+                    )
+                    ev_def_ts_ns = int(
+                        self._event_get(event, "ts_event", None)
+                        or self._event_get(event, "ts_init", None)
+                        or 0
+                    )
                     self._submit_deferred_replacement_stop(
                         target_inst=t_inst,
                         trigger_cid=cid,
                         target_stop_px=t_stop_px,
                         parent_entry_cid=p_entry_cid,
                         fail_reason_prefix="DEFERRED_STOP_FILL_REPLACE_FAILED",
+                        fill_price=ev_def_fill_px if ev_def_fill_px > 0.0 else None,
+                        fill_ts_ns=ev_def_ts_ns if ev_def_ts_ns > 0 else None,
                     )
 
         leaves_obj = getattr(event, "leaves_qty", None)
@@ -5254,21 +5443,46 @@ class BaseArchetypeStrategy(Strategy):
                                     stop_px = min(stop_px, float(self._trailing_stop_price))
                             if stop_px > 0.0:
                                 entry_side = self._infer_entry_side_for_position(rem_signed)
-                                stop_qty_obj = self._format_quantity(float(rem_abs), target_inst)
-                                rep_stop = self._build_protective_stop_order(
-                                    instrument_id=target_inst,
-                                    entry_side=entry_side,
-                                    quantity=stop_qty_obj,
-                                    stop_loss_price=stop_px,
-                                    parent_entry_cid=f"residual-{cid}",
+                                is_long_rem = entry_side == OrderSide.BUY
+                                ev_fill_px = self._extract_price_float(
+                                    self._event_get(event, "last_px", None)
                                 )
-                                if rep_stop is not None:
-                                    self._register_and_submit_protective_stop_order(
-                                        rep_stop,
-                                        target_inst,
-                                        stop_qty_obj,
-                                        stop_loss_price=stop_px,
+                                ev_fill_ts_ns = int(
+                                    self._event_get(event, "ts_event", None)
+                                    or self._event_get(event, "ts_init", None)
+                                    or 0
+                                )
+                                breached, eff_market_px = self._check_protective_stop_already_breached(
+                                    target_inst,
+                                    stop_px,
+                                    is_long=is_long_rem,
+                                    fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
+                                    fill_ts_ns=ev_fill_ts_ns if ev_fill_ts_ns > 0 else None,
+                                )
+                                if breached:
+                                    self._submit_breached_stop_immediate_exit(
+                                        inst_id=target_inst,
+                                        is_long=is_long_rem,
+                                        quantity=rem_abs,
+                                        reference_price=eff_market_px,
+                                        reason_tag="RESIDUAL_STOP_BREACHED_IMMEDIATE_EXIT",
                                     )
+                                else:
+                                    stop_qty_obj = self._format_quantity(float(rem_abs), target_inst)
+                                    rep_stop = self._build_protective_stop_order(
+                                        instrument_id=target_inst,
+                                        entry_side=entry_side,
+                                        quantity=stop_qty_obj,
+                                        stop_loss_price=stop_px,
+                                        parent_entry_cid=f"residual-{cid}",
+                                    )
+                                    if rep_stop is not None:
+                                        self._register_and_submit_protective_stop_order(
+                                            rep_stop,
+                                            target_inst,
+                                            stop_qty_obj,
+                                            stop_loss_price=stop_px,
+                                        )
 
         # 3. Position-driven protective stop synchronization for entry partial/full fills
         lookup_cid = cid
@@ -5327,11 +5541,19 @@ class BaseArchetypeStrategy(Strategy):
                 self._entry_filled_qty = float(
                     new_covered_dec if new_covered_dec > Decimal("0") else target_qty_dec
                 )
+                ev_fill_px = self._extract_price_float(self._event_get(event, "last_px", None))
+                ev_entry_ts_ns = int(
+                    self._event_get(event, "ts_event", None)
+                    or self._event_get(event, "ts_init", None)
+                    or 0
+                )
                 synced_stop_cid = self._sync_protective_stop_for_entry_fill(
                     spec=spec,
                     new_covered_dec=new_covered_dec
                     if new_covered_dec > Decimal("0")
                     else target_qty_dec,
+                    fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
+                    fill_ts_ns=ev_entry_ts_ns if ev_entry_ts_ns > 0 else None,
                 )
                 if synced_stop_cid is not None:
                     spec["covered_qty_dec"] = new_covered_dec
@@ -6920,9 +7142,19 @@ class BaseArchetypeStrategy(Strategy):
                             else target_qty_dec
                         )
                     )
+                    sync_fill_px = self._extract_price_float(
+                        getattr(live_order, "avg_px", None)
+                    )
+                    sync_fill_ts_ns = int(
+                        getattr(live_order, "ts_last", 0)
+                        or getattr(live_order, "ts_init", 0)
+                        or 0
+                    )
                     synced_stop_cid = self._sync_protective_stop_for_entry_fill(
                         spec=spec,
                         new_covered_dec=effective_fill_dec,
+                        fill_price=sync_fill_px if sync_fill_px > 0.0 else None,
+                        fill_ts_ns=sync_fill_ts_ns if sync_fill_ts_ns > 0 else None,
                     )
                     if synced_stop_cid is not None:
                         spec["covered_qty_dec"] = effective_fill_dec

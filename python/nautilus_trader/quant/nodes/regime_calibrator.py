@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -82,6 +83,7 @@ from nautilus_trader.quant.strategies.empirical import (
 )
 
 ET_TZ = ZoneInfo("America/New_York")
+logger = logging.getLogger(__name__)
 MIN_POOLED_REGIME_SAMPLE_TRADES: int = 100
 VOL_BUCKET_LOWER_TERTILE: float = 1.0 / 3.0
 VOL_BUCKET_UPPER_TERTILE: float = 2.0 / 3.0
@@ -921,6 +923,189 @@ class FrozenRegimeParamTable:
         finally:
             conn.close()
 
+    def upsert_failed_cell_audit(
+        self,
+        vol_bucket: VolBucket | str,
+        liq_bucket: LiqBucket | str,
+        dominant_style: str | StrategyArchetypeId,
+        *,
+        bar_timeframe: str = "15m",
+        failure_reasons: Sequence[str] = (),
+        pooled_sample_trades: int = 0,
+        pooled_expectancy_r: float = 0.0,
+        pooled_sharpe: float = 0.0,
+        pooled_dsr: float = 0.0,
+        stress_missed_fill_rate: float = 1.0,
+        representative_params: Optional[Mapping[str, Any]] = None,
+        audit_payload: Optional[Mapping[str, Any]] = None,
+        calibrated_at: Optional[datetime] = None,
+    ) -> None:
+        """Persist a fail-closed `is_active = FALSE` audit row with `failure_reasons` for a failed calibration cell."""
+        vb, lb, style_str, arch_id = self._normalize_cell_lookup_keys(
+            vol_bucket,
+            liq_bucket,
+            dominant_style,
+        )
+        default_cand = DEFAULT_REGIME_CANDIDATE_GRIDS[arch_id][0]
+        src_params = dict(representative_params or default_cand)
+        fast_w = max(2, int(src_params.get("fast_window", default_cand["fast_window"])))
+        slow_w = max(fast_w + 1, int(src_params.get("slow_window", default_cand["slow_window"])))
+        lookback_w = max(5, min(500, max(slow_w, int(src_params.get("lookback_window", default_cand["lookback_window"])))))
+        slow_w = min(slow_w, lookback_w)
+        if slow_w <= fast_w:
+            fast_w = max(2, slow_w - 1)
+        entry_q = Decimal(str(src_params.get("entry_quantile_threshold", default_cand["entry_quantile_threshold"]))).quantize(Decimal("0.0001"))
+        entry_q = max(Decimal("0.7000"), min(Decimal("0.9950"), entry_q))
+        exit_q = Decimal(str(src_params.get("exit_quantile_threshold", default_cand["exit_quantile_threshold"]))).quantize(Decimal("0.0001"))
+        exit_q = max(Decimal("0.0500"), min(entry_q - Decimal("0.0100"), exit_q))
+        atr_mult = Decimal(str(src_params.get("atr_stop_multiplier", default_cand["atr_stop_multiplier"]))).quantize(Decimal("0.0001"))
+        atr_mult = max(Decimal("1.2000"), min(Decimal("3.5000"), atr_mult))
+        collar_atr = Decimal(
+            str(src_params.get("limit_collar_atr_mult", default_limit_collar_atr_for_archetype(arch_id)))
+        ).quantize(Decimal("0.0001"))
+        collar_atr = max(Decimal("0.0100"), min(Decimal("0.5000"), collar_atr))
+        collar_pct = Decimal(
+            str(src_params.get("limit_collar_pct", _default_limit_collar_pct()))
+        ).quantize(Decimal("0.0001"))
+        collar_pct = max(Decimal("0.0100"), min(Decimal("1.0000"), collar_pct))
+
+        eff_trades = max(0, int(pooled_sample_trades))
+        eff_exp_r = float(pooled_expectancy_r) if math.isfinite(float(pooled_expectancy_r)) else 0.0
+        eff_sharpe = float(pooled_sharpe) if math.isfinite(float(pooled_sharpe)) else 0.0
+        eff_dsr = float(pooled_dsr) if math.isfinite(float(pooled_dsr)) else 0.0
+        eff_missed = float(stress_missed_fill_rate) if math.isfinite(float(stress_missed_fill_rate)) else 1.0
+        eff_missed = max(0.0, min(1.0, eff_missed))
+        eff_reasons = [str(r).strip() for r in failure_reasons if str(r or "").strip()]
+        if not eff_reasons:
+            eff_reasons = ["CALIBRATION_GATE_FAILED"]
+
+        eff_tf = str(bar_timeframe or src_params.get("bar_timeframe") or "15m").strip()
+        raw_exec = src_params.get("execution_spec")
+        exec_spec = ExecutionSpec.from_dict(
+            raw_exec if isinstance(raw_exec, Mapping) else None,
+            default_bar_timeframe=eff_tf,
+        )
+        cfg_json = {
+            "bar_timeframe": eff_tf,
+            "lookback_window": lookback_w,
+            "fast_window": fast_w,
+            "slow_window": slow_w,
+            "entry_quantile_threshold": str(entry_q),
+            "exit_quantile_threshold": str(exit_q),
+            "atr_stop_multiplier": str(atr_mult),
+            "limit_collar_atr_mult": str(collar_atr),
+            "limit_collar_pct": str(collar_pct),
+            "execution_spec": exec_spec.to_dict(),
+        }
+        report_json: Dict[str, Any] = dict(audit_payload or {})
+        report_json["audit_status"] = "CALIBRATION_FAILED"
+        report_json["failure_reasons"] = eff_reasons
+        report_json.setdefault("bar_timeframe", eff_tf)
+        report_json.setdefault("execution_spec", exec_spec.to_dict())
+        cal_ts = calibrated_at or datetime.now(tz=timezone.utc)
+
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO frozen_regime_param_table (
+                            vol_bucket,
+                            liq_bucket,
+                            dominant_style,
+                            archetype_id,
+                            strategy_archetype,
+                            bar_timeframe,
+                            strategy_config_json,
+                            lookback_window,
+                            fast_window,
+                            slow_window,
+                            entry_quantile_threshold,
+                            exit_quantile_threshold,
+                            atr_stop_multiplier,
+                            limit_collar_atr_mult,
+                            limit_collar_pct,
+                            pooled_sample_trades,
+                            pooled_expectancy_r,
+                            pooled_sharpe,
+                            pooled_dsr,
+                            stress_passed,
+                            stress_missed_fill_rate,
+                            stress_report_json,
+                            calibrated_at,
+                            is_active
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, FALSE,
+                            %s, %s, %s, FALSE
+                        )
+                        ON CONFLICT (vol_bucket, liq_bucket, dominant_style) DO UPDATE SET
+                            archetype_id = EXCLUDED.archetype_id,
+                            strategy_archetype = EXCLUDED.strategy_archetype,
+                            bar_timeframe = EXCLUDED.bar_timeframe,
+                            strategy_config_json = EXCLUDED.strategy_config_json,
+                            lookback_window = EXCLUDED.lookback_window,
+                            fast_window = EXCLUDED.fast_window,
+                            slow_window = EXCLUDED.slow_window,
+                            entry_quantile_threshold = EXCLUDED.entry_quantile_threshold,
+                            exit_quantile_threshold = EXCLUDED.exit_quantile_threshold,
+                            atr_stop_multiplier = EXCLUDED.atr_stop_multiplier,
+                            limit_collar_atr_mult = EXCLUDED.limit_collar_atr_mult,
+                            limit_collar_pct = EXCLUDED.limit_collar_pct,
+                            pooled_sample_trades = EXCLUDED.pooled_sample_trades,
+                            pooled_expectancy_r = EXCLUDED.pooled_expectancy_r,
+                            pooled_sharpe = EXCLUDED.pooled_sharpe,
+                            pooled_dsr = EXCLUDED.pooled_dsr,
+                            stress_passed = FALSE,
+                            stress_missed_fill_rate = EXCLUDED.stress_missed_fill_rate,
+                            stress_report_json = EXCLUDED.stress_report_json,
+                            calibrated_at = EXCLUDED.calibrated_at,
+                            is_active = FALSE
+                        """,
+                        (
+                            vb,
+                            lb,
+                            style_str,
+                            arch_id.value,
+                            arch_id.value,
+                            eff_tf,
+                            Json(cfg_json),
+                            lookback_w,
+                            fast_w,
+                            slow_w,
+                            entry_q,
+                            exit_q,
+                            atr_mult,
+                            collar_atr,
+                            collar_pct,
+                            eff_trades,
+                            eff_exp_r,
+                            eff_sharpe,
+                            eff_dsr,
+                            eff_missed,
+                            Json(report_json),
+                            cal_ts,
+                        ),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE frozen_regime_param_table
+                        SET is_active = FALSE,
+                            calibrated_at = %s
+                        WHERE vol_bucket = %s
+                          AND liq_bucket = %s
+                          AND archetype_id = %s
+                          AND dominant_style <> %s
+                          AND is_active = TRUE
+                        """,
+                        (cal_ts, vb, lb, arch_id.value, style_str),
+                    )
+        finally:
+            conn.close()
+
     @staticmethod
     def _row_to_record(row: Tuple[Any, ...]) -> FrozenRegimeParamRecord:
         raw_json = row[17]
@@ -1038,6 +1223,7 @@ class FrozenRegimeParamTable:
                     WHERE vol_bucket = %s
                       AND liq_bucket = %s
                       AND is_active = TRUE
+                      AND stress_passed = TRUE
                       AND (dominant_style = %s OR dominant_style = %s OR archetype_id = %s)
                     ORDER BY CASE WHEN dominant_style = %s THEN 0 ELSE 1 END, calibrated_at DESC
                     LIMIT 1
@@ -1112,6 +1298,7 @@ class RegimeCandidateEvaluation:
     h0_paired_nw_t_stat: float = 0.0
     by_fdr_q_value: float = 1.0
     oos_event_count: int = 0
+    pooled_expectancy_r: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1559,9 +1746,150 @@ class ConditionalSwingEventExtractor:
         return extracted
 
 
+def _summarize_cell_calibration_outcome(
+    res: RegimeCellCalibrationResult,
+    *,
+    bar_timeframe: str = "15m",
+) -> Dict[str, Any]:
+    """Build a compact, pickle-safe audit summary for logging and `is_active = FALSE` persistence."""
+    evals = list(res.evaluated_candidates or ())
+    if not evals:
+        return {
+            "bar_timeframe": bar_timeframe,
+            "failure_reasons": ["NO_CANDIDATES_EVALUATED"],
+            "pooled_sample_trades": 0,
+            "pooled_expectancy_r": 0.0,
+            "pooled_sharpe": 0.0,
+            "pooled_dsr": 0.0,
+            "stress_missed_fill_rate": 1.0,
+            "oos_event_count": 0,
+            "representative_params": {},
+            "evaluated_candidates_summary": [],
+        }
+
+    # Prefer the H0 / highest-trade-count candidate as representative audit baseline
+    rep = max(
+        evals,
+        key=lambda ev: (
+            1 if ev.execution_spec.trigger_policy == TriggerPolicy.FIRST_WINDOW_IMMEDIATE else 0,
+            int(ev.pooled_sample_trades),
+            float(ev.pooled_expectancy_r),
+            float(ev.pooled_sharpe),
+        ),
+    )
+    all_reasons: List[str] = []
+    seen_reasons: set[str] = set()
+    for ev in evals:
+        for r in ev.failure_reasons:
+            rs = str(r or "").strip()
+            if rs and rs not in seen_reasons:
+                seen_reasons.add(rs)
+                all_reasons.append(rs)
+    if not all_reasons and res.selected_record is None:
+        all_reasons.append("CALIBRATION_GATE_FAILED")
+
+    ev_summaries = [
+        {
+            "execution_spec": ev.execution_spec.to_dict(),
+            "passed": bool(ev.passed),
+            "pooled_sample_trades": int(ev.pooled_sample_trades),
+            "pooled_expectancy_r": round(float(ev.pooled_expectancy_r), 6),
+            "pooled_sharpe": round(float(ev.pooled_sharpe), 6),
+            "pooled_dsr": round(float(ev.pooled_dsr), 6),
+            "stress_missed_fill_rate": round(float(ev.stress_missed_fill_rate), 6),
+            "oos_event_count": int(ev.oos_event_count),
+            "failure_reasons": list(ev.failure_reasons),
+        }
+        for ev in evals
+    ]
+    eff_tf = str(rep.params.get("bar_timeframe") or bar_timeframe or "15m")
+    return {
+        "bar_timeframe": eff_tf,
+        "failure_reasons": all_reasons,
+        "pooled_sample_trades": int(rep.pooled_sample_trades),
+        "pooled_expectancy_r": float(rep.pooled_expectancy_r),
+        "pooled_sharpe": float(rep.pooled_sharpe),
+        "pooled_dsr": float(rep.pooled_dsr),
+        "stress_missed_fill_rate": float(rep.stress_missed_fill_rate),
+        "oos_event_count": int(rep.oos_event_count),
+        "representative_params": dict(rep.params or {}),
+        "evaluated_candidates_summary": ev_summaries,
+    }
+
+
+def _persist_failed_cell_audit(
+    param_table: Any,
+    *,
+    vol_bucket: VolBucket,
+    liq_bucket: LiqBucket,
+    dominant_style: str,
+    audit_summary: Mapping[str, Any],
+) -> None:
+    """Persist `is_active = FALSE` audit row if supported, falling back to `deactivate_cell`."""
+    if param_table is None:
+        return
+    if hasattr(param_table, "upsert_failed_cell_audit"):
+        param_table.upsert_failed_cell_audit(
+            vol_bucket,
+            liq_bucket,
+            dominant_style,
+            bar_timeframe=str(audit_summary.get("bar_timeframe") or "15m"),
+            failure_reasons=audit_summary.get("failure_reasons") or (),
+            pooled_sample_trades=int(audit_summary.get("pooled_sample_trades", 0)),
+            pooled_expectancy_r=float(audit_summary.get("pooled_expectancy_r", 0.0)),
+            pooled_sharpe=float(audit_summary.get("pooled_sharpe", 0.0)),
+            pooled_dsr=float(audit_summary.get("pooled_dsr", 0.0)),
+            stress_missed_fill_rate=float(audit_summary.get("stress_missed_fill_rate", 1.0)),
+            representative_params=audit_summary.get("representative_params"),
+            audit_payload={
+                "oos_event_count": int(audit_summary.get("oos_event_count", 0)),
+                "evaluated_candidates_summary": list(
+                    audit_summary.get("evaluated_candidates_summary") or ()
+                ),
+            },
+        )
+    elif hasattr(param_table, "deactivate_cell"):
+        param_table.deactivate_cell(vol_bucket, liq_bucket, dominant_style)
+
+
+def _log_cell_calibration_outcome(
+    *,
+    vol_bucket: VolBucket,
+    liq_bucket: LiqBucket,
+    dominant_style: str,
+    selected_record: Optional[FrozenRegimeParamRecord],
+    audit_summary: Mapping[str, Any],
+) -> None:
+    if selected_record is not None:
+        logger.info(
+            "[RegimeCalibrator] PASSED (%s, %s, %s): trades=%d E[R]=%.4f sharpe=%.4f dsr=%.4f missed=%.4f",
+            vol_bucket.value,
+            liq_bucket.value,
+            dominant_style,
+            int(selected_record.pooled_sample_trades),
+            float(selected_record.pooled_expectancy_r),
+            float(selected_record.pooled_sharpe),
+            float(selected_record.pooled_dsr),
+            float(selected_record.stress_missed_fill_rate),
+        )
+    else:
+        reasons = list(audit_summary.get("failure_reasons") or ("CALIBRATION_GATE_FAILED",))
+        logger.warning(
+            "[RegimeCalibrator] FAILED (%s, %s, %s) -> is_active=FALSE: trades=%d E[R]=%.4f sharpe=%.4f missed=%.4f reasons=%s",
+            vol_bucket.value,
+            liq_bucket.value,
+            dominant_style,
+            int(audit_summary.get("pooled_sample_trades", 0)),
+            float(audit_summary.get("pooled_expectancy_r", 0.0)),
+            float(audit_summary.get("pooled_sharpe", 0.0)),
+            float(audit_summary.get("stress_missed_fill_rate", 1.0)),
+            "; ".join(str(r) for r in reasons),
+        )
+
+
 def _run_panel_cell_calibration_task(
     task: Mapping[str, Any],
-) -> Tuple[VolBucket, LiqBucket, str, StrategyArchetypeId, Optional[FrozenRegimeParamRecord]]:
+) -> Tuple[VolBucket, LiqBucket, str, StrategyArchetypeId, Optional[FrozenRegimeParamRecord], Dict[str, Any]]:
     """Spawned worker entrypoint for parallel 3x2 `(vol_bucket, liq_bucket, archetype_id)` cell calibration."""
     runner_cfg = task["runner_config"]
     worker_runner = IsomorphicBacktestRunner(
@@ -1603,12 +1931,19 @@ def _run_panel_cell_calibration_task(
         total_family_trials=task["total_family_trials"],
         holding_horizon_sessions=task["holding_horizon_sessions"],
     )
+    bar_tf_hint = str(
+        task["candidate_param_grid"][0].get("bar_timeframe", "15m")
+        if task.get("candidate_param_grid")
+        else "15m"
+    )
+    audit_summary = _summarize_cell_calibration_outcome(res, bar_timeframe=bar_tf_hint)
     return (
         res.vol_bucket,
         res.liq_bucket,
         res.dominant_style,
         res.archetype_id,
         res.selected_record,
+        audit_summary,
     )
 
 
@@ -2321,9 +2656,7 @@ class OfflineRegimePanelCalibrator:
                 execution_spec=h0_spec,
                 oos_event_count=len(events),
             )
-            if persist and self._param_table is not None and hasattr(self._param_table, "deactivate_cell"):
-                self._param_table.deactivate_cell(vb, lb, style_key)
-            return RegimeCellCalibrationResult(
+            ev_fail_res = RegimeCellCalibrationResult(
                 vol_bucket=vb,
                 liq_bucket=lb,
                 dominant_style=style_key,
@@ -2332,6 +2665,24 @@ class OfflineRegimePanelCalibrator:
                 evaluated_candidates=(ev_fail,),
                 persisted=False,
             )
+            audit_summary = _summarize_cell_calibration_outcome(ev_fail_res, bar_timeframe=bar_tf)
+            if persist and self._param_table is not None:
+                _persist_failed_cell_audit(
+                    self._param_table,
+                    vol_bucket=vb,
+                    liq_bucket=lb,
+                    dominant_style=style_key,
+                    audit_summary=audit_summary,
+                )
+            if persist:
+                _log_cell_calibration_outcome(
+                    vol_bucket=vb,
+                    liq_bucket=lb,
+                    dominant_style=style_key,
+                    selected_record=None,
+                    audit_summary=audit_summary,
+                )
+            return ev_fail_res
 
         # Anchored chronological Walk-Forward IS/OOS splits
         n_total = len(events)
@@ -2800,18 +3151,43 @@ class OfflineRegimePanelCalibrator:
                         h0_paired_nw_t_stat=float(st["t_nw"]),
                         by_fdr_q_value=float(st["by_q"]),
                         oos_event_count=int(n_oos),
+                        pooled_expectancy_r=float(st["mean_r"]),
                     )
                 )
         finally:
             self._clear_runner_last_refs()
 
+        res_preview = RegimeCellCalibrationResult(
+            vol_bucket=vb,
+            liq_bucket=lb,
+            dominant_style=style_key,
+            archetype_id=arch_id,
+            selected_record=selected_record,
+            evaluated_candidates=tuple(evaluations),
+            persisted=False,
+        )
+        audit_summary = _summarize_cell_calibration_outcome(res_preview, bar_timeframe=bar_tf)
         persisted = False
         if persist and self._param_table is not None:
             if selected_record is not None:
                 self._param_table.upsert_record(selected_record)
                 persisted = True
-            elif hasattr(self._param_table, "deactivate_cell"):
-                self._param_table.deactivate_cell(vb, lb, style_key)
+            else:
+                _persist_failed_cell_audit(
+                    self._param_table,
+                    vol_bucket=vb,
+                    liq_bucket=lb,
+                    dominant_style=style_key,
+                    audit_summary=audit_summary,
+                )
+        if persist:
+            _log_cell_calibration_outcome(
+                vol_bucket=vb,
+                liq_bucket=lb,
+                dominant_style=style_key,
+                selected_record=selected_record,
+                audit_summary=audit_summary,
+            )
 
         return RegimeCellCalibrationResult(
             vol_bucket=vb,
@@ -3571,14 +3947,37 @@ class OfflineRegimePanelCalibrator:
                     continue
                 sym_map = bucket_bars.get((vb, lb), {})
                 if not sym_map:
-                    if (
-                        persist
-                        and self._param_table is not None
-                        and hasattr(self._param_table, "deactivate_cell")
-                    ):
-                        for arch_id in target_panel_archetypes:
-                            if allowed_cells is None or (vb, lb, arch_id) in allowed_cells:
-                                self._param_table.deactivate_cell(vb, lb, arch_id)
+                    for arch_id in target_panel_archetypes:
+                        if allowed_cells is None or (vb, lb, arch_id) in allowed_cells:
+                            empty_audit = {
+                                "bar_timeframe": tf_norm,
+                                "failure_reasons": [
+                                    f"EMPTY_REGIME_BUCKET: 0 symbols classified into ({vb.value}, {lb.value})"
+                                ],
+                                "pooled_sample_trades": 0,
+                                "pooled_expectancy_r": 0.0,
+                                "pooled_sharpe": 0.0,
+                                "pooled_dsr": 0.0,
+                                "stress_missed_fill_rate": 1.0,
+                                "oos_event_count": 0,
+                                "representative_params": {},
+                                "evaluated_candidates_summary": [],
+                            }
+                            if persist and self._param_table is not None:
+                                _persist_failed_cell_audit(
+                                    self._param_table,
+                                    vol_bucket=vb,
+                                    liq_bucket=lb,
+                                    dominant_style=arch_id.value,
+                                    audit_summary=empty_audit,
+                                )
+                            _log_cell_calibration_outcome(
+                                vol_bucket=vb,
+                                liq_bucket=lb,
+                                dominant_style=arch_id.value,
+                                selected_record=None,
+                                audit_summary=empty_audit,
+                            )
                     continue
 
                 bucket_syms = set(sym_map.keys())
@@ -3686,15 +4085,28 @@ class OfflineRegimePanelCalibrator:
                 ]
                 try:
                     for fut in concurrent.futures.as_completed(futures):
-                        vb, lb, style_key, arch_id, selected_record = fut.result()
+                        vb, lb, style_key, arch_id, selected_record, audit_summary = fut.result()
                         persisted = False
                         if persist and self._param_table is not None:
                             if selected_record is not None:
                                 self._param_table.upsert_record(selected_record)
                                 persisted = True
                                 persisted_count += 1
-                            elif hasattr(self._param_table, "deactivate_cell"):
-                                self._param_table.deactivate_cell(vb, lb, style_key)
+                            else:
+                                _persist_failed_cell_audit(
+                                    self._param_table,
+                                    vol_bucket=vb,
+                                    liq_bucket=lb,
+                                    dominant_style=style_key,
+                                    audit_summary=audit_summary,
+                                )
+                        _log_cell_calibration_outcome(
+                            vol_bucket=vb,
+                            liq_bucket=lb,
+                            dominant_style=style_key,
+                            selected_record=selected_record,
+                            audit_summary=audit_summary,
+                        )
                         if on_cell_complete is not None:
                             on_cell_complete(
                                 RegimeCellCalibrationResult(
