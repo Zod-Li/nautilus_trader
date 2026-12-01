@@ -26,6 +26,7 @@ import os
 import queue
 import statistics
 import threading
+import urllib.request
 import uuid
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -253,6 +254,8 @@ class NautilusMcpServer:
         intraday_defense_status_provider: Optional[
             Callable[[], Mapping[str, Any]]
         ] = None,
+        live_healthz_url: Optional[str] = None,
+        live_healthz_timeout_secs: float = 1.5,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
         self._datainfra_config = datainfra_config
@@ -281,6 +284,12 @@ class NautilusMcpServer:
         self._intraday_defense_status_provider: Optional[
             Callable[[], Mapping[str, Any]]
         ] = intraday_defense_status_provider
+        if live_healthz_url is None:
+            raw_live_url = str(os.environ.get("NAUTILUS_LIVE_HEALTHZ_URL", "") or "").strip()
+        else:
+            raw_live_url = str(live_healthz_url).strip()
+        self._live_healthz_url: Optional[str] = raw_live_url or None
+        self._live_healthz_timeout_secs: float = max(0.1, float(live_healthz_timeout_secs))
         self._max_verified_cache_entries: int = 1024
         self._cumulative_trials: int = 0
         self._verified_backtests: Dict[str, IsomorphicBacktestMetrics] = {}
@@ -333,33 +342,65 @@ class NautilusMcpServer:
         with self._lock:
             self._intraday_defense_status_provider = provider
 
+    @staticmethod
+    def _default_offline_intraday_defense_status() -> Dict[str, Any]:
+        return {
+            "online": False,
+            "kafka_connected": False,
+            "macro_windows_loaded": False,
+            "active_freeze_reasons": [],
+            "last_event_utc": None,
+            "exits_triggered": 0,
+            "errors_count": 0,
+        }
+
+    def _fetch_intraday_defense_from_live_healthz(self, url: str) -> Dict[str, Any]:
+        """Reads intraday defense telemetry from `nautilus-live`'s read-only local `/healthz`."""
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=self._live_healthz_timeout_secs) as resp:
+                status_code = getattr(resp, "status", 200)
+                if status_code != 200:
+                    raise RuntimeError(f"nautilus-live healthz returned HTTP {status_code}")
+                payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload, Mapping):
+                raise ValueError("nautilus-live healthz payload must be a JSON object")
+            defense_raw = payload.get("intraday_defense")
+            if defense_raw is None:
+                defense_raw = payload.get("intraday_catalyst_defense")
+            if isinstance(defense_raw, Mapping):
+                return dict(defense_raw)
+            return self._default_offline_intraday_defense_status()
+        except Exception as exc:
+            return {
+                **self._default_offline_intraday_defense_status(),
+                "errors_count": 1,
+                "live_healthz_reachable": False,
+                "last_error": str(exc),
+            }
+
     def get_intraday_defense_status(self) -> Dict[str, Any]:
         with self._lock:
             provider = self._intraday_defense_status_provider
-        if provider is None:
-            return {
-                "online": False,
-                "kafka_connected": False,
-                "macro_windows_loaded": False,
-                "active_freeze_reasons": [],
-                "last_event_utc": None,
-                "exits_triggered": 0,
-                "errors_count": 0,
-            }
-        try:
-            raw = provider()
-            return dict(raw) if isinstance(raw, Mapping) else {"online": False}
-        except Exception as exc:
-            return {
-                "online": False,
-                "kafka_connected": False,
-                "macro_windows_loaded": False,
-                "active_freeze_reasons": [],
-                "last_event_utc": None,
-                "exits_triggered": 0,
-                "errors_count": 1,
-                "last_error": str(exc),
-            }
+            live_url = self._live_healthz_url
+        if provider is not None:
+            try:
+                raw = provider()
+                return dict(raw) if isinstance(raw, Mapping) else {"online": False}
+            except Exception as exc:
+                return {
+                    **self._default_offline_intraday_defense_status(),
+                    "errors_count": 1,
+                    "last_error": str(exc),
+                }
+        if live_url:
+            return self._fetch_intraday_defense_from_live_healthz(live_url)
+        return self._default_offline_intraday_defense_status()
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Returns the 5 MCP tool schemas."""
@@ -1818,6 +1859,7 @@ class NautilusMcpServer:
                         {
                             "status": "ok",
                             "service": "nautilus-mcp",
+                            "git_sha": os.environ.get("GIT_SHA", "unknown"),
                             "tools": mcp_server.allowed_tools,
                             "intraday_catalyst_defense_online": bool(
                                 defense_status.get("online", False)
@@ -1916,6 +1958,9 @@ class NautilusMcpServer:
                 self.wfile.write(payload)
 
         class _AffinityMcpHttpServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
             def server_close(self) -> None:
                 try:
                     affinity_worker.close()
@@ -3134,6 +3179,7 @@ class NautilusMcpServer:
 def create_production_mcp_server(
     dsn: Optional[str] = None,
     environment: Optional[str] = None,
+    live_healthz_url: Optional[str] = None,
 ) -> NautilusMcpServer:
     """Instantiates `NautilusMcpServer` backed by PostgreSQL and `DataInfraConfig`."""
     resolved_dsn = resolve_database_dsn(dsn)
@@ -3146,4 +3192,5 @@ def create_production_mcp_server(
         capital_basis_usd=capital_basis,
         venue_name=os.environ.get("DEFAULT_VENUE", "ALPACA"),
         environment=resolved_env,
+        live_healthz_url=live_healthz_url,
     )
