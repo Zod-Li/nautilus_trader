@@ -33,12 +33,17 @@ from zoneinfo import ZoneInfo
 
 import psycopg2
 from psycopg2.extras import Json
+from scipy.stats import t as _student_t
 
 from evolution_engine.alpha.stats_gates import (
-    MAX_BY_FDR_Q,
     MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS,
     apply_benjamini_yekutieli_fdr_gate,
-    compute_newey_west_t_stat,
+    compute_by_harmonic_factor,
+    compute_newey_west_long_run_std,
+)
+from evolution_engine.common.rsi_kill_switches import (
+    FLAG_FREEZE_RSI_PROPOSALS,
+    is_pg_kill_switch_active,
 )
 from evolution_engine.config_center.envelope import load_envelope
 from evolution_engine.config_center.schema import SystemConfig
@@ -66,7 +71,6 @@ from nautilus_trader.quant.nodes.backtest_runner import (
     StressFalsificationReport,
     StressFalsifier,
     _bar_step_ns,
-    _normal_cdf,
     _normal_ppf,
     _sort_bars_deterministic,
     compute_per_period_deflated_sharpe_ratio,
@@ -93,6 +97,60 @@ MIN_TRADABLE_STOCK_PRICE_USD: float = float(_MIN_TRADABLE_RAW_PRICE)
 DEFAULT_SWING_HORIZON_SESSIONS: int = 5
 ONE_SIDED_ALPHA_005_CRITICAL_T: float = _normal_ppf(0.95)
 TOTAL_3X2_REGIME_CELLS: int = 3 * 2 * len(StrategyArchetypeId)
+MAX_QUARTERLY_CALIBRATOR_SPECS: int = 12
+MIN_QUARTERLY_INDEPENDENT_TRADING_DAYS: int = 60
+# 100 RTH sessions x 26 15m bars/session (= 2600 bars) retains >= 60 independent OOS trading days
+# after indicator warmup (ceil(78/26) = 3 sessions), h=5 horizon tail (5 sessions), and 30%
+# anchored walk-forward IS (ceil(60 / 0.70) + 3 + 5 = 94 <= 100 sessions).
+QUARTERLY_REGIME_CALIBRATION_LOOKBACK_SESSIONS: int = 100
+QUARTERLY_REGIME_CALIBRATION_LOOKBACK_BARS_15M: int = QUARTERLY_REGIME_CALIBRATION_LOOKBACK_SESSIONS * 26
+QUARTERLY_REGIME_CALIBRATION_LOOKBACK_BARS_1M: int = QUARTERLY_REGIME_CALIBRATION_LOOKBACK_SESSIONS * 390
+
+QUARTERLY_PROPOSAL_STATUS_PENDING: str = "PENDING_APPROVAL"
+QUARTERLY_PROPOSAL_STATUS_APPROVED: str = "APPROVED"
+QUARTERLY_PROPOSAL_STATUS_REJECTED: str = "REJECTED"
+QUARTERLY_PROPOSAL_STATUS_ROLLED_BACK: str = "ROLLED_BACK"
+
+_QCAL_PENDING_STYLE_PREFIX: str = "QCAL_PENDING:"
+_QCAL_SNAPSHOT_STYLE_PREFIX: str = "QCAL_SNAPSHOT:"
+_ARCHETYPE_SHORT_CODE: Dict[StrategyArchetypeId, str] = {
+    StrategyArchetypeId.TREND_MOMENTUM: "TM",
+    StrategyArchetypeId.VOLATILITY_BREAKOUT: "VB",
+    StrategyArchetypeId.MEAN_REVERSION: "MR",
+    StrategyArchetypeId.ALPHA_SWING_EXECUTION: "AS",
+}
+
+
+class QuarterlyProposalBlockedError(RuntimeError):
+    """Raised fail-closed when `FREEZE_RSI_PROPOSALS=TRUE` blocks staging a quarterly calibration proposal."""
+
+
+class QuarterlyProposalStateError(ValueError):
+    """Raised fail-closed on invalid L2 approval, rejection, or rollback transitions."""
+
+
+def resolve_significance_alpha(system_config: Optional[SystemConfig] = None) -> float:
+    """Resolve explicit `learning.significance_alpha` (never derived from `1 - min_dsr`; `DQ4`/`S5`)."""
+    cfg = system_config if system_config is not None else SystemConfig()
+    alpha = float(cfg.learning.significance_alpha)
+    if not math.isfinite(alpha) or alpha <= 0.0 or alpha > 0.05:
+        raise ValueError(
+            f"learning.significance_alpha must be finite in (0, 0.05], got {alpha!r}"
+        )
+    return alpha
+
+
+def resolve_min_independent_trading_days(system_config: Optional[SystemConfig] = None) -> int:
+    """Resolve minimum independent trading days per regime cell before departing from `H0` (`>= 60`)."""
+    cfg = system_config if system_config is not None else SystemConfig()
+    return max(MIN_QUARTERLY_INDEPENDENT_TRADING_DAYS, int(cfg.validation.min_oos_sessions))
+
+
+def resolve_calendar_quarter(as_of_date: date) -> Tuple[str, date]:
+    """Return `(quarter_label, quarter_start_date)` (e.g. `('2026Q2', date(2026, 4, 1))`)."""
+    q_num = ((int(as_of_date.month) - 1) // 3) + 1
+    q_start_month = (q_num - 1) * 3 + 1
+    return f"{as_of_date.year}Q{q_num}", date(as_of_date.year, q_start_month, 1)
 
 
 def _default_limit_collar_pct() -> Decimal:
@@ -139,6 +197,188 @@ DEFAULT_EXECUTION_SPEC_GRID: Tuple[ExecutionSpec, ...] = (
         bar_timeframe="15m",
     ),
 )
+
+
+def normalize_quarterly_spec_grid(
+    raw_specs: Optional[Sequence[ExecutionSpec | Mapping[str, Any]]],
+    *,
+    bar_timeframe: str = "15m",
+    default_specs: Sequence[ExecutionSpec] = DEFAULT_EXECUTION_SPEC_GRID,
+    max_specs: int = MAX_QUARTERLY_CALIBRATOR_SPECS,
+) -> Tuple[ExecutionSpec, ...]:
+    """Normalize and bound the quarterly discrete spec grid to `<= 12` specs with `H0` strictly at index 0."""
+    eff_cap = int(max_specs)
+    if eff_cap < 1 or eff_cap > MAX_QUARTERLY_CALIBRATOR_SPECS:
+        raise ValueError(
+            f"max_specs must be in [1, {MAX_QUARTERLY_CALIBRATOR_SPECS}], got {max_specs!r}"
+        )
+    tf = str(bar_timeframe or "15m").strip() or "15m"
+    h0_spec = ExecutionSpec(
+        trigger_policy=TriggerPolicy.FIRST_WINDOW_IMMEDIATE,
+        exec_algorithm=ExecAlgorithm.COLLARED_TWAP,
+        window_quantile=None,
+        bar_timeframe=tf,
+    )
+    out: List[ExecutionSpec] = [h0_spec]
+    src = raw_specs if raw_specs is not None else default_specs
+    for es in src:
+        norm_es = (
+            replace(es, bar_timeframe=tf)
+            if isinstance(es, ExecutionSpec)
+            else ExecutionSpec.from_dict(es, default_bar_timeframe=tf)
+        )
+        if norm_es not in out:
+            out.append(norm_es)
+    if len(out) > eff_cap:
+        raise ValueError(
+            f"Quarterly regime calibrator spec grid exceeds MAX_QUARTERLY_CALIBRATOR_SPECS={eff_cap}: "
+            f"received {len(out)} unique specs including H0 anchor"
+        )
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class SessionClusteredDeltaStats:
+    """Session-clustered and HAC-robust paired delta statistics vs `H0` with empirical 1-SE hysteresis (`I6.2`/`S5`)."""
+
+    independent_trading_days: int
+    mean_delta_r: float
+    cluster_se: float
+    hac_se: float
+    effective_se: float
+    t_stat: float
+    p_value: float
+    significance_alpha: float
+    t_alpha_crit: float
+    t_by_crit: float
+    by_fdr_hurdle_delta_r: float
+    h0_hysteresis_margin_r: float
+    cleared_h0_hysteresis: bool
+
+
+def compute_session_clustered_delta_stats(
+    deltas_by_session: Mapping[date, Sequence[float]] | Sequence[Tuple[date, Sequence[float]]],
+    *,
+    horizon_sessions: int = 1,
+    significance_alpha: Optional[float] = None,
+    family_trials: int = 1,
+    rank_k: int = 1,
+    min_independent_trading_days: Optional[int] = None,
+    system_config: Optional[SystemConfig] = None,
+) -> SessionClusteredDeltaStats:
+    """Compute session-clustered SE + Bartlett HAC SE + empirical Breiman 1-SE `H0` hysteresis hurdle (`S5`/`R9`).
+
+    Groups paired deltas `R_pi - R_H0` by NY session date (eliminating same-day cross-sectional
+    pseudo-replication), takes `effective_se = max(cluster_se, hac_se)` across the `G` distinct
+    trading days, evaluates one-sided Student-`t_{G-1}` significance at `learning.significance_alpha`,
+    and requires outperformance strictly beyond `by_fdr_hurdle_delta_r + effective_se` (empirical
+    1-SE hysteresis margin — zero hardcoded static thresholds).
+    """
+    eff_alpha = (
+        float(significance_alpha)
+        if significance_alpha is not None
+        else resolve_significance_alpha(system_config)
+    )
+    if not math.isfinite(eff_alpha) or eff_alpha <= 0.0 or eff_alpha > 0.05:
+        raise ValueError(f"significance_alpha must be in (0, 0.05], got {eff_alpha!r}")
+    min_days = (
+        max(1, int(min_independent_trading_days))
+        if min_independent_trading_days is not None
+        else resolve_min_independent_trading_days(system_config)
+    )
+
+    items = (
+        sorted(deltas_by_session.items(), key=lambda kv: kv[0])
+        if isinstance(deltas_by_session, Mapping)
+        else sorted(deltas_by_session, key=lambda kv: kv[0])
+    )
+    session_means: List[float] = []
+    for _d_key, raw_vals in items:
+        clean = [float(v) for v in raw_vals if math.isfinite(float(v))]
+        if clean:
+            session_means.append(float(statistics.fmean(clean)))
+
+    n_days = len(session_means)
+    mean_delta = float(statistics.fmean(session_means)) if session_means else 0.0
+    if n_days < 2:
+        return SessionClusteredDeltaStats(
+            independent_trading_days=n_days,
+            mean_delta_r=mean_delta,
+            cluster_se=float("inf"),
+            hac_se=float("inf"),
+            effective_se=float("inf"),
+            t_stat=0.0,
+            p_value=1.0,
+            significance_alpha=eff_alpha,
+            t_alpha_crit=float("inf"),
+            t_by_crit=float("inf"),
+            by_fdr_hurdle_delta_r=float("inf"),
+            h0_hysteresis_margin_r=float("inf"),
+            cleared_h0_hysteresis=False,
+        )
+
+    df = n_days - 1
+    t_alpha_crit = float(_student_t.ppf(1.0 - eff_alpha, df))
+    m_eff = max(1, int(family_trials))
+    k_eff = max(1, min(m_eff, int(rank_k)))
+    by_denom = float(m_eff) * float(compute_by_harmonic_factor(m_eff))
+    alpha_by = max(1e-12, min(eff_alpha, (eff_alpha * float(k_eff)) / max(1.0, by_denom)))
+    t_by_crit = float(_student_t.ppf(1.0 - alpha_by, df))
+
+    cluster_std = float(statistics.stdev(session_means))
+    cluster_se = cluster_std / math.sqrt(float(n_days))
+    nw_lr_std = float(
+        compute_newey_west_long_run_std(
+            session_means,
+            horizon_bars=max(1, int(horizon_sessions)),
+        )
+    )
+    hac_se = nw_lr_std / math.sqrt(float(n_days))
+    effective_se = max(cluster_se, hac_se)
+
+    if not math.isfinite(effective_se) or effective_se <= 1e-18:
+        return SessionClusteredDeltaStats(
+            independent_trading_days=n_days,
+            mean_delta_r=mean_delta,
+            cluster_se=cluster_se,
+            hac_se=hac_se,
+            effective_se=0.0,
+            t_stat=0.0,
+            p_value=1.0,
+            significance_alpha=eff_alpha,
+            t_alpha_crit=t_alpha_crit,
+            t_by_crit=t_by_crit,
+            by_fdr_hurdle_delta_r=float("inf"),
+            h0_hysteresis_margin_r=float("inf"),
+            cleared_h0_hysteresis=False,
+        )
+
+    t_stat = mean_delta / effective_se
+    p_value = float(max(0.0, min(1.0, float(_student_t.sf(t_stat, df)))))
+    by_fdr_hurdle_delta_r = t_by_crit * effective_se
+    # Breiman 1-SE empirical hysteresis band beyond the BY-FDR significance hurdle (zero R9 magic numbers).
+    h0_hysteresis_margin_r = effective_se
+    cleared_hyst = bool(
+        n_days >= min_days
+        and mean_delta > 0.0
+        and t_stat >= t_alpha_crit
+        and mean_delta > (by_fdr_hurdle_delta_r + h0_hysteresis_margin_r)
+    )
+    return SessionClusteredDeltaStats(
+        independent_trading_days=n_days,
+        mean_delta_r=mean_delta,
+        cluster_se=cluster_se,
+        hac_se=hac_se,
+        effective_se=effective_se,
+        t_stat=t_stat,
+        p_value=p_value,
+        significance_alpha=eff_alpha,
+        t_alpha_crit=t_alpha_crit,
+        t_by_crit=t_by_crit,
+        by_fdr_hurdle_delta_r=by_fdr_hurdle_delta_r,
+        h0_hysteresis_margin_r=h0_hysteresis_margin_r,
+        cleared_h0_hysteresis=cleared_hyst,
+    )
 
 
 class VolBucket(str, Enum):
@@ -615,6 +855,13 @@ class FrozenRegimeParamRecord:
             raise ValueError(f"Invalid liq_bucket: {self.liq_bucket!r}")
         if not str(self.dominant_style or "").strip():
             raise ValueError("dominant_style must be non-empty")
+        style_upper = str(self.dominant_style).strip().upper()
+        if style_upper.startswith(_QCAL_PENDING_STYLE_PREFIX) or style_upper.startswith(
+            _QCAL_SNAPSHOT_STYLE_PREFIX
+        ):
+            raise ValueError(
+                f"dominant_style {self.dominant_style!r} uses a reserved quarterly staging prefix"
+            )
         if not isinstance(self.archetype_id, StrategyArchetypeId):
             raise ValueError(f"Invalid archetype_id: {self.archetype_id!r}")
         if self.pooled_sample_trades < MIN_POOLED_REGIME_SAMPLE_TRADES:
@@ -737,6 +984,179 @@ class FrozenRegimeParamRecord:
             "calibrated_at": self.calibrated_at.isoformat(),
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "FrozenRegimeParamRecord":
+        """Reconstruct a `FrozenRegimeParamRecord` from its serialized dictionary payload."""
+        bar_tf = str(data.get("bar_timeframe") or "15m").strip() or "15m"
+        raw_cal_at = data.get("calibrated_at")
+        if isinstance(raw_cal_at, datetime):
+            cal_at = raw_cal_at if raw_cal_at.tzinfo is not None else raw_cal_at.replace(tzinfo=timezone.utc)
+        elif isinstance(raw_cal_at, str) and raw_cal_at.strip():
+            cal_at = datetime.fromisoformat(raw_cal_at.strip())
+            if cal_at.tzinfo is None:
+                cal_at = cal_at.replace(tzinfo=timezone.utc)
+        else:
+            cal_at = datetime.now(tz=timezone.utc)
+        raw_exec = data.get("execution_spec")
+        exec_spec = ExecutionSpec.from_dict(
+            raw_exec if isinstance(raw_exec, Mapping) else None,
+            default_bar_timeframe=bar_tf,
+        )
+        raw_report = data.get("stress_report_json")
+        report_dict = dict(raw_report) if isinstance(raw_report, Mapping) else {}
+        return cls(
+            vol_bucket=VolBucket(str(data["vol_bucket"]).strip().upper()),
+            liq_bucket=LiqBucket(str(data["liq_bucket"]).strip().upper()),
+            dominant_style=str(data["dominant_style"]).strip().upper(),
+            archetype_id=StrategyArchetypeId(
+                str(data.get("archetype_id") or data.get("strategy_archetype")).strip().upper()
+            ),
+            bar_timeframe=bar_tf,
+            lookback_window=int(data["lookback_window"]),
+            fast_window=int(data["fast_window"]),
+            slow_window=int(data["slow_window"]),
+            entry_quantile_threshold=Decimal(str(data["entry_quantile_threshold"])),
+            exit_quantile_threshold=Decimal(str(data["exit_quantile_threshold"])),
+            atr_stop_multiplier=Decimal(str(data["atr_stop_multiplier"])),
+            limit_collar_atr_mult=Decimal(str(data["limit_collar_atr_mult"])),
+            limit_collar_pct=Decimal(str(data.get("limit_collar_pct", _default_limit_collar_pct()))),
+            pooled_sample_trades=int(data["pooled_sample_trades"]),
+            pooled_expectancy_r=Decimal(str(data.get("pooled_expectancy_r", "0.0000"))),
+            pooled_sharpe=Decimal(str(data["pooled_sharpe"])),
+            pooled_dsr=Decimal(str(data["pooled_dsr"])),
+            stress_passed=bool(data["stress_passed"]),
+            stress_missed_fill_rate=Decimal(str(data["stress_missed_fill_rate"])),
+            is_active=bool(data.get("is_active", True)),
+            stress_report_json=report_dict,
+            calibrated_at=cal_at,
+            execution_spec=exec_spec,
+            h0_paired_delta_r=float(data.get("h0_paired_delta_r", 0.0) or 0.0),
+            h0_paired_nw_t_stat=float(data.get("h0_paired_nw_t_stat", 0.0) or 0.0),
+            by_fdr_q_value=float(
+                data.get("by_fdr_q_value", 1.0)
+                if data.get("by_fdr_q_value") is not None
+                else 1.0
+            ),
+            oos_event_count=int(data.get("oos_event_count", 0) or 0),
+        )
+
+
+def records_differ_from_active(
+    proposed: FrozenRegimeParamRecord,
+    active: Optional[FrozenRegimeParamRecord],
+) -> bool:
+    """Return True when `proposed` departs from the currently active `frozen_regime_param_table` record."""
+    if active is None:
+        return True
+    return (
+        proposed.vol_bucket != active.vol_bucket
+        or proposed.liq_bucket != active.liq_bucket
+        or proposed.archetype_id != active.archetype_id
+        or str(proposed.bar_timeframe).strip().lower() != str(active.bar_timeframe).strip().lower()
+        or int(proposed.lookback_window) != int(active.lookback_window)
+        or int(proposed.fast_window) != int(active.fast_window)
+        or int(proposed.slow_window) != int(active.slow_window)
+        or Decimal(str(proposed.entry_quantile_threshold)) != Decimal(str(active.entry_quantile_threshold))
+        or Decimal(str(proposed.exit_quantile_threshold)) != Decimal(str(active.exit_quantile_threshold))
+        or Decimal(str(proposed.atr_stop_multiplier)) != Decimal(str(active.atr_stop_multiplier))
+        or Decimal(str(proposed.limit_collar_atr_mult)) != Decimal(str(active.limit_collar_atr_mult))
+        or Decimal(str(proposed.limit_collar_pct)) != Decimal(str(active.limit_collar_pct))
+        or proposed.execution_spec != active.execution_spec
+    )
+
+
+def is_rsi_proposals_frozen(
+    dsn: Optional[str],
+    *,
+    cur: Optional[Any] = None,
+) -> bool:
+    """Fail-closed check for `FREEZE_RSI_PROPOSALS` (env override OR PG `system_flags`)."""
+    raw_env = os.environ.get(FLAG_FREEZE_RSI_PROPOSALS, "").strip().upper()
+    if raw_env in ("1", "TRUE", "YES", "ON"):
+        return True
+    return is_pg_kill_switch_active(
+        dsn,
+        FLAG_FREEZE_RSI_PROPOSALS,
+        cur=cur,
+        fail_closed=True,
+    )
+
+
+def _validate_proposal_id(proposal_id: Optional[str], quarter_label: str) -> str:
+    if proposal_id is None:
+        q_slug = "".join(ch for ch in str(quarter_label or "q").lower() if ch.isalnum())[:8] or "q"
+        return f"qcal-{q_slug}-{uuid.uuid4().hex[:12]}"
+    clean = str(proposal_id).strip()
+    if not clean or len(clean) > 40 or not all(ch.isalnum() or ch in ("-", "_") for ch in clean):
+        raise ValueError(
+            f"proposal_id must be 1..40 chars of [A-Za-z0-9_-], got {proposal_id!r}"
+        )
+    return clean
+
+
+def _build_qcal_style_key(prefix: str, arch_id: StrategyArchetypeId, proposal_id: str) -> str:
+    arch_code = _ARCHETYPE_SHORT_CODE[arch_id]
+    key = f"{prefix}{arch_code}:{proposal_id}"
+    if len(key) > 64:
+        raise ValueError(f"Generated quarterly staging key exceeds 64 chars: {key!r}")
+    return key
+
+
+@dataclass(frozen=True)
+class QuarterlyRegimeCalibrationProposal:
+    """Staged quarterly regime calibration proposal awaiting/recording L2 human approval (`I6.2`)."""
+
+    proposal_id: str
+    status: str
+    quarter_label: str
+    as_of_date: date
+    created_at: datetime
+    proposed_records: Tuple[FrozenRegimeParamRecord, ...]
+    previous_active_records: Tuple[FrozenRegimeParamRecord, ...] = ()
+    approver: Optional[str] = None
+    approved_at: Optional[datetime] = None
+    rejected_by: Optional[str] = None
+    rejected_at: Optional[datetime] = None
+    rolled_back_by: Optional[str] = None
+    rolled_back_at: Optional[datetime] = None
+    decision_note: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "proposal_id": self.proposal_id,
+            "status": self.status,
+            "quarter_label": self.quarter_label,
+            "as_of_date": self.as_of_date.isoformat(),
+            "created_at": self.created_at.isoformat(),
+            "proposed_records": [rec.to_dict() for rec in self.proposed_records],
+            "previous_active_records": [rec.to_dict() for rec in self.previous_active_records],
+            "approver": self.approver,
+            "approved_at": self.approved_at.isoformat() if self.approved_at is not None else None,
+            "rejected_by": self.rejected_by,
+            "rejected_at": self.rejected_at.isoformat() if self.rejected_at is not None else None,
+            "rolled_back_by": self.rolled_back_by,
+            "rolled_back_at": (
+                self.rolled_back_at.isoformat() if self.rolled_back_at is not None else None
+            ),
+            "decision_note": self.decision_note,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class QuarterlyPanelCalibrationSummary:
+    """Structured summary returned by `OfflineRegimePanelCalibrator.calibrate_quarterly_panel`."""
+
+    quarter_label: str
+    as_of_date: date
+    cells_evaluated: int
+    cells_retained_h0: int
+    cells_departing_h0: int
+    cells_departing_active: int
+    staged_proposal: Optional[QuarterlyRegimeCalibrationProposal]
+    cell_results: Tuple["RegimeCellCalibrationResult", ...] = ()
+
 
 class FrozenRegimeParamTable:
     """PostgreSQL-backed repository for `frozen_regime_param_table` supporting O(1) lookup."""
@@ -751,8 +1171,8 @@ class FrozenRegimeParamTable:
     def _connect(self):
         return psycopg2.connect(self._dsn)
 
-    def upsert_record(self, record: FrozenRegimeParamRecord) -> None:
-        """Validates and atomically upserts a `FrozenRegimeParamRecord` into `frozen_regime_param_table`."""
+    @staticmethod
+    def _upsert_record_cur(cur: Any, record: FrozenRegimeParamRecord) -> None:
         record.validate()
         eff_stress_json = dict(record.stress_report_json or {})
         eff_stress_json.setdefault("execution_spec", record.execution_spec.to_dict())
@@ -761,111 +1181,118 @@ class FrozenRegimeParamTable:
         eff_stress_json.setdefault("by_fdr_q_value", float(record.by_fdr_q_value))
         eff_stress_json.setdefault("oos_event_count", int(record.oos_event_count))
 
+        style_upper = str(record.dominant_style).strip().upper()
+        cur.execute(
+            """
+            INSERT INTO frozen_regime_param_table (
+                vol_bucket,
+                liq_bucket,
+                dominant_style,
+                archetype_id,
+                strategy_archetype,
+                bar_timeframe,
+                strategy_config_json,
+                lookback_window,
+                fast_window,
+                slow_window,
+                entry_quantile_threshold,
+                exit_quantile_threshold,
+                atr_stop_multiplier,
+                limit_collar_atr_mult,
+                limit_collar_pct,
+                pooled_sample_trades,
+                pooled_expectancy_r,
+                pooled_sharpe,
+                pooled_dsr,
+                stress_passed,
+                stress_missed_fill_rate,
+                stress_report_json,
+                calibrated_at,
+                is_active
+            ) VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s
+            )
+            ON CONFLICT (vol_bucket, liq_bucket, dominant_style) DO UPDATE SET
+                archetype_id = EXCLUDED.archetype_id,
+                strategy_archetype = EXCLUDED.strategy_archetype,
+                bar_timeframe = EXCLUDED.bar_timeframe,
+                strategy_config_json = EXCLUDED.strategy_config_json,
+                lookback_window = EXCLUDED.lookback_window,
+                fast_window = EXCLUDED.fast_window,
+                slow_window = EXCLUDED.slow_window,
+                entry_quantile_threshold = EXCLUDED.entry_quantile_threshold,
+                exit_quantile_threshold = EXCLUDED.exit_quantile_threshold,
+                atr_stop_multiplier = EXCLUDED.atr_stop_multiplier,
+                limit_collar_atr_mult = EXCLUDED.limit_collar_atr_mult,
+                limit_collar_pct = EXCLUDED.limit_collar_pct,
+                pooled_sample_trades = EXCLUDED.pooled_sample_trades,
+                pooled_expectancy_r = EXCLUDED.pooled_expectancy_r,
+                pooled_sharpe = EXCLUDED.pooled_sharpe,
+                pooled_dsr = EXCLUDED.pooled_dsr,
+                stress_passed = EXCLUDED.stress_passed,
+                stress_missed_fill_rate = EXCLUDED.stress_missed_fill_rate,
+                stress_report_json = EXCLUDED.stress_report_json,
+                calibrated_at = EXCLUDED.calibrated_at,
+                is_active = EXCLUDED.is_active
+            """,
+            (
+                record.vol_bucket.value,
+                record.liq_bucket.value,
+                style_upper,
+                record.archetype_id.value,
+                record.archetype_id.value,
+                record.bar_timeframe,
+                Json(record.to_params_dict()),
+                int(record.lookback_window),
+                int(record.fast_window),
+                int(record.slow_window),
+                Decimal(str(record.entry_quantile_threshold)),
+                Decimal(str(record.exit_quantile_threshold)),
+                Decimal(str(record.atr_stop_multiplier)),
+                Decimal(str(record.limit_collar_atr_mult)),
+                Decimal(str(record.limit_collar_pct)),
+                int(record.pooled_sample_trades),
+                float(record.pooled_expectancy_r),
+                float(record.pooled_sharpe),
+                float(record.pooled_dsr),
+                bool(record.stress_passed),
+                float(record.stress_missed_fill_rate),
+                Json(eff_stress_json),
+                record.calibrated_at,
+                bool(record.is_active),
+            ),
+        )
+        cur.execute(
+            """
+            UPDATE frozen_regime_param_table
+            SET is_active = FALSE
+            WHERE vol_bucket = %s
+              AND liq_bucket = %s
+              AND archetype_id = %s
+              AND dominant_style <> %s
+              AND SPLIT_PART(dominant_style, ':', 1) NOT IN ('QCAL_PENDING', 'QCAL_SNAPSHOT')
+              AND is_active = TRUE
+            """,
+            (
+                record.vol_bucket.value,
+                record.liq_bucket.value,
+                record.archetype_id.value,
+                style_upper,
+            ),
+        )
+
+    def upsert_record(self, record: FrozenRegimeParamRecord) -> None:
+        """Validates and atomically upserts a `FrozenRegimeParamRecord` into `frozen_regime_param_table`."""
+        record.validate()
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO frozen_regime_param_table (
-                            vol_bucket,
-                            liq_bucket,
-                            dominant_style,
-                            archetype_id,
-                            strategy_archetype,
-                            bar_timeframe,
-                            strategy_config_json,
-                            lookback_window,
-                            fast_window,
-                            slow_window,
-                            entry_quantile_threshold,
-                            exit_quantile_threshold,
-                            atr_stop_multiplier,
-                            limit_collar_atr_mult,
-                            limit_collar_pct,
-                            pooled_sample_trades,
-                            pooled_expectancy_r,
-                            pooled_sharpe,
-                            pooled_dsr,
-                            stress_passed,
-                            stress_missed_fill_rate,
-                            stress_report_json,
-                            calibrated_at,
-                            is_active
-                        ) VALUES (
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s
-                        )
-                        ON CONFLICT (vol_bucket, liq_bucket, dominant_style) DO UPDATE SET
-                            archetype_id = EXCLUDED.archetype_id,
-                            strategy_archetype = EXCLUDED.strategy_archetype,
-                            bar_timeframe = EXCLUDED.bar_timeframe,
-                            strategy_config_json = EXCLUDED.strategy_config_json,
-                            lookback_window = EXCLUDED.lookback_window,
-                            fast_window = EXCLUDED.fast_window,
-                            slow_window = EXCLUDED.slow_window,
-                            entry_quantile_threshold = EXCLUDED.entry_quantile_threshold,
-                            exit_quantile_threshold = EXCLUDED.exit_quantile_threshold,
-                            atr_stop_multiplier = EXCLUDED.atr_stop_multiplier,
-                            limit_collar_atr_mult = EXCLUDED.limit_collar_atr_mult,
-                            limit_collar_pct = EXCLUDED.limit_collar_pct,
-                            pooled_sample_trades = EXCLUDED.pooled_sample_trades,
-                            pooled_expectancy_r = EXCLUDED.pooled_expectancy_r,
-                            pooled_sharpe = EXCLUDED.pooled_sharpe,
-                            pooled_dsr = EXCLUDED.pooled_dsr,
-                            stress_passed = EXCLUDED.stress_passed,
-                            stress_missed_fill_rate = EXCLUDED.stress_missed_fill_rate,
-                            stress_report_json = EXCLUDED.stress_report_json,
-                            calibrated_at = EXCLUDED.calibrated_at,
-                            is_active = EXCLUDED.is_active
-                        """,
-                        (
-                            record.vol_bucket.value,
-                            record.liq_bucket.value,
-                            str(record.dominant_style).strip().upper(),
-                            record.archetype_id.value,
-                            record.archetype_id.value,
-                            record.bar_timeframe,
-                            Json(record.to_params_dict()),
-                            int(record.lookback_window),
-                            int(record.fast_window),
-                            int(record.slow_window),
-                            Decimal(str(record.entry_quantile_threshold)),
-                            Decimal(str(record.exit_quantile_threshold)),
-                            Decimal(str(record.atr_stop_multiplier)),
-                            Decimal(str(record.limit_collar_atr_mult)),
-                            Decimal(str(record.limit_collar_pct)),
-                            int(record.pooled_sample_trades),
-                            float(record.pooled_expectancy_r),
-                            float(record.pooled_sharpe),
-                            float(record.pooled_dsr),
-                            bool(record.stress_passed),
-                            float(record.stress_missed_fill_rate),
-                            Json(eff_stress_json),
-                            record.calibrated_at,
-                            bool(record.is_active),
-                        ),
-                    )
-                    cur.execute(
-                        """
-                        UPDATE frozen_regime_param_table
-                        SET is_active = FALSE
-                        WHERE vol_bucket = %s
-                          AND liq_bucket = %s
-                          AND archetype_id = %s
-                          AND dominant_style <> %s
-                          AND is_active = TRUE
-                        """,
-                        (
-                            record.vol_bucket.value,
-                            record.liq_bucket.value,
-                            record.archetype_id.value,
-                            str(record.dominant_style).strip().upper(),
-                        ),
-                    )
+                    self._upsert_record_cur(cur, record)
         finally:
             conn.close()
 
@@ -892,6 +1319,33 @@ class FrozenRegimeParamTable:
         arch_id = resolve_archetype_for_dominant_style(dominant_style)
         return vb, lb, style_str, arch_id
 
+    @classmethod
+    def _deactivate_cell_cur(
+        cls,
+        cur: Any,
+        vol_bucket: VolBucket | str,
+        liq_bucket: LiqBucket | str,
+        dominant_style: str | StrategyArchetypeId,
+    ) -> int:
+        vb, lb, style_str, arch_id = cls._normalize_cell_lookup_keys(
+            vol_bucket,
+            liq_bucket,
+            dominant_style,
+        )
+        cur.execute(
+            """
+            UPDATE frozen_regime_param_table
+            SET is_active = FALSE,
+                calibrated_at = NOW()
+            WHERE vol_bucket = %s
+              AND liq_bucket = %s
+              AND SPLIT_PART(dominant_style, ':', 1) NOT IN ('QCAL_PENDING', 'QCAL_SNAPSHOT')
+              AND (dominant_style = %s OR dominant_style = %s OR archetype_id = %s)
+            """,
+            (vb, lb, style_str, arch_id.value, arch_id.value),
+        )
+        return int(cur.rowcount or 0)
+
     def deactivate_cell(
         self,
         vol_bucket: VolBucket | str,
@@ -899,27 +1353,11 @@ class FrozenRegimeParamTable:
         dominant_style: str | StrategyArchetypeId,
     ) -> int:
         """Mark records (canonical or alias style) for `(vol_bucket, liq_bucket, archetype)` inactive and stamp `calibrated_at = NOW()`."""
-        vb, lb, style_str, arch_id = self._normalize_cell_lookup_keys(
-            vol_bucket,
-            liq_bucket,
-            dominant_style,
-        )
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE frozen_regime_param_table
-                        SET is_active = FALSE,
-                            calibrated_at = NOW()
-                        WHERE vol_bucket = %s
-                          AND liq_bucket = %s
-                          AND (dominant_style = %s OR dominant_style = %s OR archetype_id = %s)
-                        """,
-                        (vb, lb, style_str, arch_id.value, arch_id.value),
-                    )
-                    return int(cur.rowcount or 0)
+                    return self._deactivate_cell_cur(cur, vol_bucket, liq_bucket, dominant_style)
         finally:
             conn.close()
 
@@ -1099,6 +1537,7 @@ class FrozenRegimeParamTable:
                           AND liq_bucket = %s
                           AND archetype_id = %s
                           AND dominant_style <> %s
+                          AND SPLIT_PART(dominant_style, ':', 1) NOT IN ('QCAL_PENDING', 'QCAL_SNAPSHOT')
                           AND is_active = TRUE
                         """,
                         (cal_ts, vb, lb, arch_id.value, style_str),
@@ -1177,6 +1616,60 @@ class FrozenRegimeParamTable:
             oos_event_count=oos_cnt,
         )
 
+    @classmethod
+    def _get_frozen_params_cur(
+        cls,
+        cur: Any,
+        vol_bucket: VolBucket | str,
+        liq_bucket: LiqBucket | str,
+        dominant_style: str | StrategyArchetypeId,
+    ) -> Optional[FrozenRegimeParamRecord]:
+        vb, lb, style_str, arch_id = cls._normalize_cell_lookup_keys(
+            vol_bucket,
+            liq_bucket,
+            dominant_style,
+        )
+        cur.execute(
+            """
+            SELECT
+                vol_bucket,
+                liq_bucket,
+                dominant_style,
+                archetype_id,
+                bar_timeframe,
+                lookback_window,
+                fast_window,
+                slow_window,
+                entry_quantile_threshold,
+                exit_quantile_threshold,
+                atr_stop_multiplier,
+                limit_collar_atr_mult,
+                pooled_sample_trades,
+                pooled_sharpe,
+                pooled_dsr,
+                stress_passed,
+                stress_missed_fill_rate,
+                stress_report_json,
+                calibrated_at,
+                limit_collar_pct,
+                pooled_expectancy_r,
+                is_active,
+                strategy_config_json
+            FROM frozen_regime_param_table
+            WHERE vol_bucket = %s
+              AND liq_bucket = %s
+              AND is_active = TRUE
+              AND stress_passed = TRUE
+              AND SPLIT_PART(dominant_style, ':', 1) NOT IN ('QCAL_PENDING', 'QCAL_SNAPSHOT')
+              AND (dominant_style = %s OR dominant_style = %s OR archetype_id = %s)
+            ORDER BY CASE WHEN dominant_style = %s THEN 0 ELSE 1 END, calibrated_at DESC
+            LIMIT 1
+            """,
+            (vb, lb, style_str, arch_id.value, arch_id.value, style_str),
+        )
+        row = cur.fetchone()
+        return cls._row_to_record(row) if row is not None else None
+
     def get_frozen_params(
         self,
         vol_bucket: VolBucket | str,
@@ -1184,54 +1677,10 @@ class FrozenRegimeParamTable:
         dominant_style: str | StrategyArchetypeId,
     ) -> Optional[FrozenRegimeParamRecord]:
         """O(1) composite-PK lookup for `(vol_bucket, liq_bucket, dominant_style)`."""
-        vb, lb, style_str, arch_id = self._normalize_cell_lookup_keys(
-            vol_bucket,
-            liq_bucket,
-            dominant_style,
-        )
-
         conn = self._connect()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT
-                        vol_bucket,
-                        liq_bucket,
-                        dominant_style,
-                        archetype_id,
-                        bar_timeframe,
-                        lookback_window,
-                        fast_window,
-                        slow_window,
-                        entry_quantile_threshold,
-                        exit_quantile_threshold,
-                        atr_stop_multiplier,
-                        limit_collar_atr_mult,
-                        pooled_sample_trades,
-                        pooled_sharpe,
-                        pooled_dsr,
-                        stress_passed,
-                        stress_missed_fill_rate,
-                        stress_report_json,
-                        calibrated_at,
-                        limit_collar_pct,
-                        pooled_expectancy_r,
-                        is_active,
-                        strategy_config_json
-                    FROM frozen_regime_param_table
-                    WHERE vol_bucket = %s
-                      AND liq_bucket = %s
-                      AND is_active = TRUE
-                      AND stress_passed = TRUE
-                      AND (dominant_style = %s OR dominant_style = %s OR archetype_id = %s)
-                    ORDER BY CASE WHEN dominant_style = %s THEN 0 ELSE 1 END, calibrated_at DESC
-                    LIMIT 1
-                    """,
-                    (vb, lb, style_str, arch_id.value, arch_id.value, style_str),
-                )
-                row = cur.fetchone()
-                return self._row_to_record(row) if row is not None else None
+                return self._get_frozen_params_cur(cur, vol_bucket, liq_bucket, dominant_style)
         finally:
             conn.close()
 
@@ -1239,7 +1688,12 @@ class FrozenRegimeParamTable:
         conn = self._connect()
         try:
             with conn.cursor() as cur:
-                where_clause = "WHERE is_active = TRUE" if active_only else ""
+                where_clause = (
+                    "WHERE SPLIT_PART(dominant_style, ':', 1) NOT IN ('QCAL_PENDING', 'QCAL_SNAPSHOT') "
+                    "AND is_active = TRUE"
+                    if active_only
+                    else "WHERE SPLIT_PART(dominant_style, ':', 1) NOT IN ('QCAL_PENDING', 'QCAL_SNAPSHOT')"
+                )
                 cur.execute(
                     f"""
                     SELECT
@@ -1275,6 +1729,734 @@ class FrozenRegimeParamTable:
         finally:
             conn.close()
 
+    @staticmethod
+    def _parse_json_mapping(raw_val: Any) -> Dict[str, Any]:
+        if isinstance(raw_val, str):
+            return json.loads(raw_val) if raw_val.strip() else {}
+        if isinstance(raw_val, Mapping):
+            return dict(raw_val)
+        return {}
+
+    @staticmethod
+    def _parse_optional_dt(raw_val: Any) -> Optional[datetime]:
+        if raw_val is None:
+            return None
+        if isinstance(raw_val, datetime):
+            return raw_val if raw_val.tzinfo is not None else raw_val.replace(tzinfo=timezone.utc)
+        txt = str(raw_val).strip()
+        if not txt:
+            return None
+        dt = datetime.fromisoformat(txt)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    @classmethod
+    def _assemble_proposal_from_rows(
+        cls,
+        proposal_id: str,
+        rows: Sequence[Tuple[Any, ...]],
+    ) -> QuarterlyRegimeCalibrationProposal:
+        proposed_records: List[FrozenRegimeParamRecord] = []
+        previous_records: List[FrozenRegimeParamRecord] = []
+        status = QUARTERLY_PROPOSAL_STATUS_PENDING
+        quarter_label = ""
+        as_of_dt = datetime.now(tz=timezone.utc).date()
+        created_at = datetime.now(tz=timezone.utc)
+        approver: Optional[str] = None
+        approved_at: Optional[datetime] = None
+        rejected_by: Optional[str] = None
+        rejected_at: Optional[datetime] = None
+        rolled_back_by: Optional[str] = None
+        rolled_back_at: Optional[datetime] = None
+        decision_note = ""
+        metadata: Dict[str, Any] = {}
+
+        for idx, row in enumerate(rows):
+            report_dict = cls._parse_json_mapping(row[3])
+            qmeta = cls._parse_json_mapping(report_dict.get("quarterly_proposal"))
+            if not qmeta:
+                raise QuarterlyProposalStateError(
+                    f"Corrupt quarterly proposal row for proposal_id={proposal_id!r}"
+                )
+            if idx == 0:
+                status = str(qmeta.get("status") or QUARTERLY_PROPOSAL_STATUS_PENDING)
+                quarter_label = str(qmeta.get("quarter_label") or "")
+                raw_as_of = qmeta.get("as_of_date")
+                if isinstance(raw_as_of, date) and not isinstance(raw_as_of, datetime):
+                    as_of_dt = raw_as_of
+                elif isinstance(raw_as_of, str) and raw_as_of.strip():
+                    as_of_dt = date.fromisoformat(raw_as_of.strip())
+                created_at = cls._parse_optional_dt(qmeta.get("created_at")) or created_at
+                approver = qmeta.get("approver")
+                approved_at = cls._parse_optional_dt(qmeta.get("approved_at"))
+                rejected_by = qmeta.get("rejected_by")
+                rejected_at = cls._parse_optional_dt(qmeta.get("rejected_at"))
+                rolled_back_by = qmeta.get("rolled_back_by")
+                rolled_back_at = cls._parse_optional_dt(qmeta.get("rolled_back_at"))
+                decision_note = str(qmeta.get("decision_note") or "")
+                raw_meta = qmeta.get("metadata")
+                metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+            raw_prop = qmeta.get("proposed_record")
+            if isinstance(raw_prop, Mapping):
+                proposed_records.append(FrozenRegimeParamRecord.from_dict(raw_prop))
+            raw_prev = qmeta.get("previous_record")
+            if isinstance(raw_prev, Mapping):
+                previous_records.append(FrozenRegimeParamRecord.from_dict(raw_prev))
+
+        return QuarterlyRegimeCalibrationProposal(
+            proposal_id=proposal_id,
+            status=status,
+            quarter_label=quarter_label,
+            as_of_date=as_of_dt,
+            created_at=created_at,
+            proposed_records=tuple(proposed_records),
+            previous_active_records=tuple(previous_records),
+            approver=str(approver) if approver is not None else None,
+            approved_at=approved_at,
+            rejected_by=str(rejected_by) if rejected_by is not None else None,
+            rejected_at=rejected_at,
+            rolled_back_by=str(rolled_back_by) if rolled_back_by is not None else None,
+            rolled_back_at=rolled_back_at,
+            decision_note=decision_note,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    def _upsert_staging_row_cur(
+        cur: Any,
+        *,
+        vol_bucket: str,
+        liq_bucket: str,
+        staging_style_key: str,
+        template_record: FrozenRegimeParamRecord,
+        stress_report_json: Mapping[str, Any],
+        pooled_sample_trades: int,
+        stress_missed_fill_rate: float,
+        stress_passed: bool,
+        stamped_at: datetime,
+    ) -> None:
+        cur.execute(
+            """
+            INSERT INTO frozen_regime_param_table (
+                vol_bucket,
+                liq_bucket,
+                dominant_style,
+                archetype_id,
+                strategy_archetype,
+                bar_timeframe,
+                strategy_config_json,
+                lookback_window,
+                fast_window,
+                slow_window,
+                entry_quantile_threshold,
+                exit_quantile_threshold,
+                atr_stop_multiplier,
+                limit_collar_atr_mult,
+                limit_collar_pct,
+                pooled_sample_trades,
+                pooled_expectancy_r,
+                pooled_sharpe,
+                pooled_dsr,
+                stress_passed,
+                stress_missed_fill_rate,
+                stress_report_json,
+                calibrated_at,
+                is_active
+            ) VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, FALSE
+            )
+            ON CONFLICT (vol_bucket, liq_bucket, dominant_style) DO UPDATE SET
+                archetype_id = EXCLUDED.archetype_id,
+                strategy_archetype = EXCLUDED.strategy_archetype,
+                bar_timeframe = EXCLUDED.bar_timeframe,
+                strategy_config_json = EXCLUDED.strategy_config_json,
+                lookback_window = EXCLUDED.lookback_window,
+                fast_window = EXCLUDED.fast_window,
+                slow_window = EXCLUDED.slow_window,
+                entry_quantile_threshold = EXCLUDED.entry_quantile_threshold,
+                exit_quantile_threshold = EXCLUDED.exit_quantile_threshold,
+                atr_stop_multiplier = EXCLUDED.atr_stop_multiplier,
+                limit_collar_atr_mult = EXCLUDED.limit_collar_atr_mult,
+                limit_collar_pct = EXCLUDED.limit_collar_pct,
+                pooled_sample_trades = EXCLUDED.pooled_sample_trades,
+                pooled_expectancy_r = EXCLUDED.pooled_expectancy_r,
+                pooled_sharpe = EXCLUDED.pooled_sharpe,
+                pooled_dsr = EXCLUDED.pooled_dsr,
+                stress_passed = EXCLUDED.stress_passed,
+                stress_missed_fill_rate = EXCLUDED.stress_missed_fill_rate,
+                stress_report_json = EXCLUDED.stress_report_json,
+                calibrated_at = EXCLUDED.calibrated_at,
+                is_active = FALSE
+            """,
+            (
+                vol_bucket,
+                liq_bucket,
+                staging_style_key,
+                template_record.archetype_id.value,
+                template_record.archetype_id.value,
+                template_record.bar_timeframe,
+                Json(template_record.to_params_dict()),
+                int(template_record.lookback_window),
+                int(template_record.fast_window),
+                int(template_record.slow_window),
+                Decimal(str(template_record.entry_quantile_threshold)),
+                Decimal(str(template_record.exit_quantile_threshold)),
+                Decimal(str(template_record.atr_stop_multiplier)),
+                Decimal(str(template_record.limit_collar_atr_mult)),
+                Decimal(str(template_record.limit_collar_pct)),
+                max(0, int(pooled_sample_trades)),
+                float(template_record.pooled_expectancy_r),
+                float(template_record.pooled_sharpe),
+                float(template_record.pooled_dsr),
+                bool(stress_passed),
+                max(0.0, min(1.0, float(stress_missed_fill_rate))),
+                Json(dict(stress_report_json)),
+                stamped_at,
+            ),
+        )
+
+    def stage_quarterly_proposal(
+        self,
+        records: Sequence[FrozenRegimeParamRecord],
+        *,
+        quarter_label: Optional[str] = None,
+        as_of_date: Optional[date | str] = None,
+        proposal_id: Optional[str] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> QuarterlyRegimeCalibrationProposal:
+        """Stage proposed regime cell updates as `PENDING_APPROVAL` without altering live active rows (`I6.2`).
+
+        Fails closed with `QuarterlyProposalBlockedError` whenever `FREEZE_RSI_PROPOSALS` is active.
+        """
+        rec_list = list(records or ())
+        if not rec_list:
+            raise ValueError("Cannot stage quarterly regime calibration proposal with empty records")
+
+        seen_cells: set[Tuple[str, str, str]] = set()
+        for rec in rec_list:
+            rec.validate()
+            cell_key = (rec.vol_bucket.value, rec.liq_bucket.value, rec.archetype_id.value)
+            if cell_key in seen_cells:
+                raise ValueError(
+                    f"Duplicate cell {cell_key!r} in quarterly regime calibration proposal"
+                )
+            seen_cells.add(cell_key)
+
+        if isinstance(as_of_date, datetime):
+            eff_as_of = as_of_date.date()
+        elif isinstance(as_of_date, date):
+            eff_as_of = as_of_date
+        elif isinstance(as_of_date, str) and as_of_date.strip():
+            eff_as_of = date.fromisoformat(as_of_date.strip())
+        else:
+            eff_as_of = datetime.now(tz=ET_TZ).date()
+
+        eff_quarter = str(quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
+        clean_id = _validate_proposal_id(proposal_id, eff_quarter)
+        now_utc = datetime.now(tz=timezone.utc)
+        extra_meta = dict(metadata or {})
+
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    if is_rsi_proposals_frozen(self._dsn, cur=cur):
+                        raise QuarterlyProposalBlockedError(
+                            f"Quarterly regime calibration staging blocked: {FLAG_FREEZE_RSI_PROPOSALS} is active"
+                        )
+                    cur.execute(
+                        """
+                        SELECT 1
+                        FROM frozen_regime_param_table
+                        WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_PENDING'
+                          AND SPLIT_PART(dominant_style, ':', 3) = %s
+                        LIMIT 1
+                        """,
+                        (clean_id,),
+                    )
+                    if cur.fetchone() is not None:
+                        raise QuarterlyProposalStateError(
+                            f"Quarterly regime calibration proposal_id={clean_id!r} already exists"
+                        )
+
+                    for rec in rec_list:
+                        staging_key = _build_qcal_style_key(
+                            _QCAL_PENDING_STYLE_PREFIX,
+                            rec.archetype_id,
+                            clean_id,
+                        )
+                        payload = dict(rec.stress_report_json or {})
+                        payload["quarterly_proposal"] = {
+                            "proposal_id": clean_id,
+                            "status": QUARTERLY_PROPOSAL_STATUS_PENDING,
+                            "quarter_label": eff_quarter,
+                            "as_of_date": eff_as_of.isoformat(),
+                            "created_at": now_utc.isoformat(),
+                            "target_vol_bucket": rec.vol_bucket.value,
+                            "target_liq_bucket": rec.liq_bucket.value,
+                            "target_dominant_style": str(rec.dominant_style).strip().upper(),
+                            "target_archetype_id": rec.archetype_id.value,
+                            "proposed_record": replace(rec, is_active=True).to_dict(),
+                            "previous_record": None,
+                            "had_previous_active": None,
+                            "approver": None,
+                            "approved_at": None,
+                            "rejected_by": None,
+                            "rejected_at": None,
+                            "rolled_back_by": None,
+                            "rolled_back_at": None,
+                            "decision_note": "",
+                            "metadata": extra_meta,
+                        }
+                        self._upsert_staging_row_cur(
+                            cur,
+                            vol_bucket=rec.vol_bucket.value,
+                            liq_bucket=rec.liq_bucket.value,
+                            staging_style_key=staging_key,
+                            template_record=rec,
+                            stress_report_json=payload,
+                            pooled_sample_trades=int(rec.pooled_sample_trades),
+                            stress_missed_fill_rate=float(rec.stress_missed_fill_rate),
+                            stress_passed=bool(rec.stress_passed),
+                            stamped_at=now_utc,
+                        )
+        finally:
+            conn.close()
+
+        return QuarterlyRegimeCalibrationProposal(
+            proposal_id=clean_id,
+            status=QUARTERLY_PROPOSAL_STATUS_PENDING,
+            quarter_label=eff_quarter,
+            as_of_date=eff_as_of,
+            created_at=now_utc,
+            proposed_records=tuple(replace(r, is_active=True) for r in rec_list),
+            previous_active_records=(),
+            metadata=extra_meta,
+        )
+
+    def get_quarterly_proposal(
+        self,
+        proposal_id: str,
+    ) -> Optional[QuarterlyRegimeCalibrationProposal]:
+        """Fetch a staged/decided quarterly regime calibration proposal by `proposal_id`."""
+        clean_id = _validate_proposal_id(proposal_id, "q")
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT vol_bucket, liq_bucket, dominant_style, stress_report_json
+                    FROM frozen_regime_param_table
+                    WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_PENDING'
+                      AND SPLIT_PART(dominant_style, ':', 3) = %s
+                    ORDER BY vol_bucket, liq_bucket, dominant_style
+                    """,
+                    (clean_id,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    return None
+                return self._assemble_proposal_from_rows(clean_id, rows)
+        finally:
+            conn.close()
+
+    def list_quarterly_proposals(
+        self,
+        *,
+        status: Optional[str] = None,
+    ) -> List[QuarterlyRegimeCalibrationProposal]:
+        """List quarterly regime calibration proposals ordered by `created_at DESC`."""
+        target_status = str(status).strip().upper() if status is not None else None
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        SPLIT_PART(dominant_style, ':', 3) AS proposal_id,
+                        vol_bucket,
+                        liq_bucket,
+                        dominant_style,
+                        stress_report_json
+                    FROM frozen_regime_param_table
+                    WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_PENDING'
+                    ORDER BY calibrated_at DESC, vol_bucket, liq_bucket, dominant_style
+                    """
+                )
+                grouped: Dict[str, List[Tuple[Any, ...]]] = {}
+                for row in cur.fetchall():
+                    pid = str(row[0] or "").strip()
+                    if not pid:
+                        continue
+                    grouped.setdefault(pid, []).append(row[1:])
+        finally:
+            conn.close()
+
+        proposals: List[QuarterlyRegimeCalibrationProposal] = []
+        for pid, p_rows in grouped.items():
+            prop = self._assemble_proposal_from_rows(pid, p_rows)
+            if target_status is None or prop.status.upper() == target_status:
+                proposals.append(prop)
+        proposals.sort(key=lambda p: p.created_at, reverse=True)
+        return proposals
+
+    def approve_quarterly_proposal(
+        self,
+        proposal_id: str,
+        *,
+        approver: str,
+        decision_note: str = "",
+    ) -> QuarterlyRegimeCalibrationProposal:
+        """L2 human sign-off: atomically snapshot prior active cell(s) and promote staged proposal to live active table."""
+        clean_id = _validate_proposal_id(proposal_id, "q")
+        clean_approver = str(approver or "").strip()
+        if not clean_approver:
+            raise ValueError("approver must be a non-empty human identifier for L2 regime approval")
+        clean_note = str(decision_note or "").strip()
+        now_utc = datetime.now(tz=timezone.utc)
+
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT vol_bucket, liq_bucket, dominant_style, stress_report_json
+                        FROM frozen_regime_param_table
+                        WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_PENDING'
+                          AND SPLIT_PART(dominant_style, ':', 3) = %s
+                        ORDER BY vol_bucket, liq_bucket, dominant_style
+                        FOR UPDATE
+                        """,
+                        (clean_id,),
+                    )
+                    rows = cur.fetchall()
+                    if not rows:
+                        raise QuarterlyProposalStateError(
+                            f"Quarterly regime calibration proposal {clean_id!r} not found"
+                        )
+
+                    updated_rows: List[Tuple[Any, ...]] = []
+                    for vb_s, lb_s, staging_key, raw_report in rows:
+                        report_dict = self._parse_json_mapping(raw_report)
+                        qmeta = self._parse_json_mapping(report_dict.get("quarterly_proposal"))
+                        cur_status = str(qmeta.get("status") or "")
+                        if cur_status != QUARTERLY_PROPOSAL_STATUS_PENDING:
+                            raise QuarterlyProposalStateError(
+                                f"Quarterly proposal {clean_id!r} cannot be approved from status={cur_status!r}"
+                            )
+                        raw_prop = qmeta.get("proposed_record")
+                        if not isinstance(raw_prop, Mapping):
+                            raise QuarterlyProposalStateError(
+                                f"Quarterly proposal {clean_id!r} missing proposed_record payload"
+                            )
+                        proposed_rec = replace(
+                            FrozenRegimeParamRecord.from_dict(raw_prop),
+                            is_active=True,
+                        )
+                        proposed_rec.validate()
+
+                        prev_active = self._get_frozen_params_cur(
+                            cur,
+                            proposed_rec.vol_bucket,
+                            proposed_rec.liq_bucket,
+                            proposed_rec.dominant_style,
+                        )
+                        snap_key = _build_qcal_style_key(
+                            _QCAL_SNAPSHOT_STYLE_PREFIX,
+                            proposed_rec.archetype_id,
+                            clean_id,
+                        )
+                        snap_template = prev_active if prev_active is not None else proposed_rec
+                        snap_payload = {
+                            "quarterly_snapshot": {
+                                "proposal_id": clean_id,
+                                "captured_at": now_utc.isoformat(),
+                                "captured_by": clean_approver,
+                                "had_previous_active": prev_active is not None,
+                                "target_vol_bucket": proposed_rec.vol_bucket.value,
+                                "target_liq_bucket": proposed_rec.liq_bucket.value,
+                                "target_dominant_style": str(proposed_rec.dominant_style).strip().upper(),
+                                "target_archetype_id": proposed_rec.archetype_id.value,
+                                "previous_record": (
+                                    prev_active.to_dict() if prev_active is not None else None
+                                ),
+                            }
+                        }
+                        self._upsert_staging_row_cur(
+                            cur,
+                            vol_bucket=proposed_rec.vol_bucket.value,
+                            liq_bucket=proposed_rec.liq_bucket.value,
+                            staging_style_key=snap_key,
+                            template_record=snap_template,
+                            stress_report_json=snap_payload,
+                            pooled_sample_trades=(
+                                int(prev_active.pooled_sample_trades) if prev_active is not None else 0
+                            ),
+                            stress_missed_fill_rate=(
+                                float(prev_active.stress_missed_fill_rate)
+                                if prev_active is not None
+                                else 0.0
+                            ),
+                            stress_passed=bool(prev_active.stress_passed) if prev_active is not None else False,
+                            stamped_at=now_utc,
+                        )
+
+                        # Promote proposed record to live active table atomically inside the same TX
+                        self._upsert_record_cur(cur, proposed_rec)
+
+                        qmeta["status"] = QUARTERLY_PROPOSAL_STATUS_APPROVED
+                        qmeta["approver"] = clean_approver
+                        qmeta["approved_at"] = now_utc.isoformat()
+                        qmeta["decision_note"] = clean_note
+                        qmeta["had_previous_active"] = prev_active is not None
+                        qmeta["previous_record"] = (
+                            prev_active.to_dict() if prev_active is not None else None
+                        )
+                        report_dict["quarterly_proposal"] = qmeta
+                        cur.execute(
+                            """
+                            UPDATE frozen_regime_param_table
+                            SET stress_report_json = %s,
+                                calibrated_at = %s,
+                                is_active = FALSE
+                            WHERE vol_bucket = %s
+                              AND liq_bucket = %s
+                              AND dominant_style = %s
+                            """,
+                            (Json(report_dict), now_utc, vb_s, lb_s, staging_key),
+                        )
+                        updated_rows.append((vb_s, lb_s, staging_key, report_dict))
+
+                    return self._assemble_proposal_from_rows(clean_id, updated_rows)
+        finally:
+            conn.close()
+
+    def reject_quarterly_proposal(
+        self,
+        proposal_id: str,
+        *,
+        reviewer: str,
+        reason: str = "",
+    ) -> QuarterlyRegimeCalibrationProposal:
+        """Mark a `PENDING_APPROVAL` quarterly proposal `REJECTED` without modifying live active rows."""
+        clean_id = _validate_proposal_id(proposal_id, "q")
+        clean_reviewer = str(reviewer or "").strip()
+        if not clean_reviewer:
+            raise ValueError("reviewer must be a non-empty identifier")
+        clean_reason = str(reason or "").strip()
+        now_utc = datetime.now(tz=timezone.utc)
+
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT vol_bucket, liq_bucket, dominant_style, stress_report_json
+                        FROM frozen_regime_param_table
+                        WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_PENDING'
+                          AND SPLIT_PART(dominant_style, ':', 3) = %s
+                        ORDER BY vol_bucket, liq_bucket, dominant_style
+                        FOR UPDATE
+                        """,
+                        (clean_id,),
+                    )
+                    rows = cur.fetchall()
+                    if not rows:
+                        raise QuarterlyProposalStateError(
+                            f"Quarterly regime calibration proposal {clean_id!r} not found"
+                        )
+                    updated_rows: List[Tuple[Any, ...]] = []
+                    for vb_s, lb_s, staging_key, raw_report in rows:
+                        report_dict = self._parse_json_mapping(raw_report)
+                        qmeta = self._parse_json_mapping(report_dict.get("quarterly_proposal"))
+                        cur_status = str(qmeta.get("status") or "")
+                        if cur_status != QUARTERLY_PROPOSAL_STATUS_PENDING:
+                            raise QuarterlyProposalStateError(
+                                f"Quarterly proposal {clean_id!r} cannot be rejected from status={cur_status!r}"
+                            )
+                        qmeta["status"] = QUARTERLY_PROPOSAL_STATUS_REJECTED
+                        qmeta["rejected_by"] = clean_reviewer
+                        qmeta["rejected_at"] = now_utc.isoformat()
+                        qmeta["decision_note"] = clean_reason
+                        report_dict["quarterly_proposal"] = qmeta
+                        cur.execute(
+                            """
+                            UPDATE frozen_regime_param_table
+                            SET stress_report_json = %s,
+                                calibrated_at = %s,
+                                is_active = FALSE
+                            WHERE vol_bucket = %s
+                              AND liq_bucket = %s
+                              AND dominant_style = %s
+                            """,
+                            (Json(report_dict), now_utc, vb_s, lb_s, staging_key),
+                        )
+                        updated_rows.append((vb_s, lb_s, staging_key, report_dict))
+                    return self._assemble_proposal_from_rows(clean_id, updated_rows)
+        finally:
+            conn.close()
+
+    def rollback_quarterly_proposal(
+        self,
+        proposal_id: str,
+        *,
+        actor: str,
+        reason: str = "",
+    ) -> QuarterlyRegimeCalibrationProposal:
+        """Atomically restore the prior `frozen_regime_param_table` snapshot captured at approval time."""
+        clean_id = _validate_proposal_id(proposal_id, "q")
+        clean_actor = str(actor or "").strip()
+        if not clean_actor:
+            raise ValueError("actor must be a non-empty identifier for quarterly regime rollback")
+        clean_reason = str(reason or "").strip()
+        now_utc = datetime.now(tz=timezone.utc)
+
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT vol_bucket, liq_bucket, dominant_style, stress_report_json
+                        FROM frozen_regime_param_table
+                        WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_PENDING'
+                          AND SPLIT_PART(dominant_style, ':', 3) = %s
+                        ORDER BY vol_bucket, liq_bucket, dominant_style
+                        FOR UPDATE
+                        """,
+                        (clean_id,),
+                    )
+                    prop_rows = cur.fetchall()
+                    if not prop_rows:
+                        raise QuarterlyProposalStateError(
+                            f"Quarterly regime calibration proposal {clean_id!r} not found"
+                        )
+                    cur.execute(
+                        """
+                        SELECT vol_bucket, liq_bucket, archetype_id, dominant_style, stress_report_json
+                        FROM frozen_regime_param_table
+                        WHERE SPLIT_PART(dominant_style, ':', 1) = 'QCAL_SNAPSHOT'
+                          AND SPLIT_PART(dominant_style, ':', 3) = %s
+                        ORDER BY vol_bucket, liq_bucket, dominant_style
+                        FOR UPDATE
+                        """,
+                        (clean_id,),
+                    )
+                    snap_rows = cur.fetchall()
+                    snap_by_cell: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+                    for s_vb, s_lb, s_arch, _s_style, s_raw in snap_rows:
+                        s_report = self._parse_json_mapping(s_raw)
+                        s_meta = self._parse_json_mapping(s_report.get("quarterly_snapshot"))
+                        if s_meta:
+                            snap_by_cell[(str(s_vb), str(s_lb), str(s_arch))] = s_meta
+
+                    updated_rows: List[Tuple[Any, ...]] = []
+                    for vb_s, lb_s, staging_key, raw_report in prop_rows:
+                        report_dict = self._parse_json_mapping(raw_report)
+                        qmeta = self._parse_json_mapping(report_dict.get("quarterly_proposal"))
+                        cur_status = str(qmeta.get("status") or "")
+                        if cur_status != QUARTERLY_PROPOSAL_STATUS_APPROVED:
+                            raise QuarterlyProposalStateError(
+                                f"Quarterly proposal {clean_id!r} cannot be rolled back from status={cur_status!r}"
+                            )
+                        target_arch = str(qmeta.get("target_archetype_id") or "")
+                        target_style = str(qmeta.get("target_dominant_style") or target_arch)
+                        snap_meta = snap_by_cell.get((str(vb_s), str(lb_s), target_arch))
+                        if snap_meta is None:
+                            raise QuarterlyProposalStateError(
+                                f"Missing rollback snapshot for proposal {clean_id!r} cell=({vb_s}, {lb_s}, {target_arch})"
+                            )
+
+                        if snap_meta.get("had_previous_active") and isinstance(
+                            snap_meta.get("previous_record"), Mapping
+                        ):
+                            prev_rec = replace(
+                                FrozenRegimeParamRecord.from_dict(snap_meta["previous_record"]),
+                                is_active=True,
+                            )
+                            self._upsert_record_cur(cur, prev_rec)
+                        else:
+                            self._deactivate_cell_cur(cur, str(vb_s), str(lb_s), target_style)
+
+                        qmeta["status"] = QUARTERLY_PROPOSAL_STATUS_ROLLED_BACK
+                        qmeta["rolled_back_by"] = clean_actor
+                        qmeta["rolled_back_at"] = now_utc.isoformat()
+                        qmeta["decision_note"] = clean_reason or str(qmeta.get("decision_note") or "")
+                        report_dict["quarterly_proposal"] = qmeta
+                        cur.execute(
+                            """
+                            UPDATE frozen_regime_param_table
+                            SET stress_report_json = %s,
+                                calibrated_at = %s,
+                                is_active = FALSE
+                            WHERE vol_bucket = %s
+                              AND liq_bucket = %s
+                              AND dominant_style = %s
+                            """,
+                            (Json(report_dict), now_utc, vb_s, lb_s, staging_key),
+                        )
+                        updated_rows.append((vb_s, lb_s, staging_key, report_dict))
+
+                    return self._assemble_proposal_from_rows(clean_id, updated_rows)
+        finally:
+            conn.close()
+
+
+def approve_quarterly_regime_calibration(
+    proposal_id: str,
+    *,
+    approver: str,
+    decision_note: str = "",
+    dsn: Optional[str] = None,
+    param_table: Optional[FrozenRegimeParamTable] = None,
+) -> QuarterlyRegimeCalibrationProposal:
+    """L2 human approval entrypoint promoting a staged quarterly calibration proposal to live active table."""
+    table = param_table if param_table is not None else FrozenRegimeParamTable(dsn=dsn)
+    return table.approve_quarterly_proposal(
+        proposal_id,
+        approver=approver,
+        decision_note=decision_note,
+    )
+
+
+def reject_quarterly_regime_calibration(
+    proposal_id: str,
+    *,
+    reviewer: str,
+    reason: str = "",
+    dsn: Optional[str] = None,
+    param_table: Optional[FrozenRegimeParamTable] = None,
+) -> QuarterlyRegimeCalibrationProposal:
+    """Reject a staged `PENDING_APPROVAL` quarterly calibration proposal."""
+    table = param_table if param_table is not None else FrozenRegimeParamTable(dsn=dsn)
+    return table.reject_quarterly_proposal(
+        proposal_id,
+        reviewer=reviewer,
+        reason=reason,
+    )
+
+
+def rollback_quarterly_regime_calibration(
+    proposal_id: str,
+    *,
+    actor: str,
+    reason: str = "",
+    dsn: Optional[str] = None,
+    param_table: Optional[FrozenRegimeParamTable] = None,
+) -> QuarterlyRegimeCalibrationProposal:
+    """Rollback an approved quarterly calibration proposal to its pre-approval snapshot."""
+    table = param_table if param_table is not None else FrozenRegimeParamTable(dsn=dsn)
+    return table.rollback_quarterly_proposal(
+        proposal_id,
+        actor=actor,
+        reason=reason,
+    )
+
 
 @dataclass(frozen=True)
 class RegimeCandidateEvaluation:
@@ -1299,6 +2481,12 @@ class RegimeCandidateEvaluation:
     by_fdr_q_value: float = 1.0
     oos_event_count: int = 0
     pooled_expectancy_r: float = 0.0
+    independent_trading_days: int = 0
+    session_clustered_se: float = 0.0
+    by_fdr_hurdle_delta_r: float = 0.0
+    h0_hysteresis_margin_r: float = 0.0
+    cleared_h0_hysteresis: bool = False
+    significance_alpha: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -1312,6 +2500,11 @@ class RegimeCellCalibrationResult:
     selected_record: Optional[FrozenRegimeParamRecord]
     evaluated_candidates: Tuple[RegimeCandidateEvaluation, ...]
     persisted: bool
+    independent_trading_days: int = 0
+    retained_h0: bool = True
+    h0_retention_reason: str = ""
+    staged_proposal_id: Optional[str] = None
+    staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
 
 
 @dataclass(frozen=True)
@@ -1335,6 +2528,10 @@ class _PanelCalibrationContext:
     alpha_scores_by_symbol: Optional[Mapping[str, Sequence[Tuple[int, float]]]] = None
     total_family_trials: Optional[int] = None
     holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS
+    panel_staging_deferred: bool = False
+    quarter_label: Optional[str] = None
+    as_of_date: Optional[date] = None
+    system_config: Optional[SystemConfig] = None
 
 
 class CausalMarketMicrostructureEstimator:
@@ -1812,6 +3009,9 @@ def _summarize_cell_calibration_outcome(
         "pooled_dsr": float(rep.pooled_dsr),
         "stress_missed_fill_rate": float(rep.stress_missed_fill_rate),
         "oos_event_count": int(rep.oos_event_count),
+        "independent_trading_days": int(res.independent_trading_days),
+        "retained_h0": bool(res.retained_h0),
+        "h0_retention_reason": str(res.h0_retention_reason or ""),
         "representative_params": dict(rep.params or {}),
         "evaluated_candidates_summary": ev_summaries,
     }
@@ -1915,6 +3115,8 @@ def _run_panel_cell_calibration_task(
         min_pooled_sample_trades=task["min_pooled_sample_trades"],
         max_missed_fill_rate=task["max_missed_fill_rate"],
         venue_name=task["venue_name"],
+        system_config=task.get("system_config"),
+        min_independent_trading_days=task.get("min_independent_trading_days"),
     )
     res = worker_calibrator.calibrate_regime_cell(
         vol_bucket=task["vol_bucket"],
@@ -1967,9 +3169,21 @@ class OfflineRegimePanelCalibrator:
         min_pooled_sample_trades: int = MIN_POOLED_REGIME_SAMPLE_TRADES,
         max_missed_fill_rate: float = MAX_LIMIT_COLLAR_MISSED_FILL_RATE,
         venue_name: str = "ALPACA",
+        system_config: Optional[SystemConfig] = None,
+        min_independent_trading_days: Optional[int] = None,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
-        self._runner = runner or IsomorphicBacktestRunner(dsn=self._dsn, venue_name=venue_name)
+        self._system_config = system_config if system_config is not None else SystemConfig()
+        self._min_independent_trading_days = (
+            max(1, int(min_independent_trading_days))
+            if min_independent_trading_days is not None
+            else resolve_min_independent_trading_days(self._system_config)
+        )
+        self._runner = runner or IsomorphicBacktestRunner(
+            dsn=self._dsn,
+            venue_name=venue_name,
+            system_config=self._system_config,
+        )
         self._falsifier = falsifier or StressFalsifier(
             self._runner,
             max_missed_fill_rate=max_missed_fill_rate,
@@ -1981,10 +3195,15 @@ class OfflineRegimePanelCalibrator:
         self._max_missed_fill_rate = min(1.0, max(0.0, float(max_missed_fill_rate)))
         self._venue_name = str(venue_name or "ALPACA").strip().upper()
         self._pending_panel_context: Optional[_PanelCalibrationContext] = None
+        self._last_staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
 
     @property
     def param_table(self) -> Optional[FrozenRegimeParamTable]:
         return self._param_table
+
+    @property
+    def last_staged_proposal(self) -> Optional[QuarterlyRegimeCalibrationProposal]:
+        return self._last_staged_proposal
 
     def _clear_runner_last_refs(self) -> None:
         """Clears retained disposed PyO3/actor references on `_runner` after calibration."""
@@ -2254,8 +3473,11 @@ class OfflineRegimePanelCalibrator:
         conditional_events: Optional[Sequence[ConditionalSwingEvent | Tuple[Any, ...]]] = None,
         total_family_trials: Optional[int] = None,
         holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
+        quarter_label: Optional[str] = None,
+        as_of_date: Optional[date] = None,
+        system_config: Optional[SystemConfig] = None,
     ) -> RegimeCellCalibrationResult:
-        """Calibrates a single `(vol_bucket, liq_bucket, dominant_style)` cell and persists the winner."""
+        """Calibrates a single `(vol_bucket, liq_bucket, dominant_style)` cell and stages departing winners for L2 approval."""
         vb = (
             vol_bucket
             if isinstance(vol_bucket, VolBucket)
@@ -2300,6 +3522,11 @@ class OfflineRegimePanelCalibrator:
         )
         if not grid:
             raise ValueError(f"Empty candidate_param_grid for {arch_id.value}")
+        if len(grid) > MAX_QUARTERLY_CALIBRATOR_SPECS:
+            raise ValueError(
+                f"candidate_param_grid exceeds MAX_QUARTERLY_CALIBRATOR_SPECS="
+                f"{MAX_QUARTERLY_CALIBRATOR_SPECS}: got {len(grid)}"
+            )
 
         pending_ctx = self._pending_panel_context
         eff_exec_grid = execution_spec_grid or (
@@ -2321,6 +3548,20 @@ class OfflineRegimePanelCalibrator:
             pending_ctx.holding_horizon_sessions
             if pending_ctx is not None and holding_horizon_sessions == DEFAULT_SWING_HORIZON_SESSIONS
             else holding_horizon_sessions
+        )
+        eff_quarter_label = quarter_label or (
+            pending_ctx.quarter_label if pending_ctx is not None else None
+        )
+        eff_as_of_date = as_of_date or (
+            pending_ctx.as_of_date if pending_ctx is not None else None
+        )
+        eff_sys_cfg = (
+            system_config
+            or (pending_ctx.system_config if pending_ctx is not None else None)
+            or self._system_config
+        )
+        panel_staging_deferred = (
+            bool(pending_ctx.panel_staging_deferred) if pending_ctx is not None else False
         )
 
         has_custom_exec_in_grid = any("execution_spec" in cand for cand in grid)
@@ -2354,6 +3595,10 @@ class OfflineRegimePanelCalibrator:
                 conditional_events=conditional_events,
                 total_family_trials=eff_family_trials,
                 holding_horizon_sessions=eff_horizon_sess,
+                quarter_label=eff_quarter_label,
+                as_of_date=eff_as_of_date,
+                system_config=eff_sys_cfg,
+                panel_staging_deferred=panel_staging_deferred,
             )
 
         evaluations: List[RegimeCandidateEvaluation] = []
@@ -2500,10 +3745,32 @@ class OfflineRegimePanelCalibrator:
         )
         selected = survivors[0].frozen_record if survivors else None
         persisted = False
-        if persist and self._param_table is not None:
+        staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
+        if persist and self._param_table is not None and not panel_staging_deferred:
             if selected is not None:
-                self._param_table.upsert_record(selected)
-                persisted = True
+                existing_active = (
+                    self._param_table.get_frozen_params(vb, lb, style_key)
+                    if hasattr(self._param_table, "get_frozen_params")
+                    else None
+                )
+                if (
+                    existing_active is not None
+                    and records_differ_from_active(selected, existing_active)
+                    and hasattr(self._param_table, "stage_quarterly_proposal")
+                ):
+                    staged_proposal = self._param_table.stage_quarterly_proposal(
+                        [selected],
+                        quarter_label=eff_quarter_label,
+                        as_of_date=eff_as_of_date,
+                        metadata={
+                            "source": "calibrate_regime_cell",
+                            "cell": f"{vb.value}:{lb.value}:{style_key}",
+                        },
+                    )
+                    self._last_staged_proposal = staged_proposal
+                else:
+                    self._param_table.upsert_record(selected)
+                    persisted = True
             elif hasattr(self._param_table, "deactivate_cell"):
                 self._param_table.deactivate_cell(vb, lb, style_key)
 
@@ -2515,6 +3782,10 @@ class OfflineRegimePanelCalibrator:
             selected_record=selected,
             evaluated_candidates=tuple(evaluations),
             persisted=persisted,
+            retained_h0=True,
+            h0_retention_reason="H0_ONLY_SPEC_GRID",
+            staged_proposal_id=(staged_proposal.proposal_id if staged_proposal is not None else None),
+            staged_proposal=staged_proposal,
         )
 
     def _calibrate_cell_walk_forward_counterfactual(
@@ -2535,8 +3806,27 @@ class OfflineRegimePanelCalibrator:
         conditional_events: Optional[Sequence[ConditionalSwingEvent | Tuple[Any, ...]]],
         total_family_trials: Optional[int],
         holding_horizon_sessions: int,
+        quarter_label: Optional[str] = None,
+        as_of_date: Optional[date] = None,
+        system_config: Optional[SystemConfig] = None,
+        panel_staging_deferred: bool = False,
     ) -> RegimeCellCalibrationResult:
-        """Executes 3x2 Walk-Forward counterfactual calibration on conditional Top-K swing events vs `H_0`."""
+        """Executes 3x2 Walk-Forward counterfactual calibration on conditional Top-K swing events vs `H_0`.
+
+        Enforces `I6.2` / `S5` statistical and governance gates:
+        - Discrete candidate grid strictly bounded to `<= MAX_QUARTERLY_CALIBRATOR_SPECS` (12) with `H0` at index 0.
+        - `>= 60` independent NY trading days required per cell before departing from conservative baseline `H0`.
+        - Session-clustered SE + Bartlett HAC SE + Student-`t_{G-1}` BY-FDR at `learning.significance_alpha`.
+        - Empirical Breiman 1-SE `H0` hysteresis (`mean_delta_r > by_fdr_hurdle_delta_r + effective_se`).
+        - L2 human approval staging (`PENDING_APPROVAL`): never silently overwrites live active table.
+        """
+        eff_sys_cfg = system_config if system_config is not None else self._system_config
+        sig_alpha = resolve_significance_alpha(eff_sys_cfg)
+        min_indep_days = (
+            self._min_independent_trading_days
+            if system_config is None
+            else resolve_min_independent_trading_days(eff_sys_cfg)
+        )
         bar_tf = str(grid[0].get("bar_timeframe", "15m")).strip() or "15m"
         primary_step_ns = _TF_BAR_SPECS.get(bar_tf.lower(), _TF_BAR_SPECS["15m"])[2]
 
@@ -2563,30 +3853,27 @@ class OfflineRegimePanelCalibrator:
                 [b for b in all_b if _bar_step_ns(b) in (primary_step_ns, 60_000_000_000)] or prim
             )
 
-        # Normalize ExecutionSpec grid, always anchoring H0 = FIRST_WINDOW_IMMEDIATE x COLLARED_TWAP
-        h0_spec = ExecutionSpec(
+        # Normalize & cap ExecutionSpec grid to <= 12 discrete specs anchored on H0 at index 0
+        h0_anchor = ExecutionSpec(
             trigger_policy=TriggerPolicy.FIRST_WINDOW_IMMEDIATE,
             exec_algorithm=ExecAlgorithm.COLLARED_TWAP,
             window_quantile=None,
             bar_timeframe=bar_tf,
         )
-        raw_exec_list: List[ExecutionSpec] = [h0_spec]
-        # `ALPHA_SWING_EXECUTION` operates strictly on opening-window `H0` (`FIRST_WINDOW_IMMEDIATE`
-        # + `COLLARED_TWAP`) per `ADR-0033`; evaluating intraday breakout/AVWAP specs wastes 5/6 of
-        # CPU time across 100-session `1m` windows and stalls the `3600s` daemon cycle ceiling.
         default_exec_grid: Sequence[ExecutionSpec] = (
-            (h0_spec,)
+            (h0_anchor,)
             if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
             else DEFAULT_EXECUTION_SPEC_GRID
         )
-        for es in (execution_spec_grid or default_exec_grid):
-            norm_es = (
-                replace(es, bar_timeframe=bar_tf)
-                if isinstance(es, ExecutionSpec)
-                else ExecutionSpec.from_dict(es, default_bar_timeframe=bar_tf)
+        raw_exec_list: List[ExecutionSpec] = list(
+            normalize_quarterly_spec_grid(
+                execution_spec_grid,
+                bar_timeframe=bar_tf,
+                default_specs=default_exec_grid,
+                max_specs=MAX_QUARTERLY_CALIBRATOR_SPECS,
             )
-            if norm_es not in raw_exec_list:
-                raw_exec_list.append(norm_es)
+        )
+        h0_spec = raw_exec_list[0]
 
         # Extract or normalize conditional Top-K swing events [tau, tau + h]
         events: List[ConditionalSwingEvent] = []
@@ -2636,6 +3923,14 @@ class OfflineRegimePanelCalibrator:
             )
 
         if len(events) < self._min_pooled_sample_trades:
+            raw_ev_days = len(
+                {
+                    datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=timezone.utc)
+                    .astimezone(ET_TZ)
+                    .date()
+                    for ev in events
+                }
+            )
             fail_reason = (
                 f"Insufficient conditional Top-K OOS events: {len(events)} < {self._min_pooled_sample_trades}"
             )
@@ -2655,6 +3950,8 @@ class OfflineRegimePanelCalibrator:
                 frozen_record=None,
                 execution_spec=h0_spec,
                 oos_event_count=len(events),
+                independent_trading_days=raw_ev_days,
+                significance_alpha=sig_alpha,
             )
             ev_fail_res = RegimeCellCalibrationResult(
                 vol_bucket=vb,
@@ -2664,17 +3961,26 @@ class OfflineRegimePanelCalibrator:
                 selected_record=None,
                 evaluated_candidates=(ev_fail,),
                 persisted=False,
+                independent_trading_days=raw_ev_days,
+                retained_h0=True,
+                h0_retention_reason="INSUFFICIENT_OOS_EVENTS",
             )
             audit_summary = _summarize_cell_calibration_outcome(ev_fail_res, bar_timeframe=bar_tf)
-            if persist and self._param_table is not None:
-                _persist_failed_cell_audit(
-                    self._param_table,
-                    vol_bucket=vb,
-                    liq_bucket=lb,
-                    dominant_style=style_key,
-                    audit_summary=audit_summary,
+            if persist and self._param_table is not None and not panel_staging_deferred:
+                existing_active = (
+                    self._param_table.get_frozen_params(vb, lb, style_key)
+                    if hasattr(self._param_table, "get_frozen_params")
+                    else None
                 )
-            if persist:
+                if existing_active is None:
+                    _persist_failed_cell_audit(
+                        self._param_table,
+                        vol_bucket=vb,
+                        liq_bucket=lb,
+                        dominant_style=style_key,
+                        audit_summary=audit_summary,
+                    )
+            if persist and not panel_staging_deferred:
                 _log_cell_calibration_outcome(
                     vol_bucket=vb,
                     liq_bucket=lb,
@@ -2684,13 +3990,22 @@ class OfflineRegimePanelCalibrator:
                 )
             return ev_fail_res
 
-        # Anchored chronological Walk-Forward IS/OOS splits
+        # Anchored chronological Walk-Forward IS/OOS splits (preserve >= min_indep_days OOS dates whenever available)
         n_total = len(events)
         min_req = self._min_pooled_sample_trades
-        if n_total == min_req:
+        all_ev_dates = [
+            datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=timezone.utc)
+            .astimezone(ET_TZ)
+            .date()
+            for ev in events
+        ]
+        if len(grid) <= 1 or n_total == min_req:
             is_init = 0
         else:
             is_init = min(n_total - min_req, max(4, int(round(n_total * 0.30))))
+            if len(set(all_ev_dates)) >= min_indep_days:
+                while is_init > 0 and len(set(all_ev_dates[is_init:])) < min_indep_days:
+                    is_init -= 1
         oos_span = n_total - is_init
         n_folds = min(4, max(2 if is_init == 0 else 1, oos_span // max(5, min_req // 4)))
         fold_step = max(1, oos_span // n_folds)
@@ -2701,10 +4016,10 @@ class OfflineRegimePanelCalibrator:
             if f_start < f_end:
                 fold_ranges.append((f_start, f_end))
 
-        eff_family_trials = max(
-            int(total_family_trials or 0),
-            TOTAL_3X2_REGIME_CELLS * len(grid) * len(raw_exec_list),
-            len(grid) * len(raw_exec_list),
+        eff_family_trials = (
+            max(int(total_family_trials), len(raw_exec_list))
+            if total_family_trials is not None
+            else len(raw_exec_list)
         )
 
         def _spec_key(es: ExecutionSpec) -> Tuple[str, str, Optional[str], str]:
@@ -2827,10 +4142,9 @@ class OfflineRegimePanelCalibrator:
                         oos_items_by_spec[s_key].append(w_item)
 
             n_oos = len(oos_events_all)
-            ny_tz = ZoneInfo("America/New_York")
             ev_dates = [
                 datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=timezone.utc)
-                .astimezone(ny_tz)
+                .astimezone(ET_TZ)
                 .date()
                 for ev in oos_events_all
             ]
@@ -2840,7 +4154,8 @@ class OfflineRegimePanelCalibrator:
                 if d_ev not in seen_dates:
                     seen_dates.add(d_ev)
                     ordered_dates.append(d_ev)
-            use_daily_agg = len(ordered_dates) >= 2
+            independent_trading_days = len(ordered_dates)
+            use_daily_agg = independent_trading_days >= 2
             h_lags = max(
                 1,
                 int(round(holding_horizon_sessions))
@@ -2867,24 +4182,31 @@ class OfflineRegimePanelCalibrator:
                 pi_rs = oos_r_by_spec[s_key]
                 pi_fills = oos_filled_by_spec[s_key]
                 deltas_raw = [pi_rs[i] - h0_rs[i] for i in range(n_oos)]
-                if use_daily_agg:
-                    delta_by_day: Dict[date, List[float]] = {}
-                    for i in range(n_oos):
-                        delta_by_day.setdefault(ev_dates[i], []).append(deltas_raw[i])
-                    deltas = [
-                        statistics.fmean(delta_by_day[d_ev])
-                        for d_ev in ordered_dates
-                        if d_ev in delta_by_day
-                    ]
-                else:
-                    deltas = deltas_raw
-                mean_delta = statistics.fmean(deltas) if deltas else 0.0
+                delta_by_day: Dict[date, List[float]] = {}
+                for i in range(n_oos):
+                    delta_by_day.setdefault(ev_dates[i], []).append(deltas_raw[i])
+                daily_deltas = [
+                    statistics.fmean(delta_by_day[d_ev])
+                    for d_ev in ordered_dates
+                    if d_ev in delta_by_day
+                ]
+                base_delta_stats = compute_session_clustered_delta_stats(
+                    delta_by_day,
+                    horizon_sessions=h_lags,
+                    significance_alpha=sig_alpha,
+                    family_trials=eff_family_trials,
+                    rank_k=1,
+                    min_independent_trading_days=min_indep_days,
+                    system_config=eff_sys_cfg,
+                )
                 if s_key != h0_key:
-                    t_nw = compute_newey_west_t_stat(deltas, horizon_bars=h_lags)
-                    p_val = max(0.0, min(1.0, 1.0 - _normal_cdf(t_nw)))
+                    mean_delta = base_delta_stats.mean_delta_r
+                    t_nw = base_delta_stats.t_stat
+                    p_val = base_delta_stats.p_value
                     p_values_by_spec_name[s_name] = p_val
-                    delta_series_by_spec_name[s_name] = deltas
+                    delta_series_by_spec_name[s_name] = daily_deltas
                 else:
+                    mean_delta = 0.0
                     t_nw = 0.0
                     p_val = 1.0
 
@@ -2941,18 +4263,50 @@ class OfflineRegimePanelCalibrator:
                     "missed_rate": missed_rate,
                     "filled_count": filled_count,
                     "active_symbol_count": active_sym_count,
+                    "delta_by_day": delta_by_day,
+                    "delta_stats": base_delta_stats,
                 }
 
             by_fdr_results = (
                 apply_benjamini_yekutieli_fdr_gate(
                     p_values_by_spec_name,
-                    q=MAX_BY_FDR_Q,
+                    q=sig_alpha,
+                    alpha=sig_alpha,
                     total_family_trials=eff_family_trials,
                     candidate_series_map=delta_series_by_spec_name,
                 )
                 if p_values_by_spec_name
                 else {}
             )
+
+            # Assign exact rank-k BY-FDR hurdle + Breiman 1-SE H0 hysteresis per non-H0 spec
+            non_h0_ranked_keys = sorted(
+                [k for k in stats_by_spec_key if k != h0_key],
+                key=lambda k: (stats_by_spec_key[k]["p_val"], stats_by_spec_key[k]["spec_name"]),
+            )
+            for rank_idx, s_key in enumerate(non_h0_ranked_keys, start=1):
+                st = stats_by_spec_key[s_key]
+                by_passed, by_q = by_fdr_results.get(st["spec_name"], (False, 1.0))
+                rank_stats = compute_session_clustered_delta_stats(
+                    st["delta_by_day"],
+                    horizon_sessions=h_lags,
+                    significance_alpha=sig_alpha,
+                    family_trials=eff_family_trials,
+                    rank_k=rank_idx,
+                    min_independent_trading_days=min_indep_days,
+                    system_config=eff_sys_cfg,
+                )
+                st["delta_stats"] = rank_stats
+                st["by_passed"] = bool(by_passed)
+                st["by_q"] = float(by_q)
+                st["cleared_h0_hysteresis"] = bool(
+                    rank_stats.cleared_h0_hysteresis and by_passed
+                )
+
+            h0_st_init = stats_by_spec_key[h0_key]
+            h0_st_init["by_passed"] = True
+            h0_st_init["by_q"] = 1.0
+            h0_st_init["cleared_h0_hysteresis"] = True
 
             rep_params = fold_selected_params[-1] if fold_selected_params else dict(grid[0])
             collar_atr_val = Decimal(
@@ -2981,26 +4335,27 @@ class OfflineRegimePanelCalibrator:
                     effective_trials=eff_family_trials,
                 )
 
-            # Identify statistically significant non-H0 timing candidates
+            # Identify statistically significant non-H0 timing candidates clearing >=60 days, BY-FDR & H0 hysteresis
             qualifying_non_h0: List[Dict[str, Any]] = []
+            any_by_passed_blocked_by_hysteresis = False
             for es in raw_exec_list:
                 s_key = _spec_key(es)
-                st = stats_by_spec_key[s_key]
-                by_passed, by_q = by_fdr_results.get(st["spec_name"], (False, 1.0))
-                st["by_passed"] = bool(by_passed)
-                st["by_q"] = float(by_q)
                 if s_key == h0_key:
-                    st["by_passed"] = True
-                    st["by_q"] = 1.0
                     continue
-                if (
-                    st["filled_count"] >= self._min_pooled_sample_trades
+                st = stats_by_spec_key[s_key]
+                r_stats: SessionClusteredDeltaStats = st["delta_stats"]
+                base_eligible = (
+                    independent_trading_days >= min_indep_days
+                    and st["filled_count"] >= self._min_pooled_sample_trades
                     and st["mean_r"] > 0.0
                     and st["mean_delta_r"] > 0.0
-                    and st["t_nw"] >= ONE_SIDED_ALPHA_005_CRITICAL_T
+                    and st["t_nw"] >= r_stats.t_alpha_crit
                     and st["by_passed"]
                     and st["missed_rate"] <= self._max_missed_fill_rate + 1e-9
-                ):
+                )
+                if base_eligible and not st["cleared_h0_hysteresis"]:
+                    any_by_passed_blocked_by_hysteresis = True
+                if base_eligible and st["cleared_h0_hysteresis"]:
                     qualifying_non_h0.append(st)
 
             qualifying_non_h0.sort(
@@ -3027,7 +4382,21 @@ class OfflineRegimePanelCalibrator:
                     chosen_stress_report = rep
                     break
 
-            # Fallback to H0 if no intraday timing policy beat H0 significantly and passed stress
+            retained_h0 = chosen_stat is None
+            if not retained_h0:
+                h0_retention_reason = ""
+            elif independent_trading_days < min_indep_days:
+                h0_retention_reason = "INSUFFICIENT_INDEPENDENT_TRADING_DAYS"
+            elif len(raw_exec_list) <= 1:
+                h0_retention_reason = "H0_ONLY_SPEC_GRID"
+            elif qualifying_non_h0:
+                h0_retention_reason = "NON_H0_FAILED_STRESS_FALSIFICATION"
+            elif any_by_passed_blocked_by_hysteresis:
+                h0_retention_reason = "H0_HYSTERESIS_NOT_CLEARED"
+            else:
+                h0_retention_reason = "BY_FDR_NOT_SIGNIFICANT"
+
+            # Retain conservative baseline H0 when no candidate decisively clears >=60d + BY-FDR + hysteresis + stress
             if chosen_stat is None:
                 h0_st = stats_by_spec_key[h0_key]
                 h0_rep = _run_conditional_stress_for_spec(h0_spec)
@@ -3051,6 +4420,7 @@ class OfflineRegimePanelCalibrator:
             for es in raw_exec_list:
                 s_key = _spec_key(es)
                 st = stats_by_spec_key[s_key]
+                r_stats = st["delta_stats"]
                 rep = stress_reports_by_key.get(s_key)
                 is_chosen = chosen_stat is not None and _spec_key(chosen_stat["spec"]) == s_key
                 eff_missed = (
@@ -3067,20 +4437,42 @@ class OfflineRegimePanelCalibrator:
                 if st["mean_r"] <= 0.0:
                     fail_list.append(f"Non-positive OOS mean_r={st['mean_r']:.4f}")
                 if s_key != h0_key:
+                    if independent_trading_days < min_indep_days:
+                        fail_list.append(
+                            f"INSUFFICIENT_INDEPENDENT_TRADING_DAYS: {independent_trading_days} < {min_indep_days}"
+                        )
                     if st["mean_delta_r"] <= 0.0:
                         fail_list.append(f"delta_vs_H0={st['mean_delta_r']:.4f} <= 0.0")
-                    if st["t_nw"] < ONE_SIDED_ALPHA_005_CRITICAL_T:
+                    if st["t_nw"] < r_stats.t_alpha_crit:
                         fail_list.append(
-                            f"t_NW={st['t_nw']:.3f} < {ONE_SIDED_ALPHA_005_CRITICAL_T:.3f}"
+                            f"t_clustered={st['t_nw']:.3f} < t_crit({sig_alpha:.2f})={r_stats.t_alpha_crit:.3f}"
                         )
                     if not st["by_passed"]:
-                        fail_list.append(f"BY-FDR q={st['by_q']:.4f} > {MAX_BY_FDR_Q:.2f}")
+                        fail_list.append(f"BY-FDR q={st['by_q']:.4f} > {sig_alpha:.2f}")
+                    if not st["cleared_h0_hysteresis"]:
+                        hurdle_total = r_stats.by_fdr_hurdle_delta_r + r_stats.h0_hysteresis_margin_r
+                        fail_list.append(
+                            f"H0_HYSTERESIS_NOT_CLEARED: delta={st['mean_delta_r']:.4f} <= "
+                            f"hurdle+1SE={hurdle_total:.4f}"
+                        )
                 if eff_missed > self._max_missed_fill_rate + 1e-9:
                     fail_list.append(
                         f"missed_fill_rate={eff_missed:.4f} > {self._max_missed_fill_rate:.2f}"
                     )
                 if rep is not None and not rep.passed:
                     fail_list.extend(rep.failure_reasons)
+
+                eff_se_out = float(r_stats.effective_se) if math.isfinite(float(r_stats.effective_se)) else 0.0
+                hurdle_out = (
+                    float(r_stats.by_fdr_hurdle_delta_r)
+                    if math.isfinite(float(r_stats.by_fdr_hurdle_delta_r))
+                    else 0.0
+                )
+                hyst_out = (
+                    float(r_stats.h0_hysteresis_margin_r)
+                    if math.isfinite(float(r_stats.h0_hysteresis_margin_r))
+                    else 0.0
+                )
 
                 frozen_rec: Optional[FrozenRegimeParamRecord] = None
                 if is_chosen and chosen_stress_report is not None:
@@ -3118,8 +4510,18 @@ class OfflineRegimePanelCalibrator:
                             "h0_paired_delta_r": round(float(st["mean_delta_r"]), 6),
                             "h0_paired_nw_t_stat": round(float(st["t_nw"]), 6),
                             "by_fdr_q_value": round(float(st["by_q"]), 6),
+                            "significance_alpha": round(float(sig_alpha), 6),
+                            "independent_trading_days": int(independent_trading_days),
+                            "min_independent_trading_days": int(min_indep_days),
+                            "session_clustered_se": round(eff_se_out, 6),
+                            "by_fdr_hurdle_delta_r": round(hurdle_out, 6),
+                            "h0_hysteresis_margin_r": round(hyst_out, 6),
+                            "cleared_h0_hysteresis": bool(st["cleared_h0_hysteresis"]),
+                            "retained_h0": bool(retained_h0),
+                            "h0_retention_reason": h0_retention_reason,
                             "oos_event_count": int(n_oos),
                             "effective_trials": int(eff_family_trials),
+                            "spec_grid_size": len(raw_exec_list),
                             "reports": [chosen_stress_report.to_dict()],
                         },
                         calibrated_at=datetime.now(tz=timezone.utc),
@@ -3152,6 +4554,12 @@ class OfflineRegimePanelCalibrator:
                         by_fdr_q_value=float(st["by_q"]),
                         oos_event_count=int(n_oos),
                         pooled_expectancy_r=float(st["mean_r"]),
+                        independent_trading_days=independent_trading_days,
+                        session_clustered_se=eff_se_out,
+                        by_fdr_hurdle_delta_r=hurdle_out,
+                        h0_hysteresis_margin_r=hyst_out,
+                        cleared_h0_hysteresis=bool(st["cleared_h0_hysteresis"]),
+                        significance_alpha=sig_alpha,
                     )
                 )
         finally:
@@ -3165,22 +4573,74 @@ class OfflineRegimePanelCalibrator:
             selected_record=selected_record,
             evaluated_candidates=tuple(evaluations),
             persisted=False,
+            independent_trading_days=independent_trading_days,
+            retained_h0=retained_h0,
+            h0_retention_reason=h0_retention_reason,
         )
         audit_summary = _summarize_cell_calibration_outcome(res_preview, bar_timeframe=bar_tf)
         persisted = False
-        if persist and self._param_table is not None:
+        staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
+        if persist and self._param_table is not None and not panel_staging_deferred:
+            existing_active = (
+                self._param_table.get_frozen_params(vb, lb, style_key)
+                if hasattr(self._param_table, "get_frozen_params")
+                else None
+            )
             if selected_record is not None:
-                self._param_table.upsert_record(selected_record)
-                persisted = True
+                if records_differ_from_active(selected_record, existing_active):
+                    staged_proposal = self._param_table.stage_quarterly_proposal(
+                        [selected_record],
+                        quarter_label=quarter_label,
+                        as_of_date=as_of_date,
+                        metadata={
+                            "source": "calibrate_regime_cell",
+                            "cell": f"{vb.value}:{lb.value}:{style_key}",
+                            "independent_trading_days": int(independent_trading_days),
+                            "retained_h0": bool(retained_h0),
+                            "h0_retention_reason": h0_retention_reason,
+                            "significance_alpha": float(sig_alpha),
+                        },
+                    )
+                    self._last_staged_proposal = staged_proposal
+                    logger.info(
+                        "[RegimeCalibrator] STAGED PENDING_APPROVAL proposal=%s (%s, %s, %s): "
+                        "days=%d retained_h0=%s spec=%s (awaiting L2 human approval)",
+                        staged_proposal.proposal_id,
+                        vb.value,
+                        lb.value,
+                        style_key,
+                        independent_trading_days,
+                        retained_h0,
+                        selected_record.execution_spec.to_dict(),
+                    )
+                else:
+                    logger.info(
+                        "[RegimeCalibrator] NO-OP (%s, %s, %s): selected record matches active table "
+                        "(days=%d retained_h0=%s)",
+                        vb.value,
+                        lb.value,
+                        style_key,
+                        independent_trading_days,
+                        retained_h0,
+                    )
             else:
-                _persist_failed_cell_audit(
-                    self._param_table,
-                    vol_bucket=vb,
-                    liq_bucket=lb,
-                    dominant_style=style_key,
-                    audit_summary=audit_summary,
-                )
-        if persist:
+                if existing_active is None:
+                    _persist_failed_cell_audit(
+                        self._param_table,
+                        vol_bucket=vb,
+                        liq_bucket=lb,
+                        dominant_style=style_key,
+                        audit_summary=audit_summary,
+                    )
+                else:
+                    logger.warning(
+                        "[RegimeCalibrator] PRESERVED active cell (%s, %s, %s) despite calibration failure "
+                        "(L2 human sign-off required to alter active table)",
+                        vb.value,
+                        lb.value,
+                        style_key,
+                    )
+        if persist and not panel_staging_deferred:
             _log_cell_calibration_outcome(
                 vol_bucket=vb,
                 liq_bucket=lb,
@@ -3197,6 +4657,11 @@ class OfflineRegimePanelCalibrator:
             selected_record=selected_record,
             evaluated_candidates=tuple(evaluations),
             persisted=persisted,
+            independent_trading_days=independent_trading_days,
+            retained_h0=retained_h0,
+            h0_retention_reason=h0_retention_reason,
+            staged_proposal_id=(staged_proposal.proposal_id if staged_proposal is not None else None),
+            staged_proposal=staged_proposal,
         )
 
     def calibrate_3x2_panel(
@@ -3746,9 +5211,23 @@ class OfflineRegimePanelCalibrator:
         holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
         only_cells: Optional[Sequence[Tuple[Any, Any, Any]]] = None,
         on_cell_complete: Optional[Callable[[Any], None]] = None,
+        quarter_label: Optional[str] = None,
+        as_of_date: Optional[date] = None,
+        system_config: Optional[SystemConfig] = None,
     ) -> int:
-        """Partitions a 2D panel `(T, N)` into 3x2 `(VolBucket, LiqBucket)` buckets and calibrates frozen parameters."""
+        """Partitions a 2D panel `(T, N)` into 3x2 `(VolBucket, LiqBucket)` buckets and stages departing winners for L2 approval."""
         import numpy as np
+
+        self._last_staged_proposal = None
+        self._last_panel_cell_results: Tuple[RegimeCellCalibrationResult, ...] = ()
+        eff_sys_cfg = system_config if system_config is not None else self._system_config
+        eff_min_days = (
+            self._min_independent_trading_days
+            if system_config is None
+            else resolve_min_independent_trading_days(eff_sys_cfg)
+        )
+        eff_as_of = as_of_date if as_of_date is not None else datetime.now(tz=ET_TZ).date()
+        eff_quarter = str(quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
 
         all_vol_buckets = (VolBucket.LOW_VOL, VolBucket.MID_VOL, VolBucket.HIGH_VOL)
         all_liq_buckets = (LiqBucket.HIGH_LIQ_TIGHT_SPREAD, LiqBucket.LOW_LIQ_WIDE_SPREAD)
@@ -3806,13 +5285,19 @@ class OfflineRegimePanelCalibrator:
         )
 
         if not candidates_by_cell:
-            if persist:
-                self._deactivate_all_cells(
-                    all_vol_buckets,
-                    all_liq_buckets,
-                    target_archetypes=target_panel_archetypes,
-                    allowed_cells=allowed_cells,
-                )
+            if persist and self._param_table is not None:
+                for vb in all_vol_buckets:
+                    for lb in all_liq_buckets:
+                        for arch_id in target_panel_archetypes:
+                            if allowed_cells is not None and (vb, lb, arch_id) not in allowed_cells:
+                                continue
+                            existing_active = (
+                                self._param_table.get_frozen_params(vb, lb, arch_id)
+                                if hasattr(self._param_table, "get_frozen_params")
+                                else None
+                            )
+                            if existing_active is None and hasattr(self._param_table, "deactivate_cell"):
+                                self._param_table.deactivate_cell(vb, lb, arch_id)
             return 0
 
         ts_ns_arr = _build_monotonic_ts_ns(list(timestamps)[-bar_slice:], step_ns=step_ns)
@@ -3964,13 +5449,19 @@ class OfflineRegimePanelCalibrator:
                                 "evaluated_candidates_summary": [],
                             }
                             if persist and self._param_table is not None:
-                                _persist_failed_cell_audit(
-                                    self._param_table,
-                                    vol_bucket=vb,
-                                    liq_bucket=lb,
-                                    dominant_style=arch_id.value,
-                                    audit_summary=empty_audit,
+                                existing_active = (
+                                    self._param_table.get_frozen_params(vb, lb, arch_id.value)
+                                    if hasattr(self._param_table, "get_frozen_params")
+                                    else None
                                 )
+                                if existing_active is None:
+                                    _persist_failed_cell_audit(
+                                        self._param_table,
+                                        vol_bucket=vb,
+                                        liq_bucket=lb,
+                                        dominant_style=arch_id.value,
+                                        audit_summary=empty_audit,
+                                    )
                             _log_cell_calibration_outcome(
                                 vol_bucket=vb,
                                 liq_bucket=lb,
@@ -4029,12 +5520,14 @@ class OfflineRegimePanelCalibrator:
                         }
                         for cand in DEFAULT_REGIME_CANDIDATE_GRIDS[arch_id]
                     )
-                    exec_grid_for_arch = (
+                    exec_grid_for_arch = normalize_quarterly_spec_grid(
                         (H0_EXECUTION_SPEC,)
                         if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
-                        else DEFAULT_EXECUTION_SPEC_GRID
+                        else DEFAULT_EXECUTION_SPEC_GRID,
+                        bar_timeframe=tf_norm,
+                        max_specs=MAX_QUARTERLY_CALIBRATOR_SPECS,
                     )
-                    total_trials_est = TOTAL_3X2_REGIME_CELLS * len(tf_grid) * len(exec_grid_for_arch)
+                    total_trials_est = len(exec_grid_for_arch)
                     cell_tasks.append(
                         {
                             "vol_bucket": vb,
@@ -4053,18 +5546,23 @@ class OfflineRegimePanelCalibrator:
                             "max_missed_fill_rate": self._max_missed_fill_rate,
                             "venue_name": self._venue_name,
                             "runner_config": runner_config,
+                            "system_config": eff_sys_cfg,
+                            "min_independent_trading_days": eff_min_days,
                         }
                     )
 
         if not cell_tasks:
             return 0
 
+        is_default_cell_calibrator = (
+            getattr(self.calibrate_regime_cell, "__func__", None)
+            is OfflineRegimePanelCalibrator.calibrate_regime_cell
+        )
         max_workers = min(3, os.cpu_count() or 1)
         can_parallelize_in_workers = (
             type(self._runner) is IsomorphicBacktestRunner
             and type(self._falsifier) is StressFalsifier
-            and getattr(self.calibrate_regime_cell, "__func__", None)
-            is OfflineRegimePanelCalibrator.calibrate_regime_cell
+            and is_default_cell_calibrator
             and getattr(self._runner.run_backtest, "__func__", None)
             is IsomorphicBacktestRunner.run_backtest
             and getattr(self._falsifier.run_falsification, "__func__", None)
@@ -4072,6 +5570,9 @@ class OfflineRegimePanelCalibrator:
             and getattr(self._falsifier.run_conditional_swing_falsification, "__func__", None)
             is StressFalsifier.run_conditional_swing_falsification
         )
+
+        collected_results: List[RegimeCellCalibrationResult] = []
+        departing_records: List[FrozenRegimeParamRecord] = []
 
         if max_workers > 1 and len(cell_tasks) > 1 and can_parallelize_in_workers:
             mp_ctx = multiprocessing.get_context("spawn")
@@ -4086,13 +5587,16 @@ class OfflineRegimePanelCalibrator:
                 try:
                     for fut in concurrent.futures.as_completed(futures):
                         vb, lb, style_key, arch_id, selected_record, audit_summary = fut.result()
-                        persisted = False
                         if persist and self._param_table is not None:
+                            existing_active = (
+                                self._param_table.get_frozen_params(vb, lb, style_key)
+                                if hasattr(self._param_table, "get_frozen_params")
+                                else None
+                            )
                             if selected_record is not None:
-                                self._param_table.upsert_record(selected_record)
-                                persisted = True
-                                persisted_count += 1
-                            else:
+                                if records_differ_from_active(selected_record, existing_active):
+                                    departing_records.append(selected_record)
+                            elif existing_active is None:
                                 _persist_failed_cell_audit(
                                     self._param_table,
                                     vol_bucket=vb,
@@ -4107,18 +5611,21 @@ class OfflineRegimePanelCalibrator:
                             selected_record=selected_record,
                             audit_summary=audit_summary,
                         )
+                        cell_res = RegimeCellCalibrationResult(
+                            vol_bucket=vb,
+                            liq_bucket=lb,
+                            dominant_style=style_key,
+                            archetype_id=arch_id,
+                            selected_record=selected_record,
+                            evaluated_candidates=(),
+                            persisted=False,
+                            independent_trading_days=int(audit_summary.get("independent_trading_days", 0)),
+                            retained_h0=bool(audit_summary.get("retained_h0", True)),
+                            h0_retention_reason=str(audit_summary.get("h0_retention_reason", "")),
+                        )
+                        collected_results.append(cell_res)
                         if on_cell_complete is not None:
-                            on_cell_complete(
-                                RegimeCellCalibrationResult(
-                                    vol_bucket=vb,
-                                    liq_bucket=lb,
-                                    dominant_style=style_key,
-                                    archetype_id=arch_id,
-                                    selected_record=selected_record,
-                                    evaluated_candidates=(),
-                                    persisted=persisted,
-                                )
-                            )
+                            on_cell_complete(cell_res)
                 except Exception:
                     for pending_fut in futures:
                         pending_fut.cancel()
@@ -4132,6 +5639,10 @@ class OfflineRegimePanelCalibrator:
                     alpha_scores_by_symbol=task["alpha_scores_by_symbol"],
                     total_family_trials=task["total_family_trials"],
                     holding_horizon_sessions=task["holding_horizon_sessions"],
+                    panel_staging_deferred=bool(is_default_cell_calibrator),
+                    quarter_label=eff_quarter,
+                    as_of_date=eff_as_of,
+                    system_config=eff_sys_cfg,
                 )
                 try:
                     res = self.calibrate_regime_cell(
@@ -4145,9 +5656,141 @@ class OfflineRegimePanelCalibrator:
                     )
                 finally:
                     self._pending_panel_context = None
-                if res.persisted:
-                    persisted_count += 1
+
+                if is_default_cell_calibrator:
+                    if persist and self._param_table is not None:
+                        existing_active = (
+                            self._param_table.get_frozen_params(
+                                res.vol_bucket, res.liq_bucket, res.dominant_style
+                            )
+                            if hasattr(self._param_table, "get_frozen_params")
+                            else None
+                        )
+                        if res.selected_record is not None:
+                            if records_differ_from_active(res.selected_record, existing_active):
+                                departing_records.append(res.selected_record)
+                        elif existing_active is None:
+                            audit_summary = _summarize_cell_calibration_outcome(res, bar_timeframe=tf_norm)
+                            _persist_failed_cell_audit(
+                                self._param_table,
+                                vol_bucket=res.vol_bucket,
+                                liq_bucket=res.liq_bucket,
+                                dominant_style=res.dominant_style,
+                                audit_summary=audit_summary,
+                            )
+                else:
+                    if res.persisted:
+                        persisted_count += 1
+                collected_results.append(res)
                 if on_cell_complete is not None:
                     on_cell_complete(res)
 
+        if (
+            is_default_cell_calibrator
+            and persist
+            and self._param_table is not None
+            and departing_records
+        ):
+            staged_prop = self._param_table.stage_quarterly_proposal(
+                departing_records,
+                quarter_label=eff_quarter,
+                as_of_date=eff_as_of,
+                metadata={
+                    "source": "calibrate_from_panel_matrices",
+                    "bar_timeframe": tf_norm,
+                    "cells_evaluated": len(collected_results),
+                    "cells_departing_active": len(departing_records),
+                    "significance_alpha": float(resolve_significance_alpha(eff_sys_cfg)),
+                    "min_independent_trading_days": int(eff_min_days),
+                },
+            )
+            self._last_staged_proposal = staged_prop
+            persisted_count = len(departing_records)
+            departing_keys = {
+                (r.vol_bucket, r.liq_bucket, r.archetype_id) for r in departing_records
+            }
+            collected_results = [
+                (
+                    replace(
+                        r,
+                        staged_proposal_id=staged_prop.proposal_id,
+                        staged_proposal=staged_prop,
+                    )
+                    if (r.vol_bucket, r.liq_bucket, r.archetype_id) in departing_keys
+                    else r
+                )
+                for r in collected_results
+            ]
+
+        self._last_panel_cell_results = tuple(collected_results)
         return persisted_count
+
+    def calibrate_quarterly_panel(
+        self,
+        panel_matrices: Mapping[str, Any],
+        symbols: Sequence[str],
+        timestamps: Sequence[Any],
+        *,
+        bar_timeframe: str = "15m",
+        sector_map: Optional[Mapping[str, str]] = None,
+        max_symbols_per_bucket: int = 16,
+        max_bars: int = QUARTERLY_REGIME_CALIBRATION_LOOKBACK_BARS_15M,
+        persist: bool = True,
+        panel_matrices_1m: Optional[Mapping[str, Any]] = None,
+        timestamps_1m: Optional[Sequence[Any]] = None,
+        symbols_1m: Optional[Sequence[str]] = None,
+        panel_matrices_1d: Optional[Mapping[str, Any]] = None,
+        timestamps_1d: Optional[Sequence[Any]] = None,
+        symbols_1d: Optional[Sequence[str]] = None,
+        alpha_scores: Optional[Any] = None,
+        holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
+        only_cells: Optional[Sequence[Tuple[Any, Any, Any]]] = None,
+        on_cell_complete: Optional[Callable[[Any], None]] = None,
+        quarter_label: Optional[str] = None,
+        as_of_date: Optional[date] = None,
+        system_config: Optional[SystemConfig] = None,
+    ) -> QuarterlyPanelCalibrationSummary:
+        """Offline quarterly discrete regime panel calibration entrypoint (`I6.2` / `S5`).
+
+        Runs bounded `<= 12`-spec calibration with `>= 60` independent trading days/cell,
+        session-clustered BY-FDR (`learning.significance_alpha`), Breiman 1-SE `H0` hysteresis,
+        and stages any departure from live `frozen_regime_param_table` as `PENDING_APPROVAL`.
+        """
+        eff_as_of = as_of_date if as_of_date is not None else datetime.now(tz=ET_TZ).date()
+        eff_quarter = str(quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
+        departing_count = self.calibrate_from_panel_matrices(
+            panel_matrices,
+            symbols,
+            timestamps,
+            bar_timeframe=bar_timeframe,
+            sector_map=sector_map,
+            max_symbols_per_bucket=max_symbols_per_bucket,
+            max_bars=max_bars,
+            persist=persist,
+            panel_matrices_1m=panel_matrices_1m,
+            timestamps_1m=timestamps_1m,
+            symbols_1m=symbols_1m,
+            panel_matrices_1d=panel_matrices_1d,
+            timestamps_1d=timestamps_1d,
+            symbols_1d=symbols_1d,
+            alpha_scores=alpha_scores,
+            holding_horizon_sessions=holding_horizon_sessions,
+            only_cells=only_cells,
+            on_cell_complete=on_cell_complete,
+            quarter_label=eff_quarter,
+            as_of_date=eff_as_of,
+            system_config=system_config,
+        )
+        results = tuple(getattr(self, "_last_panel_cell_results", ()))
+        retained_h0_cnt = sum(1 for r in results if r.retained_h0)
+        departing_h0_cnt = sum(1 for r in results if not r.retained_h0)
+        return QuarterlyPanelCalibrationSummary(
+            quarter_label=eff_quarter,
+            as_of_date=eff_as_of,
+            cells_evaluated=len(results),
+            cells_retained_h0=retained_h0_cnt,
+            cells_departing_h0=departing_h0_cnt,
+            cells_departing_active=int(departing_count),
+            staged_proposal=self._last_staged_proposal,
+            cell_results=results,
+        )
