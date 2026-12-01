@@ -1,25 +1,40 @@
-"""Shared base classes and PlanGate order routing helpers for pre-audited Nautilus v2 strategies."""
+"""Shared base classes and CollaredTwap / PreTradeRiskGate order routing helpers for pre-audited Nautilus v2 strategies."""
 
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+from datetime import date, datetime, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 import logging
+import math
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
-from nautilus_trader.common import Clock, OrderFactory
+from nautilus_trader.common import OrderFactory
 from nautilus_trader.quant.contracts.models import (
     ArchetypeStrategyConfig,
-    MarketableLimitCollar,
+    ExecAlgorithm,
+    ExecutionSpec,
     PlanItemContract,
     PlanRiskEnvelope,
     PlanSide,
     StrategyArchetypeId,
+    TriggerPolicy,
+    default_limit_collar_for_archetype,
+    quantize_price_rule_612,
+    rule_612_tick_size,
 )
-from nautilus_trader.quant.governance.plan_gate import PLAN_GATE_EXEC_ALGORITHM_ID
+from nautilus_trader.quant.execution_algorithms.collared_twap import (
+    COLLARED_TWAP_EXEC_ALGORITHM_ID,
+)
+from nautilus_trader.quant.strategies.empirical import (
+    empirical_rank_quantile,
+    rolling_atr,
+)
 from nautilus_trader.model import (
+    AggregationSource,
     Bar,
     BarType,
     ClientOrderId,
@@ -27,10 +42,23 @@ from nautilus_trader.model import (
     InstrumentId,
     OrderSide,
     Price,
+    PriceType,
     Quantity,
     StrategyId,
     TimeInForce,
-    TraderId,
+)
+from nautilus_trader.quant.governance.bounded_collections import (
+    MAX_TRACKED_ORDER_HISTORY,
+    _BoundedFifoDict,
+    _BoundedFifoList,
+    _BoundedFifoSet,
+)
+from nautilus_trader.quant.governance.tca_context import (
+    ArrivalTcaContext,
+    DecisionTcaContext,
+    OrderTcaContextRegistry,
+    build_arrival_context_from_cache,
+    capture_top_of_book,
 )
 from nautilus_trader.trading import Strategy, StrategyConfig
 
@@ -83,6 +111,25 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
 
     ARCHETYPE_ID: StrategyArchetypeId = StrategyArchetypeId.TREND_MOMENTUM
 
+    @classmethod
+    def _resolve_strategy_id(
+        cls,
+        strategy_id: Optional[str | StrategyId],
+        default_tag: str,
+    ) -> StrategyId:
+        if isinstance(strategy_id, StrategyId):
+            return strategy_id
+        if strategy_id:
+            raw_sid = str(strategy_id).strip()
+            if "-" not in raw_sid:
+                if "_" in raw_sid:
+                    head, tail = raw_sid.rsplit("_", 1)
+                    raw_sid = f"{head}-{tail}" if head and tail else f"{raw_sid}-{default_tag}"
+                else:
+                    raw_sid = f"{raw_sid}-{default_tag}"
+            return StrategyId(raw_sid)
+        return StrategyId(f"{cls.ARCHETYPE_ID.value}-{default_tag}")
+
     def __new__(
         cls,
         instrument_id: str | InstrumentId,
@@ -95,28 +142,30 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         atr_stop_multiplier: Decimal | float | str = Decimal("2.0"),
         trade_qty: Decimal | float | int | str = Decimal("100"),
         plan_side: str | PlanSide = PlanSide.LONG,
-        secondary_instrument_id: Optional[str | InstrumentId] = None,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = False,
         execution_delay_bars: int = 0,
-        exec_algorithm_id: str | ExecAlgorithmId = PLAN_GATE_EXEC_ALGORITHM_ID,
+        entry_ttl_bars: Optional[int] = None,
+        exec_algorithm_id: Optional[str | ExecAlgorithmId] = COLLARED_TWAP_EXEC_ALGORITHM_ID,
+        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
+        daily_atr_14: Optional[Decimal | float | str] = None,
         strategy_id: Optional[str | StrategyId] = None,
         order_id_tag: Optional[str] = None,
         manage_contingent_orders: bool = False,
         log_events: bool = True,
         log_commands: bool = True,
     ):
-        _ = execution_delay_bars
+        _ = (
+            execution_delay_bars,
+            entry_ttl_bars,
+            exec_algorithm_id,
+            execution_spec,
+            daily_atr_14,
+        )
         inst_str = str(instrument_id).strip()
         sym_clean = inst_str.split(".", 1)[0].replace("/", "")
         default_tag = str(order_id_tag or sym_clean[:8] or "001")
-        resolved_strategy_id = (
-            strategy_id
-            if isinstance(strategy_id, StrategyId)
-            else StrategyId(
-                str(strategy_id or f"{cls.ARCHETYPE_ID.value}-{default_tag}")
-            )
-        )
+        resolved_strategy_id = cls._resolve_strategy_id(strategy_id, default_tag)
         return super().__new__(
             cls,
             strategy_id=resolved_strategy_id,
@@ -138,11 +187,13 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         atr_stop_multiplier: Decimal | float | str = Decimal("2.0"),
         trade_qty: Decimal | float | int | str = Decimal("100"),
         plan_side: str | PlanSide = PlanSide.LONG,
-        secondary_instrument_id: Optional[str | InstrumentId] = None,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = False,
         execution_delay_bars: int = 0,
-        exec_algorithm_id: str | ExecAlgorithmId = PLAN_GATE_EXEC_ALGORITHM_ID,
+        entry_ttl_bars: Optional[int] = None,
+        exec_algorithm_id: Optional[str | ExecAlgorithmId] = COLLARED_TWAP_EXEC_ALGORITHM_ID,
+        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
+        daily_atr_14: Optional[Decimal | float | str] = None,
         strategy_id: Optional[str | StrategyId] = None,
         order_id_tag: Optional[str] = None,
         manage_contingent_orders: bool = False,
@@ -150,11 +201,6 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         log_commands: bool = True,
     ) -> None:
         inst_str = str(instrument_id).strip()
-        sec_str = (
-            str(secondary_instrument_id).strip()
-            if secondary_instrument_id is not None
-            else None
-        )
         self.archetype_contract = ArchetypeStrategyConfig(
             archetype_id=self.ARCHETYPE_ID,
             instrument_id=inst_str,
@@ -165,19 +211,12 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             entry_quantile_threshold=_to_decimal(entry_quantile_threshold),
             exit_quantile_threshold=_to_decimal(exit_quantile_threshold),
             atr_stop_multiplier=_to_decimal(atr_stop_multiplier),
-            secondary_instrument_id=sec_str,
         )
         self.instrument_id = InstrumentId.from_str(inst_str)
-        self.secondary_instrument_id = (
-            InstrumentId.from_str(sec_str) if sec_str else None
-        )
         self.bar_timeframe = self.archetype_contract.bar_timeframe
         self.bar_type = format_datainfra_bar_type(inst_str, self.bar_timeframe)
-        self.secondary_bar_type = (
-            format_datainfra_bar_type(sec_str, self.bar_timeframe)
-            if sec_str
-            else None
-        )
+        self.execution_bar_timeframe = "1m"
+        self.execution_bar_type = format_datainfra_bar_type(inst_str, "1m")
         self.lookback_window = self.archetype_contract.lookback_window
         self.fast_window = self.archetype_contract.fast_window
         self.slow_window = self.archetype_contract.slow_window
@@ -197,24 +236,53 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         self.use_limit_orders = bool(use_limit_orders)
         self.submit_protective_stop = bool(submit_protective_stop)
         self.execution_delay_bars = max(0, int(execution_delay_bars))
-        self.exec_algorithm_id = (
-            exec_algorithm_id
-            if isinstance(exec_algorithm_id, ExecAlgorithmId)
-            else ExecAlgorithmId(str(exec_algorithm_id or PLAN_GATE_EXEC_ALGORITHM_ID))
+        self.entry_ttl_bars: Optional[int] = (
+            max(1, int(entry_ttl_bars)) if entry_ttl_bars is not None else None
         )
+        if execution_spec is None:
+            resolved_spec = ExecutionSpec(bar_timeframe=self.bar_timeframe)
+        elif isinstance(execution_spec, ExecutionSpec):
+            resolved_spec = execution_spec
+        else:
+            resolved_spec = ExecutionSpec.from_dict(
+                execution_spec, default_bar_timeframe=self.bar_timeframe
+            )
+        self._execution_spec: ExecutionSpec = resolved_spec
+
+        if exec_algorithm_id is None:
+            self.exec_algorithm_id: Optional[ExecAlgorithmId] = None
+        elif isinstance(exec_algorithm_id, ExecAlgorithmId):
+            self.exec_algorithm_id = exec_algorithm_id
+        else:
+            raw_ea = str(exec_algorithm_id).strip()
+            self.exec_algorithm_id = ExecAlgorithmId(raw_ea) if raw_ea else None
+
         sym_clean = inst_str.split(".", 1)[0].replace("/", "")
         default_tag = str(order_id_tag or sym_clean[:8] or "001")
         self._resolved_order_id_tag: str = default_tag
-        self._resolved_strategy_id: StrategyId = (
-            strategy_id
-            if isinstance(strategy_id, StrategyId)
-            else StrategyId(
-                str(strategy_id or f"{self.ARCHETYPE_ID.value}-{default_tag}")
-            )
+        self._resolved_strategy_id: StrategyId = self._resolve_strategy_id(
+            strategy_id,
+            default_tag,
         )
         self._plan_risk_envelope: Optional[PlanRiskEnvelope] = None
         self._plan_initial_stop_price: Optional[Decimal] = None
         self._plan_max_risk_budget_usd: Optional[Decimal] = None
+        self._plan_item_id: Optional[str] = None
+        self._plan_id: Optional[str] = None
+        if daily_atr_14 is not None and str(daily_atr_14).strip() != "":
+            try:
+                d_atr_f = float(daily_atr_14)
+            except (TypeError, ValueError):
+                d_atr_f = 0.0
+            if math.isfinite(d_atr_f) and d_atr_f > 0.0:
+                d_atr = _to_decimal(daily_atr_14, "0")
+                self._plan_daily_atr_14: Optional[Decimal] = (
+                    d_atr if d_atr > Decimal("0") else None
+                )
+            else:
+                self._plan_daily_atr_14 = None
+        else:
+            self._plan_daily_atr_14 = None
 
     @property
     def required_warmup_bars(self) -> int:
@@ -229,6 +297,17 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         execution_delay_bars: int = 0,
     ) -> "BaseArchetypeStrategyConfig":
         cfg = plan_item.strategy_config
+        exec_spec = (
+            plan_item.execution_spec
+            or plan_item.risk_envelope.execution_spec
+            or ExecutionSpec(bar_timeframe=cfg.bar_timeframe)
+        )
+        exec_algo_id: Optional[ExecAlgorithmId] = (
+            COLLARED_TWAP_EXEC_ALGORITHM_ID
+            if exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
+            else None
+        )
+        daily_atr = plan_item.daily_atr_14 or plan_item.risk_envelope.daily_atr_14
         instance = cls(
             instrument_id=cfg.instrument_id,
             bar_timeframe=cfg.bar_timeframe,
@@ -240,52 +319,27 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             atr_stop_multiplier=cfg.atr_stop_multiplier,
             trade_qty=plan_item.risk_envelope.target_qty,
             plan_side=plan_item.risk_envelope.side,
-            secondary_instrument_id=cfg.secondary_instrument_id,
             use_limit_orders=use_limit_orders,
             submit_protective_stop=submit_protective_stop,
             execution_delay_bars=execution_delay_bars,
+            exec_algorithm_id=exec_algo_id,
+            execution_spec=exec_spec,
+            daily_atr_14=daily_atr,
+            strategy_id=plan_item.strategy_id if getattr(plan_item, "strategy_id", None) else None,
             order_id_tag=plan_item.symbol[:8],
         )
         instance._plan_risk_envelope = plan_item.risk_envelope
         instance._plan_initial_stop_price = plan_item.risk_envelope.initial_stop_price
         instance._plan_max_risk_budget_usd = plan_item.risk_envelope.max_risk_budget_usd
+        instance._plan_daily_atr_14 = daily_atr
+        instance._execution_spec = exec_spec
+        instance._plan_item_id = str(plan_item.item_id)
+        instance._plan_id = str(plan_item.plan_id)
         return instance
 
 
-_CROSS_THREAD_STRATEGY_LOCK = threading.Lock()
-_CROSS_THREAD_STRATEGY_ANCHORS: List[Any] = []
-_CROSS_THREAD_STRATEGY_ANCHOR_EVENT = threading.Event()
-_CROSS_THREAD_STRATEGY_ANCHOR_THREAD: Optional[threading.Thread] = None
-
-
-def _anchor_strategy_if_non_main_thread(strategy: Any) -> None:
-    """Prevents PyO3 `unsendable` `PyStrategy` instances created on background threads
-    from being deallocated on `MainThread` during garbage collection.
-    """
-    global _CROSS_THREAD_STRATEGY_ANCHOR_THREAD
-    if threading.current_thread() is threading.main_thread():
-        return
-    with _CROSS_THREAD_STRATEGY_LOCK:
-        _CROSS_THREAD_STRATEGY_ANCHORS.append(strategy)
-        if (
-            _CROSS_THREAD_STRATEGY_ANCHOR_THREAD is None
-            or not _CROSS_THREAD_STRATEGY_ANCHOR_THREAD.is_alive()
-        ):
-            def _hold_refs() -> None:
-                local_refs = _CROSS_THREAD_STRATEGY_ANCHORS
-                _CROSS_THREAD_STRATEGY_ANCHOR_EVENT.wait()
-                _ = len(local_refs)
-
-            _CROSS_THREAD_STRATEGY_ANCHOR_THREAD = threading.Thread(
-                target=_hold_refs,
-                name="nautilus-pystrategy-anchor",
-                daemon=True,
-            )
-            _CROSS_THREAD_STRATEGY_ANCHOR_THREAD.start()
-
-
 class BaseArchetypeStrategy(Strategy):
-    """Base pre-audited Nautilus `Strategy` routing all orders through `PLAN_GATE`."""
+    """Base pre-audited Nautilus `Strategy` routing entries through `CollaredTwap` / `PreTradeRiskGate`."""
 
     def __new__(cls, config: BaseArchetypeStrategyConfig) -> "BaseArchetypeStrategy":
         return super().__new__(cls, config)
@@ -293,28 +347,53 @@ class BaseArchetypeStrategy(Strategy):
     def __init__(self, config: BaseArchetypeStrategyConfig) -> None:
         super().__init__(config)
         self._owner_thread_id: int = threading.get_ident()
-        _anchor_strategy_if_non_main_thread(self)
         self._archetype_config = config
         self._risk_envelope: Optional[PlanRiskEnvelope] = getattr(
             config, "_plan_risk_envelope", None
         )
         self._highs: List[float] = []
         self._lows: List[float] = []
+        self._raw_highs: List[float] = []
+        self._raw_lows: List[float] = []
+        self._cleaned_bar_extremes_by_ts_ns: Dict[int, Tuple[float, float]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._raw_bar_extremes_by_ts_ns: Dict[int, Tuple[float, float]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
         self._closes: List[float] = []
         self._volumes: List[float] = []
+        self._bar_ts_ns_window: List[int] = []
         self._trailing_stop_price: Optional[float] = None
-        self._submitted_order_ids: List[str] = []
-        self._protective_stop_order_ids: List[str] = []
+        self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._protective_stop_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._pending_protective_stops: Dict[str, Dict[str, Any]] = {}
         self._active_protective_stops_by_inst: Dict[str, List[str]] = {}
         self._stop_orders_by_cid: Dict[str, Any] = {}
         self._stop_qty_by_cid: Dict[str, Decimal] = {}
         self._pending_safe_exits: Dict[str, Dict[str, Any]] = {}
+        self._safe_exit_ttl_alert_names: Dict[str, str] = {}
         self._active_exit_orders_by_inst: Dict[str, str] = {}
+        self._exit_retry_count_by_inst: Dict[str, int] = {}
         self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
         self._telemetry_actor_ref: Optional[Any] = None
-        self._plan_gate_ref: Optional[Any] = None
         self._last_bar_ts_ns: int = 0
+        self._last_exec_bar_ts_ns: int = 0
+        self._last_exec_close: float = 0.0
+        self._last_exec_high: float = 0.0
+        self._last_exec_low: float = 0.0
+        self._peak_favorable_price: Optional[float] = None
+        self._armed_entry_signal: Optional[Dict[str, Any]] = None
+        self._avwap_session_date: Optional[date] = None
+        self._avwap_cum_pv: float = 0.0
+        self._avwap_cum_vol: float = 0.0
+        self._rth_cum_vol_date: Optional[date] = None
+        self._rth_cum_vol_today: float = 0.0
+        self._rth_cum_vol_history_by_tod: Dict[int, List[float]] = {}
+        self._daily_ohlc_date: Optional[date] = None
+        self._daily_cur_high: float = 0.0
+        self._daily_cur_low: float = 0.0
+        self._daily_cur_close: float = 0.0
+        self._completed_daily_highs: List[float] = []
+        self._completed_daily_lows: List[float] = []
+        self._completed_daily_closes: List[float] = []
+        self._last_tod_volume_quantile: Optional[float] = None
         self._in_warmup: bool = False
         self._warmup_bar_count: int = 0
         self._warmup_loader: Optional[Callable[[], Sequence[Bar]]] = None
@@ -323,10 +402,15 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_thesis_exit: bool = False
         self._pending_thesis_exit_reason: str = "THESIS_INVALIDATED_EXIT"
         self._tracked_signed_qty_by_inst: Dict[str, Decimal] = {}
-        self._order_side_by_cid: Dict[str, Tuple[str, OrderSide]] = {}
-        self._submitted_orders_by_cid: Dict[str, Any] = {}
-        self._submitted_orders_audit: List[Any] = []
-        self._canceled_order_ids_audit: List[str] = []
+        self._order_side_by_cid: Dict[str, Tuple[str, OrderSide]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._submitted_orders_by_cid: Dict[str, Any] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._submitted_orders_audit: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._canceled_order_ids_audit: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._audit_trail: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._decision_traces: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._managed_client_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._filled_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._processed_fill_keys: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._pending_cross_thread_submits: List[Any] = []
         self._pending_cross_thread_cancels: List[Any] = []
         self._in_cancel_order_call: bool = False
@@ -342,9 +426,50 @@ class BaseArchetypeStrategy(Strategy):
         self._cached_clock: Optional[Any] = None
         self._cached_trader_registered: bool = False
         self._standalone_order_seq: int = 0
-        self._denied_order_ids: set[str] = set()
-        self._rejected_order_ids: set[str] = set()
-        self._processed_terminal_events: set[Tuple[str, str]] = set()
+        self._denied_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._rejected_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._protective_stop_order_id: Optional[str] = None
+        self._protective_stop_qty: float = 0.0
+        self._stop_price: Optional[float] = (
+            float(self._risk_envelope.initial_stop_price)
+            if self._risk_envelope is not None
+            and self._risk_envelope.initial_stop_price > Decimal("0")
+            else None
+        )
+        self._entry_filled_qty: float = 0.0
+        self._pending_protective_stop_sync: Optional[Tuple[float, float]] = None
+        self._deferred_protective_stop_submission: Optional[Tuple[float, float]] = None
+        self._deferred_protective_stop_by_cid: Dict[str, Dict[str, Any]] = {}
+        self._deferred_protective_stop_groups: Dict[str, Dict[str, Any]] = {}
+        self._replaced_protective_stop_cids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._instrument_halted: bool = False
+        self._halted_by_inst: Dict[str, bool] = {}
+        self._accepted_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._unconfirmed_stop_cids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
+        self._stop_submitted_bar_seq_by_cid: Dict[str, int] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._venue_order_id_by_cid: Dict[str, Any] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._stop_price_by_cid: Dict[str, float] = {}
+        self._prior_stop_qty_by_cid: Dict[str, Decimal] = {}
+        self._prior_stop_price_by_cid: Dict[str, float] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._attempted_stop_price_by_cid: Dict[str, float] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+
+    @property
+    def instrument_id(self) -> InstrumentId:
+        return self._archetype_config.instrument_id
+
+    @property
+    def _modified_orders(self) -> List[Dict[str, Any]]:
+        return self._modified_orders_audit
+
+    @property
+    def _submitted_orders(self) -> List[Any]:
+        return self._submitted_orders_audit
+
+    @property
+    def _canceled_orders(self) -> List[str]:
+        return self._canceled_order_ids_audit
 
     @property
     def _canceled_order_ids(self) -> List[str]:
@@ -391,15 +516,14 @@ class BaseArchetypeStrategy(Strategy):
 
     def warmup_historical_bars(self, bars: Sequence[Bar]) -> int:
         """Feeds historical bars chronologically into rolling indicator windows under `_in_warmup=True`
-        without emitting any entry or exit orders. When multiple instruments share identical bar
-        timestamps (e.g. `StatArbPairsStrategy`), secondary-leg bars are ordered before primary-leg bars.
+        without emitting any entry or exit orders.
         """
         if not bars:
             return 0
         sorted_bars = sorted(
             bars,
             key=lambda b: (
-                int(getattr(b, "ts_init", 0) or getattr(b, "ts_event", 0) or 0),
+                int(getattr(b, "ts_event", 0) or getattr(b, "ts_init", 0) or 0),
                 1 if b.bar_type == self._archetype_config.bar_type else 0,
             ),
         )
@@ -431,10 +555,111 @@ class BaseArchetypeStrategy(Strategy):
         """Clears rolling bar and indicator windows when a flat strategy is re-warmed up."""
         self._highs.clear()
         self._lows.clear()
+        self._raw_highs.clear()
+        self._raw_lows.clear()
         self._closes.clear()
         self._volumes.clear()
+        self._bar_ts_ns_window.clear()
         self._last_bar_ts_ns = 0
+        self._last_exec_bar_ts_ns = 0
+        self._last_exec_close = 0.0
+        self._last_exec_high = 0.0
+        self._last_exec_low = 0.0
+        self._peak_favorable_price = None
+        self._armed_entry_signal = None
         self._warmup_bar_count = 0
+        self._daily_ohlc_date = None
+        self._daily_cur_high = 0.0
+        self._daily_cur_low = 0.0
+        self._daily_cur_close = 0.0
+        self._completed_daily_highs.clear()
+        self._completed_daily_lows.clear()
+        self._completed_daily_closes.clear()
+        self._last_tod_volume_quantile = None
+
+    def bind_dual_track_bar_extremes(
+        self,
+        *,
+        cleaned_by_ts_ns: Optional[Mapping[Any, Tuple[float, float]]] = None,
+        raw_by_ts_ns: Optional[Mapping[Any, Tuple[float, float]]] = None,
+    ) -> None:
+        """Binds dual-track bar extremes keyed by `(bar_type_str, ts_ns)` or `ts_ns`.
+
+        Rolling indicators (`rolling_atr`, `vwap_anchor`) consume cleaned `(high, low)`,
+        while stop-loss triggers inspect un-smoothed `(raw_high, raw_low)` to preserve
+        1:1 backtest-to-live isomorphism with broker `STOP_MARKET` execution.
+        """
+        def _normalize_dt_key(raw_key: Any) -> Any:
+            if isinstance(raw_key, tuple) and len(raw_key) == 2:
+                return (str(raw_key[0]), int(raw_key[1]))
+            return int(raw_key)
+
+        cleaned_dict: Dict[Any, Tuple[float, float]] = {}
+        if cleaned_by_ts_ns:
+            for k, v in cleaned_by_ts_ns.items():
+                cleaned_dict[_normalize_dt_key(k)] = (float(v[0]), float(v[1]))
+        raw_dict: Dict[Any, Tuple[float, float]] = {}
+        if raw_by_ts_ns:
+            for k, v in raw_by_ts_ns.items():
+                raw_dict[_normalize_dt_key(k)] = (float(v[0]), float(v[1]))
+        self._cleaned_bar_extremes_by_ts_ns = cleaned_dict
+        self._raw_bar_extremes_by_ts_ns = raw_dict
+
+    def _current_bar_raw_low(
+        self,
+        fallback: Optional[float] = None,
+        *,
+        is_primary: bool = True,
+        bar_ts_ns: Optional[int] = None,
+        bar_type: Optional[Any] = None,
+    ) -> float:
+        if not is_primary:
+            if bar_ts_ns is not None and int(bar_ts_ns) > 0:
+                raw_pair = (
+                    self._raw_bar_extremes_by_ts_ns.get((str(bar_type), int(bar_ts_ns)))
+                    if bar_type is not None
+                    else None
+                )
+                if raw_pair is None:
+                    raw_pair = self._raw_bar_extremes_by_ts_ns.get(int(bar_ts_ns))
+                if raw_pair is not None:
+                    return float(raw_pair[1])
+            if fallback is not None:
+                return float(fallback)
+            return float(self._last_exec_low) if self._last_exec_low > 0.0 else 0.0
+        if self._raw_lows:
+            return float(self._raw_lows[-1])
+        if fallback is not None:
+            return float(fallback)
+        return float(self._lows[-1]) if self._lows else 0.0
+
+    def _current_bar_raw_high(
+        self,
+        fallback: Optional[float] = None,
+        *,
+        is_primary: bool = True,
+        bar_ts_ns: Optional[int] = None,
+        bar_type: Optional[Any] = None,
+    ) -> float:
+        if not is_primary:
+            if bar_ts_ns is not None and int(bar_ts_ns) > 0:
+                raw_pair = (
+                    self._raw_bar_extremes_by_ts_ns.get((str(bar_type), int(bar_ts_ns)))
+                    if bar_type is not None
+                    else None
+                )
+                if raw_pair is None:
+                    raw_pair = self._raw_bar_extremes_by_ts_ns.get(int(bar_ts_ns))
+                if raw_pair is not None:
+                    return float(raw_pair[0])
+            if fallback is not None:
+                return float(fallback)
+            return float(self._last_exec_high) if self._last_exec_high > 0.0 else 0.0
+        if self._raw_highs:
+            return float(self._raw_highs[-1])
+        if fallback is not None:
+            return float(fallback)
+        return float(self._highs[-1]) if self._highs else 0.0
 
     def set_tracked_position_signed_qty(
         self,
@@ -449,6 +674,8 @@ class BaseArchetypeStrategy(Strategy):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
         else:
             self._tracked_signed_qty_by_inst[inst_key] = qty_dec
+        if inst_key == str(self._archetype_config.instrument_id):
+            self._entry_filled_qty = float(abs(qty_dec))
 
     @property
     def trailing_stop_price(self) -> Optional[float]:
@@ -499,6 +726,12 @@ class BaseArchetypeStrategy(Strategy):
                 self._cached_clock = clk
         except Exception:
             pass
+        try:
+            import asyncio
+
+            self._owner_loop = asyncio.get_running_loop()
+        except Exception:
+            pass
 
     def _get_order_factory(self) -> OrderFactory:
         if self._cached_order_factory is not None:
@@ -523,6 +756,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def _submit_order_safely(self, order: Any) -> None:
         cid = str(order.client_order_id)
+        self._managed_client_order_ids.add(cid)
         self._submitted_orders_by_cid[cid] = order
         if order not in self._submitted_orders_audit:
             self._submitted_orders_audit.append(order)
@@ -590,17 +824,185 @@ class BaseArchetypeStrategy(Strategy):
         """Optionally binds a `PostgresTelemetryActor` reference for direct safe-exit / resize coordination."""
         self._telemetry_actor_ref = telemetry_actor
 
-    def bind_plan_gate(self, plan_gate: Any) -> None:
-        """Optionally binds a `PlanGateExecAlgorithm` reference for closed-cycle capacity release."""
-        self._plan_gate_ref = plan_gate
-        if plan_gate is not None and hasattr(plan_gate, "register_strategy"):
-            try:
-                plan_gate.register_strategy(self)
-            except Exception:
-                pass
-
     def _resolve_telemetry_actor(self) -> Optional[Any]:
         return self._telemetry_actor_ref
+
+    def _resolve_tca_registry(self) -> Optional[OrderTcaContextRegistry]:
+        actor = self._resolve_telemetry_actor()
+        reg = getattr(actor, "tca_registry", None) if actor is not None else None
+        return reg if isinstance(reg, OrderTcaContextRegistry) else None
+
+    def _capture_clock_ns(self) -> int:
+        if self._is_owner_thread():
+            try:
+                clk = getattr(self, "clock", None) or getattr(self, "_standalone_clock", None)
+                if clk is not None and hasattr(clk, "timestamp_ns"):
+                    return int(clk.timestamp_ns() or 0)
+            except Exception:
+                pass
+        return 0
+
+    def _resolve_execution_spec(self) -> ExecutionSpec:
+        env = self._risk_envelope or getattr(
+            self._archetype_config, "_plan_risk_envelope", None
+        )
+        if env is not None and getattr(env, "execution_spec", None) is not None:
+            return env.execution_spec
+        cfg_spec = getattr(self._archetype_config, "_execution_spec", None)
+        if isinstance(cfg_spec, ExecutionSpec):
+            return cfg_spec
+        return ExecutionSpec(bar_timeframe=self._archetype_config.bar_timeframe)
+
+    def _resolve_daily_atr_14(self, reference_price: Optional[float] = None) -> float:
+        """Resolves `daily_atr_14` from the locked plan contract, falling back causally only when bars are daily/weekly."""
+        _ = reference_price
+        env = self._risk_envelope or getattr(
+            self._archetype_config, "_plan_risk_envelope", None
+        )
+        if env is not None and getattr(env, "daily_atr_14", None) is not None:
+            val = float(env.daily_atr_14)
+            if val > 0.0 and math.isfinite(val):
+                return val
+        cfg_atr = getattr(self._archetype_config, "_plan_daily_atr_14", None)
+        if cfg_atr is not None:
+            val = float(cfg_atr)
+            if val > 0.0 and math.isfinite(val):
+                return val
+        bar_tf = str(getattr(self._archetype_config, "bar_timeframe", "") or "").strip().lower()
+        n = len(self._closes)
+        if bar_tf in ("1d", "1w"):
+            if n >= 2:
+                slow_w = int(getattr(self._archetype_config, "slow_window", 0) or 0)
+                fast_w = int(getattr(self._archetype_config, "fast_window", 0) or 0)
+                base_w = slow_w if slow_w >= 2 else (fast_w if fast_w >= 2 else n)
+                atr_win = max(2, min(base_w, n))
+                causal_atr = rolling_atr(self._highs, self._lows, self._closes, atr_win)
+                if causal_atr > 0.0 and math.isfinite(causal_atr):
+                    return causal_atr
+            elif n == 1 and len(self._highs) >= 1 and len(self._lows) >= 1:
+                bar_range = max(0.0, float(self._highs[0]) - float(self._lows[0]))
+                if bar_range > 0.0 and math.isfinite(bar_range):
+                    return bar_range
+            return 0.0
+
+        # Priority 3a: Completed prior-day OHLC bars built causally as dates advance.
+        if len(self._completed_daily_closes) >= 2:
+            d_win = min(14, len(self._completed_daily_closes))
+            daily_causal = rolling_atr(
+                self._completed_daily_highs,
+                self._completed_daily_lows,
+                self._completed_daily_closes,
+                d_win,
+            )
+            if daily_causal > 0.0 and math.isfinite(daily_causal):
+                return daily_causal
+
+        # Priority 3b: Intraday causal ATR scaled by sqrt(RTH bars per trading day)
+        # derived strictly from bar_timeframe (e.g., for short <2-day backtests).
+        step_secs_map = {
+            "1m": 60.0,
+            "5m": 300.0,
+            "15m": 900.0,
+            "1h": 3600.0,
+            "4h": 14400.0,
+        }
+        step_secs = step_secs_map.get(bar_tf)
+        if step_secs is None or step_secs <= 0.0:
+            return 0.0
+        rth_bars_per_day = max(1.0, (6.5 * 3600.0) / step_secs)
+        scale = math.sqrt(rth_bars_per_day)
+        if n >= 3:
+            slow_w = int(getattr(self._archetype_config, "slow_window", 0) or 0)
+            fast_w = int(getattr(self._archetype_config, "fast_window", 0) or 0)
+            base_w = slow_w if slow_w >= 2 else (fast_w if fast_w >= 2 else n)
+            causal_atr = rolling_atr(
+                self._highs[:-1],
+                self._lows[:-1],
+                self._closes[:-1],
+                max(2, min(base_w, n - 1)),
+            )
+            if causal_atr > 0.0 and math.isfinite(causal_atr):
+                return causal_atr * scale
+        elif n == 2:
+            causal_atr = rolling_atr(self._highs, self._lows, self._closes, 2)
+            if causal_atr > 0.0 and math.isfinite(causal_atr):
+                return causal_atr * scale
+        elif n == 1 and len(self._highs) >= 1 and len(self._lows) >= 1:
+            bar_range = max(0.0, float(self._highs[0]) - float(self._lows[0]))
+            if bar_range > 0.0 and math.isfinite(bar_range):
+                return bar_range * scale
+        return 0.0
+
+    def _is_entry_past_valid_until(self, now_ts_ns: Optional[int] = None) -> bool:
+        env = self._risk_envelope or getattr(
+            self._archetype_config, "_plan_risk_envelope", None
+        )
+        vu = getattr(env, "valid_until", None) if env is not None else None
+        if vu is None:
+            return False
+        if isinstance(vu, datetime):
+            vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=timezone.utc)
+            valid_until_ns = int(vu_utc.timestamp() * 1_000_000_000)
+        elif isinstance(vu, (int, float)):
+            valid_until_ns = int(vu)
+        else:
+            return False
+        if valid_until_ns <= 0:
+            return False
+
+        eff_now_ns = int(now_ts_ns or 0)
+        if eff_now_ns <= 0:
+            eff_now_ns = max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
+        if eff_now_ns <= 0 and self._is_owner_thread():
+            try:
+                clk = getattr(self, "clock", None) or self._standalone_clock
+                if clk is not None and hasattr(clk, "timestamp_ns"):
+                    eff_now_ns = int(clk.timestamp_ns() or 0)
+            except Exception:
+                eff_now_ns = 0
+        return eff_now_ns > valid_until_ns
+
+    def _cancel_open_entry_orders_for_symbol(
+        self, instrument_id: Optional[InstrumentId] = None
+    ) -> None:
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        inst_key = str(target_inst)
+        sym = self._symbol_from_instrument_id(target_inst)
+        self._armed_entry_signal = None
+        self._delayed_order_queue = [
+            item
+            for item in self._delayed_order_queue
+            if item.get("action") != "entry"
+        ]
+        tracked = self._active_entry_orders_by_inst.pop(inst_key, None)
+        if tracked is not None and tracked.get("order") is not None:
+            self._cancel_single_order_safely(tracked["order"])
+        if self._is_owner_thread():
+            try:
+                open_orders = list(self.cache.orders_open(instrument_id=target_inst) or [])
+                inflight_orders = list(self.cache.orders_inflight(instrument_id=target_inst) or [])
+            except Exception:
+                open_orders = []
+                inflight_orders = []
+            for order in open_orders + inflight_orders:
+                if bool(getattr(order, "is_reduce_only", False)):
+                    continue
+                if self._is_protective_stop_order(order):
+                    continue
+                cid = str(getattr(order, "client_order_id", "") or "")
+                if cid and cid not in self._canceled_order_ids_audit:
+                    self._cancel_single_order_safely(order)
+        actor = self._resolve_telemetry_actor()
+        cancel_cb = (
+            getattr(actor, "_cancel_symbol_entries_callback", None)
+            if actor is not None
+            else None
+        )
+        if callable(cancel_cb) and sym:
+            try:
+                cancel_cb(sym)
+            except Exception as exc:
+                logger.debug("cancel_symbol_entries_callback failed for %s: %s", sym, exc)
 
     def _symbol_from_instrument_id(
         self, instrument_id: Optional[InstrumentId] = None
@@ -627,7 +1029,12 @@ class BaseArchetypeStrategy(Strategy):
                             return inc_dec
             except Exception:
                 pass
-        return Decimal("0.01")
+        ref_px = (
+            self._risk_envelope.reference_price
+            if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal("0")
+            else (Decimal(f"{self._closes[-1]:.6f}") if self._closes else Decimal("1.00"))
+        )
+        return rule_612_tick_size(ref_px)
 
     def _resolve_entry_stop_price(
         self,
@@ -638,7 +1045,10 @@ class BaseArchetypeStrategy(Strategy):
     ) -> float:
         """Formats the strategy's ATR-derived stop-loss price without clamping, delegating floor/budget enforcement to `PlanGate`."""
         _ = (reference_price, quantity, instrument_id)
-        return float(Decimal(f"{float(raw_stop_price):.4f}"))
+        val = float(raw_stop_price)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"raw_stop_price must be positive finite, got {raw_stop_price!r}")
+        return float(Decimal(f"{val:.4f}"))
 
     def _resolve_protective_stop_price(
         self,
@@ -657,16 +1067,85 @@ class BaseArchetypeStrategy(Strategy):
             if reference_price is not None
             else (entry_price if entry_price is not None else 0.0)
         )
+        is_buy = (
+            side == OrderSide.BUY
+            if side is not None
+            else self._archetype_config.plan_side == PlanSide.LONG
+        )
+        env = self._risk_envelope or getattr(
+            self._archetype_config, "_plan_risk_envelope", None
+        )
+        plan_stop = 0.0
+        plan_ref = 0.0
+        if env is not None and env.initial_stop_price > Decimal("0"):
+            plan_stop = float(env.initial_stop_price)
+            if env.target_qty > Decimal("0") and env.target_notional_usd > Decimal("0"):
+                plan_ref = float(env.target_notional_usd / env.target_qty)
+        elif (
+            getattr(self._archetype_config, "_plan_initial_stop_price", None) is not None
+            and self._archetype_config._plan_initial_stop_price > Decimal("0")
+        ):
+            plan_stop = float(self._archetype_config._plan_initial_stop_price)
+
+        def _fallback_dist() -> float:
+            d = max(0.0, float(raw_stop_distance or 0.0))
+            if d <= 0.0 and plan_ref > 0.0 and plan_stop > 0.0 and abs(plan_ref - plan_stop) > 0.0:
+                d = abs(plan_ref - plan_stop)
+            if d <= 0.0 and eff_ref > 0.0:
+                daily_atr = self._resolve_daily_atr_14(eff_ref)
+                if daily_atr > 0.0:
+                    atr_mult = float(
+                        _to_decimal(
+                            getattr(self._archetype_config, "atr_stop_multiplier", None),
+                            "2.0",
+                        )
+                    )
+                    d = max(0.0, atr_mult * daily_atr)
+            return d
+
         if raw_stop_price is not None:
             eff_raw_stop = float(raw_stop_price)
+            if eff_ref > 0.0 and (
+                (is_buy and eff_raw_stop >= eff_ref)
+                or (not is_buy and eff_raw_stop <= eff_ref)
+            ):
+                dist = _fallback_dist()
+                if dist > 0.0:
+                    eff_raw_stop = max(0.01, eff_ref - dist) if is_buy else eff_ref + dist
         else:
-            dist = max(0.0, float(raw_stop_distance or 0.0))
-            is_buy = (
-                side == OrderSide.BUY
-                if side is not None
-                else self._archetype_config.plan_side == PlanSide.LONG
+            dist = _fallback_dist()
+            eff_raw_stop = (
+                (max(0.01, eff_ref - dist) if is_buy else eff_ref + dist)
+                if eff_ref > 0.0
+                else (0.0 - dist if is_buy else dist)
             )
-            eff_raw_stop = eff_ref - dist if is_buy else eff_ref + dist
+
+        if plan_stop > 0.0:
+            if is_buy:
+                if eff_ref <= 0.0 or eff_ref > plan_stop:
+                    eff_raw_stop = max(eff_raw_stop, plan_stop)
+                else:
+                    if eff_raw_stop >= eff_ref:
+                        dist = _fallback_dist()
+                        if dist > 0.0:
+                            eff_raw_stop = max(0.01, eff_ref - dist)
+                    if plan_ref > plan_stop:
+                        eff_floor = max(0.01, eff_ref - (plan_ref - plan_stop))
+                        if eff_floor < eff_ref:
+                            eff_raw_stop = max(eff_raw_stop, eff_floor)
+            else:
+                if eff_ref <= 0.0 or eff_ref < plan_stop:
+                    eff_raw_stop = min(eff_raw_stop, plan_stop)
+                else:
+                    if eff_raw_stop <= eff_ref:
+                        dist = _fallback_dist()
+                        if dist > 0.0:
+                            eff_raw_stop = eff_ref + dist
+                    if 0.0 < plan_ref < plan_stop:
+                        eff_ceil = eff_ref + (plan_stop - plan_ref)
+                        if eff_ceil > eff_ref:
+                            eff_raw_stop = min(eff_raw_stop, eff_ceil)
+
         return self._resolve_entry_stop_price(
             eff_ref,
             eff_raw_stop,
@@ -708,6 +1187,155 @@ class BaseArchetypeStrategy(Strategy):
             except Exception:
                 pass
 
+    def _infer_entry_side_for_position(self, signed_pos: Decimal) -> OrderSide:
+        """Infers the original entry OrderSide from signed position quantity, falling back to plan_side when flat."""
+        if signed_pos > Decimal("0"):
+            return OrderSide.BUY
+        if signed_pos < Decimal("0"):
+            return OrderSide.SELL
+        return (
+            OrderSide.BUY
+            if self._archetype_config.plan_side == PlanSide.LONG
+            else OrderSide.SELL
+        )
+
+    @staticmethod
+    def _clear_crossed_take_profit(
+        side: PlanSide,
+        stop_price: Decimal,
+        take_profit_price: Optional[Decimal],
+    ) -> Optional[Decimal]:
+        if take_profit_price is None or stop_price <= Decimal("0"):
+            return take_profit_price
+        if (side == PlanSide.LONG and stop_price >= take_profit_price) or (
+            side == PlanSide.SHORT and stop_price <= take_profit_price
+        ):
+            return None
+        return take_profit_price
+
+    def _resolve_timer_clock(self) -> Optional[Any]:
+        clock_obj: Optional[Any] = None
+        try:
+            clock_obj = getattr(self, "clock", None)
+        except Exception:
+            clock_obj = None
+        if clock_obj is None:
+            clock_obj = self._cached_clock or self._standalone_clock
+        return clock_obj
+
+    def _cancel_safe_exit_ttl_timer(self, inst_key: str) -> None:
+        alert_name = self._safe_exit_ttl_alert_names.pop(inst_key, None)
+        if not alert_name or not self._is_owner_thread():
+            return
+        clock_obj = self._resolve_timer_clock()
+        if clock_obj is not None and hasattr(clock_obj, "cancel_timer"):
+            try:
+                clock_obj.cancel_timer(alert_name)
+            except Exception:
+                pass
+
+    def _schedule_safe_exit_ttl_timer(
+        self, target_inst: InstrumentId, sym: str
+    ) -> None:
+        inst_key = str(target_inst)
+        if not self._is_owner_thread():
+            return
+        clock_obj = self._resolve_timer_clock()
+        if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
+            return
+        try:
+            now_ns = (
+                int(clock_obj.timestamp_ns() or 0)
+                if hasattr(clock_obj, "timestamp_ns")
+                else 0
+            )
+            if now_ns <= 0:
+                now_ns = int(time.time() * 1_000_000_000)
+            alert_ns = now_ns + 15_000_000_000
+            alert_name = f"safe_exit_ttl_{sym}_{inst_key}"
+            if hasattr(clock_obj, "cancel_timer"):
+                try:
+                    clock_obj.cancel_timer(alert_name)
+                except Exception:
+                    pass
+            self._safe_exit_ttl_alert_names[inst_key] = alert_name
+            clock_obj.set_time_alert_ns(
+                name=alert_name,
+                alert_time_ns=alert_ns,
+                callback=self._on_safe_exit_ttl_expired,
+            )
+        except Exception as exc:
+            logger.debug("Skipping safe-exit TTL timer registration: %s", exc)
+
+    def _on_safe_exit_ttl_expired(self, event: Any = None) -> None:
+        ev_name = str(getattr(event, "name", "") or "")
+        matched_keys = [
+            inst_key
+            for inst_key, alert_name in list(self._safe_exit_ttl_alert_names.items())
+            if (not ev_name or alert_name == ev_name) and inst_key in self._pending_safe_exits
+        ]
+        for inst_key in matched_keys:
+            self._safe_exit_ttl_alert_names.pop(inst_key, None)
+            spec = self._pending_safe_exits.pop(inst_key, None)
+            if spec is None:
+                continue
+            target_inst: InstrumentId = spec["instrument_id"]
+            sym: str = spec["symbol"]
+            pending_cids = sorted(spec.get("pending_stop_cids", set()))
+            logger.error(
+                "Safe-exit TTL (15s) expired for %s while awaiting protective stop cancel %s; forcing fail-closed exit & freeze",
+                sym,
+                pending_cids,
+            )
+            self._exit_only_mode = True
+            current_abs_pos = abs(self._open_position_signed_qty(target_inst))
+            had_cache_pos = bool(spec.get("had_open_position_in_cache", False))
+            requested_qty = _to_decimal(spec.get("quantity"), "0")
+            if current_abs_pos > Decimal("0"):
+                remaining_qty = current_abs_pos
+            elif not had_cache_pos:
+                remaining_qty = requested_qty
+            else:
+                remaining_qty = Decimal("0")
+            exit_qty = (
+                min(requested_qty, remaining_qty)
+                if requested_qty > Decimal("0") and remaining_qty > Decimal("0")
+                else remaining_qty
+            )
+            self._notify_safe_exit_end(sym)
+            if exit_qty > Decimal("0"):
+                exit_cid = self._execute_exit_order_submission(
+                    instrument_id=target_inst,
+                    exit_side=spec["exit_side"],
+                    quantity=exit_qty,
+                    reference_price=spec["reference_price"],
+                    reason_tag=f"{spec['reason_tag']}_TTL_TIMEOUT",
+                    signal_tags=spec.get("signal_tags"),
+                )
+                spec["submitted_exit_cid"] = exit_cid
+            actor = self._resolve_telemetry_actor()
+            oco_mon = getattr(actor, "oco_monitor", None) if actor is not None else None
+            if oco_mon is not None:
+                try:
+                    if pending_cids and hasattr(oco_mon, "invalidate_protective_order"):
+                        oco_mon.invalidate_protective_order(
+                            symbol=sym,
+                            broker_order_id=pending_cids[0],
+                            reason=f"SAFE_EXIT_TTL_TIMEOUT:{','.join(pending_cids)}",
+                        )
+                    if hasattr(oco_mon, "verify_position_coverage"):
+                        oco_mon.verify_position_coverage(
+                            symbol=sym,
+                            pos_qty=max(current_abs_pos, exit_qty),
+                            override_reason=f"SAFE_EXIT_TTL_TIMEOUT:{','.join(pending_cids)}",
+                        )
+                except Exception as exc:
+                    logger.error(
+                        "Failed triggering fail-closed OCO alert on safe-exit TTL timeout for %s: %s",
+                        sym,
+                        exc,
+                    )
+
     def _notify_stop_leg_replaced(
         self,
         symbol: str,
@@ -715,8 +1343,69 @@ class BaseArchetypeStrategy(Strategy):
         new_cid: str,
         new_covered_qty: Any = None,
         stop_price: Any = None,
+        status: Optional[str] = None,
     ) -> None:
+        old_cid_str = str(old_cid or "").strip()
+        new_cid_str = str(new_cid or "").strip()
+        if (
+            old_cid_str
+            and new_cid_str
+            and new_cid_str != old_cid_str
+            and not new_cid_str.startswith("deferred-replace-")
+        ):
+            self._replaced_protective_stop_cids.add(old_cid_str)
+        if new_cid_str and not new_cid_str.startswith("deferred-replace-"):
+            self._replaced_protective_stop_cids.discard(new_cid_str)
         actor = self._resolve_telemetry_actor()
+        qty_dec = _to_decimal(new_covered_qty, "0")
+        px_dec = _to_decimal(stop_price, "0")
+        target_status = (
+            str(status).strip().upper()
+            if status
+            else (
+                "REPLACING"
+                if str(new_cid or "").startswith("deferred-replace-")
+                else "ACTIVE"
+            )
+        )
+        oco_mon = (
+            getattr(actor, "oco_monitor", None)
+            or getattr(actor, "_oco_monitor", None)
+            or (
+                actor
+                if hasattr(actor, "register_protective_order")
+                or hasattr(actor, "on_stop_leg_replaced")
+                else None
+            )
+        )
+        if (
+            oco_mon is not None
+            and hasattr(oco_mon, "on_stop_leg_replaced")
+            and qty_dec > Decimal("0")
+            and px_dec > Decimal("0")
+        ):
+            try:
+                oco_mon.on_stop_leg_replaced(
+                    symbol=symbol,
+                    old_broker_order_id=str(old_cid or ""),
+                    new_broker_order_id=str(new_cid or old_cid or ""),
+                    new_covered_qty=qty_dec,
+                    stop_price=Decimal(f"{float(px_dec):.4f}"),
+                    status=target_status,
+                )
+            except TypeError:
+                try:
+                    oco_mon.on_stop_leg_replaced(
+                        symbol=symbol,
+                        old_broker_order_id=str(old_cid or ""),
+                        new_broker_order_id=str(new_cid or old_cid or ""),
+                        new_covered_qty=qty_dec,
+                        stop_price=Decimal(f"{float(px_dec):.4f}"),
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
         if actor is not None and hasattr(actor, "mark_stop_leg_replaced"):
             try:
                 actor.mark_stop_leg_replaced(
@@ -725,12 +1414,40 @@ class BaseArchetypeStrategy(Strategy):
                     new_cid,
                     new_covered_qty=new_covered_qty,
                     stop_price=stop_price,
+                    status=target_status,
                 )
+                return
             except TypeError:
                 try:
-                    actor.mark_stop_leg_replaced(symbol, old_cid, new_cid)
+                    actor.mark_stop_leg_replaced(
+                        symbol,
+                        old_cid,
+                        new_cid,
+                        new_covered_qty=new_covered_qty,
+                        stop_price=stop_price,
+                    )
+                    return
+                except TypeError:
+                    try:
+                        actor.mark_stop_leg_replaced(symbol, old_cid, new_cid)
+                        return
+                    except Exception:
+                        pass
                 except Exception:
                     pass
+            except Exception:
+                pass
+        if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
+            try:
+                if qty_dec > Decimal("0") and px_dec > Decimal("0"):
+                    oco_mon.register_protective_order(
+                        symbol=symbol,
+                        covered_qty=qty_dec,
+                        stop_price=px_dec,
+                        broker_order_id=str(new_cid or old_cid or ""),
+                        status=target_status,
+                        persist=bool(getattr(oco_mon, "_persist_to_db", False)),
+                    )
             except Exception:
                 pass
 
@@ -771,9 +1488,1088 @@ class BaseArchetypeStrategy(Strategy):
             if loaded_bars:
                 self.warmup_historical_bars(loaded_bars)
         if self._is_owner_thread():
-            self.subscribe_bars(self._archetype_config.bar_type)
-            if self._archetype_config.secondary_bar_type is not None:
-                self.subscribe_bars(self._archetype_config.secondary_bar_type)
+            try:
+                self.subscribe_bars(self._archetype_config.bar_type)
+            except Exception as exc:
+                logger.debug(
+                    "Skipping subscribe_bars on_start for %s (unattached harness): %s",
+                    self._archetype_config.bar_type,
+                    exc,
+                )
+            exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
+            if exec_bar_type is not None and exec_bar_type != self._archetype_config.bar_type:
+                try:
+                    self.subscribe_bars(exec_bar_type)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping subscribe_bars on_start for %s (unattached harness): %s",
+                        exec_bar_type,
+                        exc,
+                    )
+            if hasattr(self, "subscribe_quote_ticks"):
+                try:
+                    self.subscribe_quote_ticks(self.instrument_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping subscribe_quote_ticks on_start for %s (unattached harness): %s",
+                        self.instrument_id,
+                        exc,
+                    )
+            if hasattr(self, "subscribe_instrument_status"):
+                try:
+                    self.subscribe_instrument_status(self.instrument_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping subscribe_instrument_status on_start for %s (unattached harness): %s",
+                        self.instrument_id,
+                        exc,
+                    )
+            self._ensure_protective_stop_coverage_on_start()
+            if self._thesis_invalidated and self._pending_thesis_exit:
+                if self._is_rth_open_ts():
+                    self._check_and_execute_pending_thesis_exit_at_price(0.0)
+                else:
+                    self._schedule_rth_open_thesis_exit_timer()
+
+    def _is_rth_open_ts(self, ts_ns: Optional[int] = None) -> bool:
+        resolved_ns = int(ts_ns or 0)
+        if resolved_ns <= 0 and self._is_owner_thread():
+            try:
+                clock_obj = getattr(self, "clock", None) or self._standalone_clock
+                if clock_obj is not None and hasattr(clock_obj, "timestamp_ns"):
+                    resolved_ns = int(clock_obj.timestamp_ns() or 0)
+            except Exception:
+                resolved_ns = 0
+        if resolved_ns <= 0:
+            resolved_ns = int(self._last_bar_ts_ns or 0)
+        if resolved_ns > 100_000_000_000_000_000:
+            dt_utc = datetime.fromtimestamp(resolved_ns / 1_000_000_000.0, tz=timezone.utc)
+        else:
+            dt_utc = datetime.now(timezone.utc)
+        ny_dt = dt_utc.astimezone(ZoneInfo("America/New_York"))
+        if ny_dt.weekday() >= 5:
+            return False
+        minutes_of_day = ny_dt.hour * 60 + ny_dt.minute
+        return (9 * 60 + 30) <= minutes_of_day < (16 * 60)
+
+    def _schedule_rth_open_thesis_exit_timer(self) -> None:
+        if not self._is_owner_thread():
+            return
+        try:
+            clock_obj = getattr(self, "clock", None) or self._standalone_clock
+            if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
+                return
+            now_ns = int(clock_obj.timestamp_ns() or 0) if hasattr(clock_obj, "timestamp_ns") else 0
+            if now_ns > 100_000_000_000_000_000:
+                now_utc = datetime.fromtimestamp(now_ns / 1_000_000_000.0, tz=timezone.utc)
+            else:
+                now_utc = datetime.now(timezone.utc)
+            ny_tz = ZoneInfo("America/New_York")
+            ny_now = now_utc.astimezone(ny_tz)
+            rth_open_ny = ny_now.replace(hour=9, minute=30, second=0, microsecond=0)
+            if ny_now >= rth_open_ny:
+                return
+            alert_ns = int(rth_open_ny.astimezone(timezone.utc).timestamp() * 1_000_000_000)
+            alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
+            try:
+                clock_obj.cancel_timer(alert_name)
+            except Exception:
+                pass
+            clock_obj.set_time_alert_ns(
+                name=alert_name,
+                alert_time_ns=alert_ns,
+                callback=self._on_rth_open_thesis_exit_timer,
+            )
+        except Exception as exc:
+            logger.debug("Skipping RTH open thesis exit timer registration: %s", exc)
+
+    def _on_rth_open_thesis_exit_timer(self, _event: Any = None) -> None:
+        if self._thesis_invalidated and self._pending_thesis_exit:
+            self._check_and_execute_pending_thesis_exit_at_price(0.0)
+
+    def ensure_carry_over_protective_stop(self) -> Optional[str]:
+        return self._ensure_protective_stop_coverage_on_start()
+
+    def _ensure_protective_stop_coverage_on_start(self) -> Optional[str]:
+        if (
+            not self._is_owner_thread()
+            or self._thesis_invalidated
+            or self._pending_thesis_exit
+        ):
+            return None
+        target_inst = self._archetype_config.instrument_id
+        signed_pos = self._open_position_signed_qty(target_inst)
+        if signed_pos == Decimal("0"):
+            return None
+        abs_pos = abs(signed_pos)
+        sym = self._symbol_from_instrument_id(target_inst)
+        open_stops = self._get_open_protective_stop_orders(target_inst)
+        if open_stops:
+            adopted = open_stops[0]
+            cid = str(getattr(adopted, "client_order_id", "") or "")
+            venue_oid = str(getattr(adopted, "venue_order_id", "") or "") or None
+            stop_px = float(self._stop_price_by_cid.get(cid) or self._stop_price or 0.0)
+            if stop_px > 0.0:
+                self._sync_plan_gate_stop_price(
+                    stop_px,
+                    instrument_id=target_inst,
+                    covered_qty=abs_pos,
+                )
+                actor = self._resolve_telemetry_actor()
+                oco_mon = getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
+                if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
+                    try:
+                        oco_mon.register_protective_order(
+                            symbol=sym,
+                            covered_qty=abs_pos,
+                            stop_price=Decimal(f"{stop_px:.4f}"),
+                            broker_order_id=venue_oid or cid or None,
+                            status="ACTIVE",
+                            persist=bool(getattr(oco_mon, "_persist_to_db", False)),
+                        )
+                    except Exception:
+                        pass
+            return cid
+        if not self._should_submit_protective_stop() or not self._is_trader_registered():
+            return None
+        eff_stop = self._current_tightest_stop_price()
+        if (eff_stop is None or eff_stop <= Decimal("0")) and self._risk_envelope is not None:
+            eff_stop = self._risk_envelope.initial_stop_price
+        if eff_stop is None or eff_stop <= Decimal("0"):
+            return None
+        entry_side = OrderSide.BUY if signed_pos > Decimal("0") else OrderSide.SELL
+        is_long_pos = signed_pos > Decimal("0")
+        breached, eff_market_px = self._check_protective_stop_already_breached(
+            target_inst,
+            float(eff_stop),
+            is_long=is_long_pos,
+        )
+        if breached:
+            return self._submit_breached_stop_immediate_exit(
+                inst_id=target_inst,
+                is_long=is_long_pos,
+                quantity=abs_pos,
+                reference_price=eff_market_px,
+                reason_tag="CARRY_OVER_STOP_BREACHED_IMMEDIATE_EXIT",
+            )
+        qty_obj = self._format_quantity(abs_pos, target_inst)
+        new_cid = self._create_and_submit_protective_stop(
+            instrument_id=target_inst,
+            entry_side=entry_side,
+            quantity=qty_obj,
+            stop_loss_price=float(eff_stop),
+            parent_entry_cid=f"carry-over-{sym}",
+        )
+        actor = self._resolve_telemetry_actor()
+        oco_mon = getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
+        if new_cid:
+            if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
+                try:
+                    oco_mon.register_protective_order(
+                        symbol=sym,
+                        covered_qty=abs_pos,
+                        stop_price=Decimal(f"{float(eff_stop):.4f}"),
+                        broker_order_id=new_cid,
+                        status="ACTIVE",
+                        persist=bool(getattr(oco_mon, "_persist_to_db", False)),
+                    )
+                except Exception:
+                    pass
+        elif pos_qty_fallback := (abs_pos if abs_pos > Decimal("0") else None):
+            self._fail_closed_unprotected_position(
+                target_inst=target_inst,
+                cid=None,
+                reason=f"CARRY_OVER_PROTECTIVE_STOP_SUBMISSION_FAILED:{sym}",
+                pos_qty=pos_qty_fallback,
+            )
+        return new_cid
+
+    def on_stop(self) -> None:
+        if self._is_owner_thread():
+            if hasattr(self, "unsubscribe_bars"):
+                try:
+                    self.unsubscribe_bars(self._archetype_config.bar_type)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping unsubscribe_bars on_stop for %s: %s",
+                        self._archetype_config.bar_type,
+                        exc,
+                    )
+                exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
+                if exec_bar_type is not None and exec_bar_type != self._archetype_config.bar_type:
+                    try:
+                        self.unsubscribe_bars(exec_bar_type)
+                    except Exception as exc:
+                        logger.debug(
+                            "Skipping unsubscribe_bars on_stop for %s: %s",
+                            exec_bar_type,
+                            exc,
+                        )
+            if hasattr(self, "unsubscribe_quote_ticks"):
+                try:
+                    self.unsubscribe_quote_ticks(self.instrument_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping unsubscribe_quote_ticks on_stop for %s: %s",
+                        self.instrument_id,
+                        exc,
+                    )
+            if hasattr(self, "unsubscribe_instrument_status"):
+                try:
+                    self.unsubscribe_instrument_status(self.instrument_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping unsubscribe_instrument_status on_stop for %s: %s",
+                        self.instrument_id,
+                        exc,
+                    )
+
+    def on_reset(self) -> None:
+        parent_reset = getattr(super(), "on_reset", None)
+        if callable(parent_reset):
+            parent_reset()
+        self._deferred_protective_stop_groups.clear()
+        self._deferred_protective_stop_by_cid.clear()
+        self._deferred_protective_stop_submission = None
+        self._pending_protective_stop_sync = None
+        self._prior_stop_qty_by_cid.clear()
+        self._prior_stop_price_by_cid.clear()
+        self._attempted_stop_price_by_cid.clear()
+        self._active_protective_stops_by_inst.clear()
+        self._stop_orders_by_cid.clear()
+        self._stop_qty_by_cid.clear()
+        self._stop_price_by_cid.clear()
+        self._unconfirmed_stop_cids.clear()
+        self._stop_submitted_bar_seq_by_cid.clear()
+        self._active_entry_orders_by_inst.clear()
+        self._active_exit_orders_by_inst.clear()
+        self._pending_protective_stops.clear()
+        self._pending_safe_exits.clear()
+        self._tracked_signed_qty_by_inst.clear()
+        self._entry_filled_qty = 0.0
+        self._trailing_stop_price = None
+        self._stop_price = None
+        self._peak_favorable_price = None
+        self._armed_entry_signal = None
+        self._pending_thesis_exit = False
+
+    def on_dispose(self) -> None:
+        if self._is_owner_thread():
+            alert_name = (
+                f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
+            )
+            clock_obj: Optional[Any] = None
+            try:
+                clock_obj = getattr(self, "clock", None)
+            except Exception:
+                clock_obj = None
+            if clock_obj is None:
+                clock_obj = self._cached_clock or self._standalone_clock
+            clocks_to_cancel: List[Any] = []
+            if clock_obj is not None:
+                clocks_to_cancel.append(clock_obj)
+            if (
+                self._standalone_clock is not None
+                and self._standalone_clock is not clock_obj
+            ):
+                clocks_to_cancel.append(self._standalone_clock)
+            for clk in clocks_to_cancel:
+                if hasattr(clk, "cancel_timer"):
+                    try:
+                        clk.cancel_timer(alert_name)
+                    except Exception:
+                        pass
+                    for safe_alert_name in list(self._safe_exit_ttl_alert_names.values()):
+                        try:
+                            clk.cancel_timer(safe_alert_name)
+                        except Exception:
+                            pass
+            self._safe_exit_ttl_alert_names.clear()
+            self._standalone_clock = None
+            self._cached_order_factory = None
+            self._cached_clock = None
+            self._telemetry_actor_ref = None
+            self._warmup_loader = None
+
+    def on_quote_tick(self, tick: Any) -> None:
+        if tick is None or self._in_warmup:
+            return
+        if self._thesis_invalidated and self._pending_thesis_exit:
+            tick_ts = int(
+                getattr(tick, "ts_event", 0) or getattr(tick, "ts_init", 0) or 0
+            )
+            if tick_ts == 0 or self._is_rth_open_ts(tick_ts):
+                bid_px = self._extract_price_float(getattr(tick, "bid_price", None))
+                ask_px = self._extract_price_float(getattr(tick, "ask_price", None))
+                if bid_px > 0.0 and ask_px > 0.0:
+                    ref_px = 0.5 * (bid_px + ask_px)
+                else:
+                    ref_px = max(bid_px, ask_px, 0.0)
+                self._check_and_execute_pending_thesis_exit_at_price(ref_px)
+
+    @staticmethod
+    def _extract_price_float(raw_px: Any) -> float:
+        if raw_px is None:
+            return 0.0
+        if hasattr(raw_px, "as_double"):
+            try:
+                return float(raw_px.as_double())
+            except Exception:
+                pass
+        try:
+            return float(raw_px)
+        except Exception:
+            return 0.0
+
+    def _is_instrument_halted(
+        self, instrument_id: Optional[InstrumentId] = None
+    ) -> bool:
+        if (
+            instrument_id is None
+            or str(instrument_id) == str(self._archetype_config.instrument_id)
+        ):
+            if self._instrument_halted:
+                return True
+        inst_key = str(instrument_id or self._archetype_config.instrument_id)
+        return bool(self._halted_by_inst.get(inst_key, self._instrument_halted))
+
+    def on_instrument_status(self, data: Any) -> None:
+        if data is None:
+            return
+        inst_id = self._event_get(data, "instrument_id", None)
+        if inst_id is not None:
+            inst_str = str(inst_id)
+            prim_str = str(self._archetype_config.instrument_id)
+            prim_sym = self._symbol_from_instrument_id(
+                self._archetype_config.instrument_id
+            )
+            inst_sym = self._symbol_from_instrument_id(inst_id)
+            is_primary = inst_str == prim_str or inst_sym == prim_sym
+        else:
+            inst_str = str(self._archetype_config.instrument_id)
+            is_primary = True
+
+        raw_action = self._event_get(data, "action", None)
+        if raw_action is None:
+            raw_action = self._event_get(data, "status", None)
+
+        action_name = ""
+        action_int: Optional[int] = None
+        if raw_action is not None:
+            if isinstance(raw_action, int) and not isinstance(raw_action, bool):
+                action_int = int(raw_action)
+            else:
+                try:
+                    action_int = int(raw_action)
+                except Exception:
+                    action_int = None
+            name_attr = getattr(raw_action, "name", None)
+            if name_attr is not None:
+                action_name = str(name_attr).strip().upper()
+            else:
+                s = str(raw_action).strip().upper()
+                if "." in s:
+                    s = s.rsplit(".", 1)[-1]
+                action_name = s
+
+        is_trading_flag = self._event_get(data, "is_trading", None)
+
+        halted: Optional[bool] = None
+        if action_name in (
+            "HALT",
+            "HALTED",
+            "PAUSE",
+            "PAUSED",
+            "SUSPEND",
+            "SUSPENDED",
+            "NOT_AVAILABLE_FOR_TRADING",
+            "NOT_AVAILABLE",
+            "TRADING_HALT",
+            "CLOSE",
+            "CLOSED",
+        ) or action_int in (8, 9, 10, 12, 15):
+            halted = True
+        elif action_name in (
+            "TRADING",
+            "OPEN",
+            "RESUME",
+            "RESUMED",
+            "NORMAL",
+            "ACTIVE",
+        ) or action_int == 7:
+            halted = False
+
+        if isinstance(is_trading_flag, bool):
+            if not is_trading_flag:
+                halted = True
+            elif halted is None and is_trading_flag:
+                halted = False
+
+        if halted is not None:
+            self._halted_by_inst[inst_str] = halted
+            if is_primary:
+                self._instrument_halted = halted
+
+    def _default_stop_reason_tag(self) -> str:
+        archetype_id = getattr(self._archetype_config, "ARCHETYPE_ID", None)
+        if archetype_id == StrategyArchetypeId.VOLATILITY_BREAKOUT:
+            return "VOL_ADAPTIVE_STOP"
+        if archetype_id == StrategyArchetypeId.MEAN_REVERSION:
+            return "MEAN_REV_DISASTER_STOP"
+        if archetype_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION:
+            return "ALPHA_SWING_CHANDELIER_STOP"
+        return "ATR_TRAILING_STOP"
+
+    def _check_and_execute_take_profit_or_corrected_stop(
+        self,
+        bar: Bar,
+        *,
+        include_stop_check: bool = False,
+        stop_reason_tag: Optional[str] = None,
+    ) -> bool:
+        if self._in_warmup:
+            return False
+        target_inst = (
+            bar.bar_type.instrument_id
+            if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id")
+            else self._archetype_config.instrument_id
+        )
+        signed_pos = self._open_position_signed_qty(target_inst)
+        pos_qty = float(abs(signed_pos)) if signed_pos != Decimal("0") else self._current_position_qty(target_inst)
+        if pos_qty <= 0.0:
+            return False
+        is_long = signed_pos > Decimal("0") if signed_pos != Decimal("0") else (self._archetype_config.plan_side == PlanSide.LONG)
+        is_primary_bar = (
+            not hasattr(bar, "bar_type")
+            or bar.bar_type == self._archetype_config.bar_type
+        )
+        raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
+        raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
+        bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
+        bar_open_val = float(bar.open.as_double()) if hasattr(bar, "open") else float(bar.close.as_double())
+        bar_high_val = float(bar.high.as_double())
+        bar_low_val = float(bar.low.as_double())
+        close_px = float(bar.close.as_double())
+        if (
+            not all(
+                math.isfinite(p) and p > 0.0
+                for p in (bar_open_val, bar_high_val, bar_low_val, close_px)
+            )
+            or bar_high_val < bar_low_val
+        ):
+            logger.warning(
+                "Skipping malformed bar in stop/take-profit check for %s: OHLC=(%s, %s, %s, %s)",
+                target_inst,
+                bar_open_val,
+                bar_high_val,
+                bar_low_val,
+                close_px,
+            )
+            return False
+        attr_rh = getattr(bar, "raw_high", None)
+        attr_rl = getattr(bar, "raw_low", None)
+        if attr_rh is not None:
+            rh_f = float(attr_rh)
+            if math.isfinite(rh_f) and rh_f > 0.0:
+                bar_high_val = max(bar_high_val, rh_f)
+        if attr_rl is not None:
+            rl_f = float(attr_rl)
+            if math.isfinite(rl_f) and rl_f > 0.0:
+                bar_low_val = min(bar_low_val, rl_f)
+        raw_high_px = self._current_bar_raw_high(
+            bar_high_val,
+            is_primary=is_primary_bar,
+            bar_ts_ns=bar_ts,
+            bar_type=getattr(bar, "bar_type", None),
+        )
+        raw_low_px = self._current_bar_raw_low(
+            bar_low_val,
+            is_primary=is_primary_bar,
+            bar_ts_ns=bar_ts,
+            bar_type=getattr(bar, "bar_type", None),
+        )
+
+        if bar_ts > 0 and self._is_owner_thread():
+            try:
+                open_positions = list(
+                    self.cache.positions_open(instrument_id=target_inst) or []
+                )
+            except Exception:
+                open_positions = []
+            bar_bt = getattr(bar, "bar_type", None)
+            step_ns = 0
+            bar_spec = getattr(bar_bt, "spec", None)
+            if bar_spec is not None:
+                try:
+                    raw_step = int(getattr(bar_spec, "step", 0) or 0)
+                    agg_str = str(getattr(bar_spec, "aggregation", "") or "").upper()
+                    if raw_step > 0:
+                        if "MINUTE" in agg_str:
+                            step_ns = raw_step * 60_000_000_000
+                        elif "HOUR" in agg_str:
+                            step_ns = raw_step * 3_600_000_000_000
+                        elif "DAY" in agg_str:
+                            step_ns = raw_step * 86_400_000_000_000
+                except (TypeError, ValueError):
+                    step_ns = 0
+            if step_ns <= 0 and is_primary_bar:
+                tf_key = str(getattr(self._archetype_config, "bar_timeframe", "") or "").strip().lower()
+                step_ns = {
+                    "1m": 60_000_000_000,
+                    "5m": 300_000_000_000,
+                    "15m": 900_000_000_000,
+                    "30m": 1_800_000_000_000,
+                    "1h": 3_600_000_000_000,
+                    "4h": 14_400_000_000_000,
+                    "1d": 86_400_000_000_000,
+                }.get(tf_key, 0)
+            bar_start_ts = bar_ts - step_ns if step_ns > 0 else bar_ts
+            exec_bt = getattr(self._archetype_config, "execution_bar_type", None)
+            has_multi_min_exec_sub = (
+                is_primary_bar
+                and exec_bt is not None
+                and exec_bt != self._archetype_config.bar_type
+                and step_ns > 60_000_000_000
+            )
+            has_same_or_pre_entry_open = any(
+                (
+                    int(getattr(pos, "ts_opened", 0) or 0) >= bar_ts
+                    or (
+                        has_multi_min_exec_sub
+                        and int(getattr(pos, "ts_opened", 0) or 0) > bar_start_ts
+                    )
+                )
+                for pos in open_positions
+            )
+            if has_same_or_pre_entry_open:
+                return False
+
+        if include_stop_check and self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+            stop_hit = (raw_low_px <= self._trailing_stop_price) if is_long else (raw_high_px >= self._trailing_stop_price)
+            if stop_hit:
+                exit_side = OrderSide.SELL if is_long else OrderSide.BUY
+                resolved_stop_tag = (
+                    stop_reason_tag
+                    if stop_reason_tag is not None and str(stop_reason_tag).strip() != ""
+                    else self._default_stop_reason_tag()
+                )
+                self._submit_plan_gated_exit(
+                    exit_side=exit_side,
+                    reference_price=close_px,
+                    quantity=pos_qty,
+                    instrument_id=target_inst,
+                    reason_tag=resolved_stop_tag,
+                )
+                return True
+
+        env = self._risk_envelope or getattr(self._archetype_config, "_plan_risk_envelope", None)
+        tp_dec = getattr(env, "take_profit_price", None) if env is not None else None
+        if tp_dec is not None and Decimal(str(tp_dec)) > Decimal("0"):
+            tp_px = float(tp_dec)
+            tp_hit = (raw_high_px >= tp_px) if is_long else (raw_low_px <= tp_px)
+            if tp_hit:
+                exit_side = OrderSide.SELL if is_long else OrderSide.BUY
+                self._submit_plan_gated_exit(
+                    exit_side=exit_side,
+                    reference_price=close_px,
+                    quantity=pos_qty,
+                    instrument_id=target_inst,
+                    reason_tag="TAKE_PROFIT_REACHED",
+                )
+                return True
+        return False
+
+    def _update_intraday_avwap(
+        self,
+        bar_ts_ns: int,
+        high_px: float,
+        low_px: float,
+        close_px: float,
+        vol_px: float,
+    ) -> None:
+        if bar_ts_ns > 100_000_000_000_000_000:
+            ny_dt = datetime.fromtimestamp(
+                bar_ts_ns / 1_000_000_000.0, tz=timezone.utc
+            ).astimezone(ZoneInfo("America/New_York"))
+            sess_date = ny_dt.date()
+            if self._avwap_session_date != sess_date:
+                self._avwap_session_date = sess_date
+                self._avwap_cum_pv = 0.0
+                self._avwap_cum_vol = 0.0
+        typ_px = (high_px + low_px + close_px) / 3.0
+        eff_vol = max(0.0, float(vol_px))
+        if eff_vol > 0.0 and typ_px > 0.0:
+            self._avwap_cum_pv += typ_px * eff_vol
+            self._avwap_cum_vol += eff_vol
+
+    def _current_intraday_avwap(self) -> float:
+        if self._avwap_cum_vol > 0.0:
+            return self._avwap_cum_pv / self._avwap_cum_vol
+        return 0.0
+
+    def _update_rth_tod_volume(self, bar_ts_ns: int, vol_px: float) -> Optional[float]:
+        """Tracks rolling 20-day RTH cumulative volume at the same NY time-of-day and returns empirical quantile."""
+        if bar_ts_ns <= 100_000_000_000_000_000:
+            return None
+        ny_dt = datetime.fromtimestamp(
+            bar_ts_ns / 1_000_000_000.0, tz=timezone.utc
+        ).astimezone(ZoneInfo("America/New_York"))
+        sess_date = ny_dt.date()
+        tod_min = ny_dt.hour * 60 + ny_dt.minute
+        if self._rth_cum_vol_date != sess_date:
+            self._rth_cum_vol_date = sess_date
+            self._rth_cum_vol_today = 0.0
+        self._rth_cum_vol_today += max(0.0, float(vol_px))
+        hist = self._rth_cum_vol_history_by_tod.setdefault(tod_min, [])
+        q_val: Optional[float] = None
+        if len(hist) >= 2:
+            q_val = empirical_rank_quantile(hist[-20:], self._rth_cum_vol_today)
+        hist.append(self._rth_cum_vol_today)
+        if len(hist) > 60:
+            del hist[:-60]
+        return q_val
+
+    def _update_daily_atr_chandelier_ratchet(self, bar: Bar) -> None:
+        """Ratchets protective stop strictly monotonically using `daily_atr_14` and throttled by `c_collar_atr * daily_atr_14`."""
+        if self._in_warmup:
+            return
+        target_inst = (
+            bar.bar_type.instrument_id
+            if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id")
+            else self._archetype_config.instrument_id
+        )
+        inst_key = str(target_inst)
+        if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
+            return
+        signed_pos = self._open_position_signed_qty(target_inst)
+        if signed_pos == Decimal("0"):
+            return
+
+        close_px = float(bar.close.as_double())
+        high_px = float(bar.high.as_double())
+        low_px = float(bar.low.as_double())
+        daily_atr = self._resolve_daily_atr_14(close_px)
+        if daily_atr <= 0.0:
+            return
+
+        cfg = self._archetype_config
+        atr_mult = float(cfg.atr_stop_multiplier)
+        env = self._risk_envelope or getattr(cfg, "_plan_risk_envelope", None)
+        c_collar_atr = (
+            float(env.collar.limit_collar_atr)
+            if env is not None and getattr(env, "collar", None) is not None
+            else float(default_limit_collar_for_archetype(cfg.ARCHETYPE_ID).limit_collar_atr)
+        )
+        tick_dec = self._resolve_tick_size(target_inst)
+        tick_f = float(tick_dec)
+        min_step = max(tick_f, c_collar_atr * daily_atr)
+
+        open_stops = self._get_open_protective_stop_orders(target_inst)
+        open_stop_prices = [
+            float(
+                self._stop_price_by_cid.get(str(getattr(s, "client_order_id", "") or ""), 0.0)
+                or 0.0
+            )
+            for s in open_stops
+        ]
+        pos_open_stop_prices = [p for p in open_stop_prices if p > 0.0]
+        latest_px = self._resolve_latest_market_price(target_inst)
+
+        if signed_pos > Decimal("0"):
+            active_venue_stop = max(pos_open_stop_prices) if pos_open_stop_prices else 0.0
+            active_stop = float(
+                self._trailing_stop_price
+                or active_venue_stop
+                or (
+                    self._stop_price
+                    if self._stop_price is not None and 0.0 < float(self._stop_price) < close_px
+                    else 0.0
+                )
+                or 0.0
+            )
+            if self._trailing_stop_price is None and active_stop > 0.0:
+                self._trailing_stop_price = active_stop
+            self._peak_favorable_price = (
+                high_px
+                if self._peak_favorable_price is None
+                else max(self._peak_favorable_price, high_px)
+            )
+            plan_floor = (
+                float(env.initial_stop_price)
+                if env is not None and env.initial_stop_price > Decimal("0")
+                else 0.0
+            )
+            floor_stop = (
+                active_stop
+                if active_stop > 0.0
+                else (
+                    plan_floor
+                    if plan_floor > 0.0 and plan_floor < min(close_px, low_px)
+                    else 0.0
+                )
+            )
+            raw_cand = self._peak_favorable_price - (atr_mult * daily_atr)
+            bounded_cand = max(raw_cand, floor_stop) if floor_stop > 0.0 else raw_cand
+            if bounded_cand <= 0.0:
+                return
+            cand_q = float(
+                quantize_price_rule_612(
+                    Decimal(f"{bounded_cand:.6f}"),
+                    side=PlanSide.LONG,
+                    tick_size=tick_dec,
+                )
+            )
+            market_ceil = min(close_px, latest_px) if latest_px > 0.0 else close_px
+            if market_ceil > tick_f and cand_q >= market_ceil - (tick_f * 0.5):
+                max_admissible = float(
+                    quantize_price_rule_612(
+                        Decimal(f"{max(tick_f, market_ceil - tick_f):.6f}"),
+                        side=PlanSide.LONG,
+                        tick_size=tick_dec,
+                    )
+                )
+                if max_admissible <= 0.0 or max_admissible >= market_ceil - (tick_f * 0.5):
+                    return
+                cand_q = max_admissible
+            cur_stop = active_stop
+            if (cur_stop <= 0.0 or cand_q >= cur_stop + min_step) and cand_q < market_ceil - (
+                tick_f * 0.5
+            ):
+                replaced_cid = self._replace_protective_stop_price(cand_q, target_inst)
+                if replaced_cid is not None or not open_stops:
+                    self._trailing_stop_price = cand_q
+        else:
+            active_venue_stop = min(pos_open_stop_prices) if pos_open_stop_prices else 0.0
+            active_stop = float(
+                self._trailing_stop_price
+                or active_venue_stop
+                or (
+                    self._stop_price
+                    if self._stop_price is not None and float(self._stop_price) > close_px
+                    else 0.0
+                )
+                or 0.0
+            )
+            if self._trailing_stop_price is None and active_stop > 0.0:
+                self._trailing_stop_price = active_stop
+            self._peak_favorable_price = (
+                low_px
+                if self._peak_favorable_price is None
+                else min(self._peak_favorable_price, low_px)
+            )
+            plan_ceil = (
+                float(env.initial_stop_price)
+                if env is not None and env.initial_stop_price > Decimal("0")
+                else 0.0
+            )
+            ceil_stop = (
+                active_stop
+                if active_stop > 0.0
+                else (
+                    plan_ceil
+                    if plan_ceil > 0.0 and plan_ceil > max(close_px, high_px)
+                    else 0.0
+                )
+            )
+            raw_cand = self._peak_favorable_price + (atr_mult * daily_atr)
+            bounded_cand = min(raw_cand, ceil_stop) if ceil_stop > 0.0 else raw_cand
+            if bounded_cand <= 0.0:
+                return
+            cand_q = float(
+                quantize_price_rule_612(
+                    Decimal(f"{bounded_cand:.6f}"),
+                    side=PlanSide.SHORT,
+                    tick_size=tick_dec,
+                )
+            )
+            market_floor = max(close_px, latest_px) if latest_px > 0.0 else close_px
+            if market_floor > 0.0 and cand_q <= market_floor + (tick_f * 0.5):
+                min_admissible = float(
+                    quantize_price_rule_612(
+                        Decimal(f"{market_floor + tick_f:.6f}"),
+                        side=PlanSide.SHORT,
+                        tick_size=tick_dec,
+                    )
+                )
+                if min_admissible <= market_floor + (tick_f * 0.5):
+                    return
+                cand_q = min_admissible
+            cur_stop = active_stop
+            if (cur_stop <= 0.0 or cand_q <= cur_stop - min_step) and cand_q > market_floor + (
+                tick_f * 0.5
+            ):
+                replaced_cid = self._replace_protective_stop_price(cand_q, target_inst)
+                if replaced_cid is not None or not open_stops:
+                    self._trailing_stop_price = cand_q
+
+    def _dispatch_entry_signal(
+        self,
+        *,
+        order_side: OrderSide,
+        bar: Bar,
+        reference_price: float,
+        stop_loss_price: float,
+        tags: Optional[List[str]] = None,
+        tod_volume_quantile: Optional[float] = None,
+    ) -> str:
+        """Dispatches or arms an entry signal according to `ExecutionSpec.trigger_policy`."""
+        bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
+        if self._is_entry_past_valid_until(bar_ts):
+            self._armed_entry_signal = None
+            return ""
+        exec_spec = self._resolve_execution_spec()
+        use_implicit_atr = (
+            bool(self._archetype_config.use_limit_orders)
+            or self._has_explicit_plan_atr()
+        )
+        daily_atr = (
+            self._resolve_daily_atr_14(reference_price) if use_implicit_atr else 0.0
+        )
+        if (
+            exec_spec.trigger_policy == TriggerPolicy.FIRST_WINDOW_IMMEDIATE
+            or self._archetype_config.execution_bar_type == self._archetype_config.bar_type
+        ):
+            return self._submit_plan_gated_entry(
+                order_side=order_side,
+                reference_price=reference_price,
+                atr=daily_atr,
+                limit_price=reference_price,
+                stop_loss_price=stop_loss_price,
+                tags=tags,
+            )
+
+        if exec_spec.trigger_policy == TriggerPolicy.HYBRID_15M_1M_BREAKOUT:
+            if (
+                exec_spec.window_quantile is not None
+                and tod_volume_quantile is not None
+                and tod_volume_quantile < float(exec_spec.window_quantile)
+            ):
+                return ""
+
+        self._armed_entry_signal = {
+            "order_side": order_side,
+            "breakout_level": (
+                float(bar.high.as_double())
+                if order_side == OrderSide.BUY
+                else float(bar.low.as_double())
+            ),
+            "reference_price": float(reference_price),
+            "stop_loss_price": float(stop_loss_price),
+            "tags": list(tags or []),
+            "armed_ts_ns": bar_ts,
+            "trigger_policy": exec_spec.trigger_policy,
+        }
+        return ""
+
+    def evaluate_bar(self, bar: Bar) -> None:
+        """Legacy primary-bar hook retained for backwards compatibility with subclasses."""
+        _ = bar
+
+    def evaluate_primary_bar(self, bar: Bar) -> None:
+        """Evaluates primary `15m` bars (implemented by concrete strategy archetypes)."""
+        self.evaluate_bar(bar)
+
+    def evaluate_execution_bar(self, bar: Bar) -> None:
+        """Evaluates `1m` execution bars for armed `HYBRID_15M_1M_BREAKOUT` / `INTRADAY_AVWAP_PULLBACK` entries."""
+        armed = self._armed_entry_signal
+        if not armed:
+            return
+        if (
+            self._exit_only_mode
+            or self._thesis_invalidated
+            or self._has_inflight_or_open_entry_order()
+            or self._open_position_signed_qty() != Decimal("0")
+        ):
+            self._armed_entry_signal = None
+            return
+        bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
+        if self._is_entry_past_valid_until(bar_ts):
+            self._armed_entry_signal = None
+            return
+
+        order_side: OrderSide = armed["order_side"]
+        close_px = float(bar.close.as_double())
+        high_px = float(bar.high.as_double())
+        low_px = float(bar.low.as_double())
+        policy: TriggerPolicy = armed.get("trigger_policy", TriggerPolicy.HYBRID_15M_1M_BREAKOUT)
+        triggered = False
+        if policy == TriggerPolicy.HYBRID_15M_1M_BREAKOUT:
+            level = float(armed["breakout_level"])
+            if order_side == OrderSide.BUY:
+                triggered = close_px >= level or high_px > level
+            else:
+                triggered = close_px <= level or low_px < level
+        elif policy == TriggerPolicy.INTRADAY_AVWAP_PULLBACK:
+            avwap = self._current_intraday_avwap()
+            if avwap > 0.0:
+                if order_side == OrderSide.BUY:
+                    triggered = low_px <= avwap <= close_px
+                else:
+                    triggered = high_px >= avwap >= close_px
+
+        if not triggered:
+            return
+
+        self._armed_entry_signal = None
+        stop_atr = self._resolve_daily_atr_14(close_px)
+        atr_mult = float(self._archetype_config.atr_stop_multiplier)
+        raw_stop = (
+            close_px - (atr_mult * stop_atr)
+            if order_side == OrderSide.BUY
+            else close_px + (atr_mult * stop_atr)
+        )
+        stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
+        prev_stop = self._trailing_stop_price
+        prev_peak = self._peak_favorable_price
+        self._trailing_stop_price = stop_px
+        self._peak_favorable_price = high_px if order_side == OrderSide.BUY else low_px
+        use_implicit_atr = (
+            bool(self._archetype_config.use_limit_orders)
+            or self._has_explicit_plan_atr()
+        )
+        daily_atr = stop_atr if use_implicit_atr else 0.0
+        entry_cid = self._submit_plan_gated_entry(
+            order_side=order_side,
+            reference_price=close_px,
+            atr=daily_atr,
+            limit_price=close_px,
+            stop_loss_price=stop_px,
+            tags=armed.get("tags"),
+        )
+        if not entry_cid or self._is_order_denied_or_rejected(entry_cid):
+            self._trailing_stop_price = prev_stop
+            self._peak_favorable_price = prev_peak
+
+    def on_bar(self, bar: Bar) -> None:
+        if not hasattr(bar, "bar_type"):
+            return
+        exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
+        if bar.bar_type == self._archetype_config.bar_type:
+            if hasattr(bar, "high") and hasattr(bar, "low") and hasattr(bar, "close"):
+                if not self._record_primary_bar(bar):
+                    raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
+                    raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
+                    bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
+                    if (
+                        not self._in_warmup
+                        and bar_ts > 0
+                        and bar_ts == self._last_bar_ts_ns
+                    ):
+                        self._check_and_execute_take_profit_or_corrected_stop(
+                            bar,
+                            include_stop_check=True,
+                            stop_reason_tag="CORRECTED_BAR_STOP_EXIT",
+                        )
+                    return
+                bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
+                if exec_bar_type == self._archetype_config.bar_type:
+                    self._update_intraday_avwap(
+                        bar_ts,
+                        float(bar.high.as_double()),
+                        float(bar.low.as_double()),
+                        float(bar.close.as_double()),
+                        float(bar.volume.as_double()),
+                    )
+                if self._in_warmup:
+                    self.evaluate_primary_bar(bar)
+                    return
+                if self._check_and_execute_pending_thesis_exit(bar):
+                    return
+                if self._check_and_execute_take_profit_or_corrected_stop(
+                    bar,
+                    include_stop_check=True,
+                    stop_reason_tag=None,
+                ):
+                    return
+                self._update_daily_atr_chandelier_ratchet(bar)
+            target_inst = (
+                bar.bar_type.instrument_id
+                if hasattr(bar.bar_type, "instrument_id")
+                else self._archetype_config.instrument_id
+            )
+            if (
+                self._is_instrument_halted(target_inst)
+                and self._open_position_signed_qty(target_inst) == Decimal("0")
+                and self._current_position_qty(target_inst) <= 0.0
+            ):
+                return
+            bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
+            if self._is_entry_past_valid_until(bar_ts):
+                self._armed_entry_signal = None
+            self.evaluate_primary_bar(bar)
+            return
+
+        if exec_bar_type is not None and bar.bar_type == exec_bar_type:
+            raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
+            raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
+            bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
+            open_px = float(bar.open.as_double())
+            high_px = float(bar.high.as_double())
+            low_px = float(bar.low.as_double())
+            close_px = float(bar.close.as_double())
+            vol_px = float(bar.volume.as_double())
+            if (
+                not all(
+                    math.isfinite(p) and p > 0.0
+                    for p in (open_px, high_px, low_px, close_px)
+                )
+                or not (math.isfinite(vol_px) and vol_px >= 0.0)
+                or high_px < low_px
+            ):
+                logger.warning(
+                    "Ignoring malformed execution bar for %s: OHLC=(%s, %s, %s, %s), vol=%s",
+                    bar.bar_type,
+                    open_px,
+                    high_px,
+                    low_px,
+                    close_px,
+                    vol_px,
+                )
+                return
+            if bar_ts > 0:
+                self._last_exec_bar_ts_ns = bar_ts
+            self._last_exec_close = close_px
+            self._last_exec_high = high_px
+            self._last_exec_low = low_px
+            self._update_intraday_avwap(bar_ts, high_px, low_px, close_px, vol_px)
+            if self._in_warmup:
+                return
+            if self._is_owner_thread():
+                self._flush_cross_thread_orders()
+            self._expire_stale_unfilled_entry_orders(now_ts_ns=bar_ts)
+            if self._check_and_execute_pending_thesis_exit(bar):
+                return
+            if self._check_and_execute_take_profit_or_corrected_stop(
+                bar, include_stop_check=True, stop_reason_tag=None
+            ):
+                return
+            self._update_daily_atr_chandelier_ratchet(bar)
+            target_inst = (
+                bar.bar_type.instrument_id
+                if hasattr(bar.bar_type, "instrument_id")
+                else self._archetype_config.instrument_id
+            )
+            if (
+                self._is_instrument_halted(target_inst)
+                and self._open_position_signed_qty(target_inst) == Decimal("0")
+                and self._current_position_qty(target_inst) <= 0.0
+            ):
+                return
+            if self._is_entry_past_valid_until(bar_ts):
+                self._armed_entry_signal = None
+                return
+            self.evaluate_execution_bar(bar)
+
+    def _has_explicit_plan_atr(self) -> bool:
+        cfg = self._archetype_config
+        env = self._risk_envelope or getattr(cfg, "_plan_risk_envelope", None)
+        env_atr = getattr(env, "daily_atr_14", None) if env is not None else None
+        if env_atr is not None and float(env_atr) > 0.0 and math.isfinite(float(env_atr)):
+            return True
+        cfg_atr = getattr(cfg, "_plan_daily_atr_14", None)
+        if cfg_atr is not None and float(cfg_atr) > 0.0 and math.isfinite(float(cfg_atr)):
+            return True
+        return False
 
     def _resolve_entry_limit_price(
         self,
@@ -781,14 +2577,9 @@ class BaseArchetypeStrategy(Strategy):
         reference_price: float,
         atr: float,
         limit_price: Optional[float] = None,
+        instrument_id: Optional[InstrumentId] = None,
     ) -> float:
-        """Resolves the marketable limit entry price bounded by `MarketableLimitCollar`."""
-        if (
-            limit_price is not None
-            and float(limit_price) > 0.0
-            and abs(float(limit_price) - float(reference_price)) > 1e-9
-        ):
-            return float(limit_price)
+        """Resolves the marketable limit entry price bounded by `MarketableLimitCollar` (Rule 612)."""
         if reference_price <= 0.0:
             return float(limit_price or 0.0)
         cfg = self._archetype_config
@@ -798,22 +2589,53 @@ class BaseArchetypeStrategy(Strategy):
             if "BUY" in str(order_side).upper()
             else PlanSide.SHORT
         )
-        ref_dec = Decimal(f"{float(reference_price):.4f}")
-        atr_dec = Decimal(f"{max(0.0, float(atr)):.4f}")
+        ref_dec = Decimal(f"{float(reference_price):.6f}")
+        use_atr_collar = (
+            (float(atr) > 0.0)
+            or bool(cfg.use_limit_orders)
+            or self._has_explicit_plan_atr()
+        )
+        if use_atr_collar:
+            eff_atr = float(atr) if float(atr) > 0.0 else self._resolve_daily_atr_14(reference_price)
+            atr_dec: Optional[Decimal] = Decimal(f"{max(0.0, eff_atr):.6f}")
+            daily_atr_arg: Optional[Decimal] = env.daily_atr_14 if env is not None else None
+        else:
+            atr_dec = None
+            daily_atr_arg = None
         collar = (
             env.collar
             if env is not None and getattr(env, "collar", None) is not None
-            else MarketableLimitCollar(
-                limit_collar_pct=Decimal("0.35"),
-                limit_collar_atr=Decimal("0.25"),
-            )
+            else default_limit_collar_for_archetype(self._archetype_config.ARCHETYPE_ID)
+        )
+        tick_dec = (
+            self._resolve_tick_size(instrument_id)
+            if instrument_id is not None
+            else rule_612_tick_size(ref_dec)
         )
         worst_limit_dec = collar.compute_worst_limit_price(
             plan_side,
             ref_dec,
             atr_dec,
+            daily_atr_14=daily_atr_arg,
+            tick_size=tick_dec,
         )
-        return float(worst_limit_dec)
+        worst_limit = float(worst_limit_dec)
+        if (
+            limit_price is not None
+            and float(limit_price) > 0.0
+            and abs(float(limit_price) - float(reference_price)) > 1e-9
+        ):
+            req_limit = float(
+                quantize_price_rule_612(
+                    Decimal(f"{float(limit_price):.6f}"),
+                    side=plan_side,
+                    tick_size=tick_dec,
+                )
+            )
+            if plan_side == PlanSide.LONG:
+                return min(req_limit, worst_limit)
+            return max(req_limit, worst_limit)
+        return worst_limit
 
     def _flush_delayed_orders(self, current_bar: Bar) -> None:
         if not self._delayed_order_queue or self._in_warmup:
@@ -838,12 +2660,14 @@ class BaseArchetypeStrategy(Strategy):
                 kwargs = dict(item.get("kwargs", {}))
                 target_inst = kwargs.get("instrument_id") or self._archetype_config.instrument_id
                 cur_px = float(current_bar.close.as_double())
-                sec_inst = getattr(self._archetype_config, "secondary_instrument_id", None)
-                if sec_inst is not None and str(target_inst) == str(sec_inst):
-                    sec_closes = getattr(self, "_secondary_closes", None)
-                    if sec_closes:
-                        cur_px = float(sec_closes[-1])
                 if action == "entry":
+                    bar_ts_cur = int(
+                        getattr(current_bar, "ts_event", 0)
+                        or getattr(current_bar, "ts_init", 0)
+                        or 0
+                    )
+                    if self._is_entry_past_valid_until(bar_ts_cur):
+                        continue
                     orig_ref = float(kwargs.get("reference_price") or cur_px)
                     orig_stop = kwargs.get("stop_loss_price")
                     if cur_px > 0.0:
@@ -876,45 +2700,187 @@ class BaseArchetypeStrategy(Strategy):
         self._sync_engine_handles()
         if not self._in_warmup and self._is_owner_thread():
             self._flush_cross_thread_orders()
-        bar_ts = int(getattr(bar, "ts_init", 0) or getattr(bar, "ts_event", 0) or 0)
+        raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
+        raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
+        bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
+        bar_high = float(bar.high.as_double())
+        bar_low = float(bar.low.as_double())
+        dt_key = (str(bar.bar_type), bar_ts) if hasattr(bar, "bar_type") else None
+        cleaned_pair = (
+            self._cleaned_bar_extremes_by_ts_ns.get(dt_key)
+            if dt_key is not None
+            else None
+        )
+        if cleaned_pair is None:
+            cleaned_pair = self._cleaned_bar_extremes_by_ts_ns.get(bar_ts)
+        if cleaned_pair is not None:
+            cleaned_high, cleaned_low = float(cleaned_pair[0]), float(cleaned_pair[1])
+        else:
+            attr_ch = getattr(bar, "cleaned_high", None)
+            attr_cl = getattr(bar, "cleaned_low", None)
+            cleaned_high = float(attr_ch) if attr_ch is not None else bar_high
+            cleaned_low = float(attr_cl) if attr_cl is not None else bar_low
+
+        raw_pair = (
+            self._raw_bar_extremes_by_ts_ns.get(dt_key)
+            if dt_key is not None
+            else None
+        )
+        if raw_pair is None:
+            raw_pair = self._raw_bar_extremes_by_ts_ns.get(bar_ts)
+        if raw_pair is not None:
+            raw_high, raw_low = float(raw_pair[0]), float(raw_pair[1])
+        else:
+            attr_rh = getattr(bar, "raw_high", None)
+            attr_rl = getattr(bar, "raw_low", None)
+            raw_high = (
+                max(bar_high, float(attr_rh))
+                if attr_rh is not None
+                else max(bar_high, cleaned_high)
+            )
+            raw_low = (
+                min(bar_low, float(attr_rl))
+                if attr_rl is not None
+                else min(bar_low, cleaned_low)
+            )
+
+        bar_open = float(bar.open.as_double())
+        close_val = float(bar.close.as_double())
+        vol_val = float(bar.volume.as_double())
+        if (
+            not all(
+                math.isfinite(p) and p > 0.0
+                for p in (
+                    bar_open,
+                    bar_high,
+                    bar_low,
+                    close_val,
+                    cleaned_high,
+                    cleaned_low,
+                    raw_high,
+                    raw_low,
+                )
+            )
+            or not (math.isfinite(vol_val) and vol_val >= 0.0)
+            or bar_high < bar_low
+            or cleaned_high < cleaned_low
+            or raw_high < raw_low
+        ):
+            logger.warning(
+                "Ignoring malformed primary bar for %s: OHLC=(%s, %s, %s, %s), vol=%s",
+                bar.bar_type,
+                bar_open,
+                bar_high,
+                bar_low,
+                close_val,
+                vol_val,
+            )
+            return False
+
         if bar_ts > 0 and self._last_bar_ts_ns > 0 and bar_ts <= self._last_bar_ts_ns:
+            if (
+                len(self._bar_ts_ns_window) == len(self._closes)
+                and bar_ts in self._bar_ts_ns_window
+            ):
+                rev_idx = (
+                    len(self._bar_ts_ns_window)
+                    - 1
+                    - self._bar_ts_ns_window[::-1].index(bar_ts)
+                )
+                self._highs[rev_idx] = cleaned_high
+                self._lows[rev_idx] = cleaned_low
+                self._raw_highs[rev_idx] = raw_high
+                self._raw_lows[rev_idx] = raw_low
+                self._closes[rev_idx] = close_val
+                self._volumes[rev_idx] = vol_val
             return False
         if bar_ts > 0:
             self._last_bar_ts_ns = bar_ts
+            bar_ny_date = (
+                datetime.fromtimestamp(bar_ts / 1_000_000_000.0, tz=timezone.utc)
+                .astimezone(ZoneInfo("America/New_York"))
+                .date()
+            )
+            if self._daily_ohlc_date is None:
+                self._daily_ohlc_date = bar_ny_date
+                self._daily_cur_high = cleaned_high
+                self._daily_cur_low = cleaned_low
+                self._daily_cur_close = close_val
+            elif bar_ny_date > self._daily_ohlc_date:
+                if self._daily_cur_close > 0.0:
+                    self._completed_daily_highs.append(self._daily_cur_high)
+                    self._completed_daily_lows.append(self._daily_cur_low)
+                    self._completed_daily_closes.append(self._daily_cur_close)
+                    if len(self._completed_daily_closes) > 60:
+                        del self._completed_daily_highs[:-60]
+                        del self._completed_daily_lows[:-60]
+                        del self._completed_daily_closes[:-60]
+                self._daily_ohlc_date = bar_ny_date
+                self._daily_cur_high = cleaned_high
+                self._daily_cur_low = cleaned_low
+                self._daily_cur_close = close_val
+            elif bar_ny_date == self._daily_ohlc_date:
+                self._daily_cur_high = max(self._daily_cur_high, cleaned_high)
+                self._daily_cur_low = min(self._daily_cur_low, cleaned_low)
+                self._daily_cur_close = close_val
             if self._standalone_clock is not None:
                 try:
                     self._standalone_clock.set_time(bar_ts)
                 except Exception:
                     pass
-        self._highs.append(float(bar.high.as_double()))
-        self._lows.append(float(bar.low.as_double()))
-        self._closes.append(float(bar.close.as_double()))
-        self._volumes.append(float(bar.volume.as_double()))
+
+        self._highs.append(cleaned_high)
+        self._lows.append(cleaned_low)
+        self._raw_highs.append(raw_high)
+        self._raw_lows.append(raw_low)
+        self._closes.append(close_val)
+        self._volumes.append(vol_val)
+        self._bar_ts_ns_window.append(bar_ts)
+        self._last_tod_volume_quantile = self._update_rth_tod_volume(bar_ts, vol_val)
         max_keep = max(self._archetype_config.lookback_window * 3, 120)
         if len(self._closes) > max_keep:
             del self._highs[:-max_keep]
             del self._lows[:-max_keep]
+            del self._raw_highs[:-max_keep]
+            del self._raw_lows[:-max_keep]
             del self._closes[:-max_keep]
             del self._volumes[:-max_keep]
+            del self._bar_ts_ns_window[:-max_keep]
         if not self._in_warmup:
             self._post_warmup_bar_seq += 1
             self._expire_stale_unfilled_entry_orders()
             self._flush_delayed_orders(bar)
         return True
 
-    def _expire_stale_unfilled_entry_orders(self) -> None:
+    def _expire_stale_unfilled_entry_orders(
+        self, now_ts_ns: Optional[int] = None
+    ) -> None:
         if not self._active_entry_orders_by_inst:
             return
+        valid_until_ns: Optional[int] = None
+        if (
+            self._risk_envelope is not None
+            and getattr(self._risk_envelope, "valid_until", None) is not None
+        ):
+            vu = self._risk_envelope.valid_until
+            if isinstance(vu, datetime):
+                vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=timezone.utc)
+                valid_until_ns = int(vu_utc.timestamp() * 1_000_000_000)
+            elif isinstance(vu, (int, float)):
+                valid_until_ns = int(vu)
+        cfg_ttl = getattr(self._archetype_config, "entry_ttl_bars", None)
+        if cfg_ttl is None:
+            cfg_ttl = getattr(self, "_entry_ttl_bars", None)
+        eff_now_ns = (
+            int(now_ts_ns)
+            if now_ts_ns is not None and int(now_ts_ns) > 0
+            else max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
+        )
+
         for inst_key, entry_spec in list(self._active_entry_orders_by_inst.items()):
             if entry_spec.get("canceling"):
                 continue
             submitted_seq = int(entry_spec.get("submitted_bar_seq", 0))
-            if submitted_seq >= self._post_warmup_bar_seq:
-                continue
-            target_inst = entry_spec.get("instrument_id") or InstrumentId.from_str(inst_key)
-            if self._open_position_signed_qty(target_inst) != Decimal("0"):
-                self._active_entry_orders_by_inst.pop(inst_key, None)
-                continue
             order_obj = entry_spec.get("order")
             cid = str(entry_spec.get("cid", "") or "")
             if self._is_trader_registered() and cid:
@@ -933,12 +2899,47 @@ class BaseArchetypeStrategy(Strategy):
             if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"):
                 self._active_entry_orders_by_inst.pop(inst_key, None)
                 continue
+
+            raw_leaves = getattr(order_obj, "leaves_qty", None)
+            total_qty_dec = _to_decimal(getattr(order_obj, "quantity", 0), "0")
             filled_qty_dec = _to_decimal(getattr(order_obj, "filled_qty", 0), "0")
-            if filled_qty_dec > Decimal("0"):
+            if raw_leaves is not None:
+                leaves_qty_dec = _to_decimal(
+                    raw_leaves.as_decimal()
+                    if hasattr(raw_leaves, "as_decimal")
+                    else raw_leaves,
+                    "0",
+                )
+            elif total_qty_dec > Decimal("0"):
+                leaves_qty_dec = max(Decimal("0"), total_qty_dec - filled_qty_dec)
+            else:
+                leaves_qty_dec = Decimal("0")
+
+            if leaves_qty_dec <= Decimal("0") and (
+                raw_leaves is not None
+                or total_qty_dec > Decimal("0")
+                or filled_qty_dec > Decimal("0")
+            ):
                 self._active_entry_orders_by_inst.pop(inst_key, None)
                 continue
-            self._active_entry_orders_by_inst.pop(inst_key, None)
-            self._cancel_single_order_safely(order_obj)
+
+            spec_ttl = entry_spec.get("entry_ttl_bars", cfg_ttl)
+            expired_by_ttl = (
+                self._post_warmup_bar_seq > submitted_seq
+                and spec_ttl is not None
+                and int(spec_ttl) > 0
+                and self._post_warmup_bar_seq >= (submitted_seq + int(spec_ttl))
+            )
+            expired_by_valid_until = (
+                valid_until_ns is not None
+                and valid_until_ns > 0
+                and eff_now_ns > valid_until_ns
+            )
+            if not (expired_by_ttl or expired_by_valid_until):
+                continue
+
+            target_inst = entry_spec.get("instrument_id") or self._archetype_config.instrument_id
+            self._cancel_open_entry_orders_for_symbol(target_inst)
 
     def _open_position_signed_qty(
         self, instrument_id: Optional[InstrumentId] = None
@@ -1033,20 +3034,87 @@ class BaseArchetypeStrategy(Strategy):
             return Quantity.from_int(max(1, int(dec_qty)))
         return Quantity.from_str(str(dec_qty))
 
+    def _format_order_qty(
+        self, raw_qty: Decimal | float, instrument_id: Optional[InstrumentId] = None
+    ) -> str:
+        qty_obj = self._format_quantity(raw_qty, instrument_id)
+        return str(qty_obj)
+
+    def _current_position_qty(
+        self, instrument_id: Optional[InstrumentId] = None
+    ) -> float:
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        signed_qty = abs(self._open_position_signed_qty(target_inst))
+        if signed_qty > Decimal("0"):
+            return float(signed_qty)
+        if (
+            instrument_id is None
+            or str(instrument_id) == str(self._archetype_config.instrument_id)
+        ) and self._entry_filled_qty > 0.0:
+            return float(self._entry_filled_qty)
+        return 0.0
+
+    def _sync_plan_gate_stop_price(
+        self,
+        stop_price: float,
+        instrument_id: Optional[InstrumentId] = None,
+        covered_qty: Optional[Decimal | float] = None,
+    ) -> None:
+        if stop_price <= 0.0:
+            return
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        sym = self._symbol_from_instrument_id(target_inst)
+        actor = self._resolve_telemetry_actor()
+        if actor is not None and hasattr(actor, "oco_monitor"):
+            try:
+                if hasattr(actor.oco_monitor, "update_stop_price"):
+                    actor.oco_monitor.update_stop_price(
+                        symbol=sym, stop_price=Decimal(f"{float(stop_price):.4f}")
+                    )
+                elif hasattr(actor.oco_monitor, "on_stop_leg_replaced"):
+                    cid_str = str(getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id) or "")
+                    qty_dec = (
+                        _to_decimal(covered_qty, "0")
+                        if covered_qty is not None
+                        else Decimal(f"{max(0.0, float(self._protective_stop_qty)):.6f}")
+                    )
+                    if cid_str and qty_dec > Decimal("0"):
+                        actor.oco_monitor.on_stop_leg_replaced(
+                            symbol=sym,
+                            old_broker_order_id=cid_str,
+                            new_broker_order_id=cid_str,
+                            new_covered_qty=qty_dec,
+                            stop_price=Decimal(f"{float(stop_price):.4f}"),
+                        )
+            except Exception as exc:
+                logger.debug("OCO stop price sync failed for %s: %s", sym, exc)
+
     def _format_price(
         self, raw_price: Decimal | float, instrument_id: Optional[InstrumentId] = None
     ) -> Price:
         target_inst = instrument_id or self._archetype_config.instrument_id
         val = float(raw_price)
+        val_dec = Decimal(f"{max(0.0, val):.6f}")
         if self._is_owner_thread():
             try:
                 inst = self.cache.instrument(target_inst)
                 if inst is not None:
                     prec = int(getattr(inst, "price_precision", 2) or 2)
+                    px_inc = getattr(inst, "price_increment", None)
+                    tick_dec = (
+                        Decimal(str(px_inc.as_decimal()))
+                        if px_inc is not None and hasattr(px_inc, "as_decimal")
+                        else (_to_decimal(px_inc, "0") if px_inc is not None else None)
+                    )
+                    if tick_dec is not None and tick_dec > Decimal("0"):
+                        q_dec = quantize_price_rule_612(val_dec, tick_size=tick_dec)
+                        return Price.from_str(f"{q_dec:.{prec}f}")
                     return Price(round(val, prec), prec)
             except Exception:
                 pass
-        return Price(round(val, 2), 2)
+        q_dec = quantize_price_rule_612(val_dec)
+        prec = 4 if q_dec < Decimal("1.00") else 2
+        return Price.from_str(f"{q_dec:.{prec}f}")
 
     @staticmethod
     def _normalized_order_status(order: Any) -> str:
@@ -1055,11 +3123,230 @@ class BaseArchetypeStrategy(Strategy):
             status_str = status_str.rsplit(".", 1)[-1]
         return status_str
 
+    def _lookup_order_in_cache(self, cid_or_order: Any) -> Optional[Any]:
+        if cid_or_order is None or not self._is_trader_registered():
+            return None
+        cid_str = str(getattr(cid_or_order, "client_order_id", cid_or_order) or "")
+        if not cid_str:
+            return None
+        try:
+            cache_obj = self.cache
+        except RuntimeError:
+            cache_obj = None
+        if cache_obj is not None and hasattr(cache_obj, "order"):
+            for key in (
+                getattr(cid_or_order, "client_order_id", None),
+                ClientOrderId(cid_str),
+                cid_str,
+            ):
+                if key is None:
+                    continue
+                try:
+                    found = cache_obj.order(key)
+                    if found is not None:
+                        return found
+                except Exception:
+                    continue
+        return None
+
+    def _is_stop_order_unconfirmed_submitted(self, order: Any) -> bool:
+        if order is None:
+            return False
+        cid = str(getattr(order, "client_order_id", "") or "")
+        status_str = self._normalized_order_status(order)
+        venue_id = getattr(order, "venue_order_id", None) or self._venue_order_id_by_cid.get(cid)
+        if status_str in ("PENDING_CANCEL", "PENDING_UPDATE"):
+            return True
+        if status_str == "SUBMITTED":
+            return True
+        if (
+            status_str == "INITIALIZED"
+            and venue_id is None
+            and cid not in self._accepted_order_ids
+        ):
+            if self._is_trader_registered():
+                return True
+            if (
+                cid in self._unconfirmed_stop_cids
+                and self._stop_submitted_bar_seq_by_cid.get(cid) == self._post_warmup_bar_seq
+            ):
+                return True
+        return False
+
+    def modify_order(
+        self,
+        order_or_client_order_id: Any,
+        quantity: Optional[Quantity] = None,
+        price: Optional[Price] = None,
+        trigger_price: Optional[Price] = None,
+        client_id: Optional[Any] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        cid_str = str(
+            getattr(
+                order_or_client_order_id,
+                "client_order_id",
+                order_or_client_order_id,
+            )
+            or ""
+        )
+        self._modified_orders_audit.append(
+            {
+                "order": order_or_client_order_id,
+                "client_order_id": cid_str,
+                "quantity": quantity,
+                "price": price,
+                "trigger_price": trigger_price,
+                "params": params,
+            }
+        )
+        if not self._is_owner_thread() or not self._is_trader_registered():
+            return False
+        cid_obj = (
+            order_or_client_order_id.client_order_id
+            if hasattr(order_or_client_order_id, "client_order_id")
+            and isinstance(
+                getattr(order_or_client_order_id, "client_order_id", None),
+                ClientOrderId,
+            )
+            else ClientOrderId(cid_str)
+        )
+        try:
+            super().modify_order(
+                cid_obj,
+                quantity=quantity,
+                price=price,
+                trigger_price=trigger_price,
+                client_id=client_id,
+                params=params,
+            )
+            return True
+        except TypeError:
+            try:
+                super().modify_order(
+                    order_or_client_order_id,
+                    quantity=quantity,
+                    price=price,
+                    trigger_price=trigger_price,
+                )
+                return True
+            except Exception as exc:
+                logger.warning("modify_order fallback failed for %s: %s", cid_str, exc)
+                return False
+        except Exception as exc:
+            logger.warning("modify_order failed for %s: %s", cid_str, exc)
+            return False
+
+    def _apply_atomic_protective_stop_modify(
+        self,
+        existing_stop: Any,
+        *,
+        target_qty: Decimal | float,
+        target_stop_px: float,
+        instrument_id: Optional[InstrumentId] = None,
+    ) -> str:
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        existing_cid = str(
+            getattr(
+                existing_stop,
+                "client_order_id",
+                self._protective_stop_order_id or "",
+            )
+            or ""
+        )
+        qty_str = self._format_order_qty(target_qty, target_inst)
+        qty_obj = Quantity.from_str(qty_str)
+        tick_dec = self._resolve_tick_size(target_inst)
+        tick_f = float(tick_dec)
+        q_stop_dec = quantize_price_rule_612(
+            Decimal(f"{max(0.0, float(target_stop_px)):.6f}"),
+            side=self._archetype_config.plan_side,
+            tick_size=tick_dec,
+        )
+        rounded_stop_px = float(q_stop_dec)
+        trig_obj = self._format_price(rounded_stop_px, target_inst)
+        qty_dec = _to_decimal(qty_str, "0")
+        if (
+            existing_cid
+            and existing_cid in self._stop_price_by_cid
+            and abs(rounded_stop_px - float(self._stop_price_by_cid[existing_cid])) < (tick_f * 0.5)
+            and abs(float(qty_dec) - float(self._stop_qty_by_cid.get(existing_cid, Decimal("0")))) <= 1e-6
+        ):
+            self._protective_stop_qty = float(target_qty)
+            self._stop_price = rounded_stop_px
+            sym = self._symbol_from_instrument_id(target_inst)
+            self._notify_stop_leg_replaced(
+                sym,
+                "",
+                existing_cid,
+                new_covered_qty=qty_dec,
+                stop_price=rounded_stop_px,
+                status="ACTIVE",
+            )
+            return existing_cid
+        mod_result = self.modify_order(
+            existing_stop,
+            quantity=qty_obj,
+            trigger_price=trig_obj,
+        )
+        if mod_result is False:
+            pos_qty = self._current_position_qty(target_inst)
+            if pos_qty > 0.0:
+                self._fail_closed_unprotected_position(
+                    target_inst=target_inst,
+                    cid=existing_cid or None,
+                    reason=f"ATOMIC_STOP_MODIFY_FAILED:{existing_cid}",
+                    pos_qty=Decimal(f"{pos_qty:.6f}"),
+                    reference_price=rounded_stop_px,
+                )
+            return ""
+        if existing_cid:
+            prev_qty = self._stop_qty_by_cid.get(existing_cid)
+            if prev_qty is not None:
+                self._prior_stop_qty_by_cid[existing_cid] = prev_qty
+            prev_px = self._stop_price_by_cid.get(existing_cid)
+            if prev_px is not None and float(prev_px) > 0.0:
+                self._prior_stop_price_by_cid[existing_cid] = float(prev_px)
+            elif self._stop_price is not None and float(self._stop_price) > 0.0:
+                self._prior_stop_price_by_cid[existing_cid] = float(self._stop_price)
+            self._attempted_stop_price_by_cid[existing_cid] = rounded_stop_px
+            self._stop_qty_by_cid[existing_cid] = qty_dec
+            self._stop_price_by_cid[existing_cid] = rounded_stop_px
+            self._stop_orders_by_cid[existing_cid] = existing_stop
+            if getattr(self._protective_stop_order_id, "value", None) != existing_cid:
+                self._protective_stop_order_id = getattr(
+                    existing_stop, "client_order_id", ClientOrderId(existing_cid)
+                )
+        self._protective_stop_qty = float(target_qty)
+        self._stop_price = rounded_stop_px
+        if existing_cid:
+            sym = self._symbol_from_instrument_id(target_inst)
+            self._notify_stop_leg_replaced(
+                sym,
+                existing_cid,
+                existing_cid,
+                new_covered_qty=qty_dec,
+                stop_price=float(target_stop_px),
+                status="ACTIVE",
+            )
+        self._sync_plan_gate_stop_price(
+            float(target_stop_px),
+            instrument_id=target_inst,
+            covered_qty=qty_dec,
+        )
+        return existing_cid
+
     def _is_protective_stop_order(
         self, order: Any, active_set: Optional[set[str]] = None
     ) -> bool:
         cid = str(getattr(order, "client_order_id", "") or "")
         if active_set and cid in active_set:
+            return True
+        if cid.startswith("prot_"):
+            return True
+        if self._protective_stop_order_id is not None and cid == str(
+            getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id)
+        ):
             return True
         tags_raw = getattr(order, "tags", None) or []
         tags_upper = {str(t).strip().upper() for t in tags_raw}
@@ -1070,8 +3357,26 @@ class BaseArchetypeStrategy(Strategy):
         if intent in ("STOP", "STOP_LOSS", "PROTECTIVE_STOP", "OCO_STOP"):
             return True
         order_type_str = str(getattr(order, "order_type", "") or "").upper()
-        if "STOP" in order_type_str and bool(getattr(order, "is_reduce_only", False)):
-            return True
+        if "STOP" in order_type_str:
+            if bool(getattr(order, "is_reduce_only", False)):
+                return True
+            order_side_str = str(
+                getattr(order, "side", getattr(order, "order_side", "")) or ""
+            ).upper()
+            order_inst = (
+                getattr(order, "instrument_id", None)
+                or self._archetype_config.instrument_id
+            )
+            pos_signed = self._open_position_signed_qty(order_inst)
+            if pos_signed > Decimal("0") and "SELL" in order_side_str:
+                return True
+            if pos_signed < Decimal("0") and "BUY" in order_side_str:
+                return True
+            plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
+            if plan_side == PlanSide.LONG and "SELL" in order_side_str:
+                return True
+            if plan_side == PlanSide.SHORT and "BUY" in order_side_str:
+                return True
         return False
 
     def _get_open_protective_stop_orders(
@@ -1080,6 +3385,20 @@ class BaseArchetypeStrategy(Strategy):
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
         active_cids = list(self._active_protective_stops_by_inst.get(inst_key, []))
+        if (
+            instrument_id is None
+            or str(instrument_id) == str(self._archetype_config.instrument_id)
+        ) and self._protective_stop_order_id is not None:
+            primary_stop_cid = str(
+                getattr(
+                    self._protective_stop_order_id,
+                    "value",
+                    self._protective_stop_order_id,
+                )
+                or ""
+            )
+            if primary_stop_cid and primary_stop_cid not in active_cids:
+                active_cids.append(primary_stop_cid)
         active_set = set(active_cids)
         open_orders: List[Any] = []
         inflight_orders: List[Any] = []
@@ -1113,22 +3432,45 @@ class BaseArchetypeStrategy(Strategy):
                 )
                 if cid not in tracked_list:
                     tracked_list.append(cid)
+                raw_trig = getattr(order, "trigger_price", None)
+                trig_px = self._extract_price_float(raw_trig)
+                if trig_px > 0.0:
+                    self._stop_price_by_cid[cid] = trig_px
+                    if self._stop_price is None or self._stop_price <= 0.0:
+                        self._stop_price = trig_px
+                    plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
+                    if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+                        if plan_side == PlanSide.LONG and trig_px > self._trailing_stop_price:
+                            self._trailing_stop_price = trig_px
+                            self._stop_price = trig_px
+                        elif plan_side == PlanSide.SHORT and trig_px < self._trailing_stop_price:
+                            self._trailing_stop_price = trig_px
+                            self._stop_price = trig_px
+                    else:
+                        self._trailing_stop_price = trig_px
+                raw_leaves = getattr(order, "leaves_qty", None) or getattr(order, "quantity", None)
+                if raw_leaves is not None and cid not in self._stop_qty_by_cid:
+                    qty_dec = _to_decimal(
+                        raw_leaves.as_decimal()
+                        if hasattr(raw_leaves, "as_decimal")
+                        else raw_leaves,
+                        "0",
+                    )
+                    if qty_dec > Decimal("0"):
+                        self._stop_qty_by_cid[cid] = qty_dec
+                        if self._protective_stop_qty <= 0.0:
+                            self._protective_stop_qty = float(qty_dec)
+                if self._protective_stop_order_id is None:
+                    self._protective_stop_order_id = getattr(
+                        order, "client_order_id", ClientOrderId(cid)
+                    )
 
         for cid in active_cids:
-            if cid in seen_cids:
+            if cid in seen_cids or cid in self._canceled_order_ids_audit:
                 continue
-            cached_order = None
-            if self._is_trader_registered():
-                try:
-                    cached_order = self.cache.order(
-                        getattr(
-                            self._stop_orders_by_cid.get(cid),
-                            "client_order_id",
-                            cid,
-                        )
-                    )
-                except Exception:
-                    cached_order = None
+            cached_order = self._lookup_order_in_cache(
+                self._stop_orders_by_cid.get(cid) or cid
+            )
             order_obj = cached_order if cached_order is not None else self._stop_orders_by_cid.get(cid)
             if order_obj is None:
                 continue
@@ -1243,15 +3585,37 @@ class BaseArchetypeStrategy(Strategy):
     ) -> None:
         self._stop_orders_by_cid.pop(cid, None)
         self._stop_qty_by_cid.pop(cid, None)
+        self._stop_price_by_cid.pop(cid, None)
+        self._unconfirmed_stop_cids.discard(cid)
+        self._stop_submitted_bar_seq_by_cid.pop(cid, None)
+        if self._protective_stop_order_id is not None and cid == str(
+            getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id)
+        ):
+            self._protective_stop_order_id = None
+            self._protective_stop_qty = 0.0
+        affected_primary = False
+        primary_inst = self._archetype_config.instrument_id
+        primary_key = str(primary_inst)
         if instrument_id is not None:
             inst_key = str(instrument_id)
             cids = self._active_protective_stops_by_inst.get(inst_key)
             if cids and cid in cids:
                 cids.remove(cid)
-            return
-        for inst_key, cids in list(self._active_protective_stops_by_inst.items()):
-            if cid in cids:
-                cids.remove(cid)
+            if inst_key == primary_key:
+                affected_primary = True
+        else:
+            for inst_key, cids in list(self._active_protective_stops_by_inst.items()):
+                if cid in cids:
+                    cids.remove(cid)
+                    if inst_key == primary_key:
+                        affected_primary = True
+        if (
+            affected_primary
+            and not self._active_protective_stops_by_inst.get(primary_key)
+            and self._open_position_signed_qty(primary_inst) == Decimal("0")
+        ):
+            self._stop_price = None
+            self._trailing_stop_price = None
 
     def _build_protective_stop_order(
         self,
@@ -1274,6 +3638,21 @@ class BaseArchetypeStrategy(Strategy):
             "parent_entry_order_id": parent_entry_cid,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
+        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is not None and hasattr(backend, "get_plan_item"):
+            active_item = backend.get_plan_item(
+                self._symbol_from_instrument_id(instrument_id)
+            )
+            if active_item is not None:
+                active_item_id = str(active_item.item_id)
+                active_plan_id = str(active_item.plan_id)
+        if active_item_id:
+            stop_params["item_id"] = str(active_item_id)
+        if active_plan_id:
+            stop_params["plan_id"] = str(active_plan_id)
         return self._get_order_factory().stop_market(
             instrument_id=instrument_id,
             order_side=stop_side,
@@ -1281,7 +3660,7 @@ class BaseArchetypeStrategy(Strategy):
             trigger_price=trigger_px,
             time_in_force=TimeInForce.GTC,
             reduce_only=True,
-            exec_algorithm_id=self._archetype_config.exec_algorithm_id,
+            exec_algorithm_id=None,
             exec_algorithm_params=stop_params,
             tags=["PROTECTIVE_STOP", "STOP_LOSS"],
         )
@@ -1291,6 +3670,7 @@ class BaseArchetypeStrategy(Strategy):
         stop_order: Any,
         instrument_id: InstrumentId,
         quantity: Quantity,
+        stop_loss_price: Optional[float] = None,
     ) -> str:
         stop_cid = str(stop_order.client_order_id)
         stop_side = stop_order.side
@@ -1299,16 +3679,128 @@ class BaseArchetypeStrategy(Strategy):
             if hasattr(quantity, "as_decimal")
             else _to_decimal(quantity, "0")
         )
+        trig_px = getattr(stop_order, "trigger_price", None)
+        resolved_stop_px = (
+            float(stop_loss_price)
+            if stop_loss_price is not None and float(stop_loss_price) > 0.0
+            else (
+                float(trig_px.as_double())
+                if trig_px is not None and hasattr(trig_px, "as_double")
+                else float(_to_decimal(trig_px, "0"))
+            )
+        )
         self._submitted_order_ids.append(stop_cid)
         self._protective_stop_order_ids.append(stop_cid)
         self._stop_orders_by_cid[stop_cid] = stop_order
         self._stop_qty_by_cid[stop_cid] = qty_dec
+        if resolved_stop_px > 0.0:
+            self._stop_price_by_cid[stop_cid] = resolved_stop_px
+            self._stop_price = resolved_stop_px
+        self._protective_stop_order_id = getattr(
+            stop_order, "client_order_id", ClientOrderId(stop_cid)
+        )
+        self._protective_stop_qty = float(qty_dec)
+        self._unconfirmed_stop_cids.add(stop_cid)
+        self._stop_submitted_bar_seq_by_cid[stop_cid] = self._post_warmup_bar_seq
         inst_key = str(instrument_id)
         self._order_side_by_cid[stop_cid] = (inst_key, stop_side)
         active_list = self._active_protective_stops_by_inst.setdefault(inst_key, [])
         if stop_cid not in active_list:
             active_list.append(stop_cid)
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is not None:
+            try:
+                now_ns = self._capture_clock_ns()
+                stop_dec = Decimal(f"{resolved_stop_px:.6f}") if resolved_stop_px > 0.0 else None
+                stop_exec_params = getattr(stop_order, "exec_algorithm_params", None)
+                stop_plan_id: Optional[str] = (
+                    str(stop_exec_params.get("plan_id") or "").strip() or None
+                    if isinstance(stop_exec_params, Mapping)
+                    else None
+                )
+                stop_item_id: Optional[str] = (
+                    str(
+                        stop_exec_params.get("plan_item_id")
+                        or stop_exec_params.get("item_id")
+                        or ""
+                    ).strip()
+                    or None
+                    if isinstance(stop_exec_params, Mapping)
+                    else None
+                )
+                if not stop_plan_id or not stop_item_id:
+                    actor = self._resolve_telemetry_actor()
+                    backend = (
+                        getattr(actor, "_plan_gate_backend", None)
+                        if actor is not None
+                        else None
+                    )
+                    if backend is not None and hasattr(backend, "get_plan_item"):
+                        active_item = backend.get_plan_item(
+                            self._symbol_from_instrument_id(instrument_id)
+                        )
+                        if active_item is not None:
+                            if not stop_plan_id and getattr(active_item, "plan_id", None):
+                                stop_plan_id = str(active_item.plan_id)
+                            if not stop_item_id and getattr(active_item, "item_id", None):
+                                stop_item_id = str(active_item.item_id)
+                if not stop_plan_id:
+                    stop_plan_id = (
+                        str(getattr(self._archetype_config, "_plan_id", "") or "").strip()
+                        or None
+                    )
+                if not stop_item_id:
+                    stop_item_id = (
+                        str(getattr(self._archetype_config, "_plan_item_id", "") or "").strip()
+                        or None
+                    )
+                # Do NOT record entry-time quote as arrival_mid on a deferred STOP_MARKET protective order;
+                # trigger fill TCA anchors against stop_trigger_price when triggered days later.
+                tca_reg.record_decision(
+                    stop_cid,
+                    DecisionTcaContext(
+                        signal_ts_ns=now_ns if now_ns > 0 else None,
+                        intent="PROTECTIVE_STOP",
+                        plan_id=stop_plan_id,
+                        plan_item_id=stop_item_id,
+                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                        parent_original_qty=qty_dec,
+                        stop_trigger_price=stop_dec,
+                        order_type="STOP_MARKET",
+                    ),
+                )
+                tca_reg.record_arrival(
+                    stop_cid,
+                    ArrivalTcaContext(
+                        order_type="STOP_MARKET",
+                        effective_liquidity_role="EFFECTIVE_TAKER",
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort protective stop TCA recording failed for %s (%s): %s",
+                    instrument_id,
+                    stop_cid,
+                    exc,
+                )
         self._submit_order_safely(stop_order)
+        cached_stop = self._lookup_order_in_cache(stop_order) or stop_order
+        post_status = self._normalized_order_status(cached_stop)
+        active_for_inst = self._active_protective_stops_by_inst.get(inst_key, [])
+        if (
+            post_status in ("DENIED", "REJECTED", "CANCELED", "EXPIRED")
+            or stop_cid in self._denied_order_ids
+            or stop_cid in self._rejected_order_ids
+            or stop_cid not in active_for_inst
+        ):
+            self._remove_tracked_stop_cid(stop_cid, instrument_id)
+            return None
+        if resolved_stop_px > 0.0:
+            self._sync_plan_gate_stop_price(
+                resolved_stop_px,
+                instrument_id=instrument_id,
+                covered_qty=qty_dec,
+            )
         return stop_cid
 
     def _create_and_submit_protective_stop(
@@ -1333,13 +3825,362 @@ class BaseArchetypeStrategy(Strategy):
             stop_order,
             instrument_id,
             quantity,
+            stop_loss_price=stop_loss_price,
         )
+
+    def _is_order_open_in_cache(self, cid: str, order: Any = None) -> bool:
+        cached = (
+            self._lookup_order_in_cache(order)
+            if order is not None and not isinstance(order, ClientOrderId)
+            else None
+        ) or (self._lookup_order_in_cache(cid) if cid else None)
+        if cached is None:
+            return False
+        return not bool(getattr(cached, "is_closed", True))
+
+    def _collect_still_open_stop_cids(
+        self,
+        inst_key: str,
+        old_cids_for_replace: Sequence[str],
+        old_stop_by_cid: Mapping[str, Any],
+    ) -> List[str]:
+        existing_group = self._deferred_protective_stop_groups.get(inst_key)
+        pending_group_cids = (
+            [
+                str(pcid)
+                for pcid in existing_group.get("pending_cids", set())
+                if pcid and self._is_order_open_in_cache(str(pcid))
+            ]
+            if existing_group
+            else []
+        )
+        new_open_cids = [
+            old_cid
+            for old_cid in old_cids_for_replace
+            if self._is_order_open_in_cache(old_cid, old_stop_by_cid.get(old_cid))
+        ]
+        return list(dict.fromkeys(pending_group_cids + new_open_cids))
+
+    def _register_deferred_protective_stop_group(
+        self,
+        *,
+        target_inst: InstrumentId,
+        still_open_cids: Sequence[str],
+        target_qty: Decimal,
+        target_stop_px: float,
+        planned_new_cid: str,
+        parent_entry_cid: str,
+    ) -> str:
+        inst_key = str(target_inst)
+        sym = self._symbol_from_instrument_id(target_inst)
+        anchor_cid = str(still_open_cids[-1])
+        first_cid = str(still_open_cids[0])
+        if planned_new_cid:
+            self._notify_stop_leg_replaced(
+                sym,
+                planned_new_cid,
+                f"deferred-replace-{first_cid}",
+                new_covered_qty=target_qty,
+                stop_price=float(target_stop_px),
+                status="REPLACING",
+            )
+        prior_group = self._deferred_protective_stop_groups.pop(inst_key, None)
+        if prior_group is not None:
+            for stale_cid in prior_group.get("pending_cids", set()):
+                self._deferred_protective_stop_by_cid.pop(stale_cid, None)
+        group_meta: Dict[str, Any] = {
+            "instrument_id": target_inst,
+            "target_qty": float(target_qty),
+            "target_stop_px": float(target_stop_px),
+            "pending_cids": {str(c) for c in still_open_cids if str(c)},
+            "parent_entry_cid": parent_entry_cid,
+            "anchor_cid": anchor_cid,
+        }
+        self._deferred_protective_stop_groups[inst_key] = group_meta
+        self._deferred_protective_stop_submission = (
+            float(target_qty),
+            float(target_stop_px),
+        )
+        for o_cid in group_meta["pending_cids"]:
+            self._deferred_protective_stop_by_cid[o_cid] = group_meta
+        self._stop_price = float(target_stop_px)
+        self._protective_stop_qty = float(target_qty)
+        self._active_protective_stops_by_inst[inst_key] = []
+        return anchor_cid
+
+    def _consume_deferred_protective_stop_event(
+        self,
+        *,
+        cid: str,
+        deferred_meta: Optional[Dict[str, Any]],
+        deferred_tuple: Optional[Tuple[float, float]],
+    ) -> Optional[Tuple[InstrumentId, float, float, str]]:
+        if deferred_meta is not None and isinstance(deferred_meta.get("pending_cids"), set):
+            pending_cids: set[str] = deferred_meta["pending_cids"]
+            if cid:
+                pending_cids.discard(cid)
+            if pending_cids:
+                return None
+            target_inst = deferred_meta["instrument_id"]
+            self._deferred_protective_stop_groups.pop(str(target_inst), None)
+            if not self._deferred_protective_stop_groups:
+                self._deferred_protective_stop_submission = None
+            target_qty = float(deferred_meta["target_qty"])
+            target_stop_px = float(deferred_meta["target_stop_px"])
+            sym = self._symbol_from_instrument_id(target_inst)
+            parent_entry_cid = str(
+                deferred_meta.get("parent_entry_cid") or f"cancel-replace-{sym}"
+            )
+            return target_inst, target_qty, target_stop_px, parent_entry_cid
+        self._deferred_protective_stop_submission = None
+        target_inst = (
+            deferred_meta["instrument_id"]
+            if deferred_meta is not None
+            else self._archetype_config.instrument_id
+        )
+        if deferred_tuple is not None:
+            target_qty, target_stop_px = deferred_tuple
+        elif deferred_meta is not None:
+            target_qty = float(deferred_meta["target_qty"])
+            target_stop_px = float(deferred_meta["target_stop_px"])
+        else:
+            return None
+        sym = self._symbol_from_instrument_id(target_inst)
+        return target_inst, target_qty, target_stop_px, f"cancel-replace-{sym}"
+
+    def _check_protective_stop_already_breached(
+        self,
+        inst_id: InstrumentId,
+        stop_px: float,
+        *,
+        is_long: bool,
+        fill_price: Optional[float] = None,
+        fill_ts_ns: Optional[int] = None,
+    ) -> Tuple[bool, float]:
+        """Return `(already_breached, effective_market_px)` without mixing stale quotes/bars into fresh fills."""
+        if stop_px <= 0.0 or not math.isfinite(float(stop_px)):
+            return False, 0.0
+        fill_px = self._extract_price_float(fill_price) if fill_price is not None else 0.0
+        eff_fill_ts = int(fill_ts_ns or 0) if fill_ts_ns is not None else 0
+        if fill_px > 0.0:
+            eff_market_px = fill_px
+            # Only tighten against a live venue QuoteTick strictly at/after the fill timestamp
+            # (never against a stale prior-session cached quote on a healthy gap-up/down entry).
+            if self._is_owner_thread() and self._is_trader_registered():
+                try:
+                    qt = self.cache.quote(inst_id) if hasattr(self.cache, "quote") else None
+                except Exception:
+                    qt = None
+                if qt is not None:
+                    # Prefer venue event timestamp over local ingest ts_init so late-arriving
+                    # or reconnect-replayed pre-fill quotes cannot defeat the freshness guard.
+                    qt_ts = int(getattr(qt, "ts_event", 0) or 0) or int(
+                        getattr(qt, "ts_init", 0) or 0
+                    )
+                    quote_is_fresh = False
+                    if qt_ts > 0:
+                        if eff_fill_ts > 0:
+                            quote_is_fresh = qt_ts >= eff_fill_ts
+                        else:
+                            latest_bar_ts = 0
+                            if inst_id == self._archetype_config.instrument_id:
+                                latest_bar_ts = max(
+                                    int(getattr(self, "_last_exec_bar_ts_ns", 0) or 0),
+                                    int(getattr(self, "_last_bar_ts_ns", 0) or 0),
+                                )
+                            bar_types_to_check: List[Any] = []
+                            if inst_id == self._archetype_config.instrument_id:
+                                for cfg_bt in (
+                                    getattr(self._archetype_config, "bar_type", None),
+                                    getattr(self._archetype_config, "execution_bar_type", None),
+                                ):
+                                    if cfg_bt is not None and cfg_bt not in bar_types_to_check:
+                                        bar_types_to_check.append(cfg_bt)
+                            if hasattr(self.cache, "bar_types"):
+                                for agg_src in (
+                                    AggregationSource.EXTERNAL,
+                                    AggregationSource.INTERNAL,
+                                ):
+                                    try:
+                                        found_bts = self.cache.bar_types(
+                                            agg_src,
+                                            instrument_id=inst_id,
+                                        )
+                                        for fbt in found_bts or ():
+                                            if fbt not in bar_types_to_check:
+                                                bar_types_to_check.append(fbt)
+                                    except Exception:
+                                        continue
+                            if hasattr(self.cache, "bar"):
+                                for bt in bar_types_to_check:
+                                    try:
+                                        lb = self.cache.bar(bt)
+                                    except Exception:
+                                        lb = None
+                                    if lb is not None:
+                                        lb_ts = int(getattr(lb, "ts_event", 0) or 0) or int(
+                                            getattr(lb, "ts_init", 0) or 0
+                                        )
+                                        latest_bar_ts = max(latest_bar_ts, lb_ts)
+                            # Fail-safe to fill_px when no bar timestamp anchor exists rather than
+                            # trusting an unanchored cached quote.
+                            quote_is_fresh = latest_bar_ts > 0 and qt_ts >= latest_bar_ts
+                    if quote_is_fresh:
+                        live_quote_px = self._extract_price_float(
+                            getattr(qt, "bid_price" if is_long else "ask_price", None)
+                        )
+                        if live_quote_px > 0.0:
+                            eff_market_px = (
+                                min(eff_market_px, live_quote_px)
+                                if is_long
+                                else max(eff_market_px, live_quote_px)
+                            )
+        else:
+            eff_market_px = self._resolve_latest_market_price(inst_id)
+        if eff_market_px <= 0.0:
+            return False, 0.0
+        fmt_stop_px = float(self._format_price(float(stop_px), inst_id).as_double())
+        already_breached = (
+            (is_long and fmt_stop_px >= eff_market_px - 1e-9)
+            or (not is_long and fmt_stop_px <= eff_market_px + 1e-9)
+        )
+        return already_breached, eff_market_px
+
+    def _submit_breached_stop_immediate_exit(
+        self,
+        *,
+        inst_id: InstrumentId,
+        is_long: bool,
+        quantity: Decimal | float,
+        reference_price: float,
+        reason_tag: str,
+    ) -> Optional[str]:
+        """Fail-closed immediate exit when protective stop is already in-market; cancels open entries first."""
+        sym = self._symbol_from_instrument_id(inst_id)
+        inst_key = str(inst_id)
+        logger.warning(
+            "Protective stop already breached/in-market for %s (is_long=%s, ref_px=%.4f, qty=%s, reason=%s); "
+            "canceling open entries and submitting immediate fail-closed exit instead of rejected STOP_MARKET",
+            inst_id,
+            is_long,
+            float(reference_price),
+            quantity,
+            reason_tag,
+        )
+        self._cancel_open_entry_orders_for_symbol(inst_id)
+        self._notify_safe_exit_begin(sym)
+        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
+        exit_cid = self._submit_plan_gated_exit(
+            exit_side=exit_side,
+            quantity=quantity,
+            reference_price=reference_price,
+            reason_tag=reason_tag,
+            instrument_id=inst_id,
+            reason=reason_tag,
+            signal_tags=["STOP_LOSS", "PROTECTIVE_STOP"],
+        )
+        if (
+            not exit_cid
+            and inst_key not in self._pending_safe_exits
+            and not self._active_exit_orders_by_inst.get(inst_key)
+        ):
+            self._notify_safe_exit_end(sym)
+            self._fail_closed_unprotected_position(
+                target_inst=inst_id,
+                cid=None,
+                reason=f"{reason_tag}_EXIT_SUPPRESSED",
+                pos_qty=_to_decimal(quantity, "0"),
+                reference_price=float(reference_price),
+            )
+            return None
+        return exit_cid or reason_tag
+
+    def _submit_deferred_replacement_stop(
+        self,
+        *,
+        target_inst: InstrumentId,
+        trigger_cid: str,
+        target_stop_px: float,
+        parent_entry_cid: str,
+        fail_reason_prefix: str,
+        fill_price: Optional[float] = None,
+        fill_ts_ns: Optional[int] = None,
+    ) -> None:
+        pos_qty = self._current_position_qty(target_inst)
+        if pos_qty <= 0.0 or target_stop_px <= 0.0:
+            return
+        eff_qty = pos_qty
+        signed_pos = self._open_position_signed_qty(target_inst)
+        entry_side = self._infer_entry_side_for_position(signed_pos)
+        is_long_pos = entry_side == OrderSide.BUY
+        breached, eff_market_px = self._check_protective_stop_already_breached(
+            target_inst,
+            float(target_stop_px),
+            is_long=is_long_pos,
+            fill_price=fill_price,
+            fill_ts_ns=fill_ts_ns,
+        )
+        if breached:
+            self._submit_breached_stop_immediate_exit(
+                inst_id=target_inst,
+                is_long=is_long_pos,
+                quantity=Decimal(f"{eff_qty:.6f}"),
+                reference_price=eff_market_px,
+                reason_tag="DEFERRED_STOP_BREACHED_IMMEDIATE_EXIT",
+            )
+            return
+        sym = self._symbol_from_instrument_id(target_inst)
+        new_stop_cid: Optional[str] = None
+        try:
+            stop_qty_obj = self._format_quantity(eff_qty, target_inst)
+            replacement_stop = self._build_protective_stop_order(
+                instrument_id=target_inst,
+                entry_side=entry_side,
+                quantity=stop_qty_obj,
+                stop_loss_price=float(target_stop_px),
+                parent_entry_cid=parent_entry_cid,
+            )
+            if replacement_stop is not None:
+                new_stop_cid = self._register_and_submit_protective_stop_order(
+                    replacement_stop,
+                    target_inst,
+                    stop_qty_obj,
+                    stop_loss_price=float(target_stop_px),
+                )
+        except Exception as exc:
+            logger.error(
+                "Deferred stop replacement submission failed for %s (%s): %s",
+                target_inst,
+                trigger_cid,
+                exc,
+            )
+            new_stop_cid = None
+        if new_stop_cid:
+            self._notify_stop_leg_replaced(
+                sym,
+                trigger_cid or f"deferred-replace-{sym}",
+                new_stop_cid,
+                new_covered_qty=Decimal(f"{eff_qty:.6f}"),
+                stop_price=float(target_stop_px),
+            )
+            self._active_protective_stops_by_inst[str(target_inst)] = [new_stop_cid]
+        else:
+            self._active_protective_stops_by_inst[str(target_inst)] = []
+            self._fail_closed_unprotected_position(
+                target_inst=target_inst,
+                cid=trigger_cid or None,
+                reason=f"{fail_reason_prefix}:{trigger_cid}",
+                pos_qty=Decimal(f"{eff_qty:.6f}"),
+                reference_price=float(target_stop_px),
+            )
 
     def _sync_protective_stop_for_entry_fill(
         self,
         *,
         spec: Dict[str, Any],
         new_covered_dec: Decimal,
+        fill_price: Optional[float] = None,
+        fill_ts_ns: Optional[int] = None,
     ) -> Optional[str]:
         """Synchronizes protective `STOP_MARKET` (`GTC`, `reduce_only=True`) to full open position."""
         inst_id: InstrumentId = spec["instrument_id"]
@@ -1355,6 +4196,40 @@ class BaseArchetypeStrategy(Strategy):
         if desired_stop_qty <= Decimal("0"):
             return None
 
+        target_stop_px = float(spec.get("stop_loss_price") or self._stop_price or 0.0)
+        if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+            if self._archetype_config.plan_side == PlanSide.LONG:
+                target_stop_px = max(target_stop_px, float(self._trailing_stop_price))
+            else:
+                target_stop_px = (
+                    min(target_stop_px, float(self._trailing_stop_price))
+                    if target_stop_px > 0.0
+                    else float(self._trailing_stop_price)
+                )
+
+        if target_stop_px > 0.0:
+            entry_side = spec.get("entry_side")
+            is_long_entry = (
+                entry_side == OrderSide.BUY
+                if entry_side is not None
+                else self._archetype_config.plan_side == PlanSide.LONG
+            )
+            already_breached, eff_market_px = self._check_protective_stop_already_breached(
+                inst_id,
+                target_stop_px,
+                is_long=is_long_entry,
+                fill_price=fill_price,
+                fill_ts_ns=fill_ts_ns,
+            )
+            if already_breached:
+                return self._submit_breached_stop_immediate_exit(
+                    inst_id=inst_id,
+                    is_long=is_long_entry,
+                    quantity=desired_stop_qty,
+                    reference_price=eff_market_px,
+                    reason_tag="FILL_BAR_STOP_BREACHED_IMMEDIATE_EXIT",
+                )
+
         open_stops = self._get_open_protective_stop_orders(inst_id)
         if len(open_stops) == 1:
             existing_stop = open_stops[0]
@@ -1363,46 +4238,130 @@ class BaseArchetypeStrategy(Strategy):
                 existing_cid,
                 _to_decimal(getattr(existing_stop, "quantity", 0), "0"),
             )
-            if existing_qty_dec >= desired_stop_qty:
+            existing_px = self._stop_price_by_cid.get(existing_cid, 0.0)
+            if existing_px <= 0.0:
+                trig_px = getattr(existing_stop, "trigger_price", None)
+                if trig_px is not None:
+                    existing_px = (
+                        float(trig_px.as_double())
+                        if hasattr(trig_px, "as_double")
+                        else float(_to_decimal(trig_px, "0"))
+                    )
+            if existing_qty_dec >= desired_stop_qty and (
+                target_stop_px <= 0.0
+                or existing_px <= 0.0
+                or abs(existing_px - target_stop_px) < 1e-6
+            ):
                 return existing_cid
 
-        stop_qty_obj = self._format_quantity(desired_stop_qty, inst_id)
+            eff_stop_px = target_stop_px if target_stop_px > 0.0 else existing_px
+            if self._is_stop_order_unconfirmed_submitted(existing_stop):
+                pending_qty = (
+                    max(
+                        float(desired_stop_qty),
+                        float(self._pending_protective_stop_sync[0]),
+                    )
+                    if self._pending_protective_stop_sync is not None
+                    else float(desired_stop_qty)
+                )
+                self._pending_protective_stop_sync = (
+                    pending_qty,
+                    float(eff_stop_px),
+                )
+                if eff_stop_px > 0.0:
+                    self._stop_price = float(eff_stop_px)
+                    if existing_cid:
+                        self._notify_stop_leg_replaced(
+                            sym,
+                            existing_cid,
+                            f"deferred-replace-{existing_cid}",
+                            new_covered_qty=Decimal(f"{pending_qty:.6f}"),
+                            stop_price=float(eff_stop_px),
+                            status="REPLACING",
+                        )
+                return existing_cid
+
+            return self._apply_atomic_protective_stop_modify(
+                existing_stop,
+                target_qty=desired_stop_qty,
+                target_stop_px=eff_stop_px,
+                instrument_id=inst_id,
+            )
+
+        new_stop_cid: Optional[str] = None
         try:
+            stop_qty_obj = self._format_quantity(desired_stop_qty, inst_id)
             replacement_stop = self._build_protective_stop_order(
                 instrument_id=inst_id,
                 entry_side=spec["entry_side"],
                 quantity=stop_qty_obj,
-                stop_loss_price=spec["stop_loss_price"],
+                stop_loss_price=target_stop_px,
                 parent_entry_cid=spec["parent_entry_cid"],
             )
-            planned_new_cid = (
-                str(replacement_stop.client_order_id)
-                if replacement_stop is not None
-                else ""
-            )
-            for old_stop in open_stops:
-                old_cid = str(getattr(old_stop, "client_order_id", "") or "")
-                if not old_cid or old_cid == planned_new_cid:
-                    continue
-                self._notify_stop_leg_replaced(
-                    sym,
-                    old_cid,
-                    planned_new_cid,
-                    new_covered_qty=desired_stop_qty,
-                    stop_price=spec["stop_loss_price"],
-                )
-                self._remove_tracked_stop_cid(old_cid, inst_id)
-                self._cancel_single_order_safely(old_stop)
+            if replacement_stop is None:
+                new_stop_cid = None
+            else:
+                planned_new_cid = str(replacement_stop.client_order_id or "").strip()
+                old_stop_by_cid: Dict[str, Any] = {}
+                for old_stop in open_stops:
+                    old_cid = str(getattr(old_stop, "client_order_id", "") or "")
+                    if old_cid and old_cid != planned_new_cid:
+                        old_stop_by_cid[old_cid] = old_stop
+                for prev_cid in list(self._active_protective_stops_by_inst.get(inst_key, [])):
+                    if prev_cid and prev_cid != planned_new_cid and prev_cid not in old_stop_by_cid:
+                        old_stop_by_cid[prev_cid] = self._stop_orders_by_cid.get(prev_cid) or ClientOrderId(prev_cid)
+                old_cids_for_replace: List[str] = []
+                for old_cid, old_stop in old_stop_by_cid.items():
+                    old_cids_for_replace.append(old_cid)
+                    self._notify_stop_leg_replaced(
+                        sym,
+                        old_cid,
+                        planned_new_cid,
+                        new_covered_qty=desired_stop_qty,
+                        stop_price=target_stop_px,
+                        status="REPLACING",
+                    )
+                    self._remove_tracked_stop_cid(old_cid, inst_id)
+                    cached_old = (
+                        self._lookup_order_in_cache(old_stop)
+                        if not isinstance(old_stop, ClientOrderId)
+                        else None
+                    ) or self._lookup_order_in_cache(old_cid)
+                    if cached_old is None or (
+                        not bool(getattr(cached_old, "is_closed", True))
+                        and self._normalized_order_status(cached_old) != "PENDING_CANCEL"
+                    ):
+                        self._cancel_single_order_safely(old_stop)
 
-            new_stop_cid = (
-                self._register_and_submit_protective_stop_order(
+                still_open_old_cids = self._collect_still_open_stop_cids(
+                    inst_key, old_cids_for_replace, old_stop_by_cid
+                )
+                if still_open_old_cids:
+                    return self._register_deferred_protective_stop_group(
+                        target_inst=inst_id,
+                        still_open_cids=still_open_old_cids,
+                        target_qty=desired_stop_qty,
+                        target_stop_px=target_stop_px,
+                        planned_new_cid=planned_new_cid,
+                        parent_entry_cid=str(spec.get("parent_entry_cid") or f"cancel-replace-{sym}"),
+                    )
+
+                new_stop_cid = self._register_and_submit_protective_stop_order(
                     replacement_stop,
                     inst_id,
                     stop_qty_obj,
+                    stop_loss_price=target_stop_px,
                 )
-                if replacement_stop is not None
-                else None
-            )
+                if new_stop_cid:
+                    ref_old_cid = old_cids_for_replace[-1] if old_cids_for_replace else new_stop_cid
+                    self._notify_stop_leg_replaced(
+                        sym,
+                        ref_old_cid,
+                        new_stop_cid,
+                        new_covered_qty=desired_stop_qty,
+                        stop_price=target_stop_px,
+                        status="ACTIVE",
+                    )
         except Exception as exc:
             logger.error(
                 "Protective stop submission failed for %s (parent=%s): %s",
@@ -1412,25 +4371,16 @@ class BaseArchetypeStrategy(Strategy):
             )
             new_stop_cid = None
 
-        if new_stop_cid is None:
-            actor = self._resolve_telemetry_actor()
-            if actor is not None and hasattr(actor, "oco_monitor") and desired_stop_qty > Decimal("0"):
-                try:
-                    actor.oco_monitor.invalidate_protective_order(
-                        symbol=sym,
-                        reason=f"PROTECTIVE_STOP_SUBMISSION_FAILED:{spec.get('parent_entry_cid')}",
-                    )
-                    actor.oco_monitor.verify_position_coverage(
-                        symbol=sym,
-                        pos_qty=desired_stop_qty,
-                        override_reason=f"PROTECTIVE_STOP_SUBMISSION_FAILED:{spec.get('parent_entry_cid')}",
-                    )
-                except Exception as oco_exc:
-                    logger.error(
-                        "Failed to trigger protective OCO verification on stop submission failure for %s: %s",
-                        sym,
-                        oco_exc,
-                    )
+        if not new_stop_cid:
+            self._active_protective_stops_by_inst[inst_key] = []
+            if desired_stop_qty > Decimal("0"):
+                self._fail_closed_unprotected_position(
+                    target_inst=inst_id,
+                    cid=None,
+                    reason=f"PROTECTIVE_STOP_SUBMISSION_FAILED:{spec.get('parent_entry_cid')}",
+                    pos_qty=desired_stop_qty,
+                    reference_price=target_stop_px,
+                )
             return None
 
         self._active_protective_stops_by_inst[inst_key] = [new_stop_cid]
@@ -1482,18 +4432,9 @@ class BaseArchetypeStrategy(Strategy):
                 stop_total_qty = self._stop_qty_by_cid.get(
                     cid, _to_decimal(spec.get("initial_abs_pos_qty"), "0")
                 )
-                cached_stop = None
-                if self._is_trader_registered():
-                    try:
-                        cached_stop = self.cache.order(
-                            getattr(
-                                self._stop_orders_by_cid.get(cid),
-                                "client_order_id",
-                                cid,
-                            )
-                        )
-                    except Exception:
-                        cached_stop = None
+                cached_stop = self._lookup_order_in_cache(
+                    self._stop_orders_by_cid.get(cid) or cid
+                )
                 status_str = (
                     self._normalized_order_status(cached_stop)
                     if cached_stop is not None
@@ -1513,6 +4454,7 @@ class BaseArchetypeStrategy(Strategy):
             if pending_cids:
                 return
 
+            self._cancel_safe_exit_ttl_timer(inst_key)
             self._pending_safe_exits.pop(inst_key, None)
             current_abs_pos = abs(self._open_position_signed_qty(target_inst))
             initial_abs_pos = _to_decimal(spec.get("initial_abs_pos_qty"), "0")
@@ -1565,6 +4507,7 @@ class BaseArchetypeStrategy(Strategy):
             self._active_exit_orders_by_inst.pop(inst_key, None)
             target_inst = InstrumentId.from_str(inst_key)
             sym = self._symbol_from_instrument_id(target_inst)
+            self._notify_safe_exit_end(sym)
             signed_qty = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
             if signed_qty != Decimal("0") and not open_stops:
@@ -1588,12 +4531,714 @@ class BaseArchetypeStrategy(Strategy):
                             cid,
                             exc,
                         )
-            self._notify_safe_exit_end(sym)
 
-    def on_order_filled(self, event: Any) -> None:
+    def on_order_accepted(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
             return
+        self._accepted_order_ids.add(cid)
+        self._unconfirmed_stop_cids.discard(cid)
+        venue_id = self._event_get(event, "venue_order_id", None)
+        if venue_id is not None:
+            self._venue_order_id_by_cid[cid] = venue_id
+            tracked_stop = self._stop_orders_by_cid.get(cid)
+            if tracked_stop is not None and getattr(tracked_stop, "venue_order_id", None) is None:
+                try:
+                    setattr(tracked_stop, "venue_order_id", venue_id)
+                except Exception:
+                    pass
+
+        primary_stop_cid = (
+            str(
+                getattr(
+                    self._protective_stop_order_id,
+                    "value",
+                    self._protective_stop_order_id,
+                )
+                or ""
+            )
+            if self._protective_stop_order_id is not None
+            else ""
+        )
+        is_protective_stop = (
+            cid == primary_stop_cid
+            or cid in self._stop_orders_by_cid
+            or any(
+                cid in cids
+                for cids in self._active_protective_stops_by_inst.values()
+            )
+        )
+        if not is_protective_stop:
+            return
+
+        order_obj = (
+            self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
+            or self._stop_orders_by_cid.get(cid)
+        )
+        t_meta = self._order_side_by_cid.get(cid)
+        target_inst = (
+            InstrumentId.from_str(t_meta[0])
+            if t_meta is not None
+            else self._archetype_config.instrument_id
+        )
+
+        pending_sync = self._pending_protective_stop_sync
+        self._pending_protective_stop_sync = None
+        if pending_sync is not None:
+            target_qty, target_stop_px = pending_sync
+        else:
+            pos_qty = self._current_position_qty(target_inst)
+            stop_qty = float(
+                self._stop_qty_by_cid.get(cid, Decimal(f"{self._protective_stop_qty:.6f}"))
+            )
+            fallback_stop = (
+                float(self._stop_price)
+                if self._stop_price is not None and self._stop_price > 0.0
+                else 0.0
+            )
+            stop_px = float(self._stop_price_by_cid.get(cid, fallback_stop) or 0.0)
+            desired_px = fallback_stop if fallback_stop > 0.0 else stop_px
+            if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+                if self._archetype_config.plan_side == PlanSide.LONG:
+                    desired_px = max(desired_px, float(self._trailing_stop_price))
+                else:
+                    desired_px = (
+                        min(desired_px, float(self._trailing_stop_price))
+                        if desired_px > 0.0
+                        else float(self._trailing_stop_price)
+                    )
+            qty_differs = pos_qty > 0.0 and abs(pos_qty - stop_qty) > 1e-6
+            tick_f = float(self._resolve_tick_size(target_inst))
+            px_differs = (
+                desired_px > 0.0
+                and stop_px > 0.0
+                and abs(desired_px - stop_px) >= (tick_f * 0.5)
+            )
+            if not qty_differs and not px_differs:
+                return
+            target_qty = pos_qty if pos_qty > 0.0 else stop_qty
+            target_stop_px = desired_px if desired_px > 0.0 else stop_px
+
+        if target_qty > 0.0 and target_stop_px > 0.0 and order_obj is not None:
+            self._apply_atomic_protective_stop_modify(
+                order_obj,
+                target_qty=target_qty,
+                target_stop_px=target_stop_px,
+                instrument_id=target_inst,
+            )
+
+    def on_order_updated(self, event: Any) -> None:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        if not cid:
+            return
+        self._unconfirmed_stop_cids.discard(cid)
+        self._prior_stop_qty_by_cid.pop(cid, None)
+        self._prior_stop_price_by_cid.pop(cid, None)
+        attempted_stop_px = self._attempted_stop_price_by_cid.pop(cid, None)
+        venue_id = self._event_get(event, "venue_order_id", None)
+        if venue_id is not None:
+            self._venue_order_id_by_cid[cid] = venue_id
+            tracked_stop = self._stop_orders_by_cid.get(cid)
+            if tracked_stop is not None and getattr(tracked_stop, "venue_order_id", None) is None:
+                try:
+                    setattr(tracked_stop, "venue_order_id", venue_id)
+                except Exception:
+                    pass
+
+        primary_stop_cid = (
+            str(
+                getattr(
+                    self._protective_stop_order_id,
+                    "value",
+                    self._protective_stop_order_id,
+                )
+                or ""
+            )
+            if self._protective_stop_order_id is not None
+            else ""
+        )
+        is_protective_stop = (
+            cid == primary_stop_cid
+            or cid in self._stop_orders_by_cid
+            or cid in self._stop_qty_by_cid
+            or any(
+                cid in cids
+                for cids in self._active_protective_stops_by_inst.values()
+            )
+        )
+        qty_ev = self._event_get(event, "quantity", None)
+        if qty_ev is not None and is_protective_stop:
+            qty_dec = (
+                Decimal(str(qty_ev.as_decimal()))
+                if hasattr(qty_ev, "as_decimal")
+                else _to_decimal(qty_ev, "0")
+            )
+            if qty_dec > Decimal("0"):
+                self._stop_qty_by_cid[cid] = qty_dec
+                self._protective_stop_qty = float(qty_dec)
+        trig_ev = self._event_get(event, "trigger_price", None)
+        if trig_ev is not None and is_protective_stop:
+            trig_dec = (
+                Decimal(str(trig_ev.as_decimal()))
+                if hasattr(trig_ev, "as_decimal")
+                else _to_decimal(trig_ev, "0")
+            )
+            trig_val = float(trig_dec)
+            if trig_dec > Decimal("0"):
+                self._stop_price_by_cid[cid] = trig_val
+                self._stop_price = trig_val
+                tca_reg = self._resolve_tca_registry()
+                if tca_reg is not None:
+                    tca_reg.update_stop_trigger_price(cid, trig_dec)
+        elif (
+            is_protective_stop
+            and attempted_stop_px is not None
+            and float(attempted_stop_px) > 0.0
+        ):
+            tca_reg = self._resolve_tca_registry()
+            if tca_reg is not None:
+                tca_reg.update_stop_trigger_price(
+                    cid, _to_decimal(attempted_stop_px, "0")
+                )
+
+        if not is_protective_stop:
+            return
+
+        t_meta = self._order_side_by_cid.get(cid)
+        target_inst = (
+            InstrumentId.from_str(t_meta[0])
+            if t_meta is not None
+            else self._archetype_config.instrument_id
+        )
+        confirmed_qty = self._stop_qty_by_cid.get(cid, Decimal("0"))
+        confirmed_px = float(self._stop_price_by_cid.get(cid, self._stop_price or 0.0) or 0.0)
+
+        order_obj = (
+            self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
+            or self._stop_orders_by_cid.get(cid)
+        )
+        safe_exit_spec = self._pending_safe_exits.get(str(target_inst))
+        if safe_exit_spec is not None and cid in safe_exit_spec.get("pending_stop_cids", set()):
+            self._cancel_single_order_safely(order_obj if order_obj is not None else ClientOrderId(cid))
+            return
+
+        if order_obj is not None and self._is_stop_order_unconfirmed_submitted(order_obj):
+            if confirmed_px > 0.0 and confirmed_qty > Decimal("0"):
+                self._sync_plan_gate_stop_price(
+                    confirmed_px,
+                    instrument_id=target_inst,
+                    covered_qty=confirmed_qty,
+                )
+            return
+
+        pending_sync = self._pending_protective_stop_sync
+        self._pending_protective_stop_sync = None
+        if pending_sync is not None:
+            target_qty, target_stop_px = pending_sync
+        else:
+            pos_qty = self._current_position_qty(target_inst)
+            stop_qty = float(
+                self._stop_qty_by_cid.get(cid, Decimal(f"{self._protective_stop_qty:.6f}"))
+            )
+            fallback_stop = (
+                float(self._stop_price)
+                if self._stop_price is not None and self._stop_price > 0.0
+                else 0.0
+            )
+            stop_px = float(self._stop_price_by_cid.get(cid, fallback_stop) or 0.0)
+            desired_px = fallback_stop if fallback_stop > 0.0 else stop_px
+            if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+                if self._archetype_config.plan_side == PlanSide.LONG:
+                    desired_px = max(desired_px, float(self._trailing_stop_price))
+                else:
+                    desired_px = (
+                        min(desired_px, float(self._trailing_stop_price))
+                        if desired_px > 0.0
+                        else float(self._trailing_stop_price)
+                    )
+            qty_differs = pos_qty > 0.0 and abs(pos_qty - stop_qty) > 1e-6
+            tick_f = float(self._resolve_tick_size(target_inst))
+            px_differs = (
+                desired_px > 0.0
+                and stop_px > 0.0
+                and abs(desired_px - stop_px) >= (tick_f * 0.5)
+            )
+            if not qty_differs and not px_differs:
+                if confirmed_px > 0.0 and confirmed_qty > Decimal("0"):
+                    sym = self._symbol_from_instrument_id(target_inst)
+                    self._notify_stop_leg_replaced(
+                        sym,
+                        cid,
+                        cid,
+                        new_covered_qty=confirmed_qty,
+                        stop_price=Decimal(f"{confirmed_px:.4f}"),
+                    )
+                    self._sync_plan_gate_stop_price(
+                        confirmed_px,
+                        instrument_id=target_inst,
+                        covered_qty=confirmed_qty,
+                    )
+                return
+            target_qty = pos_qty if pos_qty > 0.0 else stop_qty
+            target_stop_px = desired_px if desired_px > 0.0 else stop_px
+
+        current_stop_qty = float(self._stop_qty_by_cid.get(cid, Decimal("0")))
+        current_stop_px = float(self._stop_price_by_cid.get(cid, 0.0) or 0.0)
+        tick_f = float(self._resolve_tick_size(target_inst))
+        if (
+            target_qty > 0.0
+            and target_stop_px > 0.0
+            and order_obj is not None
+            and (
+                abs(target_qty - current_stop_qty) > 1e-6
+                or (current_stop_px > 0.0 and abs(target_stop_px - current_stop_px) >= (tick_f * 0.5))
+            )
+        ):
+            self._apply_atomic_protective_stop_modify(
+                order_obj,
+                target_qty=target_qty,
+                target_stop_px=target_stop_px,
+                instrument_id=target_inst,
+            )
+        elif confirmed_px > 0.0 and confirmed_qty > Decimal("0"):
+            sym = self._symbol_from_instrument_id(target_inst)
+            self._notify_stop_leg_replaced(
+                sym,
+                cid,
+                cid,
+                new_covered_qty=confirmed_qty,
+                stop_price=Decimal(f"{confirmed_px:.4f}"),
+            )
+            self._sync_plan_gate_stop_price(
+                confirmed_px,
+                instrument_id=target_inst,
+                covered_qty=confirmed_qty,
+            )
+
+    def _resolve_latest_market_price(
+        self, instrument_id: Optional[InstrumentId] = None
+    ) -> float:
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        is_primary_inst = str(target_inst) == str(self._archetype_config.instrument_id)
+
+        def _extract_ts_ns(obj: Any) -> int:
+            if obj is None:
+                return 0
+            try:
+                raw_ts_init = int(getattr(obj, "ts_init", 0) or 0)
+            except (TypeError, ValueError):
+                raw_ts_init = 0
+            try:
+                raw_ts_event = int(getattr(obj, "ts_event", 0) or 0)
+            except (TypeError, ValueError):
+                raw_ts_event = 0
+            return max(0, raw_ts_init, raw_ts_event)
+
+        cache_obj = None
+        if self._is_owner_thread() and self._is_trader_registered():
+            try:
+                cache_obj = self.cache
+            except RuntimeError:
+                cache_obj = None
+
+        best_bar_close = 0.0
+        best_bar_ts = 0
+        best_is_exec = False
+
+        if cache_obj is not None and hasattr(cache_obj, "bar"):
+            primary_bt = self._archetype_config.bar_type
+            exec_bt = getattr(self._archetype_config, "execution_bar_type", None)
+            candidates: List[Tuple[BarType, bool]] = [(primary_bt, False)]
+            if exec_bt is not None and exec_bt != primary_bt:
+                candidates.append((exec_bt, True))
+            for bt, is_exec in candidates:
+                try:
+                    cb = cache_obj.bar(bt)
+                except Exception:
+                    continue
+                if cb is None:
+                    continue
+                cb_bt = getattr(cb, "bar_type", None)
+                cb_inst = (
+                    getattr(cb_bt, "instrument_id", None)
+                    if cb_bt is not None
+                    else None
+                )
+                if cb_inst is not None and str(cb_inst) != str(target_inst):
+                    continue
+                if cb_inst is None and not is_primary_inst:
+                    continue
+                bar_close = self._extract_price_float(getattr(cb, "close", None))
+                if bar_close <= 0.0:
+                    continue
+                cb_ts = _extract_ts_ns(cb)
+                if (
+                    best_bar_close <= 0.0
+                    or cb_ts > best_bar_ts
+                    or (cb_ts == best_bar_ts and is_exec and not best_is_exec)
+                ):
+                    best_bar_close = bar_close
+                    best_bar_ts = cb_ts
+                    best_is_exec = is_exec
+
+        if is_primary_inst:
+            exec_ts = max(0, int(getattr(self, "_last_exec_bar_ts_ns", 0) or 0))
+            exec_close = float(getattr(self, "_last_exec_close", 0.0) or 0.0)
+            if exec_close > 0.0 and (
+                best_bar_close <= 0.0
+                or exec_ts > best_bar_ts
+                or (exec_ts == best_bar_ts and not best_is_exec)
+            ):
+                best_bar_close = exec_close
+                best_bar_ts = exec_ts
+                best_is_exec = True
+
+            prim_ts = max(0, int(getattr(self, "_last_bar_ts_ns", 0) or 0))
+            prim_close = float(self._closes[-1]) if getattr(self, "_closes", None) else 0.0
+            if prim_close > 0.0 and (best_bar_close <= 0.0 or prim_ts > best_bar_ts):
+                best_bar_close = prim_close
+                best_bar_ts = prim_ts
+                best_is_exec = False
+
+        if cache_obj is not None:
+            qt = None
+            qt_ts = 0
+            if hasattr(cache_obj, "quote"):
+                try:
+                    qt = cache_obj.quote(target_inst)
+                except Exception:
+                    qt = None
+                if qt is not None:
+                    qt_ts = _extract_ts_ns(qt)
+                    if best_bar_ts <= 0 or qt_ts >= best_bar_ts:
+                        try:
+                            bid_val = self._extract_price_float(
+                                getattr(qt, "bid_price", None)
+                            )
+                            ask_val = self._extract_price_float(
+                                getattr(qt, "ask_price", None)
+                            )
+                            if (
+                                self._archetype_config.plan_side == PlanSide.LONG
+                                and bid_val > 0.0
+                            ):
+                                return bid_val
+                            if (
+                                self._archetype_config.plan_side == PlanSide.SHORT
+                                and ask_val > 0.0
+                            ):
+                                return ask_val
+                            if bid_val > 0.0 and ask_val > 0.0:
+                                return 0.5 * (bid_val + ask_val)
+                        except Exception:
+                            pass
+
+            if hasattr(cache_obj, "price"):
+                quote_price_fresh = best_bar_ts <= 0 or (
+                    qt is not None and qt_ts >= best_bar_ts
+                )
+                if quote_price_fresh:
+                    try:
+                        pref_pt = (
+                            PriceType.BID
+                            if self._archetype_config.plan_side == PlanSide.LONG
+                            else PriceType.ASK
+                        )
+                        px_obj = cache_obj.price(target_inst, pref_pt)
+                        if px_obj is not None:
+                            px_val = self._extract_price_float(px_obj)
+                            if px_val > 0.0:
+                                return px_val
+                    except Exception:
+                        pass
+
+                tt = None
+                tt_ts = 0
+                for trade_attr in ("trade_tick", "trade"):
+                    trade_fn = getattr(cache_obj, trade_attr, None)
+                    if callable(trade_fn):
+                        try:
+                            tt = trade_fn(target_inst)
+                        except Exception:
+                            tt = None
+                        if tt is not None:
+                            tt_ts = _extract_ts_ns(tt)
+                            break
+
+                last_price_fresh = best_bar_ts <= 0 or (
+                    tt is not None and tt_ts >= best_bar_ts
+                )
+                if last_price_fresh:
+                    try:
+                        px_obj = cache_obj.price(target_inst, PriceType.LAST)
+                        if px_obj is not None:
+                            px_val = self._extract_price_float(px_obj)
+                            if px_val > 0.0:
+                                return px_val
+                    except Exception:
+                        pass
+
+        if best_bar_close > 0.0:
+            return float(best_bar_close)
+        return 0.0
+
+    def on_order_modify_rejected(self, event: Any) -> None:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        primary_stop_cid = (
+            str(
+                getattr(
+                    self._protective_stop_order_id,
+                    "value",
+                    self._protective_stop_order_id,
+                )
+                or ""
+            )
+            if self._protective_stop_order_id is not None
+            else ""
+        )
+        is_protective_stop = (
+            (cid and cid == primary_stop_cid)
+            or cid in self._stop_orders_by_cid
+            or any(
+                cid in cids
+                for cids in self._active_protective_stops_by_inst.values()
+            )
+        )
+        if not is_protective_stop:
+            return
+
+        if cid and cid in self._filled_order_ids:
+            return
+
+        t_meta = self._order_side_by_cid.get(cid)
+        target_inst = (
+            InstrumentId.from_str(t_meta[0])
+            if t_meta is not None
+            else self._archetype_config.instrument_id
+        )
+        existing_stop = (
+            self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
+            or self._stop_orders_by_cid.get(cid)
+        )
+        if existing_stop is not None and self._normalized_order_status(existing_stop) == "FILLED":
+            return
+
+        if cid and cid in self._prior_stop_qty_by_cid:
+            restored_qty = self._prior_stop_qty_by_cid.pop(cid)
+            self._stop_qty_by_cid[cid] = restored_qty
+            self._protective_stop_qty = float(restored_qty)
+        has_prior_stop_px = False
+        restored_stop_px = 0.0
+        attempted_stop_px = self._attempted_stop_price_by_cid.pop(cid, 0.0) if cid else 0.0
+        if cid and cid in self._prior_stop_price_by_cid:
+            restored_stop_px = float(self._prior_stop_price_by_cid.pop(cid))
+            has_prior_stop_px = restored_stop_px > 0.0
+            self._stop_price_by_cid[cid] = restored_stop_px
+            if restored_stop_px > 0.0:
+                self._stop_price = restored_stop_px
+                tca_reg = self._resolve_tca_registry()
+                if tca_reg is not None:
+                    tca_reg.update_stop_trigger_price(
+                        cid, _to_decimal(restored_stop_px, "0")
+                    )
+
+        safe_exit_spec = self._pending_safe_exits.get(str(target_inst))
+        if safe_exit_spec is not None and cid in safe_exit_spec.get("pending_stop_cids", set()):
+            self._cancel_single_order_safely(
+                existing_stop if existing_stop is not None else ClientOrderId(cid)
+            )
+            return
+
+        pos_qty = self._current_position_qty(target_inst)
+        target_qty = (
+            pos_qty
+            if pos_qty > 0.0
+            else float(
+                self._stop_qty_by_cid.get(
+                    cid, Decimal(f"{max(0.0, self._protective_stop_qty):.6f}")
+                )
+            )
+        )
+        if target_qty <= 0.0:
+            return
+
+        live_stop_px = float(
+            self._stop_price
+            if self._stop_price is not None and self._stop_price > 0.0
+            else (self._stop_price_by_cid.get(cid, 0.0) or 0.0)
+        )
+        if not has_prior_stop_px and self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+            if self._archetype_config.plan_side == PlanSide.LONG:
+                live_stop_px = max(live_stop_px, float(self._trailing_stop_price))
+            else:
+                live_stop_px = (
+                    min(live_stop_px, float(self._trailing_stop_price))
+                    if live_stop_px > 0.0
+                    else float(self._trailing_stop_price)
+                )
+        if live_stop_px <= 0.0 and self._risk_envelope is not None:
+            live_stop_px = float(self._risk_envelope.initial_stop_price)
+        if live_stop_px <= 0.0:
+            return
+
+        target_stop_px = attempted_stop_px if attempted_stop_px > 0.0 else live_stop_px
+        if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
+            if self._archetype_config.plan_side == PlanSide.LONG:
+                target_stop_px = max(target_stop_px, float(self._trailing_stop_price))
+            else:
+                target_stop_px = min(target_stop_px, float(self._trailing_stop_price))
+
+        latest_px = self._resolve_latest_market_price(target_inst)
+        fmt_live_stop_px = float(self._format_price(live_stop_px, target_inst).as_double())
+        reason_str = str(self._event_get(event, "reason", "") or "").lower()
+        signed_pos = self._open_position_signed_qty(target_inst)
+        is_long_pos = (
+            signed_pos > Decimal("0")
+            if signed_pos != Decimal("0")
+            else self._archetype_config.plan_side == PlanSide.LONG
+        )
+        price_breached = (
+            (is_long_pos and latest_px > 0.0 and latest_px <= fmt_live_stop_px)
+            or (not is_long_pos and latest_px > 0.0 and latest_px >= fmt_live_stop_px)
+            or "in the market" in reason_str
+            or "stop price" in reason_str
+            or "stop px" in reason_str
+            or "stop_price" in reason_str
+            or "below market" in reason_str
+            or "above market" in reason_str
+        )
+        if price_breached and (pos_qty > 0.0 or signed_pos != Decimal("0")):
+            sym = self._symbol_from_instrument_id(target_inst)
+            logger.warning(
+                "Protective stop modify rejected for %s (%s) with stop_px=%.4f breached by market_px=%.4f (reason=%s); "
+                "canceling open entries and triggering fail-closed safe exit",
+                target_inst,
+                cid,
+                target_stop_px,
+                latest_px,
+                reason_str,
+            )
+            self._cancel_open_entry_orders_for_symbol(target_inst)
+            self._notify_safe_exit_begin(sym)
+            exit_cid = self._submit_exit(
+                reason="PROTECTIVE_STOP_MODIFY_BREACHED_FAIL_CLOSED",
+                reference_price=latest_px if latest_px > 0.0 else target_stop_px,
+                instrument_id=target_inst,
+            )
+            if not exit_cid and str(target_inst) not in self._pending_safe_exits:
+                self._notify_safe_exit_end(sym)
+                actor = self._resolve_telemetry_actor()
+                if actor is not None and hasattr(actor, "oco_monitor"):
+                    try:
+                        actor.oco_monitor.invalidate_protective_order(
+                            symbol=sym,
+                            broker_order_id=cid,
+                            reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_MODIFY_REJECT:{cid}:{reason_str}",
+                        )
+                    except Exception:
+                        pass
+            return
+
+        sym = self._symbol_from_instrument_id(target_inst)
+        if cid:
+            self._notify_stop_leg_replaced(
+                sym,
+                cid,
+                f"deferred-replace-{cid}",
+                new_covered_qty=Decimal(f"{target_qty:.6f}"),
+                stop_price=target_stop_px,
+            )
+
+        self._deferred_protective_stop_submission = (
+            float(target_qty),
+            float(target_stop_px),
+        )
+        if cid:
+            self._deferred_protective_stop_by_cid[cid] = {
+                "instrument_id": target_inst,
+                "target_qty": float(target_qty),
+                "target_stop_px": float(target_stop_px),
+            }
+
+        if existing_stop is not None:
+            self._cancel_single_order_safely(existing_stop)
+        elif cid:
+            self._cancel_single_order_safely(ClientOrderId(cid))
+
+    def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        if not cid:
+            return
+        event_id = self._event_get(event, "event_id", None) or self._event_get(event, "id", None)
+        trade_id = self._event_get(event, "trade_id", None)
+        trade_id_str = (
+            str(trade_id).strip()
+            if trade_id is not None and str(trade_id).strip()
+            else ""
+        )
+        event_id_str = (
+            str(event_id).strip()
+            if event_id is not None and str(event_id).strip()
+            else ""
+        )
+        if trade_id_str:
+            fill_key: Optional[str] = f"trade:{cid}:{trade_id_str}"
+        elif event_id_str:
+            fill_key = f"id:{event_id_str}"
+        else:
+            ev_ts_ns = int(self._event_get(event, "ts_event", 0) or 0)
+            if ev_ts_ns > 0:
+                ev_qty_s = str(self._event_get(event, "last_qty", "") or "")
+                ev_px_s = str(self._event_get(event, "last_px", "") or "")
+                fill_key = f"ts:{cid}:{ev_ts_ns}:{ev_qty_s}:{ev_px_s}"
+            else:
+                fill_key = None
+        if fill_key is not None:
+            if fill_key in self._processed_fill_keys:
+                return
+            self._processed_fill_keys.add(fill_key)
+
+        leaves_obj = getattr(event, "leaves_qty", None)
+        leaves_dec = (
+            _to_decimal(
+                leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj,
+                "0",
+            )
+            if leaves_obj is not None
+            else None
+        )
+        cached_order_for_fill = self._lookup_order_in_cache(cid)
+        is_explicit_partial = (
+            _is_partial_call
+            or bool(self._event_get(event, "is_partial", False))
+            or str(self._event_get(event, "status", "") or "").strip().upper()
+            == "PARTIALLY_FILLED"
+        )
+        if leaves_dec is not None:
+            is_fully_filled = leaves_dec <= Decimal("0")
+        elif cached_order_for_fill is not None:
+            co_qty = _to_decimal(getattr(cached_order_for_fill, "quantity", None), "0")
+            co_filled = _to_decimal(getattr(cached_order_for_fill, "filled_qty", None), "0")
+            co_leaves_raw = getattr(cached_order_for_fill, "leaves_qty", None)
+            co_leaves = (
+                _to_decimal(
+                    co_leaves_raw.as_decimal()
+                    if hasattr(co_leaves_raw, "as_decimal")
+                    else co_leaves_raw,
+                    "1",
+                )
+                if co_leaves_raw is not None
+                else max(Decimal("0"), co_qty - co_filled)
+            )
+            is_fully_filled = bool(getattr(cached_order_for_fill, "is_closed", False)) or (
+                co_qty > Decimal("0") and (co_leaves <= Decimal("0") or co_filled >= co_qty)
+            )
+        elif is_explicit_partial:
+            is_fully_filled = False
+        else:
+            is_fully_filled = True
+        if is_fully_filled:
+            self._filled_order_ids.add(cid)
 
         last_qty = self._event_get(event, "last_qty", None)
         if last_qty is None:
@@ -1635,8 +5280,12 @@ class BaseArchetypeStrategy(Strategy):
                 )
                 if next_signed == Decimal("0"):
                     self._tracked_signed_qty_by_inst.pop(t_inst_key, None)
+                    if t_inst_key == str(self._archetype_config.instrument_id):
+                        self._entry_filled_qty = 0.0
                 else:
                     self._tracked_signed_qty_by_inst[t_inst_key] = next_signed
+                    if t_inst_key == str(self._archetype_config.instrument_id):
+                        self._entry_filled_qty = float(abs(next_signed))
 
         # 1. Check if this fill belongs to a pending Two-Phase Safe Exit stop order
         for spec in list(self._pending_safe_exits.values()):
@@ -1653,30 +5302,64 @@ class BaseArchetypeStrategy(Strategy):
             if cid in stop_cids:
                 ev_ts = int(getattr(event, "ts_event", 0) or getattr(event, "ts_init", 0) or 0)
                 self._last_stop_exit_ts_ns = max(self._last_stop_exit_ts_ns, ev_ts, self._last_bar_ts_ns)
-                self._trailing_stop_price = None
                 stop_total = self._stop_qty_by_cid.get(cid, Decimal("0"))
-                if stop_total <= Decimal("0") or fill_qty_dec >= stop_total:
-                    self._remove_tracked_stop_cid(
-                        cid, InstrumentId.from_str(inst_key)
-                    )
+                if stop_total <= Decimal("0") and cached_order_for_fill is not None:
+                    stop_total = _to_decimal(getattr(cached_order_for_fill, "quantity", None), "0")
+                stop_is_terminal = (
+                    is_fully_filled
+                    and (leaves_dec is None or leaves_dec <= Decimal("0"))
+                    and (stop_total <= Decimal("0") or fill_qty_dec >= stop_total)
+                )
+                if stop_is_terminal:
+                    target_stop_inst = InstrumentId.from_str(inst_key)
+                    self._remove_tracked_stop_cid(cid, target_stop_inst)
+                    if abs(self._open_position_signed_qty(target_stop_inst)) <= Decimal("0"):
+                        self._trailing_stop_price = None
+                        self._stop_price = None
+                        self._peak_favorable_price = None
+                        if inst_key == str(self._archetype_config.instrument_id):
+                            self._tracked_signed_qty_by_inst.pop(inst_key, None)
+                            self._entry_filled_qty = 0.0
+                        if hasattr(self, "_anchor_target"):
+                            self._anchor_target = None
+                        if hasattr(self, "_entry_reference_price"):
+                            self._entry_reference_price = None
                 else:
-                    self._stop_qty_by_cid[cid] = max(
-                        Decimal("0"), stop_total - fill_qty_dec
+                    if leaves_dec is not None and leaves_dec > Decimal("0"):
+                        self._stop_qty_by_cid[cid] = leaves_dec
+                    elif stop_total > Decimal("0"):
+                        self._stop_qty_by_cid[cid] = max(
+                            Decimal("0"), stop_total - fill_qty_dec
+                        )
+
+        if cid and cid in self._deferred_protective_stop_by_cid:
+            def_fill_meta = self._deferred_protective_stop_by_cid.pop(cid, None)
+            consumed = self._consume_deferred_protective_stop_event(
+                cid=cid,
+                deferred_meta=def_fill_meta,
+                deferred_tuple=self._deferred_protective_stop_submission,
+            )
+            if consumed is not None:
+                t_inst, _t_qty, t_stop_px, p_entry_cid = consumed
+                if self._current_position_qty(t_inst) > 0.0 and not self._get_open_protective_stop_orders(t_inst):
+                    ev_def_fill_px = self._extract_price_float(
+                        self._event_get(event, "last_px", None)
+                    )
+                    ev_def_ts_ns = int(
+                        self._event_get(event, "ts_event", None)
+                        or self._event_get(event, "ts_init", None)
+                        or 0
+                    )
+                    self._submit_deferred_replacement_stop(
+                        target_inst=t_inst,
+                        trigger_cid=cid,
+                        target_stop_px=t_stop_px,
+                        parent_entry_cid=p_entry_cid,
+                        fail_reason_prefix="DEFERRED_STOP_FILL_REPLACE_FAILED",
+                        fill_price=ev_def_fill_px if ev_def_fill_px > 0.0 else None,
+                        fill_ts_ns=ev_def_ts_ns if ev_def_ts_ns > 0 else None,
                     )
 
-        for inst_key, active_exit_cid in list(self._active_exit_orders_by_inst.items()):
-            if active_exit_cid == cid:
-                target_inst = InstrumentId.from_str(inst_key)
-                if self._open_position_signed_qty(target_inst) == Decimal("0"):
-                    self._active_exit_orders_by_inst.pop(inst_key, None)
-                    self._notify_safe_exit_end(
-                        self._symbol_from_instrument_id(target_inst)
-                    )
-
-        # 3. Position-driven protective stop synchronization for entry partial/full fills
-        lookup_cid = cid
-        if "-E" in cid:
-            lookup_cid = cid.rsplit("-E", 1)[0]
         leaves_obj = getattr(event, "leaves_qty", None)
         leaves_dec = (
             _to_decimal(
@@ -1686,6 +5369,125 @@ class BaseArchetypeStrategy(Strategy):
             if leaves_obj is not None
             else None
         )
+        for inst_key, active_exit_cid in list(self._active_exit_orders_by_inst.items()):
+            if active_exit_cid == cid:
+                target_inst = InstrumentId.from_str(inst_key)
+                sym = self._symbol_from_instrument_id(target_inst)
+                rem_signed = self._open_position_signed_qty(target_inst)
+                cached_exit = self._lookup_order_in_cache(cid)
+                cached_closed = bool(getattr(cached_exit, "is_closed", False)) if cached_exit is not None else False
+                cached_leaves_raw = getattr(cached_exit, "leaves_qty", None) if cached_exit is not None else None
+                if cached_leaves_raw is not None:
+                    cached_leaves = _to_decimal(
+                        cached_leaves_raw.as_decimal()
+                        if hasattr(cached_leaves_raw, "as_decimal")
+                        else cached_leaves_raw,
+                        "0",
+                    )
+                elif cached_exit is not None and getattr(cached_exit, "quantity", None) is not None:
+                    ex_qty_raw = getattr(cached_exit, "quantity", 0)
+                    ex_fill_raw = getattr(cached_exit, "filled_qty", 0)
+                    ex_qty_dec = _to_decimal(
+                        ex_qty_raw.as_decimal() if hasattr(ex_qty_raw, "as_decimal") else ex_qty_raw,
+                        "0",
+                    )
+                    ex_fill_dec = _to_decimal(
+                        ex_fill_raw.as_decimal() if hasattr(ex_fill_raw, "as_decimal") else ex_fill_raw,
+                        "0",
+                    )
+                    cached_leaves = max(Decimal("0"), ex_qty_dec - ex_fill_dec)
+                else:
+                    cached_leaves = None
+                exit_order_closed = (
+                    (leaves_dec is not None and leaves_dec <= Decimal("0"))
+                    or cached_closed
+                    or (cached_leaves is not None and cached_leaves <= Decimal("0"))
+                )
+                if rem_signed == Decimal("0"):
+                    self._active_exit_orders_by_inst.pop(inst_key, None)
+                    self._exit_retry_count_by_inst.pop(inst_key, None)
+                    self._notify_safe_exit_end(sym)
+                elif exit_order_closed:
+                    self._active_exit_orders_by_inst.pop(inst_key, None)
+                    self._notify_safe_exit_end(sym)
+                    if self._thesis_invalidated or self._exit_only_mode:
+                        retry_cnt = self._exit_retry_count_by_inst.get(inst_key, 0)
+                        if retry_cnt < 3:
+                            self._exit_retry_count_by_inst[inst_key] = retry_cnt + 1
+                            self._submit_exit(
+                                reason="RESIDUAL_POSITION_FAIL_CLOSED_EXIT",
+                                quantity=abs(rem_signed),
+                                instrument_id=target_inst,
+                            )
+                    elif self._should_submit_protective_stop():
+                        rem_abs = abs(rem_signed)
+                        active_stop_cids = list(
+                            self._active_protective_stops_by_inst.get(inst_key, [])
+                        )
+                        covered_dec = sum(
+                            (
+                                self._stop_qty_by_cid.get(sc, Decimal("0"))
+                                for sc in active_stop_cids
+                            ),
+                            Decimal("0"),
+                        )
+                        if covered_dec < rem_abs:
+                            tightest = self._current_tightest_stop_price(target_inst)
+                            stop_px = float(tightest) if tightest is not None and tightest > Decimal("0") else float(self._stop_price or 0.0)
+                            if self._trailing_stop_price is not None and float(self._trailing_stop_price) > 0.0:
+                                if rem_signed > Decimal("0"):
+                                    stop_px = max(stop_px, float(self._trailing_stop_price))
+                                elif stop_px <= 0.0:
+                                    stop_px = float(self._trailing_stop_price)
+                                else:
+                                    stop_px = min(stop_px, float(self._trailing_stop_price))
+                            if stop_px > 0.0:
+                                entry_side = self._infer_entry_side_for_position(rem_signed)
+                                is_long_rem = entry_side == OrderSide.BUY
+                                ev_fill_px = self._extract_price_float(
+                                    self._event_get(event, "last_px", None)
+                                )
+                                ev_fill_ts_ns = int(
+                                    self._event_get(event, "ts_event", None)
+                                    or self._event_get(event, "ts_init", None)
+                                    or 0
+                                )
+                                breached, eff_market_px = self._check_protective_stop_already_breached(
+                                    target_inst,
+                                    stop_px,
+                                    is_long=is_long_rem,
+                                    fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
+                                    fill_ts_ns=ev_fill_ts_ns if ev_fill_ts_ns > 0 else None,
+                                )
+                                if breached:
+                                    self._submit_breached_stop_immediate_exit(
+                                        inst_id=target_inst,
+                                        is_long=is_long_rem,
+                                        quantity=rem_abs,
+                                        reference_price=eff_market_px,
+                                        reason_tag="RESIDUAL_STOP_BREACHED_IMMEDIATE_EXIT",
+                                    )
+                                else:
+                                    stop_qty_obj = self._format_quantity(float(rem_abs), target_inst)
+                                    rep_stop = self._build_protective_stop_order(
+                                        instrument_id=target_inst,
+                                        entry_side=entry_side,
+                                        quantity=stop_qty_obj,
+                                        stop_loss_price=stop_px,
+                                        parent_entry_cid=f"residual-{cid}",
+                                    )
+                                    if rep_stop is not None:
+                                        self._register_and_submit_protective_stop_order(
+                                            rep_stop,
+                                            target_inst,
+                                            stop_qty_obj,
+                                            stop_loss_price=stop_px,
+                                        )
+
+        # 3. Position-driven protective stop synchronization for entry partial/full fills
+        lookup_cid = cid
+        if "-E" in cid:
+            lookup_cid = cid.rsplit("-E", 1)[0]
         spec = self._pending_protective_stops.get(cid)
         if spec is None and "-E" in cid:
             spec = self._pending_protective_stops.get(lookup_cid)
@@ -1700,20 +5502,32 @@ class BaseArchetypeStrategy(Strategy):
             else Decimal("0")
         )
         projected_covered_dec = prev_covered_dec + max(Decimal("0"), fill_qty_dec)
-        is_entry_fully_filled = (
-            (leaves_dec is not None and leaves_dec <= Decimal("0"))
-            or (
-                leaves_dec is None
-                and (
-                    target_qty_dec <= Decimal("0")
-                    or projected_covered_dec >= target_qty_dec
+        if spec is not None and target_qty_dec > Decimal("0"):
+            projected_covered_dec = min(target_qty_dec, projected_covered_dec)
+
+        for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
+            if e_spec.get("cid") not in (cid, lookup_cid):
+                continue
+            prev_e_filled = _to_decimal(e_spec.get("filled_qty_dec"), "0")
+            new_e_filled = prev_e_filled + max(Decimal("0"), fill_qty_dec)
+            e_spec["filled_qty_dec"] = new_e_filled
+            e_target_dec = _to_decimal(e_spec.get("target_qty_dec"), "0")
+            eff_target_dec = target_qty_dec if target_qty_dec > Decimal("0") else e_target_dec
+            eff_covered_dec = projected_covered_dec if spec is not None else new_e_filled
+            if eff_target_dec > Decimal("0"):
+                entry_complete = eff_covered_dec >= eff_target_dec
+            elif cid == lookup_cid:
+                entry_complete = leaves_dec is not None and leaves_dec <= Decimal("0")
+            else:
+                parent_order = self._lookup_order_in_cache(lookup_cid)
+                parent_leaves = (
+                    _to_decimal(getattr(parent_order, "leaves_qty", None), "0")
+                    if parent_order is not None
+                    else Decimal("0")
                 )
-            )
-        )
-        if is_entry_fully_filled:
-            for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
-                if e_spec.get("cid") in (cid, lookup_cid):
-                    self._active_entry_orders_by_inst.pop(e_inst_key, None)
+                entry_complete = parent_order is not None and parent_leaves <= Decimal("0")
+            if entry_complete:
+                self._active_entry_orders_by_inst.pop(e_inst_key, None)
         if spec is not None and self._should_submit_protective_stop():
             target_qty_dec = _to_decimal(spec.get("target_qty_dec"), "0")
             prev_covered_dec = _to_decimal(spec.get("covered_qty_dec"), "0")
@@ -1724,11 +5538,22 @@ class BaseArchetypeStrategy(Strategy):
                 new_covered_dec = min(target_qty_dec, new_covered_dec)
             delta_qty_dec = max(Decimal("0"), new_covered_dec - prev_covered_dec)
             if delta_qty_dec > Decimal("0") or target_qty_dec <= Decimal("0"):
+                self._entry_filled_qty = float(
+                    new_covered_dec if new_covered_dec > Decimal("0") else target_qty_dec
+                )
+                ev_fill_px = self._extract_price_float(self._event_get(event, "last_px", None))
+                ev_entry_ts_ns = int(
+                    self._event_get(event, "ts_event", None)
+                    or self._event_get(event, "ts_init", None)
+                    or 0
+                )
                 synced_stop_cid = self._sync_protective_stop_for_entry_fill(
                     spec=spec,
                     new_covered_dec=new_covered_dec
                     if new_covered_dec > Decimal("0")
                     else target_qty_dec,
+                    fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
+                    fill_ts_ns=ev_entry_ts_ns if ev_entry_ts_ns > 0 else None,
                 )
                 if synced_stop_cid is not None:
                     spec["covered_qty_dec"] = new_covered_dec
@@ -1739,7 +5564,7 @@ class BaseArchetypeStrategy(Strategy):
                     self._pending_protective_stops.pop(lookup_cid, None)
 
     def on_order_partially_filled(self, event: Any) -> None:
-        self.on_order_filled(event)
+        self.on_order_filled(event, _is_partial_call=True)
 
     def _is_order_denied_or_rejected(self, cid: str) -> bool:
         if not cid:
@@ -1752,14 +5577,6 @@ class BaseArchetypeStrategy(Strategy):
             or base_cid in self._rejected_order_ids
         ):
             return True
-        if self._plan_gate_ref is not None and hasattr(self._plan_gate_ref, "decisions"):
-            try:
-                decisions = self._plan_gate_ref.decisions
-                dec = decisions.get(cid) or decisions.get(base_cid)
-                if dec is not None and not bool(getattr(dec, "allowed", True)):
-                    return True
-            except Exception:
-                pass
         order_obj = self._submitted_orders_by_cid.get(cid)
         if self._is_trader_registered():
             try:
@@ -1778,43 +5595,494 @@ class BaseArchetypeStrategy(Strategy):
                 return True
         return False
 
+    def _is_tracked_protective_stop(self, cid: str) -> bool:
+        if not cid:
+            return False
+        primary_stop_cid = (
+            str(
+                getattr(
+                    self._protective_stop_order_id,
+                    "value",
+                    self._protective_stop_order_id,
+                )
+                or ""
+            )
+            if self._protective_stop_order_id is not None
+            else ""
+        )
+        return (
+            cid == primary_stop_cid
+            or cid in self._stop_orders_by_cid
+            or any(
+                cid in cids
+                for cids in self._active_protective_stops_by_inst.values()
+            )
+        )
+
     def _on_order_terminal(self, event: Any, status_str: str) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
             return
         base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
         norm_status = str(status_str or "").strip().upper()
+        parent_still_open = False
+        if "-E" in cid and norm_status in ("CANCELED", "EXPIRED", "DENIED", "REJECTED"):
+            parent_order = self._lookup_order_in_cache(base_cid)
+            if parent_order is not None and not bool(
+                getattr(parent_order, "is_closed", False)
+            ):
+                p_leaves = _to_decimal(getattr(parent_order, "leaves_qty", None), "0")
+                parent_still_open = p_leaves > Decimal("0")
+            if not parent_still_open and self._is_trader_registered():
+                try:
+                    cache_obj = self.cache
+                except RuntimeError:
+                    cache_obj = None
+                if cache_obj is not None and hasattr(cache_obj, "orders_open"):
+                    try:
+                        open_orders = cache_obj.orders_open() or ()
+                    except Exception:
+                        open_orders = ()
+                    sibling_prefix = f"{base_cid}-E"
+                    for sib in open_orders:
+                        sib_cid = str(getattr(sib, "client_order_id", "") or "")
+                        if (
+                            sib_cid != cid
+                            and sib_cid.startswith(sibling_prefix)
+                            and not bool(getattr(sib, "is_closed", False))
+                            and _to_decimal(getattr(sib, "leaves_qty", None), "0") > Decimal("0")
+                        ):
+                            parent_still_open = True
+                            break
         if norm_status == "DENIED":
             self._denied_order_ids.add(cid)
-            self._denied_order_ids.add(base_cid)
+            if not parent_still_open:
+                self._denied_order_ids.add(base_cid)
         elif norm_status == "REJECTED":
             self._rejected_order_ids.add(cid)
-            self._rejected_order_ids.add(base_cid)
-        dedup_key = (base_cid, norm_status)
+            if not parent_still_open:
+                self._rejected_order_ids.add(base_cid)
+        dedup_key = (cid, norm_status)
         if dedup_key in self._processed_terminal_events:
             return
         self._processed_terminal_events.add(dedup_key)
-        for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
-            if e_spec.get("cid") in (cid, base_cid):
-                self._active_entry_orders_by_inst.pop(e_inst_key, None)
-        self._pending_protective_stops.pop(cid, None)
-        if "-E" in cid:
-            self._pending_protective_stops.pop(base_cid, None)
+        was_protective_stop = self._is_tracked_protective_stop(cid)
+        removed_entry_inst_keys: List[str] = []
+        if not parent_still_open:
+            for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
+                if e_spec.get("cid") in (cid, base_cid):
+                    self._active_entry_orders_by_inst.pop(e_inst_key, None)
+                    removed_entry_inst_keys.append(e_inst_key)
+            self._pending_protective_stops.pop(cid, None)
+            if "-E" in cid:
+                self._pending_protective_stops.pop(base_cid, None)
         self._remove_tracked_stop_cid(cid)
         self._advance_pending_safe_exit_for_stop_event(cid, stop_filled=False)
         self._handle_exit_order_failure(cid, status_str)
+        if (
+            not parent_still_open
+            and not was_protective_stop
+            and norm_status in ("CANCELED", "EXPIRED", "DENIED", "REJECTED")
+            and cid not in self._active_exit_orders_by_inst.values()
+        ):
+            t_meta = self._order_side_by_cid.get(cid) or self._order_side_by_cid.get(base_cid)
+            term_inst = (
+                InstrumentId.from_str(t_meta[0])
+                if t_meta is not None
+                else (
+                    InstrumentId.from_str(removed_entry_inst_keys[0])
+                    if removed_entry_inst_keys
+                    else self._archetype_config.instrument_id
+                )
+            )
+            term_inst_key = str(term_inst)
+            if (
+                term_inst_key not in self._active_entry_orders_by_inst
+                and abs(self._open_position_signed_qty(term_inst)) <= Decimal("0")
+                and self._current_position_qty(term_inst) <= 0.0
+                and not self._pending_protective_stops
+            ):
+                self._trailing_stop_price = None
+                self._peak_favorable_price = None
+                if hasattr(self, "_anchor_target"):
+                    self._anchor_target = None
+                if hasattr(self, "_entry_reference_price"):
+                    self._entry_reference_price = None
+
+    def _fail_closed_unprotected_position(
+        self,
+        *,
+        target_inst: Optional[InstrumentId] = None,
+        cid: Optional[str] = None,
+        reason: str,
+        pos_qty: Optional[Decimal] = None,
+        reference_price: Optional[float] = None,
+    ) -> Optional[str]:
+        """Transitions an unprotected live position fail-closed: invalidates OCO coverage,
+        blocks new entries (`_exit_only_mode=True`), cancels open entries, and triggers Safe Exit."""
+        inst = target_inst or self._archetype_config.instrument_id
+        sym = self._symbol_from_instrument_id(inst)
+        eff_qty = (
+            float(pos_qty)
+            if pos_qty is not None and pos_qty > Decimal("0")
+            else max(self._current_position_qty(inst), self._entry_filled_qty)
+        )
+        if eff_qty <= 0.0:
+            return None
+        self._exit_only_mode = True
+        self._cancel_open_entry_orders_for_symbol(inst)
+        actor = self._resolve_telemetry_actor()
+        oco_mon = (
+            getattr(actor, "oco_monitor", None)
+            or getattr(actor, "_oco_monitor", None)
+            if actor is not None
+            else None
+        )
+        if oco_mon is not None:
+            try:
+                if hasattr(oco_mon, "invalidate_protective_order"):
+                    if cid:
+                        oco_mon.invalidate_protective_order(
+                            symbol=sym,
+                            broker_order_id=cid,
+                            reason=reason,
+                        )
+                    else:
+                        oco_mon.invalidate_protective_order(
+                            symbol=sym,
+                            reason=reason,
+                        )
+                if hasattr(oco_mon, "verify_position_coverage"):
+                    oco_mon.verify_position_coverage(
+                        symbol=sym,
+                        pos_qty=Decimal(f"{eff_qty:.6f}"),
+                        override_reason=reason,
+                    )
+            except Exception as oco_exc:
+                logger.error(
+                    "Failed to trigger protective OCO verification for %s (%s): %s",
+                    sym,
+                    reason,
+                    oco_exc,
+                )
+        self._notify_safe_exit_begin(sym)
+        exit_cid = self._submit_exit(
+            reason=reason,
+            reference_price=float(reference_price or 0.0),
+            instrument_id=inst,
+        )
+        if not exit_cid and str(inst) not in self._pending_safe_exits:
+            self._notify_safe_exit_end(sym)
+        return exit_cid
+
+    def _handle_protective_stop_terminal_failure(self, event: Any, status_str: str) -> None:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        t_meta = self._order_side_by_cid.get(cid)
+        target_inst = (
+            InstrumentId.from_str(t_meta[0])
+            if t_meta is not None
+            else self._archetype_config.instrument_id
+        )
+        is_protective_stop = self._is_tracked_protective_stop(cid)
+        norm_status = str(status_str or "").strip().upper()
+        self._on_order_terminal(event, norm_status)
+        if is_protective_stop:
+            pos_qty = self._current_position_qty(target_inst)
+            if pos_qty > 0.0 or self._entry_filled_qty > 0.0:
+                self._exit_only_mode = True
+                sym = self._symbol_from_instrument_id(target_inst)
+                reason_msg = str(self._event_get(event, "reason", "UNKNOWN") or "UNKNOWN")
+                logger.error(
+                    "Protective stop order %s %s for %s while holding position (qty=%s, reason=%s); "
+                    "canceling open entries and triggering emergency fail-closed safe exit",
+                    cid,
+                    norm_status.lower(),
+                    target_inst,
+                    pos_qty or self._entry_filled_qty,
+                    reason_msg,
+                )
+                self._cancel_open_entry_orders_for_symbol(target_inst)
+                self._notify_safe_exit_begin(sym)
+                exit_cid = self._submit_exit(
+                    reason=f"PROTECTIVE_STOP_{norm_status}_FAIL_CLOSED",
+                    instrument_id=target_inst,
+                )
+                if not exit_cid and str(target_inst) not in self._pending_safe_exits:
+                    self._notify_safe_exit_end(sym)
+                    actor = self._resolve_telemetry_actor()
+                    if actor is not None and hasattr(actor, "oco_monitor"):
+                        try:
+                            actor.oco_monitor.invalidate_protective_order(
+                                symbol=sym,
+                                broker_order_id=cid,
+                                reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_{norm_status}:{cid}:{reason_msg}",
+                            )
+                        except Exception:
+                            pass
 
     def on_order_denied(self, event: Any) -> None:
-        self._on_order_terminal(event, "DENIED")
+        self._handle_protective_stop_terminal_failure(event, "DENIED")
 
     def on_order_rejected(self, event: Any) -> None:
-        self._on_order_terminal(event, "REJECTED")
+        self._handle_protective_stop_terminal_failure(event, "REJECTED")
 
     def on_order_canceled(self, event: Any) -> None:
-        self._on_order_terminal(event, "CANCELED")
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        deferred_meta = self._deferred_protective_stop_by_cid.pop(cid, None) if cid else None
+        deferred_tuple = self._deferred_protective_stop_submission
+        primary_stop_cid = (
+            str(
+                getattr(
+                    self._protective_stop_order_id,
+                    "value",
+                    self._protective_stop_order_id,
+                )
+                or ""
+            )
+            if self._protective_stop_order_id is not None
+            else ""
+        )
+        is_deferred_stop_cancel = deferred_meta is not None or (
+            deferred_tuple is not None
+            and (
+                not cid
+                or cid == primary_stop_cid
+                or cid in self._stop_orders_by_cid
+                or any(
+                    cid in cids
+                    for cids in self._active_protective_stops_by_inst.values()
+                )
+            )
+        )
+        is_pending_safe_exit_stop = bool(cid) and any(
+            cid in spec.get("pending_stop_cids", set())
+            for spec in self._pending_safe_exits.values()
+        )
+        is_replaced_stop_cancel = False
+        if cid and cid in self._replaced_protective_stop_cids:
+            self._replaced_protective_stop_cids.discard(cid)
+            t_meta = self._order_side_by_cid.get(cid)
+            cancel_inst = (
+                InstrumentId.from_str(t_meta[0])
+                if t_meta is not None
+                else self._archetype_config.instrument_id
+            )
+            pos_flat = (
+                abs(self._open_position_signed_qty(cancel_inst)) <= Decimal("0")
+                and self._entry_filled_qty <= 0.0
+            )
+            has_live_replacement = any(
+                str(getattr(s, "client_order_id", "") or "") != cid
+                for s in self._get_open_protective_stop_orders(cancel_inst)
+            )
+            is_replaced_stop_cancel = pos_flat or has_live_replacement
+        is_unexpected_stop_cancel = (
+            bool(cid)
+            and not is_deferred_stop_cancel
+            and not is_pending_safe_exit_stop
+            and not is_replaced_stop_cancel
+            and self._is_tracked_protective_stop(cid)
+        )
+        if is_unexpected_stop_cancel:
+            self._handle_protective_stop_terminal_failure(event, "CANCELED")
+        else:
+            self._on_order_terminal(event, "CANCELED")
+        if is_deferred_stop_cancel:
+            consumed = self._consume_deferred_protective_stop_event(
+                cid=cid,
+                deferred_meta=deferred_meta,
+                deferred_tuple=deferred_tuple,
+            )
+            if consumed is not None:
+                target_inst, _target_qty, target_stop_px, parent_entry_cid = consumed
+                self._submit_deferred_replacement_stop(
+                    target_inst=target_inst,
+                    trigger_cid=cid,
+                    target_stop_px=target_stop_px,
+                    parent_entry_cid=parent_entry_cid,
+                    fail_reason_prefix="DEFERRED_STOP_REPLACE_SUBMISSION_FAILED",
+                )
+
+    def on_order_cancel_rejected(self, event: Any) -> None:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        if not cid:
+            return
+        reason_str = str(self._event_get(event, "reason", "") or "")
+        reason_lower = reason_str.lower()
+        existing_stop = (
+            self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
+            or self._stop_orders_by_cid.get(cid)
+        )
+        cached_status = (
+            self._normalized_order_status(existing_stop)
+            if existing_stop is not None
+            else ""
+        )
+        is_filled = (
+            cid in self._filled_order_ids
+            or cached_status == "FILLED"
+            or "already filled" in reason_lower
+            or ("filled" in reason_lower and "not" not in reason_lower and "partial" not in reason_lower)
+        )
+        is_already_gone = (
+            cached_status in ("CANCELED", "EXPIRED", "REJECTED", "DENIED")
+            or "without venueorderid" in reason_lower
+            or "not found" in reason_lower
+            or "404" in reason_lower
+            or "already cancel" in reason_lower
+            or "already expired" in reason_lower
+            or "already rejected" in reason_lower
+        )
+
+        for inst_key, spec in list(self._pending_safe_exits.items()):
+            pending_cids: set[str] = spec.get("pending_stop_cids", set())
+            if cid not in pending_cids:
+                continue
+            target_inst: InstrumentId = spec["instrument_id"]
+            sym: str = spec["symbol"]
+            if is_filled:
+                fill_qty_dec = (
+                    _to_decimal(getattr(existing_stop, "filled_qty", 0), "0")
+                    if existing_stop is not None
+                    else Decimal("0")
+                )
+                self._advance_pending_safe_exit_for_stop_event(
+                    cid,
+                    stop_filled=True,
+                    stop_fill_qty_dec=fill_qty_dec,
+                )
+            elif is_already_gone:
+                self._advance_pending_safe_exit_for_stop_event(
+                    cid,
+                    stop_filled=False,
+                )
+            elif (
+                cached_status == "PENDING_UPDATE"
+                or "pending_replace" in reason_lower
+                or "pending_update" in reason_lower
+                or "replace" in reason_lower
+            ):
+                while cid in self._canceled_order_ids_audit:
+                    self._canceled_order_ids_audit.remove(cid)
+                return
+            else:
+                pending_cids.discard(cid)
+                if not pending_cids:
+                    self._cancel_safe_exit_ttl_timer(inst_key)
+                    self._pending_safe_exits.pop(inst_key, None)
+                    self._notify_safe_exit_end(sym)
+            return
+
+        deferred_meta = self._deferred_protective_stop_by_cid.pop(cid, None) if cid else None
+        deferred_tuple = self._deferred_protective_stop_submission
+        if deferred_meta is not None or (
+            deferred_tuple is not None and self._is_tracked_protective_stop(cid)
+        ):
+            target_inst = (
+                deferred_meta["instrument_id"]
+                if deferred_meta is not None
+                else self._archetype_config.instrument_id
+            )
+            if deferred_tuple is not None:
+                target_qty, target_stop_px = deferred_tuple
+            else:
+                target_qty = float(deferred_meta["target_qty"])
+                target_stop_px = float(deferred_meta["target_stop_px"])
+            sym = self._symbol_from_instrument_id(target_inst)
+            if is_already_gone and not is_filled:
+                self._remove_tracked_stop_cid(cid, target_inst)
+                consumed = self._consume_deferred_protective_stop_event(
+                    cid=cid,
+                    deferred_meta=deferred_meta,
+                    deferred_tuple=deferred_tuple,
+                )
+                if consumed is not None:
+                    c_inst, _c_qty, c_stop_px, c_parent_cid = consumed
+                    self._submit_deferred_replacement_stop(
+                        target_inst=c_inst,
+                        trigger_cid=cid,
+                        target_stop_px=c_stop_px,
+                        parent_entry_cid=c_parent_cid,
+                        fail_reason_prefix="DEFERRED_STOP_CANCEL_REJECTED_REPLACE_FAILED",
+                    )
+            elif not is_filled:
+                if deferred_meta is not None and isinstance(deferred_meta.get("pending_cids"), set):
+                    deferred_meta["pending_cids"].discard(cid)
+                    if not deferred_meta["pending_cids"]:
+                        self._deferred_protective_stop_groups.pop(str(target_inst), None)
+                        if not self._deferred_protective_stop_groups:
+                            self._deferred_protective_stop_submission = None
+                else:
+                    self._deferred_protective_stop_submission = None
+                # Cancel of the live protective stop was transiently rejected: order remains alive.
+                while cid in self._canceled_order_ids_audit:
+                    self._canceled_order_ids_audit.remove(cid)
+                inst_key = str(target_inst)
+                active_list = self._active_protective_stops_by_inst.setdefault(inst_key, [])
+                if cid not in active_list:
+                    active_list.append(cid)
+                if existing_stop is not None:
+                    self._stop_orders_by_cid[cid] = existing_stop
+                pos_qty = self._current_position_qty(target_inst)
+                existing_qty = self._stop_qty_by_cid.get(
+                    cid,
+                    _to_decimal(getattr(existing_stop, "quantity", 0), "0")
+                    if existing_stop is not None
+                    else Decimal(f"{max(pos_qty, target_qty):.6f}"),
+                )
+                existing_px = self._stop_price_by_cid.get(cid, 0.0)
+                if existing_px <= 0.0 and existing_stop is not None:
+                    existing_px = self._extract_price_float(
+                        getattr(existing_stop, "trigger_price", None)
+                    )
+                if existing_px <= 0.0:
+                    existing_px = float(target_stop_px or self._stop_price or 0.0)
+                if existing_qty > Decimal("0") and existing_px > 0.0:
+                    self._notify_stop_leg_replaced(
+                        sym,
+                        cid,
+                        cid,
+                        new_covered_qty=existing_qty,
+                        stop_price=float(existing_px),
+                        status="ACTIVE",
+                    )
+                tick_f = float(self._resolve_tick_size(target_inst))
+                needs_resync = pos_qty > 0.0 and target_stop_px > 0.0 and (
+                    abs(float(existing_qty) - pos_qty) > 1e-6
+                    or abs(float(existing_px) - float(target_stop_px)) >= (tick_f * 0.5)
+                )
+                if needs_resync:
+                    if (
+                        existing_stop is not None
+                        and not self._is_stop_order_unconfirmed_submitted(existing_stop)
+                    ):
+                        mod_cid = self._apply_atomic_protective_stop_modify(
+                            existing_stop,
+                            target_qty=float(pos_qty),
+                            target_stop_px=float(target_stop_px),
+                            instrument_id=target_inst,
+                        )
+                        if not mod_cid:
+                            self._pending_protective_stop_sync = (
+                                float(pos_qty),
+                                float(target_stop_px),
+                            )
+                    else:
+                        self._pending_protective_stop_sync = (
+                            float(pos_qty),
+                            float(target_stop_px),
+                        )
 
     def on_order_expired(self, event: Any) -> None:
-        self._on_order_terminal(event, "EXPIRED")
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        is_pending_safe_exit_stop = bool(cid) and any(
+            cid in spec.get("pending_stop_cids", set())
+            for spec in self._pending_safe_exits.values()
+        )
+        if is_pending_safe_exit_stop:
+            self._on_order_terminal(event, "EXPIRED")
+            return
+        self._handle_protective_stop_terminal_failure(event, "EXPIRED")
 
     def _sync_tracked_position_from_event(self, event: Any) -> None:
         inst_id = self._event_get(event, "instrument_id", None)
@@ -1841,9 +6109,15 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_position_opened(self, event: Any) -> None:
         self._sync_tracked_position_from_event(event)
+        actor = self._resolve_telemetry_actor()
+        if actor is not None and event is not None and hasattr(actor, "on_position_opened"):
+            actor.on_position_opened(event)
 
     def on_position_changed(self, event: Any) -> None:
         self._sync_tracked_position_from_event(event)
+        actor = self._resolve_telemetry_actor()
+        if actor is not None and event is not None and hasattr(actor, "on_position_changed"):
+            actor.on_position_changed(event)
 
     def on_position_closed(self, event: Any) -> None:
         inst_id = self._event_get(event, "instrument_id", None)
@@ -1851,28 +6125,45 @@ class BaseArchetypeStrategy(Strategy):
         inst_key = str(target_inst)
         sym = self._symbol_from_instrument_id(target_inst)
         self._tracked_signed_qty_by_inst.pop(inst_key, None)
+        self._cancel_safe_exit_ttl_timer(inst_key)
         self._pending_safe_exits.pop(inst_key, None)
         self._active_exit_orders_by_inst.pop(inst_key, None)
+        self._exit_retry_count_by_inst.pop(inst_key, None)
         self._active_entry_orders_by_inst.pop(inst_key, None)
         self._notify_safe_exit_end(sym)
+        actor = self._resolve_telemetry_actor()
+        if actor is not None and event is not None and hasattr(actor, "on_position_closed"):
+            actor.on_position_closed(event)
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
         if (
-            self._plan_gate_ref is not None
-            and hasattr(self._plan_gate_ref, "release_closed_position_capacity")
+            backend is not None
+            and not bool(getattr(backend, "_allow_multi_cycle_reentry", True))
+            and (inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id))
             and self._open_position_signed_qty(target_inst) == Decimal("0")
         ):
-            item_id = (
-                getattr(self._archetype_config, "plan_item_id", None)
-                if str(target_inst) == str(self._archetype_config.instrument_id)
-                else None
-            )
-            self._plan_gate_ref.release_closed_position_capacity(
-                sym,
-                instrument_id=target_inst,
-                item_id=item_id,
-            )
+            self._exit_only_mode = True
         if inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id):
+            if self._open_position_signed_qty(target_inst) == Decimal("0"):
+                self._stop_price = None
+                inst_cids = list(self._active_protective_stops_by_inst.pop(str(target_inst), ()))
+                for old_scid in inst_cids:
+                    self._stop_orders_by_cid.pop(old_scid, None)
+                    self._stop_qty_by_cid.pop(old_scid, None)
+                    self._stop_price_by_cid.pop(old_scid, None)
+                    self._unconfirmed_stop_cids.discard(old_scid)
+                    self._stop_submitted_bar_seq_by_cid.pop(old_scid, None)
             self._trailing_stop_price = None
+            self._peak_favorable_price = None
+            self._armed_entry_signal = None
             self._pending_thesis_exit = False
+            self._entry_filled_qty = 0.0
+            self._pending_protective_stop_sync = None
+            self._deferred_protective_stop_submission = None
+            self._deferred_protective_stop_groups.clear()
+            self._deferred_protective_stop_by_cid.clear()
+            self._prior_stop_qty_by_cid.clear()
+            self._prior_stop_price_by_cid.clear()
+            self._attempted_stop_price_by_cid.clear()
 
     def _current_tightest_stop_price(
         self, instrument_id: Optional[InstrumentId] = None
@@ -1891,7 +6182,13 @@ class BaseArchetypeStrategy(Strategy):
             candidates.append(self._archetype_config._plan_initial_stop_price)
         if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
             candidates.append(Decimal(f"{self._trailing_stop_price:.4f}"))
+        if self._stop_price is not None and self._stop_price > 0.0:
+            candidates.append(Decimal(f"{self._stop_price:.4f}"))
         for stop_order in self._get_open_protective_stop_orders(target_inst):
+            cid = str(getattr(stop_order, "client_order_id", "") or "")
+            tracked_px = self._stop_price_by_cid.get(cid, 0.0)
+            if tracked_px > 0.0:
+                candidates.append(Decimal(f"{tracked_px:.4f}"))
             trig_px = getattr(stop_order, "trigger_price", None)
             if trig_px is not None:
                 trig_dec = (
@@ -1914,10 +6211,21 @@ class BaseArchetypeStrategy(Strategy):
     ) -> Optional[str]:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
+        if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
+            return None
         sym = self._symbol_from_instrument_id(target_inst)
         open_stops = self._get_open_protective_stop_orders(target_inst)
         signed_pos = self._open_position_signed_qty(target_inst)
         abs_pos = abs(signed_pos)
+        if (
+            abs_pos <= Decimal("0")
+            and (
+                instrument_id is None
+                or str(instrument_id) == str(self._archetype_config.instrument_id)
+            )
+            and self._entry_filled_qty > 0.0
+        ):
+            abs_pos = Decimal(f"{self._entry_filled_qty:.6f}")
         if not open_stops and (abs_pos <= Decimal("0") or not self._should_submit_protective_stop()):
             return None
 
@@ -1928,67 +6236,255 @@ class BaseArchetypeStrategy(Strategy):
                 first_cid,
                 _to_decimal(getattr(open_stops[0], "quantity", 0), "0"),
             )
+        if desired_qty <= Decimal("0") and self._protective_stop_qty > 0.0:
+            desired_qty = Decimal(f"{self._protective_stop_qty:.6f}")
         if desired_qty <= Decimal("0"):
             return None
 
-        entry_side = (
-            OrderSide.BUY
-            if (signed_pos > Decimal("0") or self._archetype_config.plan_side == PlanSide.LONG)
-            else OrderSide.SELL
+        # Keep trailing stop ratchets strictly outside the current market to avoid in-the-market modify rejections.
+        latest_px = self._resolve_latest_market_price(target_inst)
+        if self._last_exec_bar_ts_ns >= self._last_bar_ts_ns and self._last_exec_close > 0.0:
+            bar_close_px = float(self._last_exec_close)
+        elif self._closes:
+            bar_close_px = float(self._closes[-1])
+        else:
+            bar_close_px = float(self._last_exec_close or 0.0)
+        tick = float(self._resolve_tick_size(target_inst))
+        fmt_new_stop = float(self._format_price(new_stop_price, target_inst).as_double())
+        is_long_pos = (
+            signed_pos > Decimal("0")
+            if signed_pos != Decimal("0")
+            else self._archetype_config.plan_side == PlanSide.LONG
         )
-        stop_qty_obj = self._format_quantity(desired_qty, target_inst)
-        replacement_stop = self._build_protective_stop_order(
-            instrument_id=target_inst,
-            entry_side=entry_side,
-            quantity=stop_qty_obj,
-            stop_loss_price=float(new_stop_price),
-            parent_entry_cid=f"rollover-{sym}",
-        )
-        if replacement_stop is None:
+        if latest_px > 0.0 and bar_close_px > 0.0:
+            market_px = min(latest_px, bar_close_px) if is_long_pos else max(latest_px, bar_close_px)
+        else:
+            market_px = max(latest_px, bar_close_px)
+        existing_stop_prices = [
+            float(self._stop_price_by_cid.get(str(getattr(s, "client_order_id", "") or ""), 0.0) or 0.0)
+            for s in open_stops
+        ]
+        if self._stop_price is not None and self._stop_price > 0.0:
+            existing_stop_prices.append(float(self._stop_price))
+        pos_stop_prices = [p for p in existing_stop_prices if p > 0.0]
+        if market_px > tick:
+            if is_long_pos and fmt_new_stop >= market_px - 1e-9:
+                max_admissible = float(self._format_price(market_px - tick, target_inst).as_double())
+                cur_venue_stop = max(pos_stop_prices) if pos_stop_prices else 0.0
+                if max_admissible <= 0.0 or (cur_venue_stop > 0.0 and max_admissible <= cur_venue_stop + 1e-9):
+                    return None
+                new_stop_price = max_admissible
+            elif not is_long_pos and fmt_new_stop <= market_px + 1e-9:
+                min_admissible = float(self._format_price(market_px + tick, target_inst).as_double())
+                cur_venue_stop = min(pos_stop_prices) if pos_stop_prices else 0.0
+                if cur_venue_stop > 0.0 and min_admissible >= cur_venue_stop - 1e-9:
+                    return None
+                new_stop_price = min_admissible
+
+        if len(open_stops) == 1:
+            existing_stop = open_stops[0]
+            existing_cid = str(getattr(existing_stop, "client_order_id", "") or "")
+            if self._is_stop_order_unconfirmed_submitted(existing_stop):
+                pending_qty = (
+                    max(
+                        float(desired_qty),
+                        float(self._pending_protective_stop_sync[0]),
+                    )
+                    if self._pending_protective_stop_sync is not None
+                    else float(desired_qty)
+                )
+                self._pending_protective_stop_sync = (
+                    pending_qty,
+                    float(new_stop_price),
+                )
+                self._stop_price = float(new_stop_price)
+                if existing_cid:
+                    self._notify_stop_leg_replaced(
+                        sym,
+                        existing_cid,
+                        f"deferred-replace-{existing_cid}",
+                        new_covered_qty=Decimal(f"{pending_qty:.6f}"),
+                        stop_price=float(new_stop_price),
+                        status="REPLACING",
+                    )
+                return existing_cid
+            return self._apply_atomic_protective_stop_modify(
+                existing_stop,
+                target_qty=desired_qty,
+                target_stop_px=float(new_stop_price),
+                instrument_id=target_inst,
+            )
+
+        entry_side = self._infer_entry_side_for_position(signed_pos)
+        replacement_stop = None
+        stop_qty_obj = None
+        try:
+            stop_qty_obj = self._format_quantity(desired_qty, target_inst)
+            replacement_stop = self._build_protective_stop_order(
+                instrument_id=target_inst,
+                entry_side=entry_side,
+                quantity=stop_qty_obj,
+                stop_loss_price=float(new_stop_price),
+                parent_entry_cid=f"rollover-{sym}",
+            )
+        except Exception as exc:
+            logger.error(
+                "Protective stop replacement construction failed for %s: %s",
+                target_inst,
+                exc,
+            )
+            replacement_stop = None
+        if replacement_stop is None or stop_qty_obj is None:
+            if open_stops:
+                logger.error(
+                    "Protective stop replacement build returned None for %s while %d live stop(s) remain active; preserving existing protection",
+                    target_inst,
+                    len(open_stops),
+                )
+                return None
+            self._active_protective_stops_by_inst[inst_key] = []
+            if desired_qty > Decimal("0"):
+                self._fail_closed_unprotected_position(
+                    target_inst=target_inst,
+                    cid=None,
+                    reason="PROTECTIVE_STOP_REPLACE_BUILD_FAILED",
+                    pos_qty=desired_qty,
+                    reference_price=float(new_stop_price),
+                )
             return None
 
         planned_new_cid = str(replacement_stop.client_order_id)
+        old_cids_for_replace: List[str] = []
+        old_stop_by_cid: Dict[str, Any] = {}
         for old_stop in open_stops:
             old_cid = str(getattr(old_stop, "client_order_id", "") or "")
             if not old_cid or old_cid == planned_new_cid:
                 continue
+            old_cids_for_replace.append(old_cid)
+            old_stop_by_cid[old_cid] = old_stop
             self._notify_stop_leg_replaced(
                 sym,
                 old_cid,
                 planned_new_cid,
                 new_covered_qty=desired_qty,
                 stop_price=float(new_stop_price),
+                status="REPLACING",
             )
             self._remove_tracked_stop_cid(old_cid, target_inst)
-            self._cancel_single_order_safely(old_stop)
+            cached_old = self._lookup_order_in_cache(old_stop) or self._lookup_order_in_cache(old_cid)
+            if cached_old is None or (
+                not bool(getattr(cached_old, "is_closed", True))
+                and self._normalized_order_status(cached_old) != "PENDING_CANCEL"
+            ):
+                self._cancel_single_order_safely(old_stop)
 
-        new_stop_cid = self._register_and_submit_protective_stop_order(
-            replacement_stop,
-            target_inst,
-            stop_qty_obj,
+        still_open_old_cids = self._collect_still_open_stop_cids(
+            inst_key, old_cids_for_replace, old_stop_by_cid
+        )
+        if still_open_old_cids:
+            return self._register_deferred_protective_stop_group(
+                target_inst=target_inst,
+                still_open_cids=still_open_old_cids,
+                target_qty=desired_qty,
+                target_stop_px=float(new_stop_price),
+                planned_new_cid=planned_new_cid,
+                parent_entry_cid=f"rollover-{sym}",
+            )
+
+        new_stop_cid: Optional[str] = None
+        try:
+            new_stop_cid = self._register_and_submit_protective_stop_order(
+                replacement_stop,
+                target_inst,
+                stop_qty_obj,
+                stop_loss_price=float(new_stop_price),
+            )
+        except Exception as exc:
+            logger.error(
+                "Protective stop replacement submission failed for %s: %s",
+                target_inst,
+                exc,
+            )
+            new_stop_cid = None
+
+        if not new_stop_cid:
+            self._active_protective_stops_by_inst[inst_key] = []
+            if desired_qty > Decimal("0"):
+                self._fail_closed_unprotected_position(
+                    target_inst=target_inst,
+                    cid=old_cids_for_replace[-1] if old_cids_for_replace else None,
+                    reason="PROTECTIVE_STOP_REPLACE_SUBMISSION_FAILED",
+                    pos_qty=desired_qty,
+                    reference_price=float(new_stop_price),
+                )
+            return None
+
+        ref_old_cid = old_cids_for_replace[-1] if old_cids_for_replace else new_stop_cid
+        self._notify_stop_leg_replaced(
+            sym,
+            ref_old_cid,
+            new_stop_cid,
+            new_covered_qty=desired_qty,
+            stop_price=float(new_stop_price),
+            status="ACTIVE",
         )
         self._active_protective_stops_by_inst[inst_key] = [new_stop_cid]
         return new_stop_cid
 
-    def apply_renewed_plan_item(self, new_item: PlanItemContract) -> PlanRiskEnvelope:
+    def apply_renewed_plan_item(
+        self,
+        new_item: PlanItemContract,
+        *,
+        enforce_monotonic_stop: bool = True,
+    ) -> PlanRiskEnvelope:
         """Applies a `RENEWED_ACTIVE` `PlanItemContract` in-place while enforcing monotonic
-        stop-loss tightening (`new_stop >= current_stop` for LONG, `new_stop <= current_stop` for SHORT).
+        stop-loss tightening when holding open exposure or preserving prior active stops
+        (`new_stop >= current_stop` for LONG, `new_stop <= current_stop` for SHORT),
+        and resets stale stops when flat (`enforce_monotonic_stop=False`).
         """
         cfg = self._archetype_config
         new_cfg = new_item.strategy_config
         new_env = new_item.risk_envelope
 
-        current_stop_dec = self._current_tightest_stop_price(cfg.instrument_id)
-        proposed_stop_dec = new_env.initial_stop_price
-        if current_stop_dec is not None and current_stop_dec > Decimal("0"):
-            if cfg.plan_side == PlanSide.LONG:
-                tightened_stop_dec = max(current_stop_dec, proposed_stop_dec)
-            else:
-                tightened_stop_dec = min(current_stop_dec, proposed_stop_dec)
-        else:
-            tightened_stop_dec = proposed_stop_dec
+        if str(cfg.bar_timeframe) != str(new_cfg.bar_timeframe):
+            raise ValueError(
+                f"Cannot apply renewed plan item with changed bar_timeframe "
+                f"({cfg.bar_timeframe} -> {new_cfg.bar_timeframe}); instantiate fresh strategy"
+            )
 
-        renewed_env = replace(new_env, initial_stop_price=tightened_stop_dec)
+        has_open_exposure = (
+            self._open_position_signed_qty(cfg.instrument_id) != Decimal("0")
+        ) or bool(self._get_open_protective_stop_orders(cfg.instrument_id))
+        if has_open_exposure and cfg.plan_side != new_env.side:
+            raise ValueError(
+                f"Cannot flip plan_side ({cfg.plan_side.value} -> {new_env.side.value}) "
+                f"on {cfg.instrument_id} while holding open exposure"
+            )
+        proposed_stop_dec = new_env.initial_stop_price
+        if enforce_monotonic_stop or has_open_exposure:
+            current_stop_dec = self._current_tightest_stop_price(cfg.instrument_id)
+            if current_stop_dec is not None and current_stop_dec > Decimal("0"):
+                if new_env.side == PlanSide.LONG:
+                    tightened_stop_dec = max(current_stop_dec, proposed_stop_dec)
+                else:
+                    tightened_stop_dec = min(current_stop_dec, proposed_stop_dec)
+            else:
+                tightened_stop_dec = proposed_stop_dec
+        else:
+            current_stop_dec = None
+            tightened_stop_dec = proposed_stop_dec
+            self._stop_price = None
+            self._trailing_stop_price = None
+            self._peak_favorable_price = None
+
+        renewed_tp = self._clear_crossed_take_profit(
+            new_env.side, tightened_stop_dec, new_env.take_profit_price
+        )
+        renewed_env = replace(
+            new_env,
+            initial_stop_price=tightened_stop_dec,
+            take_profit_price=renewed_tp,
+        )
 
         cfg.archetype_contract = new_cfg
         cfg.lookback_window = new_cfg.lookback_window
@@ -1998,14 +6494,39 @@ class BaseArchetypeStrategy(Strategy):
         cfg.exit_quantile_threshold = new_cfg.exit_quantile_threshold
         cfg.atr_stop_multiplier = new_cfg.atr_stop_multiplier
         cfg.trade_qty = renewed_env.target_qty
+        cfg.plan_side = renewed_env.side
         cfg._plan_risk_envelope = renewed_env
         cfg._plan_initial_stop_price = tightened_stop_dec
         cfg._plan_max_risk_budget_usd = renewed_env.max_risk_budget_usd
+        cfg._plan_daily_atr_14 = new_item.daily_atr_14 or renewed_env.daily_atr_14
+        cfg._plan_item_id = str(new_item.item_id)
+        cfg._plan_id = str(new_item.plan_id)
+        if hasattr(self, "_plan_item_id"):
+            self._plan_item_id = str(new_item.item_id)
+        if hasattr(self, "_plan_id"):
+            self._plan_id = str(new_item.plan_id)
+        renewed_exec_spec = new_item.execution_spec or renewed_env.execution_spec
+        cfg._execution_spec = renewed_exec_spec
+        cfg.exec_algorithm_id = (
+            COLLARED_TWAP_EXEC_ALGORITHM_ID
+            if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
+            else None
+        )
 
         self._risk_envelope = renewed_env
         self._exit_only_mode = False
         self._thesis_invalidated = False
         self._pending_thesis_exit = False
+        if not has_open_exposure:
+            self._entry_filled_qty = 0.0
+            self._pending_protective_stop_sync = None
+            self._deferred_protective_stop_submission = None
+            self._deferred_protective_stop_groups.clear()
+            self._deferred_protective_stop_by_cid.clear()
+            self._prior_stop_qty_by_cid.clear()
+            self._prior_stop_price_by_cid.clear()
+            self._attempted_stop_price_by_cid.clear()
+            self._active_protective_stops_by_inst.pop(str(cfg.instrument_id), None)
 
         tightened_float = float(tightened_stop_dec)
         if self._trailing_stop_price is not None:
@@ -2052,6 +6573,21 @@ class BaseArchetypeStrategy(Strategy):
         sym = self._symbol_from_instrument_id(target_inst)
 
         if not execute_immediately or not self._is_owner_thread():
+            if self._is_owner_thread():
+                self._schedule_rth_open_thesis_exit_timer()
+            else:
+                owner_loop = getattr(self, "_owner_loop", None)
+                if owner_loop is not None and not owner_loop.is_closed():
+                    try:
+                        owner_loop.call_soon_threadsafe(
+                            lambda: self.trigger_thesis_invalidated_exit(
+                                reference_price=reference_price,
+                                execute_immediately=execute_immediately,
+                                reason_tag=reason_tag,
+                            )
+                        )
+                    except Exception:
+                        pass
             return None
 
         signed_pos = self._open_position_signed_qty(target_inst)
@@ -2081,24 +6617,13 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id=target_inst,
             signal_tags=["THESIS_INVALIDATED_EXIT"],
         )
-        sec_inst = self._archetype_config.secondary_instrument_id
-        if sec_inst is not None:
-            sec_pos = self._open_position_signed_qty(sec_inst)
-            if sec_pos != Decimal("0"):
-                self._submit_plan_gated_exit(
-                    exit_side=OrderSide.BUY if sec_pos < Decimal("0") else OrderSide.SELL,
-                    quantity=abs(sec_pos),
-                    reference_price=eff_ref,
-                    reason_tag=self._pending_thesis_exit_reason,
-                    instrument_id=sec_inst,
-                    signal_tags=["THESIS_INVALIDATED_EXIT"],
-                )
         if exit_cid:
             self._pending_thesis_exit = False
         return exit_cid
 
-    def _check_and_execute_pending_thesis_exit(self, bar: Bar) -> bool:
-        """Executes any pending `THESIS_INVALIDATED_EXIT` on the incoming RTH bar if not already exited."""
+    def _check_and_execute_pending_thesis_exit_at_price(
+        self, reference_price: float = 0.0
+    ) -> bool:
         if self._is_owner_thread():
             self._flush_cross_thread_orders()
         if not self._thesis_invalidated:
@@ -2113,13 +6638,17 @@ class BaseArchetypeStrategy(Strategy):
             signed_pos = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
             if signed_pos != Decimal("0") or open_stops:
-                close_px = float(bar.close.as_double())
                 self.trigger_thesis_invalidated_exit(
-                    reference_price=close_px,
+                    reference_price=reference_price if reference_price > 0.0 else None,
                     execute_immediately=True,
                     reason_tag=self._pending_thesis_exit_reason,
                 )
         return True
+
+    def _check_and_execute_pending_thesis_exit(self, bar: Bar) -> bool:
+        """Executes any pending `THESIS_INVALIDATED_EXIT` on the incoming RTH bar if not already exited."""
+        close_px = float(bar.close.as_double()) if hasattr(bar, "close") else 0.0
+        return self._check_and_execute_pending_thesis_exit_at_price(close_px)
 
     def _submit_plan_gated_entry(
         self,
@@ -2132,8 +6661,38 @@ class BaseArchetypeStrategy(Strategy):
         stop_loss_price: Optional[float] = None,
         tags: Optional[List[str]] = None,
     ) -> str:
-        """Creates and submits a PlanGate-routed entry order (`exec_algorithm_id='PLAN_GATE'`)."""
-        if self._in_warmup or self._exit_only_mode or self._thesis_invalidated:
+        """Creates and submits a collared `LimitOrder` entry routed via `CollaredTwap` / `PreTradeRiskGate`."""
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        try:
+            ref_val = float(reference_price)
+            atr_val = float(atr)
+        except (TypeError, ValueError):
+            return ""
+        if not math.isfinite(ref_val) or ref_val <= 0.0:
+            return ""
+        if not math.isfinite(atr_val) or atr_val < 0.0:
+            atr = 0.0
+        if limit_price is not None:
+            try:
+                lp_val = float(limit_price)
+                if not math.isfinite(lp_val) or lp_val <= 0.0:
+                    limit_price = None
+            except (TypeError, ValueError):
+                limit_price = None
+        if stop_loss_price is not None:
+            try:
+                sp_val = float(stop_loss_price)
+                if not math.isfinite(sp_val) or sp_val <= 0.0:
+                    stop_loss_price = None
+            except (TypeError, ValueError):
+                stop_loss_price = None
+        if (
+            self._in_warmup
+            or self._exit_only_mode
+            or self._thesis_invalidated
+            or self._is_instrument_halted(target_inst)
+            or self._is_entry_past_valid_until()
+        ):
             return ""
         if (
             self._last_stop_exit_ts_ns > 0
@@ -2160,67 +6719,289 @@ class BaseArchetypeStrategy(Strategy):
                 }
             )
             return f"DELAYED-ENTRY-{self._post_warmup_bar_seq + delay_bars}"
-        target_inst = instrument_id or self._archetype_config.instrument_id
+        raw_qty_val = (
+            quantity if quantity is not None else self._archetype_config.trade_qty
+        )
+        if self._has_explicit_plan_atr():
+            eff_daily_atr = self._resolve_daily_atr_14(reference_price)
+        elif float(atr) > 0.0:
+            eff_daily_atr = float(atr)
+        elif bool(self._archetype_config.use_limit_orders):
+            eff_daily_atr = self._resolve_daily_atr_14(reference_price)
+        else:
+            eff_daily_atr = 0.0
+        if (
+            stop_loss_price is None
+            and self._should_submit_protective_stop()
+            and self._risk_envelope is not None
+            and self._risk_envelope.initial_stop_price > Decimal("0")
+        ):
+            atr_mult = float(
+                _to_decimal(
+                    getattr(self._archetype_config, "atr_stop_multiplier", None),
+                    "2.0",
+                )
+            )
+            derived_stop = self._resolve_protective_stop_price(
+                reference_price=reference_price,
+                raw_stop_price=None,
+                side=order_side,
+                raw_stop_distance=(eff_daily_atr * atr_mult if eff_daily_atr > 0.0 else None),
+                instrument_id=target_inst,
+            )
+            if math.isfinite(derived_stop) and derived_stop > 0.0:
+                stop_loss_price = float(derived_stop)
+        if self._risk_envelope is not None and reference_price > 0.0:
+            plan_ref_dec = (
+                self._risk_envelope.target_notional_usd
+                / self._risk_envelope.target_qty
+                if self._risk_envelope.target_qty > Decimal("0")
+                and self._risk_envelope.target_notional_usd > Decimal("0")
+                else self._risk_envelope.reference_price
+            )
+            plan_ref_px = float(plan_ref_dec)
+            plan_stop_px = float(self._risk_envelope.initial_stop_price)
+            if (
+                stop_loss_price is not None
+                and plan_stop_px > 0.0
+                and abs(float(stop_loss_price) - plan_stop_px) <= 1e-4
+                and (
+                    (order_side == OrderSide.BUY and float(stop_loss_price) >= reference_price)
+                    or (order_side == OrderSide.SELL and float(stop_loss_price) <= reference_price)
+                )
+            ):
+                atr_mult = float(
+                    _to_decimal(
+                        getattr(self._archetype_config, "atr_stop_multiplier", None),
+                        "2",
+                    )
+                )
+                atr_dist = eff_daily_atr * max(atr_mult, 1.0)
+                plan_dist = (
+                    abs(plan_ref_px - plan_stop_px)
+                    if plan_ref_px > 0.0 and abs(plan_ref_px - plan_stop_px) > 0.0
+                    else atr_dist
+                )
+                eff_dist = (
+                    min(atr_dist, plan_dist)
+                    if (atr_dist > 0.0 and plan_dist > 0.0)
+                    else max(atr_dist, plan_dist)
+                )
+                if eff_dist > 0.0:
+                    stop_loss_price = (
+                        max(0.0001, reference_price - eff_dist)
+                        if order_side == OrderSide.BUY
+                        else reference_price + eff_dist
+                    )
+            raw_qty_dec = _to_decimal(raw_qty_val, "0")
+            max_risk_usd = float(self._risk_envelope.max_risk_budget_usd)
+            if (
+                plan_stop_px > 0.0
+                and stop_loss_price is not None
+                and float(stop_loss_price) > 0.0
+            ):
+                ref_dec = Decimal(f"{reference_price:.6f}")
+                plan_stop_dec = self._risk_envelope.initial_stop_price
+                if order_side == OrderSide.BUY:
+                    raw_floor_dec: Optional[Decimal] = None
+                    if ref_dec > plan_stop_dec:
+                        raw_floor_dec = plan_stop_dec
+                    elif plan_ref_dec > plan_stop_dec:
+                        raw_floor_dec = max(
+                            Decimal("0.01"),
+                            ref_dec - (plan_ref_dec - plan_stop_dec),
+                        )
+                    if raw_floor_dec is not None:
+                        eff_floor_dec = raw_floor_dec.quantize(
+                            Decimal("0.000001"), rounding=ROUND_CEILING
+                        )
+                        eff_floor = float(eff_floor_dec)
+                        if float(stop_loss_price) < eff_floor < reference_price:
+                            stop_loss_price = eff_floor
+                            if (
+                                self._trailing_stop_price is not None
+                                and self._trailing_stop_price < float(stop_loss_price)
+                            ):
+                                self._trailing_stop_price = float(stop_loss_price)
+                elif order_side == OrderSide.SELL:
+                    raw_ceil_dec: Optional[Decimal] = None
+                    if ref_dec < plan_stop_dec:
+                        raw_ceil_dec = plan_stop_dec
+                    elif Decimal("0") < plan_ref_dec < plan_stop_dec:
+                        raw_ceil_dec = ref_dec + (plan_stop_dec - plan_ref_dec)
+                    if raw_ceil_dec is not None:
+                        eff_ceil_dec = raw_ceil_dec.quantize(
+                            Decimal("0.000001"), rounding=ROUND_FLOOR
+                        )
+                        eff_ceil = float(eff_ceil_dec)
+                        if float(stop_loss_price) > eff_ceil > reference_price:
+                            stop_loss_price = eff_ceil
+                            if (
+                                self._trailing_stop_price is not None
+                                and self._trailing_stop_price > float(stop_loss_price)
+                            ):
+                                self._trailing_stop_price = float(stop_loss_price)
+            is_coherent_plan_env = (
+                plan_ref_px > 0.0
+                and plan_stop_px > 0.0
+                and (
+                    (order_side == OrderSide.BUY and plan_ref_px > plan_stop_px)
+                    or (order_side == OrderSide.SELL and plan_stop_px > plan_ref_px)
+                )
+                and float(self._risk_envelope.target_qty) * abs(plan_ref_px - plan_stop_px)
+                <= max_risk_usd + 1.0
+            )
+            if (
+                is_coherent_plan_env
+                and plan_ref_px > 0.0
+                and raw_qty_dec > Decimal("0")
+                and raw_qty_dec <= self._risk_envelope.approved_qty_cap
+                and abs(reference_price - plan_ref_px) > 1e-6
+            ):
+                scaled_qty_int = int(raw_qty_dec)
+                max_notional_usd = float(self._risk_envelope.target_notional_usd)
+                if (
+                    max_notional_usd > 0.0
+                    and float(scaled_qty_int) * reference_price > max_notional_usd + 1e-6
+                ):
+                    notional_capped = int(
+                        math.floor((max_notional_usd + 1e-6) / reference_price)
+                    )
+                    if notional_capped >= 1:
+                        scaled_qty_int = min(scaled_qty_int, notional_capped)
+                if (
+                    stop_loss_price is not None
+                    and float(stop_loss_price) > 0.0
+                    and max_risk_usd > 0.0
+                ):
+                    stop_dist_now = abs(reference_price - float(stop_loss_price))
+                    if (
+                        stop_dist_now > 0.0
+                        and float(scaled_qty_int) * stop_dist_now > max_risk_usd + 1e-6
+                    ):
+                        risk_capped = int(
+                            math.floor((max_risk_usd + 1e-6) / stop_dist_now)
+                        )
+                        if risk_capped >= 1:
+                            scaled_qty_int = min(scaled_qty_int, risk_capped)
+                if scaled_qty_int < int(raw_qty_dec):
+                    raw_qty_val = Decimal(str(scaled_qty_int))
         qty_obj = self._format_quantity(
-            quantity if quantity is not None else self._archetype_config.trade_qty,
+            raw_qty_val,
             target_inst,
         )
-        exec_params = {
-            "intent": "ENTRY",
-            "reference_price": f"{reference_price:.6f}",
-            "atr": f"{max(0.0, atr):.6f}",
-            "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
-        }
-        if self._last_bar_ts_ns > 100_000_000_000_000_000:
-            exec_params["evaluation_ts"] = datetime.fromtimestamp(
-                self._last_bar_ts_ns / 1e9, tz=timezone.utc
-            ).isoformat()
-        if stop_loss_price is not None:
-            exec_params["stop_loss_price"] = f"{float(stop_loss_price):.6f}"
-
+        use_atr_collar = eff_daily_atr > 0.0
         eff_limit = self._resolve_entry_limit_price(
             order_side=order_side,
             reference_price=reference_price,
-            atr=atr,
+            atr=eff_daily_atr if use_atr_collar else 0.0,
             limit_price=limit_price,
+            instrument_id=target_inst,
+        )
+        if eff_limit <= 0.0:
+            return ""
+        limit_px_obj = self._format_price(eff_limit, target_inst)
+        env = self._risk_envelope or getattr(
+            self._archetype_config, "_plan_risk_envelope", None
+        )
+        collar = (
+            env.collar
+            if env is not None and getattr(env, "collar", None) is not None
+            else default_limit_collar_for_archetype(self._archetype_config.ARCHETYPE_ID)
+        )
+        exec_spec = self._resolve_execution_spec()
+        signal_ts_ns = max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
+        if signal_ts_ns <= 0 and self._is_owner_thread():
+            try:
+                clk = getattr(self, "clock", None) or self._standalone_clock
+                if clk is not None and hasattr(clk, "timestamp_ns"):
+                    signal_ts_ns = int(clk.timestamp_ns() or 0)
+            except Exception:
+                signal_ts_ns = 0
+
+        exec_params: Dict[str, str] = {
+            "intent": "ENTRY",
+            "reference_price": f"{reference_price:.6f}",
+            "worst_limit_price": str(limit_px_obj),
+            "limit_collar_pct": str(collar.limit_collar_pct),
+            "limit_collar_atr": str(collar.limit_collar_atr),
+            "exec_algorithm": exec_spec.exec_algorithm.value,
+            "trigger_policy": exec_spec.trigger_policy.value,
+            "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
+        }
+        if use_atr_collar:
+            exec_params["daily_atr_14"] = f"{eff_daily_atr:.6f}"
+            exec_params["atr"] = f"{eff_daily_atr:.6f}"
+        if signal_ts_ns > 0:
+            exec_params["signal_ts_ns"] = str(signal_ts_ns)
+        if signal_ts_ns > 100_000_000_000_000_000:
+            exec_params["evaluation_ts"] = datetime.fromtimestamp(
+                signal_ts_ns / 1e9, tz=timezone.utc
+            ).isoformat()
+        if stop_loss_price is not None:
+            exec_params["stop_loss_price"] = f"{float(stop_loss_price):.6f}"
+        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is not None and hasattr(backend, "get_plan_item"):
+            active_item = backend.get_plan_item(
+                self._symbol_from_instrument_id(target_inst)
+            )
+            if active_item is not None:
+                active_item_id = str(active_item.item_id)
+                active_plan_id = str(active_item.plan_id)
+        if active_item_id:
+            exec_params["item_id"] = str(active_item_id)
+        if active_plan_id:
+            exec_params["plan_id"] = str(active_plan_id)
+
+        if self._should_submit_protective_stop() and (
+            stop_loss_price is None
+            or not math.isfinite(float(stop_loss_price))
+            or float(stop_loss_price) <= 0.0
+        ):
+            logger.error(
+                "Refusing unprotected entry order for %s: missing/non-positive protective stop_loss_price=%r",
+                target_inst,
+                stop_loss_price,
+            )
+            return ""
+        eff_exec_algo_id = (
+            COLLARED_TWAP_EXEC_ALGORITHM_ID
+            if exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
+            and self._archetype_config.exec_algorithm_id is not None
+            else (
+                None
+                if exec_spec.exec_algorithm == ExecAlgorithm.DIRECT_COLLARED_LIMIT
+                else self._archetype_config.exec_algorithm_id
+            )
         )
         order_factory = self._get_order_factory()
-        if self._archetype_config.use_limit_orders and eff_limit > 0.0:
-            order = order_factory.limit(
-                instrument_id=target_inst,
-                order_side=order_side,
-                quantity=qty_obj,
-                price=self._format_price(eff_limit, target_inst),
-                time_in_force=TimeInForce.DAY,
-                reduce_only=False,
-                exec_algorithm_id=self._archetype_config.exec_algorithm_id,
-                exec_algorithm_params=exec_params,
-                tags=tags,
-            )
-        else:
-            order = order_factory.market(
-                instrument_id=target_inst,
-                order_side=order_side,
-                quantity=qty_obj,
-                time_in_force=TimeInForce.GTC,
-                reduce_only=False,
-                exec_algorithm_id=self._archetype_config.exec_algorithm_id,
-                exec_algorithm_params=exec_params,
-                tags=tags,
-            )
+        order = order_factory.limit(
+            instrument_id=target_inst,
+            order_side=order_side,
+            quantity=qty_obj,
+            price=limit_px_obj,
+            time_in_force=TimeInForce.DAY,
+            reduce_only=False,
+            exec_algorithm_id=eff_exec_algo_id,
+            exec_algorithm_params=exec_params,
+            tags=tags,
+        )
 
         cid = str(order.client_order_id)
         initial_pos_qty_dec = abs(self._open_position_signed_qty(target_inst))
+        target_qty_dec = (
+            Decimal(str(qty_obj.as_decimal()))
+            if hasattr(qty_obj, "as_decimal")
+            else _to_decimal(qty_obj, "0")
+        )
         if (
             self._should_submit_protective_stop()
             and stop_loss_price is not None
             and stop_loss_price > 0.0
         ):
-            target_qty_dec = (
-                Decimal(str(qty_obj.as_decimal()))
-                if hasattr(qty_obj, "as_decimal")
-                else _to_decimal(qty_obj, "0")
-            )
             self._pending_protective_stops[cid] = {
                 "instrument_id": target_inst,
                 "entry_side": order_side,
@@ -2238,8 +7019,69 @@ class BaseArchetypeStrategy(Strategy):
             "order": order,
             "instrument_id": target_inst,
             "submitted_bar_seq": self._post_warmup_bar_seq,
+            "target_qty_dec": target_qty_dec,
+            "filled_qty_dec": Decimal("0"),
         }
         self._submitted_order_ids.append(cid)
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is not None:
+            try:
+                now_ns = self._capture_clock_ns()
+                cache = getattr(self, "cache", None)
+                snap = capture_top_of_book(cache, target_inst, now_ns=now_ns)
+                armed_raw = getattr(self, "_armed_entry_signal", None)
+                armed_ts_ns = (
+                    int(armed_raw["armed_ts_ns"])
+                    if isinstance(armed_raw, Mapping) and armed_raw.get("armed_ts_ns")
+                    else None
+                )
+                limit_dec = (
+                    limit_px_obj.as_decimal()
+                    if hasattr(limit_px_obj, "as_decimal")
+                    else Decimal(str(limit_px_obj))
+                )
+                ref_dec = Decimal(f"{reference_price:.6f}") if reference_price > 0.0 else None
+                tca_reg.record_decision(
+                    cid,
+                    DecisionTcaContext(
+                        signal_ts_ns=signal_ts_ns if signal_ts_ns > 0 else (now_ns or None),
+                        armed_ts_ns=armed_ts_ns,
+                        decision_bid=snap.bid_px if snap is not None else None,
+                        decision_ask=snap.ask_px if snap is not None else None,
+                        decision_mid=snap.mid_px if snap is not None else None,
+                        decision_spread_bps=snap.spread_bps if snap is not None else None,
+                        decision_quote_ts_ns=snap.quote_ts_ns if snap is not None else None,
+                        reference_price=ref_dec,
+                        intent="ENTRY",
+                        plan_id=str(active_plan_id) if active_plan_id else None,
+                        plan_item_id=str(active_item_id) if active_item_id else None,
+                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                        exec_algorithm=exec_spec.exec_algorithm.value,
+                        trigger_policy=exec_spec.trigger_policy.value,
+                        parent_original_qty=target_qty_dec,
+                        order_type="LIMIT",
+                        limit_price=limit_dec,
+                    ),
+                )
+                if eff_exec_algo_id is None:
+                    tca_reg.record_arrival(
+                        cid,
+                        build_arrival_context_from_cache(
+                            cache,
+                            target_inst,
+                            now_ns=now_ns or signal_ts_ns,
+                            side=order_side,
+                            order_type="LIMIT",
+                            limit_price=limit_dec,
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort entry TCA recording failed for %s (%s): %s",
+                    target_inst,
+                    cid,
+                    exc,
+                )
         self._submit_order_safely(order)
 
         live_order = order
@@ -2300,9 +7142,19 @@ class BaseArchetypeStrategy(Strategy):
                             else target_qty_dec
                         )
                     )
+                    sync_fill_px = self._extract_price_float(
+                        getattr(live_order, "avg_px", None)
+                    )
+                    sync_fill_ts_ns = int(
+                        getattr(live_order, "ts_last", 0)
+                        or getattr(live_order, "ts_init", 0)
+                        or 0
+                    )
                     synced_stop_cid = self._sync_protective_stop_for_entry_fill(
                         spec=spec,
                         new_covered_dec=effective_fill_dec,
+                        fill_price=sync_fill_px if sync_fill_px > 0.0 else None,
+                        fill_ts_ns=sync_fill_ts_ns if sync_fill_ts_ns > 0 else None,
                     )
                     if synced_stop_cid is not None:
                         spec["covered_qty_dec"] = effective_fill_dec
@@ -2314,6 +7166,197 @@ class BaseArchetypeStrategy(Strategy):
                             self._pending_protective_stops.pop(cid, None)
 
         return cid
+
+    def _submit_entry(
+        self,
+        order_side: Optional[OrderSide] = None,
+        reference_price: Optional[float] = None,
+        atr: Optional[float] = None,
+        limit_price: Optional[float] = None,
+        quantity: Optional[Decimal | float] = None,
+        instrument_id: Optional[InstrumentId] = None,
+        stop_loss_price: Optional[float] = None,
+        tags: Optional[List[str]] = None,
+        **kwargs: Any,
+    ) -> str:
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        if self._is_instrument_halted(target_inst):
+            return ""
+        resolved_side = order_side or (
+            OrderSide.BUY
+            if self._archetype_config.plan_side == PlanSide.LONG
+            else OrderSide.SELL
+        )
+        raw_ref = (
+            reference_price
+            if reference_price is not None
+            else (
+                kwargs.get("price")
+                if kwargs.get("price") is not None
+                else (
+                    kwargs.get("entry_price")
+                    if kwargs.get("entry_price") is not None
+                    else (self._closes[-1] if self._closes else None)
+                )
+            )
+        )
+        if raw_ref is None and self._risk_envelope is not None:
+            env_ref = _to_decimal(
+                getattr(self._risk_envelope, "reference_price", None), "0"
+            )
+            if env_ref > Decimal("0"):
+                raw_ref = float(env_ref)
+            elif (
+                getattr(self._risk_envelope, "target_qty", Decimal("0")) > Decimal("0")
+                and getattr(self._risk_envelope, "target_notional_usd", Decimal("0"))
+                > Decimal("0")
+            ):
+                raw_ref = float(
+                    self._risk_envelope.target_notional_usd
+                    / self._risk_envelope.target_qty
+                )
+        if raw_ref is None:
+            return ""
+        try:
+            resolved_ref = float(raw_ref)
+        except (TypeError, ValueError):
+            return ""
+        if not math.isfinite(resolved_ref) or resolved_ref <= 0.0:
+            return ""
+
+        if atr is not None:
+            raw_atr = atr
+        elif (
+            bool(self._archetype_config.use_limit_orders)
+            or self._has_explicit_plan_atr()
+        ):
+            raw_atr = self._resolve_daily_atr_14(resolved_ref)
+        else:
+            raw_atr = 0.0
+        try:
+            raw_atr_f = float(raw_atr) if raw_atr is not None else 0.0
+        except (TypeError, ValueError):
+            raw_atr_f = 0.0
+        if not math.isfinite(raw_atr_f) or raw_atr_f <= 0.0:
+            atr_mult_cfg = float(
+                _to_decimal(
+                    getattr(self._archetype_config, "atr_stop_multiplier", None), "1"
+                )
+            )
+            env_stop = (
+                float(self._stop_price)
+                if self._stop_price is not None and math.isfinite(float(self._stop_price)) and self._stop_price > 0.0
+                else (
+                    float(self._risk_envelope.initial_stop_price)
+                    if self._risk_envelope is not None
+                    and self._risk_envelope.initial_stop_price > Decimal("0")
+                    else 0.0
+                )
+            )
+            if env_stop > 0.0 and abs(resolved_ref - env_stop) > 0.0 and atr_mult_cfg > 0.0:
+                raw_atr_f = abs(resolved_ref - env_stop) / atr_mult_cfg
+        if not math.isfinite(raw_atr_f) or raw_atr_f <= 0.0:
+            return ""
+        resolved_atr = raw_atr_f
+
+        resolved_stop = (
+            stop_loss_price
+            if stop_loss_price is not None
+            else kwargs.get("stop_price")
+        )
+        if resolved_stop is not None:
+            try:
+                if not math.isfinite(float(resolved_stop)) or float(resolved_stop) <= 0.0:
+                    resolved_stop = None
+            except (TypeError, ValueError):
+                resolved_stop = None
+        if limit_price is not None:
+            try:
+                if not math.isfinite(float(limit_price)) or float(limit_price) <= 0.0:
+                    limit_price = None
+            except (TypeError, ValueError):
+                limit_price = None
+        if resolved_stop is None:
+            stop_fn = getattr(self, "_stop_loss_price_for_entry", None)
+            if callable(stop_fn):
+                resolved_stop = stop_fn(resolved_ref, resolved_atr)
+            elif (
+                self._stop_price is not None
+                and self._stop_price > 0.0
+                and (
+                    (resolved_side == OrderSide.BUY and float(self._stop_price) < resolved_ref)
+                    or (resolved_side == OrderSide.SELL and float(self._stop_price) > resolved_ref)
+                )
+            ):
+                resolved_stop = float(self._stop_price)
+            elif (
+                self._risk_envelope is not None
+                and self._risk_envelope.initial_stop_price > Decimal("0")
+                and (
+                    (resolved_side == OrderSide.BUY and float(self._risk_envelope.initial_stop_price) < resolved_ref)
+                    or (resolved_side == OrderSide.SELL and float(self._risk_envelope.initial_stop_price) > resolved_ref)
+                )
+            ):
+                resolved_stop = float(self._risk_envelope.initial_stop_price)
+            else:
+                atr_mult = float(
+                    _to_decimal(
+                        getattr(self._archetype_config, "atr_stop_multiplier", None),
+                        "1",
+                    )
+                )
+                resolved_stop = self._resolve_protective_stop_price(
+                    reference_price=resolved_ref,
+                    side=resolved_side,
+                    raw_stop_distance=atr_mult * resolved_atr,
+                    instrument_id=target_inst,
+                )
+            if (
+                resolved_stop is not None
+                and self._risk_envelope is not None
+                and self._risk_envelope.target_qty > Decimal("0")
+                and self._risk_envelope.target_notional_usd > Decimal("0")
+                and self._risk_envelope.initial_stop_price > Decimal("0")
+            ):
+                plan_ref_px = float(
+                    self._risk_envelope.target_notional_usd
+                    / self._risk_envelope.target_qty
+                )
+                plan_stop_px = float(self._risk_envelope.initial_stop_price)
+                if (
+                    resolved_side == OrderSide.BUY
+                    and plan_ref_px > plan_stop_px
+                ):
+                    plan_dist = plan_ref_px - plan_stop_px
+                    eff_floor = (
+                        plan_stop_px
+                        if resolved_ref > plan_stop_px
+                        else max(0.01, resolved_ref - plan_dist)
+                    )
+                    if float(resolved_stop) < eff_floor < resolved_ref:
+                        resolved_stop = eff_floor
+                elif (
+                    resolved_side == OrderSide.SELL
+                    and plan_stop_px > plan_ref_px
+                ):
+                    plan_dist = plan_stop_px - plan_ref_px
+                    eff_ceil = (
+                        plan_stop_px
+                        if resolved_ref < plan_stop_px
+                        else resolved_ref + plan_dist
+                    )
+                    if float(resolved_stop) > eff_ceil > resolved_ref:
+                        resolved_stop = eff_ceil
+        return self._submit_plan_gated_entry(
+            order_side=resolved_side,
+            reference_price=resolved_ref,
+            atr=resolved_atr,
+            limit_price=limit_price,
+            quantity=quantity,
+            instrument_id=target_inst,
+            stop_loss_price=float(resolved_stop) if resolved_stop is not None else None,
+            tags=tags,
+        )
 
     def _execute_exit_order_submission(
         self,
@@ -2333,6 +7376,21 @@ class BaseArchetypeStrategy(Strategy):
             "exit_reason": reason_tag,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
+        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is not None and hasattr(backend, "get_plan_item"):
+            active_item = backend.get_plan_item(
+                self._symbol_from_instrument_id(instrument_id)
+            )
+            if active_item is not None:
+                active_item_id = str(active_item.item_id)
+                active_plan_id = str(active_item.plan_id)
+        if active_item_id:
+            exec_params["item_id"] = str(active_item_id)
+        if active_plan_id:
+            exec_params["plan_id"] = str(active_plan_id)
         order_tags = [reason_tag]
         if signal_tags:
             for tag in signal_tags:
@@ -2342,9 +7400,9 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id=instrument_id,
             order_side=exit_side,
             quantity=qty_obj,
-            time_in_force=TimeInForce.GTC,
+            time_in_force=TimeInForce.DAY,
             reduce_only=True,
-            exec_algorithm_id=self._archetype_config.exec_algorithm_id,
+            exec_algorithm_id=None,
             exec_algorithm_params=exec_params,
             tags=order_tags,
         )
@@ -2353,8 +7411,54 @@ class BaseArchetypeStrategy(Strategy):
         self._active_exit_orders_by_inst[inst_key] = cid
         self._order_side_by_cid[cid] = (inst_key, exit_side)
         self._submitted_order_ids.append(cid)
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is not None:
+            try:
+                now_ns = self._capture_clock_ns()
+                cache = getattr(self, "cache", None)
+                snap = capture_top_of_book(cache, instrument_id, now_ns=now_ns)
+                qty_dec = (
+                    qty_obj.as_decimal()
+                    if hasattr(qty_obj, "as_decimal")
+                    else _to_decimal(qty_obj, "0")
+                )
+                ref_dec = Decimal(f"{reference_price:.6f}") if reference_price > 0.0 else None
+                tca_reg.record_decision(
+                    cid,
+                    DecisionTcaContext(
+                        signal_ts_ns=now_ns if now_ns > 0 else None,
+                        decision_bid=snap.bid_px if snap is not None else None,
+                        decision_ask=snap.ask_px if snap is not None else None,
+                        decision_mid=snap.mid_px if snap is not None else None,
+                        decision_spread_bps=snap.spread_bps if snap is not None else None,
+                        decision_quote_ts_ns=snap.quote_ts_ns if snap is not None else None,
+                        reference_price=ref_dec,
+                        intent="EXIT",
+                        plan_id=str(active_plan_id) if active_plan_id else None,
+                        plan_item_id=str(active_item_id) if active_item_id else None,
+                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                        parent_original_qty=qty_dec,
+                        order_type="MARKET",
+                    ),
+                )
+                tca_reg.record_arrival(
+                    cid,
+                    build_arrival_context_from_cache(
+                        cache,
+                        instrument_id,
+                        now_ns=now_ns,
+                        side=exit_side,
+                        order_type="MARKET",
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort exit TCA recording failed for %s (%s): %s",
+                    instrument_id,
+                    cid,
+                    exc,
+                )
         self._submit_order_safely(order)
-        self._trailing_stop_price = None
         return cid
 
     def _submit_plan_gated_exit(
@@ -2367,12 +7471,23 @@ class BaseArchetypeStrategy(Strategy):
         *,
         reason: Optional[str] = None,
         signal_tags: Optional[List[str]] = None,
-    ) -> str:
+    ) -> Optional[str]:
         """Executes Two-Phase Safe Exit (or direct exit when no stop is open) via `PLAN_GATE`."""
-        if self._in_warmup:
+        resolved_reason = str(reason or reason_tag or "SIGNAL_EXIT")
+        is_emergency_exit = (
+            "FAIL_CLOSED" in resolved_reason
+            or "EMERGENCY" in resolved_reason
+            or "STOP_BREACHED" in resolved_reason
+        )
+        if self._in_warmup and not is_emergency_exit:
             return ""
         delay_bars = int(getattr(self._archetype_config, "execution_delay_bars", 0) or 0)
-        if delay_bars > 0 and not self._flushing_delayed_orders and not self._thesis_invalidated:
+        if (
+            delay_bars > 0
+            and not self._flushing_delayed_orders
+            and not self._thesis_invalidated
+            and not is_emergency_exit
+        ):
             self._delayed_order_queue.append(
                 {
                     "due_bar_seq": self._post_warmup_bar_seq + delay_bars,
@@ -2392,7 +7507,6 @@ class BaseArchetypeStrategy(Strategy):
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
         sym = self._symbol_from_instrument_id(target_inst)
-        resolved_reason = str(reason or reason_tag or "SIGNAL_EXIT")
 
         signed_pos = self._open_position_signed_qty(target_inst)
         had_open_position_in_cache = signed_pos != Decimal("0")
@@ -2414,6 +7528,11 @@ class BaseArchetypeStrategy(Strategy):
             resolved_qty_dec = abs(_to_decimal(quantity, "0"))
         elif signed_pos != Decimal("0"):
             resolved_qty_dec = abs(signed_pos)
+        elif (
+            instrument_id is None
+            or str(instrument_id) == str(self._archetype_config.instrument_id)
+        ) and self._entry_filled_qty > 0.0:
+            resolved_qty_dec = Decimal(f"{self._entry_filled_qty:.6f}")
         else:
             resolved_qty_dec = abs(_to_decimal(self._archetype_config.trade_qty, "1"))
 
@@ -2423,6 +7542,18 @@ class BaseArchetypeStrategy(Strategy):
         for pending_cid, pending_spec in list(self._pending_protective_stops.items()):
             if str(pending_spec.get("instrument_id")) == inst_key:
                 self._pending_protective_stops.pop(pending_cid, None)
+
+        if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
+            existing_safe_exit = self._pending_safe_exits.get(inst_key)
+            if existing_safe_exit is not None:
+                existing_safe_exit["exit_side"] = resolved_exit_side
+                existing_safe_exit["quantity"] = resolved_qty_dec
+                if reference_price > 0.0:
+                    existing_safe_exit["reference_price"] = float(reference_price)
+                existing_safe_exit["reason_tag"] = resolved_reason
+                if signal_tags is not None:
+                    existing_safe_exit["signal_tags"] = list(signal_tags)
+            return ""
 
         open_stops = self._get_open_protective_stop_orders(target_inst)
         if not open_stops:
@@ -2434,15 +7565,6 @@ class BaseArchetypeStrategy(Strategy):
                 reason_tag=resolved_reason,
                 signal_tags=signal_tags,
             )
-
-        existing_safe_exit = self._pending_safe_exits.get(inst_key)
-        if existing_safe_exit is not None and existing_safe_exit.get("pending_stop_cids"):
-            existing_safe_exit["exit_side"] = resolved_exit_side
-            existing_safe_exit["quantity"] = resolved_qty_dec
-            existing_safe_exit["reference_price"] = float(reference_price)
-            existing_safe_exit["reason_tag"] = resolved_reason
-            existing_safe_exit["signal_tags"] = list(signal_tags or [])
-            return str(next(iter(existing_safe_exit["pending_stop_cids"])))
 
         pending_cids = {str(o.client_order_id) for o in open_stops}
         self._notify_safe_exit_begin(sym)
@@ -2461,6 +7583,7 @@ class BaseArchetypeStrategy(Strategy):
             "submitted_exit_cid": None,
         }
         self._pending_safe_exits[inst_key] = safe_exit_spec
+        self._schedule_safe_exit_ttl_timer(target_inst, sym)
 
         for stop_order in open_stops:
             self._cancel_single_order_safely(stop_order)
@@ -2468,3 +7591,22 @@ class BaseArchetypeStrategy(Strategy):
         if safe_exit_spec.get("submitted_exit_cid"):
             return str(safe_exit_spec["submitted_exit_cid"])
         return None
+
+    def _submit_exit(
+        self,
+        reason: str = "SIGNAL_EXIT",
+        exit_side: Optional[OrderSide] = None,
+        quantity: Optional[Decimal | float] = None,
+        reference_price: float = 0.0,
+        instrument_id: Optional[InstrumentId] = None,
+        signal_tags: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        return self._submit_plan_gated_exit(
+            exit_side=exit_side,
+            quantity=quantity,
+            reference_price=reference_price,
+            reason_tag=reason,
+            instrument_id=instrument_id,
+            reason=reason,
+            signal_tags=signal_tags,
+        )

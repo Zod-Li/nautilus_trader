@@ -136,16 +136,23 @@ impl CalendarSessionStatus {
         ts_ns >= open_ns && ts_ns < close_ns
     }
 
-    /// Returns `true` if a bar closing at `ts_close_ns` falls within `(rth_open_ns, rth_close_ns]`.
+    /// Returns `true` when `bar_open_ns` has crossed into a new `America/New_York` trading day
+    /// or has reached/passed `rth_close_ns()` without a post-close calendar status cached yet.
     #[must_use]
-    pub fn contains_rth_bar_close_ns(&self, ts_close_ns: UnixNanos) -> bool {
-        let Some(open_ns) = self.rth_open_ns() else {
-            return false;
-        };
-        let Some(close_ns) = self.rth_close_ns() else {
-            return false;
-        };
-        ts_close_ns > open_ns && ts_close_ns <= close_ns
+    pub fn should_refresh_for_bar_open(&self, bar_open_ns: UnixNanos) -> bool {
+        let bar_ny_date = jiff::Timestamp::from_nanosecond(i128::from(bar_open_ns.as_u64()))
+            .ok()
+            .and_then(|ts| ts.in_tz("America/New_York").ok())
+            .map(|ny| ny.date().to_string());
+        if bar_ny_date.as_deref() != Some(self.trading_date.trim()) {
+            return true;
+        }
+        if let Some(close_ns) = self.rth_close_ns()
+            && bar_open_ns >= close_ns
+        {
+            return self.queried_at_utc < self.rth_close_utc;
+        }
+        false
     }
 }
 
@@ -311,6 +318,14 @@ impl CalendarSessionGate {
     #[must_use]
     pub fn cached_status(&self) -> Option<CalendarSessionStatus> {
         self.cached_status.read().clone()
+    }
+
+    /// Returns `true` if the cached session status is stale relative to `bar_open_ns`
+    /// and should be refreshed before evaluating [`Self::is_within_cached_rth`].
+    #[must_use]
+    pub fn should_refresh_for_bar_open(&self, bar_open_ns: UnixNanos) -> bool {
+        self.cached_status()
+            .is_some_and(|status| status.should_refresh_for_bar_open(bar_open_ns))
     }
 
     /// Verifies whether `ts_ns` falls within the currently cached RTH session window

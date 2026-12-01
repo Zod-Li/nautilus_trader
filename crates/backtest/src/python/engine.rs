@@ -711,6 +711,23 @@ impl PyBacktestEngine {
         engine_portfolio(&self.0)
     }
 
+    /// Sets an optional external pre-trade risk gate on the engine's [`RiskEngine`].
+    #[pyo3(name = "set_pre_trade_risk_gate")]
+    fn py_set_pre_trade_risk_gate(
+        &self,
+        gate: Option<nautilus_risk::gate::PyPreTradeRiskGateHandle>,
+    ) -> PyResult<()> {
+        self.0
+            .kernel()
+            .risk_engine()
+            .try_borrow_mut()
+            .map_err(|e| {
+                to_pyruntime_err(format!("Cannot set pre_trade_risk_gate while RiskEngine is borrowed: {e}"))
+            })?
+            .set_pre_trade_gate(gate.map(|h| h.0));
+        Ok(())
+    }
+
     /// Generates an orders report as a pandas `DataFrame`.
     ///
     /// # Errors

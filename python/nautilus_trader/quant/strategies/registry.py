@@ -12,8 +12,14 @@ from typing import Any, Dict, List, Type
 from nautilus_trader.quant.contracts.models import (
     SUPPORTED_TIMEFRAMES,
     ArchetypeStrategyConfig,
+    ExecAlgorithm,
+    ExecutionSpec,
     PlanItemContract,
     StrategyArchetypeId,
+)
+from nautilus_trader.quant.strategies.alpha_swing_execution import (
+    AlphaSwingExecutionConfig,
+    AlphaSwingExecutionStrategy,
 )
 from nautilus_trader.quant.strategies.base import (
     BaseArchetypeStrategy,
@@ -22,10 +28,6 @@ from nautilus_trader.quant.strategies.base import (
 from nautilus_trader.quant.strategies.mean_reversion import (
     MeanReversionConfig,
     MeanReversionStrategy,
-)
-from nautilus_trader.quant.strategies.stat_arb_pairs import (
-    StatArbPairsConfig,
-    StatArbPairsStrategy,
 )
 from nautilus_trader.quant.strategies.trend_momentum import (
     TrendMomentumConfig,
@@ -45,8 +47,8 @@ MIN_ATR_STOP_MULTIPLIER = "0.5"
 MAX_ATR_STOP_MULTIPLIER = "10.0"
 
 
-def _default_parameter_bounds(requires_secondary: bool = False) -> Dict[str, Dict[str, Any]]:
-    bounds: Dict[str, Dict[str, Any]] = {
+def _default_parameter_bounds() -> Dict[str, Dict[str, Any]]:
+    return {
         "bar_timeframe": {
             "type": "enum",
             "allowed": list(ALLOWED_BAR_TIMEFRAMES),
@@ -86,22 +88,40 @@ def _default_parameter_bounds(requires_secondary: bool = False) -> Dict[str, Dic
             "min_exclusive": "0.00",
             "max_exclusive": "entry_quantile_threshold",
             "default": "0.35",
-            "description": "Empirical CDF rank quantile below which open positions exit.",
+            "description": "Empirical CDF rank quantile filter threshold (confirmation gate on Trend/Breakout; shared config field unused for 15m oscillator exits under M3 Chandelier policy).",
         },
         "atr_stop_multiplier": {
             "type": "decimal",
             "min": str(MIN_ATR_STOP_MULTIPLIER),
             "max": str(MAX_ATR_STOP_MULTIPLIER),
             "default": "2.0",
-            "description": "Rolling ATR multiplier for adaptive volatility-scaled stop placement.",
+            "description": "daily_atr_14 multiplier for initial stop placement and intraday 1m Chandelier ratchet.",
         },
     }
-    if requires_secondary:
-        bounds["secondary_instrument_id"] = {
-            "type": "instrument_id",
-            "required": True,
-            "description": "Secondary hedge leg instrument identifier (e.g. 'MSFT.ALPACA').",
-        }
+
+
+def _alpha_swing_parameter_bounds() -> Dict[str, Dict[str, Any]]:
+    bounds = _default_parameter_bounds()
+    bounds["lookback_window"] = {
+        **bounds["lookback_window"],
+        "default": 26,
+        "description": "Minimum primary 15m warmup bar count (~1 RTH session) prior to opening-window execution.",
+    }
+    bounds["fast_window"] = {
+        **bounds["fast_window"],
+        "default": 2,
+        "description": "Opening-window primary bar allowance per RTH session (bars 1..fast_window, aligned with entry_ttl_bars).",
+    }
+    bounds["slow_window"] = {
+        **bounds["slow_window"],
+        "default": 20,
+        "description": "Target medium-horizon holding window in distinct NY trading sessions (HORIZON_MATURITY_EXIT).",
+    }
+    bounds["atr_stop_multiplier"] = {
+        **bounds["atr_stop_multiplier"],
+        "default": "3.0",
+        "description": "Horizon-scaled daily_atr_14 multiplier for initial disaster stop and 1m Chandelier ratchet (ADR-0031/ADR-0033).",
+    }
     return bounds
 
 
@@ -114,19 +134,24 @@ class ArchetypeDescriptor:
     description: str
     config_cls: Type[BaseArchetypeStrategyConfig]
     strategy_cls: Type[BaseArchetypeStrategy]
-    requires_secondary_instrument: bool
     parameter_bounds: Dict[str, Dict[str, Any]]
 
     def to_schema_dict(self) -> Dict[str, Any]:
         """Returns a JSON-serializable reflection schema for MCP discovery and validation."""
+        default_spec = ExecutionSpec()
+        default_exec_algo_id = (
+            ExecAlgorithm.COLLARED_TWAP.value
+            if default_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
+            else None
+        )
         return {
             "archetype_id": self.archetype_id.value,
             "name": self.name,
             "description": self.description,
             "config_class": f"{self.config_cls.__module__}.{self.config_cls.__qualname__}",
             "strategy_class": f"{self.strategy_cls.__module__}.{self.strategy_cls.__qualname__}",
-            "requires_secondary_instrument": self.requires_secondary_instrument,
-            "exec_algorithm_id": "PLAN_GATE",
+            "exec_algorithm_id": default_exec_algo_id,
+            "execution_spec_defaults": default_spec.to_dict(),
             "parameter_bounds": dict(self.parameter_bounds),
         }
 
@@ -141,8 +166,7 @@ STRATEGY_ARCHETYPE_REGISTRY: Dict[StrategyArchetypeId, ArchetypeDescriptor] = {
         ),
         config_cls=TrendMomentumConfig,
         strategy_cls=TrendMomentumStrategy,
-        requires_secondary_instrument=False,
-        parameter_bounds=_default_parameter_bounds(requires_secondary=False),
+        parameter_bounds=_default_parameter_bounds(),
     ),
     StrategyArchetypeId.VOLATILITY_BREAKOUT: ArchetypeDescriptor(
         archetype_id=StrategyArchetypeId.VOLATILITY_BREAKOUT,
@@ -153,8 +177,7 @@ STRATEGY_ARCHETYPE_REGISTRY: Dict[StrategyArchetypeId, ArchetypeDescriptor] = {
         ),
         config_cls=VolatilityBreakoutConfig,
         strategy_cls=VolatilityBreakoutStrategy,
-        requires_secondary_instrument=False,
-        parameter_bounds=_default_parameter_bounds(requires_secondary=False),
+        parameter_bounds=_default_parameter_bounds(),
     ),
     StrategyArchetypeId.MEAN_REVERSION: ArchetypeDescriptor(
         archetype_id=StrategyArchetypeId.MEAN_REVERSION,
@@ -165,20 +188,19 @@ STRATEGY_ARCHETYPE_REGISTRY: Dict[StrategyArchetypeId, ArchetypeDescriptor] = {
         ),
         config_cls=MeanReversionConfig,
         strategy_cls=MeanReversionStrategy,
-        requires_secondary_instrument=False,
-        parameter_bounds=_default_parameter_bounds(requires_secondary=False),
+        parameter_bounds=_default_parameter_bounds(),
     ),
-    StrategyArchetypeId.STAT_ARB_PAIRS: ArchetypeDescriptor(
-        archetype_id=StrategyArchetypeId.STAT_ARB_PAIRS,
-        name="Statistical Arbitrage Pairs Strategy",
+    StrategyArchetypeId.ALPHA_SWING_EXECUTION: ArchetypeDescriptor(
+        archetype_id=StrategyArchetypeId.ALPHA_SWING_EXECUTION,
+        name="Alpha Swing Execution Strategy",
         description=(
-            "Dual-leg cointegration spread residual MAD Z-score strategy with dynamic "
-            "Rolling OLS / Kalman-EWMA hedge ratio beta."
+            "Medium-horizon (1d / h>=20) cross-sectional alpha execution archetype: "
+            "RTH opening-window COLLARED_TWAP entry with daily_atr_14 Chandelier ratchet "
+            "and horizon-maturity holding lifecycle."
         ),
-        config_cls=StatArbPairsConfig,
-        strategy_cls=StatArbPairsStrategy,
-        requires_secondary_instrument=True,
-        parameter_bounds=_default_parameter_bounds(requires_secondary=True),
+        config_cls=AlphaSwingExecutionConfig,
+        strategy_cls=AlphaSwingExecutionStrategy,
+        parameter_bounds=_alpha_swing_parameter_bounds(),
     ),
 }
 
@@ -256,11 +278,6 @@ def instantiate_strategy_by_archetype(
         entry_quantile_threshold=kwargs.get("entry_quantile_threshold", "0.80"),
         exit_quantile_threshold=kwargs.get("exit_quantile_threshold", "0.35"),
         atr_stop_multiplier=kwargs.get("atr_stop_multiplier", "2.0"),
-        secondary_instrument_id=(
-            str(kwargs["secondary_instrument_id"])
-            if kwargs.get("secondary_instrument_id") is not None
-            else None
-        ),
     )
     config = descriptor.config_cls(**kwargs)
     return descriptor.strategy_cls(config)

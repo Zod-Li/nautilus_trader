@@ -312,8 +312,37 @@ pub trait ClickHouseArrowTransport: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`DataInfraError`] if validation, HTTP transport, Arrow decoding, or bar sanity fails.
     async fn fetch_bars(&self, req: &BarsQueryRequest) -> DataInfraResult<Vec<Bar>> {
-        let batches = self.fetch_bars_batches(req).await?;
-        decode_bars_batches(&batches, &req.decode_options())
+        let mut eff_req = req.clone();
+        if let (Some(limit), Some(_)) = (req.limit_per_symbol, req.end_ts_ns) {
+            eff_req.limit_per_symbol = Some(limit.saturating_add(2));
+        }
+        let batches = self.fetch_bars_batches(&eff_req).await?;
+        let mut bars = decode_bars_batches(&batches, &req.decode_options())?;
+        if let Some(end_ns) = req.end_ts_ns {
+            let end_u64 = end_ns.as_u64();
+            bars.retain(|b| b.ts_event.as_u64() <= end_u64);
+        }
+        if let Some(limit) = req.limit_per_symbol {
+            let lim_usize = limit as usize;
+            bars.sort_by_key(|b| (b.ts_init, b.ts_event));
+            if req.end_ts_ns.is_some() {
+                let mut counts_by_inst: std::collections::HashMap<_, usize> =
+                    std::collections::HashMap::new();
+                let mut keep_rev = Vec::with_capacity(bars.len());
+                for bar in bars.into_iter().rev() {
+                    let count = counts_by_inst
+                        .entry(bar.bar_type.instrument_id())
+                        .or_insert(0);
+                    if *count < lim_usize {
+                        *count += 1;
+                        keep_rev.push(bar);
+                    }
+                }
+                keep_rev.reverse();
+                bars = keep_rev;
+            }
+        }
+        Ok(bars)
     }
 
     /// Queries `sip_raw_quotes` and decodes the response directly into Nautilus [`QuoteTick`]s.
@@ -326,7 +355,11 @@ pub trait ClickHouseArrowTransport: Send + Sync + std::fmt::Debug {
         let (sql, params) = build_sip_quotes_query(self.database(), req)?;
         let raw_bytes = self.query_arrow_stream(&sql, &params).await?;
         let batches = decode_arrow_ipc_stream(&raw_bytes)?;
-        decode_quotes_batches(&batches, &req.decode_options())
+        let mut quotes = decode_quotes_batches(&batches, &req.decode_options())?;
+        if req.limit.is_some() {
+            quotes.sort_by_key(|q| q.ts_init);
+        }
+        Ok(quotes)
     }
 
     /// Queries `sip_trading_statuses` and decodes the response directly into [`InstrumentStatus`] events.
@@ -342,7 +375,11 @@ pub trait ClickHouseArrowTransport: Send + Sync + std::fmt::Debug {
         let (sql, params) = build_sip_statuses_query(self.database(), req)?;
         let raw_bytes = self.query_arrow_stream(&sql, &params).await?;
         let batches = decode_arrow_ipc_stream(&raw_bytes)?;
-        decode_statuses_batches(&batches, &req.decode_options())
+        let mut statuses = decode_statuses_batches(&batches, &req.decode_options())?;
+        if req.limit.is_some() {
+            statuses.sort_by_key(|s| s.ts_init);
+        }
+        Ok(statuses)
     }
 
     /// Returns the target ClickHouse database name.
@@ -452,12 +489,6 @@ impl ClickHouseArrowTransport for HttpClickHouseArrowTransport {
 
                 let status_code = response.status.as_u16();
                 if status_code == 200 {
-                    if response.body.is_empty() {
-                        return Err(DataInfraError::Transport(
-                            "ClickHouse HTTP 200 response returned empty ArrowStream body (fail-closed)"
-                                .to_string(),
-                        ));
-                    }
                     return Ok(response.body);
                 }
 
@@ -538,11 +569,11 @@ pub fn build_v_quant_bars_query(
         where_clauses.push("toUnixTimestamp(bar_start_time) <= {end_ts:UInt64}".to_string());
     }
 
-    let limit_clause = if let Some(limit) = req.limit_per_symbol {
+    let (order_dir, limit_clause) = if let Some(limit) = req.limit_per_symbol {
         params.push(("per_symbol_limit".to_string(), limit.to_string()));
-        "\nLIMIT {per_symbol_limit:UInt32} BY symbol"
+        ("DESC", "\nLIMIT {per_symbol_limit:UInt32} BY symbol")
     } else {
-        ""
+        ("ASC", "")
     };
 
     let sql = format!(
@@ -554,10 +585,12 @@ pub fn build_v_quant_bars_query(
             {high_col}, \
             {low_col}, \
             {close_col}, \
-            {vol_col} \
+            {vol_col}, \
+            is_synthetic, \
+            is_suspect_spike \
         FROM {database}.v_quant_bars \
         WHERE {where_sql} \
-        ORDER BY bar_start_time ASC, symbol ASC{limit_clause}",
+        ORDER BY bar_start_time {order_dir}, symbol ASC{limit_clause}",
         where_sql = where_clauses.join(" AND "),
     );
 
@@ -581,21 +614,19 @@ pub fn build_sip_quotes_query(
     let mut where_clauses = vec!["symbol IN {symbols:Array(String)}".to_string()];
 
     if let Some(start_ns) = req.start_ts_ns {
-        let start_sec = start_ns.as_u64() / 1_000_000_000;
-        params.push(("start_ts".to_string(), start_sec.to_string()));
-        where_clauses.push("toUnixTimestamp(event_time) >= {start_ts:UInt64}".to_string());
+        params.push(("start_ts_ns".to_string(), start_ns.as_u64().to_string()));
+        where_clauses.push("toUnixTimestamp64Nano(event_time) >= {start_ts_ns:UInt64}".to_string());
     }
     if let Some(end_ns) = req.end_ts_ns {
-        let end_sec = end_ns.as_u64() / 1_000_000_000;
-        params.push(("end_ts".to_string(), end_sec.to_string()));
-        where_clauses.push("toUnixTimestamp(event_time) <= {end_ts:UInt64}".to_string());
+        params.push(("end_ts_ns".to_string(), end_ns.as_u64().to_string()));
+        where_clauses.push("toUnixTimestamp64Nano(event_time) <= {end_ts_ns:UInt64}".to_string());
     }
 
-    let limit_clause = if let Some(limit) = req.limit {
+    let (order_dir, limit_clause) = if let Some(limit) = req.limit {
         params.push(("limit_rows".to_string(), limit.to_string()));
-        " LIMIT {limit_rows:UInt32}"
+        ("DESC", " LIMIT {limit_rows:UInt32}")
     } else {
-        ""
+        ("ASC", "")
     };
 
     let sql = format!(
@@ -606,9 +637,9 @@ pub fn build_sip_quotes_query(
             ask_price, \
             bid_size, \
             ask_size \
-        FROM {database}.sip_raw_quotes \
+        FROM {database}.sip_raw_quotes FINAL \
         WHERE {where_sql} \
-        ORDER BY event_time ASC, symbol ASC{limit_clause}",
+        ORDER BY event_time {order_dir}, symbol ASC{limit_clause}",
         where_sql = where_clauses.join(" AND "),
     );
 
@@ -632,21 +663,19 @@ pub fn build_sip_statuses_query(
     let mut where_clauses = vec!["symbol IN {symbols:Array(String)}".to_string()];
 
     if let Some(start_ns) = req.start_ts_ns {
-        let start_sec = start_ns.as_u64() / 1_000_000_000;
-        params.push(("start_ts".to_string(), start_sec.to_string()));
-        where_clauses.push("toUnixTimestamp(event_time) >= {start_ts:UInt64}".to_string());
+        params.push(("start_ts_ns".to_string(), start_ns.as_u64().to_string()));
+        where_clauses.push("toUnixTimestamp64Nano(event_time) >= {start_ts_ns:UInt64}".to_string());
     }
     if let Some(end_ns) = req.end_ts_ns {
-        let end_sec = end_ns.as_u64() / 1_000_000_000;
-        params.push(("end_ts".to_string(), end_sec.to_string()));
-        where_clauses.push("toUnixTimestamp(event_time) <= {end_ts:UInt64}".to_string());
+        params.push(("end_ts_ns".to_string(), end_ns.as_u64().to_string()));
+        where_clauses.push("toUnixTimestamp64Nano(event_time) <= {end_ts_ns:UInt64}".to_string());
     }
 
-    let limit_clause = if let Some(limit) = req.limit {
+    let (order_dir, limit_clause) = if let Some(limit) = req.limit {
         params.push(("limit_rows".to_string(), limit.to_string()));
-        " LIMIT {limit_rows:UInt32}"
+        ("DESC", " LIMIT {limit_rows:UInt32}")
     } else {
-        ""
+        ("ASC", "")
     };
 
     let sql = format!(
@@ -655,9 +684,9 @@ pub fn build_sip_statuses_query(
             toUnixTimestamp64Nano(event_time) AS ts_event, \
             state, \
             reason_code \
-        FROM {database}.sip_trading_statuses \
+        FROM {database}.sip_trading_statuses FINAL \
         WHERE {where_sql} \
-        ORDER BY event_time ASC, symbol ASC{limit_clause}",
+        ORDER BY event_time {order_dir}, symbol ASC{limit_clause}",
         where_sql = where_clauses.join(" AND "),
     );
 

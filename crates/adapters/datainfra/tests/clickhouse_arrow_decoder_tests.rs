@@ -645,6 +645,21 @@ fn test_decode_sip_raw_quotes_arrow_stream_and_reject_crossed_quotes() {
         &[100.0],
         &[100.0],
     );
+
+    // Sub-dollar quote (< $1.00) decodes with 4dp per SEC Reg NMS Rule 612
+    let sub_dollar_batch = build_quotes_record_batch(
+        &["SUBD"],
+        &[1_700_000_004_000_000_000_i64],
+        &[0.4512],
+        &[0.4518],
+        &[500.0],
+        &[600.0],
+    );
+    let sub_dollar_ipc = encode_batches_to_arrow_ipc_stream(std::slice::from_ref(&sub_dollar_batch));
+    let sub_quotes = decode_quotes_arrow_stream(&sub_dollar_ipc, &opts).expect("sub-dollar quotes must decode");
+    assert_eq!(sub_quotes.len(), 1);
+    assert_eq!(sub_quotes[0].bid_price, Price::new(0.4512, 4));
+    assert_eq!(sub_quotes[0].ask_price, Price::new(0.4518, 4));
     let crossed_ipc = encode_batches_to_arrow_ipc_stream(&[crossed_batch]);
     let err = decode_quotes_arrow_stream(&crossed_ipc, &opts)
         .expect_err("crossed quote must be rejected");
@@ -733,10 +748,11 @@ fn test_decode_sip_trading_statuses_arrow_stream_all_canonical_states() {
 
 #[rstest]
 fn test_decode_empty_or_corrupted_arrow_and_parquet_buffers_fail_closed() {
-    assert!(matches!(
-        decode_arrow_ipc_stream(&[]),
-        Err(DataInfraError::Transport(_))
-    ));
+    assert!(
+        decode_arrow_ipc_stream(&[])
+            .expect("empty ArrowStream body represents 0 matching ClickHouse rows")
+            .is_empty()
+    );
     assert!(matches!(
         decode_arrow_ipc_stream(b"not-an-arrow-ipc-stream"),
         Err(DataInfraError::Transport(_))
@@ -797,6 +813,7 @@ fn test_clickhouse_parameterized_query_builders_and_request_validation() {
     let (sql, params) = build_v_quant_bars_query("market_data", &bar_req).expect("build bar query");
     assert!(sql.contains("FROM market_data.v_quant_bars"));
     assert!(sql.contains("raw_open, raw_high, raw_low, raw_close, raw_volume"));
+    assert!(sql.contains("ORDER BY bar_start_time DESC, symbol ASC"));
     assert!(sql.contains("LIMIT {per_symbol_limit:UInt32} BY symbol"));
     assert!(params.contains(&("tf".to_string(), "4h".to_string())));
     assert!(params.contains(&("symbols".to_string(), "['AAPL','NVDA']".to_string())));
@@ -804,6 +821,17 @@ fn test_clickhouse_parameterized_query_builders_and_request_validation() {
     assert!(params.contains(&("start_ts".to_string(), "1700000000".to_string())));
     assert!(params.contains(&("end_ts".to_string(), "1700086400".to_string())));
     assert!(params.contains(&("per_symbol_limit".to_string(), "500".to_string())));
+
+    let unlim_bar_req = BarsQueryRequest::new(
+        vec!["AAPL".to_string()],
+        DataInfraTimeframe::M15,
+        "NASDAQ",
+        PriceAdjustmentMode::Adjusted,
+    );
+    let (unlim_sql, _) =
+        build_v_quant_bars_query("market_data", &unlim_bar_req).expect("build unlimited bar query");
+    assert!(unlim_sql.contains("ORDER BY bar_start_time ASC, symbol ASC"));
+    assert!(!unlim_sql.contains("LIMIT"));
 
     // Validation failures: empty symbols or start > end
     let empty_req = BarsQueryRequest::new(
@@ -836,8 +864,8 @@ fn test_clickhouse_parameterized_query_builders_and_request_validation() {
     quote_req.limit = Some(1_000);
     let (q_sql, q_params) =
         build_sip_quotes_query("market_data", &quote_req).expect("build quotes query");
-    assert!(q_sql.contains("FROM market_data.sip_raw_quotes"));
-    assert!(q_sql.contains("LIMIT {limit_rows:UInt32}"));
+    assert!(q_sql.contains("FROM market_data.sip_raw_quotes FINAL"));
+    assert!(q_sql.contains("ORDER BY event_time DESC, symbol ASC LIMIT {limit_rows:UInt32}"));
     assert!(q_params.contains(&("symbols".to_string(), "['MSFT']".to_string())));
 
     let mut status_req = StatusesQueryRequest::new(vec!["AAPL".to_string()], "NASDAQ");
@@ -846,7 +874,8 @@ fn test_clickhouse_parameterized_query_builders_and_request_validation() {
     status_req.limit = Some(250);
     let (s_sql, s_params) =
         build_sip_statuses_query("market_data", &status_req).expect("build statuses query");
-    assert!(s_sql.contains("FROM market_data.sip_trading_statuses"));
+    assert!(s_sql.contains("FROM market_data.sip_trading_statuses FINAL"));
+    assert!(s_sql.contains("ORDER BY event_time DESC, symbol ASC LIMIT {limit_rows:UInt32}"));
     assert!(s_params.contains(&("limit_rows".to_string(), "250".to_string())));
 }
 
@@ -1136,15 +1165,12 @@ async fn test_http_clickhouse_transport_fail_closed_on_400_500_empty_200_and_cor
         "unexpected error for HTTP 500: {err_500:?}"
     );
 
-    // 3. HTTP 200 empty body -> Transport error (fail-closed)
-    let err_empty = transport
+    // 3. HTTP 200 empty body -> 0 matching ClickHouse rows (empty result set)
+    let empty_bars = transport
         .fetch_bars(&bar_req)
         .await
-        .expect_err("empty HTTP 200 body must fail closed");
-    assert!(
-        matches!(err_empty, DataInfraError::Transport(ref msg) if msg.contains("empty ArrowStream body")),
-        "unexpected error for empty HTTP 200: {err_empty:?}"
-    );
+        .expect("empty HTTP 200 ArrowStream body represents 0 rows");
+    assert!(empty_bars.is_empty());
 
     // 4. HTTP 200 corrupted Arrow IPC body -> Transport error
     let err_corrupt = transport

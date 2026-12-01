@@ -934,6 +934,27 @@ impl PyLiveNode {
         }
     }
 
+    /// Sets an optional external pre-trade risk gate on the node's [`RiskEngine`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is no longer available for mutation.
+    #[pyo3(name = "set_pre_trade_risk_gate")]
+    fn py_set_pre_trade_risk_gate(
+        &self,
+        gate: Option<nautilus_risk::gate::PyPreTradeRiskGateHandle>,
+    ) -> PyResult<()> {
+        let node = self.node()?;
+        node.kernel()
+            .risk_engine()
+            .try_borrow_mut()
+            .map_err(|e| {
+                to_pyruntime_err(format!("Cannot set pre_trade_risk_gate while RiskEngine is borrowed: {e}"))
+            })?
+            .set_pre_trade_gate(gate.map(|h| h.0));
+        Ok(())
+    }
+
     /// Adds a callback for supported typed external messages.
     ///
     /// While the node's run loop services external ingress, processors run in registration order
