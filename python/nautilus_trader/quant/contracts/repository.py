@@ -21,6 +21,7 @@ from nautilus_trader.quant.contracts.models import (
     PlanItemContract,
     PlanSide,
     _to_decimal,
+    assert_paper_mode_for_manual_item,
 )
 
 register_uuid()
@@ -441,13 +442,13 @@ class PlanContractRepository:
                     return {}
                 cur.execute(
                     """
-                    SELECT e.payload, p.rejections
+                    SELECT p.plan_id, e.payload, p.rejections
                     FROM trading_plans p
                     LEFT JOIN trading_plan_events e
                       ON e.plan_id = p.plan_id AND e.event_type = 'PLAN_LOCKED'
                     WHERE p.trading_date = %s
                       AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
-                    ORDER BY e.ts DESC NULLS LAST, p.locked_at DESC NULLS LAST
+                    ORDER BY e.ts DESC NULLS LAST, e.event_id DESC NULLS LAST, p.locked_at DESC NULLS LAST
                     LIMIT 1
                     """,
                     (td, mkt, mkt),
@@ -475,9 +476,46 @@ class PlanContractRepository:
                     rej_list = list(raw_rej)
                 else:
                     rej_list = []
+
+                def _extract_symbol_str(entry: Any) -> str:
+                    if isinstance(entry, Mapping):
+                        return str(entry.get("symbol") or entry.get("ticker") or "").strip().upper()
+                    return str(entry).strip().upper()
+
+                active_plan_symbols: set[str] = set()
+                plan_id_val = row.get("plan_id")
+                if plan_id_val is not None and self._table_exists(cur, "trading_plan_items"):
+                    cur.execute(
+                        """
+                        SELECT DISTINCT UPPER(symbol) AS symbol
+                        FROM trading_plan_items
+                        WHERE plan_id = %s
+                          AND UPPER(status) NOT IN ('CANCELLED', 'EXPIRED', 'CLOSED')
+                        """,
+                        (plan_id_val,),
+                    )
+                    for active_row in cur.fetchall() or ():
+                        sym_val = str(active_row.get("symbol") or "").strip().upper()
+                        if sym_val:
+                            active_plan_symbols.add(sym_val)
+
+                manual_added = {
+                    _extract_symbol_str(s)
+                    for s in (parsed.get("manual_added_symbols") or ())
+                    if _extract_symbol_str(s)
+                }
+                protected_symbols = manual_added | active_plan_symbols
                 if rej_list and not parsed.get("vetoed_symbols"):
                     parsed["vetoed_symbols"] = [
-                        str(s).strip().upper() for s in rej_list if str(s).strip()
+                        sym
+                        for sym in (_extract_symbol_str(s) for s in rej_list)
+                        if sym and sym not in protected_symbols
+                    ]
+                elif protected_symbols and parsed.get("vetoed_symbols"):
+                    parsed["vetoed_symbols"] = [
+                        sym
+                        for sym in (_extract_symbol_str(s) for s in (parsed.get("vetoed_symbols") or ()))
+                        if sym and sym not in protected_symbols
                     ]
                 return parsed
         finally:
@@ -500,13 +538,16 @@ class PlanContractRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT i.*
+                    SELECT DISTINCT ON (i.symbol) i.*
                     FROM trading_plan_items i
                     JOIN trading_plans p ON p.plan_id = i.plan_id
                     WHERE p.trading_date = %s
                       AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
                       AND p.status = 'LOCKED'
-                    ORDER BY i.symbol ASC
+                    ORDER BY i.symbol ASC,
+                             CASE WHEN i.status IN ('CANCELLED', 'EXPIRED', 'CLOSED') THEN 1 ELSE 0 END ASC,
+                             i.updated_at DESC,
+                             i.item_id DESC
                     """,
                     (td, mkt, mkt),
                 )
@@ -517,6 +558,12 @@ class PlanContractRepository:
         contracts: List[PlanItemContract] = []
         for row in rows:
             contract = PlanItemContract.from_db_row(row)
+            # Fail-closed PAPER-only allowlist guard across all 5 mode env vars & Alpaca URLs
+            assert_paper_mode_for_manual_item(
+                contract.sizing_trace.get("origin"),
+                symbol=contract.symbol,
+                item_id=contract.item_id,
+            )
             contract.validate(safety_envelope=self._safety_envelope)
             contracts.append(contract)
         return contracts

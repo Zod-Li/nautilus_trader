@@ -31,9 +31,11 @@ from nautilus_trader.model import OrderSide, OrderType
 
 from evolution_engine.db.dsn import resolve_database_dsn
 from nautilus_trader.quant.contracts.models import (
+    ManualPaperModeViolationError,
     PlanItemContract,
     PlanSide,
     _to_decimal,
+    assert_paper_mode_for_manual_item,
 )
 
 register_uuid()
@@ -1735,11 +1737,15 @@ class PostgresPlanGateBackend:
                             FROM trading_plan_items i
                             JOIN trading_plans p ON p.plan_id = i.plan_id
                             WHERE p.trading_date = %s
-                               AND p.market = %s
+                               AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
                                AND p.status = 'LOCKED'
-                            ORDER BY i.symbol, p.locked_at DESC NULLS LAST
+                            ORDER BY i.symbol,
+                                     p.locked_at DESC NULLS LAST,
+                                     CASE WHEN i.status IN ('CANCELLED', 'EXPIRED', 'CLOSED') THEN 1 ELSE 0 END ASC,
+                                     i.updated_at DESC,
+                                     i.item_id DESC
                             """,
-                            (self._trading_date, self._market),
+                            (self._trading_date, self._market, self._market),
                         )
                     else:
                         cur.execute(
@@ -1747,11 +1753,16 @@ class PostgresPlanGateBackend:
                             SELECT DISTINCT ON (i.symbol) i.*
                             FROM trading_plan_items i
                             JOIN trading_plans p ON p.plan_id = i.plan_id
-                            WHERE p.market = %s
+                            WHERE (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
                                AND p.status = 'LOCKED'
-                            ORDER BY i.symbol, p.trading_date DESC, p.locked_at DESC NULLS LAST
+                            ORDER BY i.symbol,
+                                     p.trading_date DESC,
+                                     p.locked_at DESC NULLS LAST,
+                                     CASE WHEN i.status IN ('CANCELLED', 'EXPIRED', 'CLOSED') THEN 1 ELSE 0 END ASC,
+                                     i.updated_at DESC,
+                                     i.item_id DESC
                             """,
-                            (self._market,),
+                            (self._market, self._market),
                         )
                     rows = cur.fetchall() or []
                     with self._sync_lock:
@@ -1794,6 +1805,11 @@ class PostgresPlanGateBackend:
                         for row in rows:
                             try:
                                 plan_item = PlanItemContract.from_db_row(row)
+                                assert_paper_mode_for_manual_item(
+                                    plan_item.sizing_trace.get("origin"),
+                                    symbol=plan_item.symbol,
+                                    item_id=plan_item.item_id,
+                                )
                                 norm_sym = plan_item.symbol
                                 if norm_sym in self._removed_runtime_symbols:
                                     continue
@@ -1825,6 +1841,19 @@ class PostgresPlanGateBackend:
                                 else:
                                     item_preserve = False
                                 loaded_by_symbol[norm_sym] = (plan_item, item_preserve)
+                            except ManualPaperModeViolationError as paper_exc:
+                                logger.critical(
+                                    "Fail-closed PAPER isolation breach in PlanGate.sync_from_db: %s",
+                                    paper_exc,
+                                )
+                                self.latch_entry_freeze(
+                                    reason=str(paper_exc),
+                                    updated_by="nautilus:plan_gate:paper_isolation",
+                                    alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
+                                )
+                                self._rust_engine.set_backend_unavailable(
+                                    True, str(paper_exc)
+                                )
                             except Exception as item_exc:
                                 logger.warning(
                                     "Skipping invalid PlanItemContract row: %s", item_exc

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Dict, Mapping, Optional
+from urllib.parse import urlparse
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -117,6 +119,70 @@ def compute_intraday_entry_valid_until(
 
 class PlanContractValidationError(ValueError):
     """Raised when a PlanItemContract, StrategyConfig, or PlanRiskEnvelope violates a safety invariant."""
+
+
+class ManualPaperModeViolationError(PlanContractValidationError):
+    """Raised when an `OPERATOR_MANUAL_PAPER` plan item is encountered outside strict PAPER mode."""
+
+
+_MANUAL_PAPER_MODE_ENV_VARS = (
+    "TRADING_MODE",
+    "TRADING_ENVIRONMENT",
+    "ALPACA_ENVIRONMENT",
+    "TRADING_ENV",
+    "ENVIRONMENT",
+)
+_MANUAL_PAPER_ALPACA_URL_ENV_VARS = (
+    "APCA_PAPER_BASE_URL",
+    "APCA_API_BASE_URL",
+    "ALPACA_BASE_URL",
+)
+
+
+def assert_paper_mode_for_manual_item(
+    origin: Any,
+    symbol: str = "",
+    item_id: Any = "",
+) -> None:
+    """Fail-closed execution-side PAPER-only allowlist guard for `OPERATOR_MANUAL_PAPER` items.
+
+    Requires at least one canonical trading-mode env var to be explicitly set to `PAPER`,
+    zero non-PAPER/conflicting mode tokens (`LIVE`/`PROD`/`PRODUCTION`/unknown), and zero
+    non-paper Alpaca hostnames in configured URL environment variables.
+    """
+    if str(origin or "").strip().upper() != "OPERATOR_MANUAL_PAPER":
+        return
+    configured_modes = {
+        k: str(os.environ.get(k, "")).strip().upper()
+        for k in _MANUAL_PAPER_MODE_ENV_VARS
+        if str(os.environ.get(k, "")).strip()
+    }
+    if not configured_modes:
+        raise ManualPaperModeViolationError(
+            f"OPERATOR_MANUAL_PAPER plan item {symbol} ({item_id}) blocked: "
+            "TRADING_MODE is unset; explicit TRADING_MODE=PAPER is required (fail-closed)"
+        )
+    non_paper = {k: v for k, v in configured_modes.items() if v != "PAPER"}
+    if non_paper:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(non_paper.items()))
+        raise ManualPaperModeViolationError(
+            f"OPERATOR_MANUAL_PAPER plan item {symbol} ({item_id}) strictly forbidden "
+            f"outside PAPER mode ({detail}) (fail-closed)"
+        )
+    for url_key in _MANUAL_PAPER_ALPACA_URL_ENV_VARS:
+        raw_url = str(os.environ.get(url_key, "")).strip()
+        if not raw_url:
+            continue
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if not host or (
+            (host == "alpaca.markets" or host.endswith(".alpaca.markets"))
+            and not host.startswith("paper-")
+        ):
+            raise ManualPaperModeViolationError(
+                f"OPERATOR_MANUAL_PAPER plan item {symbol} ({item_id}) blocked: "
+                f"{url_key}={raw_url!r} is not a paper Alpaca endpoint (fail-closed)"
+            )
 
 
 class StrategyArchetypeId(str, Enum):
