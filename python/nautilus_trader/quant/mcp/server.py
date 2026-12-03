@@ -1,4 +1,5 @@
-"""Controlled `NautilusMcpServer` implementation exposing the 5 isomorphic MCP tools.
+"""
+Controlled `NautilusMcpServer` implementation exposing the 5 isomorphic MCP tools.
 
 Implements Ticket #15 (`15-nautilus-mcp-server-and-tool-schema-seam.md`):
 - Exposes strictly the 5 pre-audited tools (`list_strategy_archetypes`,
@@ -15,10 +16,8 @@ Implements Ticket #15 (`15-nautilus-mcp-server-and-tool-schema-seam.md`):
 from __future__ import annotations
 
 import concurrent.futures
-from contextlib import closing
 import hashlib
 import hmac
-import inspect
 import json
 import logging
 import math
@@ -28,67 +27,69 @@ import statistics
 import threading
 import urllib.request
 import uuid
+from contextlib import closing
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import UTC
+from datetime import date
+from datetime import datetime
 from decimal import Decimal
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer
+from typing import Any
+from typing import Callable
+from typing import Dict
+from typing import List
+from typing import Mapping
+from typing import Sequence
+from typing import Tuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from evolution_engine.capital.sizing import (
-    PortfolioState,
-    SizingDecision,
-    SizingRequest,
-    size_position,
-)
+from evolution_engine.capital.sizing import PortfolioState
+from evolution_engine.capital.sizing import SizingDecision
+from evolution_engine.capital.sizing import SizingRequest
+from evolution_engine.capital.sizing import size_position
 from evolution_engine.config_center.envelope import load_envelope
 from evolution_engine.config_center.schema import SystemConfig
 from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
-from nautilus_trader.quant.contracts.models import (
-    ArchetypeStrategyConfig,
-    ExecutionSpec,
-    MarketableLimitCollar,
-    PlanItemContract,
-    PlanRiskEnvelope,
-    PlanSide,
-    StrategyArchetypeId,
-    TriggerPolicy,
-    compute_intraday_entry_valid_until,
-    default_limit_collar_atr_for_archetype,
-    quantize_price_rule_612,
-    rule_612_tick_size,
-)
+
+from nautilus_trader.adapters.datainfra import DataInfraCatalog
+from nautilus_trader.adapters.datainfra import DataInfraConfig
+from nautilus_trader.model import Bar
+from nautilus_trader.model import Equity
+from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import MarketableLimitCollar
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.contracts.models import TriggerPolicy
+from nautilus_trader.quant.contracts.models import compute_intraday_entry_valid_until
+from nautilus_trader.quant.contracts.models import default_limit_collar_atr_for_archetype
+from nautilus_trader.quant.contracts.models import quantize_price_rule_612
+from nautilus_trader.quant.contracts.models import rule_612_tick_size
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
-from nautilus_trader.quant.mcp.schemas import (
-    ALLOWED_MCP_TOOL_NAMES,
-    McpPlanLockRejectedError,
-    McpSecurityViolationError,
-    assert_no_code_injection,
-    get_mcp_tool_input_schemas,
-)
-from nautilus_trader.quant.nodes.backtest_runner import (
-    BARS_PER_TRADING_YEAR,
-    IsomorphicBacktestMetrics,
-    IsomorphicBacktestRunner,
-    StressFalsificationReport,
-    StressFalsifier,
-    _bar_step_ns,
-    _sort_bars_deterministic,
-    build_datainfra_config_from_env,
-)
-from nautilus_trader.quant.nodes.live_node import (
-    SipFeederSubscriptionClient,
-    resolve_trading_mode,
-)
+from nautilus_trader.quant.mcp.schemas import ALLOWED_MCP_TOOL_NAMES
+from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
+from nautilus_trader.quant.mcp.schemas import McpSecurityViolationError
+from nautilus_trader.quant.mcp.schemas import assert_no_code_injection
+from nautilus_trader.quant.mcp.schemas import get_mcp_tool_input_schemas
+from nautilus_trader.quant.nodes.backtest_runner import BARS_PER_TRADING_YEAR
+from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics
+from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
+from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
+from nautilus_trader.quant.nodes.backtest_runner import StressFalsifier
+from nautilus_trader.quant.nodes.backtest_runner import _bar_step_ns
+from nautilus_trader.quant.nodes.backtest_runner import _sort_bars_deterministic
+from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env
+from nautilus_trader.quant.nodes.live_node import SipFeederSubscriptionClient
+from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
 from nautilus_trader.quant.strategies.empirical import rolling_atr
-from nautilus_trader.quant.strategies.registry import (
-    get_archetype_descriptor,
-    list_strategy_archetype_schemas,
-)
-from nautilus_trader.adapters.datainfra import DataInfraCatalog, DataInfraConfig
-from nautilus_trader.model import Bar, Equity
+from nautilus_trader.quant.strategies.registry import get_archetype_descriptor
+from nautilus_trader.quant.strategies.registry import list_strategy_archetype_schemas
+
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,7 @@ def _canonicalize_risk_envelope(
         ),
     )
     if pct_val is not None or atr_val is not None or collar is not None:
-        collar_dict: Optional[Dict[str, str]] = {
+        collar_dict: Dict[str, str] | None = {
             "limit_collar_pct": str(
                 Decimal(str(pct_val if pct_val is not None else "0"))
             ),
@@ -152,7 +153,7 @@ def _canonicalize_risk_envelope(
     side_str = side_val.value if isinstance(side_val, PlanSide) else str(side_val).strip().upper()
     raw_exec_spec = raw.get("execution_spec")
     if isinstance(raw_exec_spec, ExecutionSpec):
-        exec_spec_canon: Optional[Dict[str, Any]] = raw_exec_spec.to_dict()
+        exec_spec_canon: Dict[str, Any] | None = raw_exec_spec.to_dict()
     elif isinstance(raw_exec_spec, Mapping) and raw_exec_spec:
         exec_spec_canon = ExecutionSpec.from_dict(raw_exec_spec).to_dict()
     else:
@@ -184,7 +185,7 @@ def _canonicalize_risk_envelope(
 def compute_strategy_fingerprint(
     symbol: str,
     strategy_config: ArchetypeStrategyConfig,
-    risk_envelope: Optional[PlanRiskEnvelope | Mapping[str, Any]] = None,
+    risk_envelope: PlanRiskEnvelope | Mapping[str, Any] | None = None,
 ) -> str:
     """Computes a canonical SHA-256 fingerprint for `(symbol, strategy_config[, risk_envelope])`."""
     canonical: Dict[str, Any] = {
@@ -217,7 +218,7 @@ def _is_minute_bar(bar: Bar) -> bool:
     return "1-MINUTE" in bt_str or "-1M-" in bt_str or bt_str.endswith("-1M")
 
 
-def _parse_date_to_ns(date_str: Optional[str], end_of_day: bool = False) -> Optional[int]:
+def _parse_date_to_ns(date_str: str | None, end_of_day: bool = False) -> int | None:
     if not date_str:
         return None
     text = str(date_str).strip()
@@ -225,9 +226,9 @@ def _parse_date_to_ns(date_str: Optional[str], end_of_day: bool = False) -> Opti
         return None
     parsed = date.fromisoformat(text[:10])
     dt = (
-        datetime(parsed.year, parsed.month, parsed.day, 23, 59, 59, tzinfo=timezone.utc)
+        datetime(parsed.year, parsed.month, parsed.day, 23, 59, 59, tzinfo=UTC)
         if end_of_day
-        else datetime(parsed.year, parsed.month, parsed.day, 0, 0, 0, tzinfo=timezone.utc)
+        else datetime(parsed.year, parsed.month, parsed.day, 0, 0, 0, tzinfo=UTC)
     )
     return int(dt.timestamp() * 1_000_000_000)
 
@@ -237,24 +238,22 @@ class NautilusMcpServer:
 
     def __init__(
         self,
-        dsn: Optional[str] = None,
-        datainfra_config: Optional[DataInfraConfig] = None,
-        backtest_runner: Optional[IsomorphicBacktestRunner] = None,
-        stress_falsifier: Optional[StressFalsifier] = None,
-        system_config: Optional[SystemConfig] = None,
+        dsn: str | None = None,
+        datainfra_config: DataInfraConfig | None = None,
+        backtest_runner: IsomorphicBacktestRunner | None = None,
+        stress_falsifier: StressFalsifier | None = None,
+        system_config: SystemConfig | None = None,
         capital_basis_usd: Decimal | float | str = Decimal("100000.00"),
         venue_name: str = "ALPACA",
-        bar_provider: Optional[Callable[[str, str, int], Sequence[Bar]]] = None,
-        equity_provider: Optional[Callable[[str], Equity]] = None,
-        auth_token: Optional[str] = None,
-        portfolio_state_provider: Optional[Callable[..., Any]] = None,
-        sip_feeder_url: Optional[str] = None,
-        sip_feeder_client: Optional[SipFeederSubscriptionClient] = None,
-        environment: Optional[str] = None,
-        intraday_defense_status_provider: Optional[
-            Callable[[], Mapping[str, Any]]
-        ] = None,
-        live_healthz_url: Optional[str] = None,
+        bar_provider: Callable[[str, str, int], Sequence[Bar]] | None = None,
+        equity_provider: Callable[[str], Equity] | None = None,
+        auth_token: str | None = None,
+        portfolio_state_provider: Callable[..., Any] | None = None,
+        sip_feeder_url: str | None = None,
+        sip_feeder_client: SipFeederSubscriptionClient | None = None,
+        environment: str | None = None,
+        intraday_defense_status_provider: Callable[[], Mapping[str, Any]] | None = None,
+        live_healthz_url: str | None = None,
         live_healthz_timeout_secs: float = 1.5,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
@@ -281,14 +280,12 @@ class NautilusMcpServer:
 
         self._lock = threading.Lock()
         self._runner_lock = threading.RLock()
-        self._intraday_defense_status_provider: Optional[
-            Callable[[], Mapping[str, Any]]
-        ] = intraday_defense_status_provider
+        self._intraday_defense_status_provider: Callable[[], Mapping[str, Any]] | None = intraday_defense_status_provider
         if live_healthz_url is None:
             raw_live_url = str(os.environ.get("NAUTILUS_LIVE_HEALTHZ_URL", "") or "").strip()
         else:
             raw_live_url = str(live_healthz_url).strip()
-        self._live_healthz_url: Optional[str] = raw_live_url or None
+        self._live_healthz_url: str | None = raw_live_url or None
         self._live_healthz_timeout_secs: float = max(0.1, float(live_healthz_timeout_secs))
         self._max_verified_cache_entries: int = 1024
         self._cumulative_trials: int = 0
@@ -297,7 +294,7 @@ class NautilusMcpServer:
         self._verified_falsification_envelopes: Dict[str, PlanRiskEnvelope] = {}
 
     @staticmethod
-    def _clear_runner_last_refs(runner: Optional[Any]) -> None:
+    def _clear_runner_last_refs(runner: Any | None) -> None:
         if runner is None:
             return
         for attr in (
@@ -334,13 +331,6 @@ class NautilusMcpServer:
     @property
     def allowed_tools(self) -> List[str]:
         return sorted(ALLOWED_MCP_TOOL_NAMES)
-
-    def bind_intraday_defense_status_provider(
-        self,
-        provider: Optional[Callable[[], Mapping[str, Any]]],
-    ) -> None:
-        with self._lock:
-            self._intraday_defense_status_provider = provider
 
     @staticmethod
     def _default_offline_intraday_defense_status() -> Dict[str, Any]:
@@ -409,7 +399,7 @@ class NautilusMcpServer:
     def call_tool(
         self,
         tool_name: str,
-        arguments: Optional[Dict[str, Any]] = None,
+        arguments: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Dispatches a controlled MCP tool call after security validation."""
         name = str(tool_name or "").strip()
@@ -640,8 +630,8 @@ class NautilusMcpServer:
                 _sample_quantile(sorted_rel_ranges, 0.05) if sorted_rel_ranges else 0.0
             )
 
-            daily_atr_14_val: Optional[float] = None
-            daily_atr_quantiles: Optional[Dict[str, float]] = None
+            daily_atr_14_val: float | None = None
+            daily_atr_quantiles: Dict[str, float] | None = None
             if tf_norm == "1d":
                 if current_atr > 0.0 and math.isfinite(current_atr):
                     daily_atr_14_val = round(current_atr, 6)
@@ -740,13 +730,13 @@ class NautilusMcpServer:
         symbol: str,
         archetype_id: str,
         params: Dict[str, Any],
-        start_date: Optional[str] = None,
-        end_date: Optional[str] = None,
-        risk_envelope: Optional[Dict[str, Any]] = None,
-        execution_spec: Optional[Dict[str, Any]] = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        risk_envelope: Dict[str, Any] | None = None,
+        execution_spec: Dict[str, Any] | None = None,
         walk_forward: bool = False,
         lookback_days: int = 60,
-        effective_trials: Optional[int] = None,
+        effective_trials: int | None = None,
     ) -> Dict[str, Any]:
         """Runs `IsomorphicBacktestRunner` for `(symbol, archetype_id, params)` and returns metrics."""
         sym = str(symbol).strip().upper()
@@ -856,12 +846,12 @@ class NautilusMcpServer:
         archetype_id: str,
         params: Dict[str, Any],
         risk_envelope: Dict[str, Any],
-        execution_spec: Optional[Dict[str, Any]] = None,
-        conditional_event_windows: Optional[Sequence[Any]] = None,
+        execution_spec: Dict[str, Any] | None = None,
+        conditional_event_windows: Sequence[Any] | None = None,
         lookback_days: int = 60,
-        effective_trials: Optional[int] = None,
-        calibrated_friction: Optional[Dict[str, Any]] = None,
-        verified_alpha_expectancy_pct: Optional[float | str] = None,
+        effective_trials: int | None = None,
+        calibrated_friction: Dict[str, Any] | None = None,
+        verified_alpha_expectancy_pct: float | str | None = None,
     ) -> Dict[str, Any]:
         """Executes `StressFalsifier` (`2x` friction, `+1 bar` delay, tail gap shock) on candidate."""
         sym = str(symbol).strip().upper()
@@ -1025,7 +1015,7 @@ class NautilusMcpServer:
         validated_items: Sequence[Dict[str, Any]],
         committee_attestation: Dict[str, Any],
         market: str = "US_EQUITY",
-        plan_id: Optional[UUID | str] = None,
+        plan_id: UUID | str | None = None,
     ) -> Dict[str, Any]:
         """Validates backtest & falsification gate, applies deterministic capital sizing, and locks plan in PG."""
         if not isinstance(committee_attestation, dict):
@@ -1265,7 +1255,7 @@ class NautilusMcpServer:
             )
             matched_co = co_dec_map.get(sym)
             effective_stop_px = req_env.initial_stop_price
-            co_filled_qty = Decimal("0")
+            co_filled_qty = Decimal(0)
             co_dec_status = ""
             if matched_co is not None:
                 co_dec_status = str(
@@ -1279,7 +1269,7 @@ class NautilusMcpServer:
                 if raw_co_stop is not None and str(raw_co_stop).strip() != "":
                     try:
                         co_stop_dec = Decimal(str(raw_co_stop))
-                        if co_stop_dec > Decimal("0"):
+                        if co_stop_dec > Decimal(0):
                             if req_env.side == PlanSide.LONG:
                                 effective_stop_px = max(effective_stop_px, co_stop_dec)
                             else:
@@ -1291,7 +1281,7 @@ class NautilusMcpServer:
                     try:
                         co_filled_qty = abs(Decimal(str(raw_co_qty)))
                     except Exception:
-                        co_filled_qty = Decimal("0")
+                        co_filled_qty = Decimal(0)
 
             decision: SizingDecision = size_position(
                 sizing_req,
@@ -1318,7 +1308,7 @@ class NautilusMcpServer:
                     "IMMEDIATE_EXIT",
                 )
                 if (
-                    co_filled_qty > Decimal("0")
+                    co_filled_qty > Decimal(0)
                     and is_headroom_reject
                     and not is_invalidated_co
                 ):
@@ -1368,7 +1358,7 @@ class NautilusMcpServer:
                 eff_raw_qty = min(raw_dec_qty, raw_env_target_qty, raw_env_cap_qty)
                 eff_budget_notional = min(scaled_dec_notional, scaled_env_notional)
                 if (
-                    co_filled_qty <= Decimal("0")
+                    co_filled_qty <= Decimal(0)
                     and eff_scale < 1.0
                     and eff_raw_qty < 1
                     and eff_budget_notional < entry_ref - 1e-6
@@ -1386,7 +1376,7 @@ class NautilusMcpServer:
                 scaled_decision_qty = max(1, raw_dec_qty)
                 total_decision_qty = (
                     Decimal(str(scaled_decision_qty)) + co_filled_qty
-                    if co_filled_qty > Decimal("0") and prior_exposure_usd > 0.0
+                    if co_filled_qty > Decimal(0) and prior_exposure_usd > 0.0
                     else Decimal(str(scaled_decision_qty))
                 )
                 scaled_env_target_qty = (
@@ -1404,9 +1394,9 @@ class NautilusMcpServer:
                     scaled_env_target_qty,
                     total_decision_qty,
                 )
-                if co_filled_qty > Decimal("0"):
+                if co_filled_qty > Decimal(0):
                     approved_qty_cap = max(approved_qty_cap, co_filled_qty)
-            if approved_qty_cap <= Decimal("0"):
+            if approved_qty_cap <= Decimal(0):
                 raise McpPlanLockRejectedError(
                     f"Approved quantity cap for {sym} is non-positive: {approved_qty_cap}"
                 )
@@ -1448,13 +1438,13 @@ class NautilusMcpServer:
             else:
                 target_qty = max(co_filled_qty, min(scaled_env_target_qty, approved_qty_cap))
                 raw_sized_notional = min(
-                    scaled_env_notional if co_filled_qty <= Decimal("0") else float(req_env.target_notional_usd),
-                    scaled_dec_notional + (prior_exposure_usd if co_filled_qty > Decimal("0") else 0.0),
+                    scaled_env_notional if co_filled_qty <= Decimal(0) else float(req_env.target_notional_usd),
+                    scaled_dec_notional + (prior_exposure_usd if co_filled_qty > Decimal(0) else 0.0),
                     float(target_qty) * entry_ref,
                 )
             co_notional_clamped = False
-            co_unclamped_notional: Optional[float] = None
-            if co_filled_qty > Decimal("0") and entry_ref > 0.0:
+            co_unclamped_notional: float | None = None
+            if co_filled_qty > Decimal(0) and entry_ref > 0.0:
                 raw_sized_notional = max(raw_sized_notional, float(co_filled_qty) * entry_ref)
                 if raw_sized_notional > hard_notional_ceiling:
                     co_notional_clamped = True
@@ -1494,7 +1484,7 @@ class NautilusMcpServer:
                 daily_atr_14=req_env.daily_atr_14,
                 execution_spec=req_env.execution_spec,
             )
-            trace_atr: Optional[float] = (
+            trace_atr: float | None = (
                 float(req_env.daily_atr_14)
                 if req_env.daily_atr_14 is not None
                 else (
@@ -1564,7 +1554,7 @@ class NautilusMcpServer:
                 plan_id=resolved_plan_uuid,
                 sizing_trace=enriched_trace,
             )
-            if co_filled_qty > Decimal("0"):
+            if co_filled_qty > Decimal(0):
                 item_contract = replace(item_contract, filled_qty=co_filled_qty)
             locked_items.append(item_contract)
             sizing_decisions[sym] = {
@@ -1578,7 +1568,7 @@ class NautilusMcpServer:
 
             incremental_committed_usd = (
                 max(0.0, float(approved_notional) - prior_exposure_usd)
-                if co_filled_qty > Decimal("0")
+                if co_filled_qty > Decimal(0)
                 else float(approved_notional)
             )
             committed_by_symbol[sym] = committed_by_symbol.get(sym, 0.0) + incremental_committed_usd
@@ -1780,7 +1770,7 @@ class NautilusMcpServer:
                 },
             }
 
-    def _resolve_auth_token(self, explicit_token: Optional[str] = None) -> str:
+    def _resolve_auth_token(self, explicit_token: str | None = None) -> str:
         if explicit_token is not None:
             return str(explicit_token).strip()
         if self._auth_token is not None:
@@ -1791,7 +1781,7 @@ class NautilusMcpServer:
         self,
         host: str = "127.0.0.1",
         port: int = 0,
-        auth_token: Optional[str] = None,
+        auth_token: str | None = None,
     ) -> ThreadingHTTPServer:
         """Creates a `ThreadingHTTPServer` serving JSON-RPC MCP over HTTP POST `/mcp` and GET `/healthz`."""
         mcp_server = self
@@ -1802,7 +1792,7 @@ class NautilusMcpServer:
 
             def __init__(self) -> None:
                 self._queue: (
-                    "queue.Queue[Optional[Tuple[Callable[[], Any], concurrent.futures.Future[Any]]]]"
+                    queue.Queue[Tuple[Callable[[], Any], concurrent.futures.Future[Any]] | None]
                 ) = queue.Queue()
                 self._closed = False
                 self._lock = threading.Lock()
@@ -1975,16 +1965,17 @@ class NautilusMcpServer:
 
     _MAX_VERIFIED_ALPHA_EXPECTANCY_PCT: float = 0.50
 
-    def _query_authoritative_pg_alpha_expectancy_pct(self) -> Optional[float]:
-        """Resolves weight-averaged `holdout_expectancy_top5` for active medium-horizon
+    def _query_authoritative_pg_alpha_expectancy_pct(self) -> float | None:
+        """
+        Resolves weight-averaged `holdout_expectancy_top5` for active medium-horizon
         (`1d / h >= 20`) `alpha_factors` directly from PostgreSQL so MCP callers cannot
         spoof an inflated edge to bypass `ALPHA_SWING_EXECUTION` stress gates.
         """
         if not self._dsn:
             return None
+        import psycopg2
         from evolution_engine.alpha.shadow_ledger import CUSUM_QUARANTINE_R_H
         from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
-        import psycopg2
 
         conn = psycopg2.connect(self._dsn, connect_timeout=5)
         try:
@@ -2042,9 +2033,9 @@ class NautilusMcpServer:
         self,
         *,
         archetype_id: StrategyArchetypeId,
-        caller_value: Optional[float | str],
-    ) -> Optional[float]:
-        caller_edge: Optional[float] = None
+        caller_value: float | str | None,
+    ) -> float | None:
+        caller_edge: float | None = None
         if caller_value is not None and str(caller_value).strip() != "":
             try:
                 parsed = float(caller_value)
@@ -2108,12 +2099,12 @@ class NautilusMcpServer:
         risk_envelope: PlanRiskEnvelope,
         plan_item: PlanItemContract,
         bars: Sequence[Bar],
-        equities: Optional[Sequence[Equity]],
+        equities: Sequence[Equity] | None,
         effective_trials: int,
-        conditional_event_windows: Optional[Sequence[Any]] = None,
-        execution_spec: Optional[ExecutionSpec] = None,
-        daily_atr_14: Optional[Decimal] = None,
-        verified_alpha_expectancy_pct: Optional[float] = None,
+        conditional_event_windows: Sequence[Any] | None = None,
+        execution_spec: ExecutionSpec | None = None,
+        daily_atr_14: Decimal | None = None,
+        verified_alpha_expectancy_pct: float | None = None,
     ) -> StressFalsificationReport:
         if conditional_event_windows:
             norm_windows: List[Any] = []
@@ -2131,75 +2122,37 @@ class NautilusMcpServer:
                 else:
                     norm_windows.append(w)
 
-            cond_fn = getattr(falsifier, "run_conditional_swing_falsification", None)
-            if callable(cond_fn):
-                sig_params = inspect.signature(cond_fn).parameters
-                accepts_kwargs = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                )
-                candidate_kwargs: Dict[str, Any] = {
-                    "symbol": symbol,
-                    "strategy_config": strategy_config,
-                    "risk_envelope": risk_envelope,
-                    "plan_item": plan_item,
-                    "bars_by_symbol": {symbol: list(bars)},
-                    "bars": list(bars),
-                    "equities": list(equities) if equities is not None else None,
-                    "conditional_event_windows": norm_windows,
-                    "execution_spec": execution_spec,
-                    "daily_atr_14": daily_atr_14,
-                    "effective_trials": int(effective_trials),
-                }
-                call_kwargs = (
-                    candidate_kwargs
-                    if accepts_kwargs
-                    else {k: v for k, v in candidate_kwargs.items() if k in sig_params}
-                )
-                return cond_fn(**call_kwargs)
-
-            run_fn = falsifier.run_falsification
-            run_params = inspect.signature(run_fn).parameters
-            if "conditional_event_windows" in run_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in run_params.values()
-            ):
-                return run_fn(
-                    plan_item,
-                    bars=bars,
-                    equities=equities,
-                    effective_trials=effective_trials,
-                    conditional_event_windows=norm_windows,
-                )
-
-        run_fn = falsifier.run_falsification
-        run_params = inspect.signature(run_fn).parameters
-        if verified_alpha_expectancy_pct is not None and (
-            "verified_alpha_expectancy_pct" in run_params
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_params.values())
-        ):
-            return run_fn(
-                plan_item,
-                bars=bars,
-                equities=equities,
-                effective_trials=effective_trials,
-                verified_alpha_expectancy_pct=verified_alpha_expectancy_pct,
+            return falsifier.run_conditional_swing_falsification(
+                symbol=symbol,
+                strategy_config=strategy_config,
+                risk_envelope=risk_envelope,
+                plan_item=plan_item,
+                bars_by_symbol={symbol: list(bars)},
+                bars=list(bars),
+                equities=list(equities) if equities is not None else None,
+                conditional_event_windows=norm_windows,
+                execution_spec=execution_spec,
+                daily_atr_14=daily_atr_14,
+                effective_trials=int(effective_trials),
             )
 
-        return run_fn(
+        return falsifier.run_falsification(
             plan_item,
             bars=bars,
             equities=equities,
             effective_trials=effective_trials,
+            verified_alpha_expectancy_pct=verified_alpha_expectancy_pct,
         )
 
     @staticmethod
     def _resolve_execution_spec(
         *,
-        execution_spec: Optional[Mapping[str, Any]] = None,
-        params: Optional[Mapping[str, Any]] = None,
-        raw_envelope: Optional[Mapping[str, Any]] = None,
+        execution_spec: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        raw_envelope: Mapping[str, Any] | None = None,
         bar_timeframe: str = "15m",
     ) -> ExecutionSpec:
-        raw: Optional[Mapping[str, Any]] = None
+        raw: Mapping[str, Any] | None = None
         for candidate in (
             execution_spec,
             raw_envelope.get("execution_spec") if isinstance(raw_envelope, Mapping) else None,
@@ -2216,17 +2169,17 @@ class NautilusMcpServer:
         self,
         symbol: str,
         *,
-        raw_envelope: Optional[Mapping[str, Any]] = None,
-        raw_item: Optional[Mapping[str, Any]] = None,
+        raw_envelope: Mapping[str, Any] | None = None,
+        raw_item: Mapping[str, Any] | None = None,
         lookback_days: int = 60,
-        end_ns: Optional[int] = None,
-    ) -> Optional[Decimal]:
+        end_ns: int | None = None,
+    ) -> Decimal | None:
         for src in (raw_item, raw_envelope):
             if isinstance(src, Mapping) and src.get("daily_atr_14") is not None:
                 raw_val = src["daily_atr_14"]
                 if str(raw_val).strip() != "":
                     atr_dec = Decimal(str(raw_val))
-                    if atr_dec > Decimal("0"):
+                    if atr_dec > Decimal(0):
                         return atr_dec
 
         if self._bar_provider is None and self._datainfra_config is None:
@@ -2258,15 +2211,15 @@ class NautilusMcpServer:
     def _build_risk_envelope(
         self,
         symbol: str,
-        raw_envelope: Optional[Dict[str, Any]],
-        bars: Optional[Sequence[Bar]] = None,
+        raw_envelope: Dict[str, Any] | None,
+        bars: Sequence[Bar] | None = None,
         *,
-        trading_date: Optional[date] = None,
+        trading_date: date | None = None,
         bar_timeframe: str = "15m",
-        archetype_id: Optional[StrategyArchetypeId | str] = None,
-        atr_stop_multiplier: Optional[float] = None,
-        daily_atr_14: Optional[Decimal] = None,
-        execution_spec: Optional[ExecutionSpec] = None,
+        archetype_id: StrategyArchetypeId | str | None = None,
+        atr_stop_multiplier: float | None = None,
+        daily_atr_14: Decimal | None = None,
+        execution_spec: ExecutionSpec | None = None,
     ) -> PlanRiskEnvelope:
         risk_cfg = self._system_config.risk
         exec_cfg = self._system_config.execution
@@ -2276,8 +2229,8 @@ class NautilusMcpServer:
             if archetype_id is not None
             else Decimal(str(exec_cfg.limit_collar_atr))
         )
-        risk_per_trade_frac = Decimal(str(risk_cfg.risk_per_trade_pct)) / Decimal("100")
-        max_single_name_frac = Decimal(str(risk_cfg.max_single_name_pct)) / Decimal("100")
+        risk_per_trade_frac = Decimal(str(risk_cfg.risk_per_trade_pct)) / Decimal(100)
+        max_single_name_frac = Decimal(str(risk_cfg.max_single_name_pct)) / Decimal(100)
         ttl_bars = max(1, int(exec_cfg.entry_ttl_bars))
         ny_tz = ZoneInfo("America/New_York")
 
@@ -2289,7 +2242,7 @@ class NautilusMcpServer:
             )
         elif bars:
             max_ts_ns = max(int(b.ts_init) for b in bars)
-            last_bar_dt = datetime.fromtimestamp(max_ts_ns / 1_000_000_000.0, tz=timezone.utc)
+            last_bar_dt = datetime.fromtimestamp(max_ts_ns / 1_000_000_000.0, tz=UTC)
             inferred_date = last_bar_dt.astimezone(ny_tz).date()
             default_valid_until = max(
                 last_bar_dt,
@@ -2301,7 +2254,7 @@ class NautilusMcpServer:
                 ),
             )
         else:
-            now_utc = datetime.now(timezone.utc)
+            now_utc = datetime.now(UTC)
             inferred_date = now_utc.astimezone(ny_tz).date()
             default_valid_until = compute_intraday_entry_valid_until(
                 trading_date=inferred_date,
@@ -2331,7 +2284,7 @@ class NautilusMcpServer:
             raw_d = str(raw_envelope["daily_atr_14"]).strip()
             if raw_d:
                 cand_d = Decimal(raw_d)
-                if cand_d > Decimal("0"):
+                if cand_d > Decimal(0):
                     eff_daily_atr_14 = cand_d
         eff_exec_spec = execution_spec or self._resolve_execution_spec(
             raw_envelope=raw_envelope,
@@ -2404,7 +2357,7 @@ class NautilusMcpServer:
                         if raw_envelope.get(ref_k) is not None:
                             ref_px_val = float(raw_envelope[ref_k])
                             break
-                    if ref_px_val <= 0.0 and target_qty > Decimal("0") and target_notional > Decimal("0"):
+                    if ref_px_val <= 0.0 and target_qty > Decimal(0) and target_notional > Decimal(0):
                         ref_px_val = float(target_notional / target_qty)
                     if ref_px_val > 0.0 and (
                         str(raw_envelope.get("atr_timeframe") or "").strip().lower() == "15m"
@@ -2447,11 +2400,11 @@ class NautilusMcpServer:
 
             vu_raw = raw_envelope.get("valid_until")
             if isinstance(vu_raw, datetime):
-                valid_until = vu_raw if vu_raw.tzinfo else vu_raw.replace(tzinfo=timezone.utc)
+                valid_until = vu_raw if vu_raw.tzinfo else vu_raw.replace(tzinfo=UTC)
             elif isinstance(vu_raw, str) and vu_raw.strip():
                 parsed_vu = datetime.fromisoformat(vu_raw.strip())
                 valid_until = (
-                    parsed_vu if parsed_vu.tzinfo else parsed_vu.replace(tzinfo=timezone.utc)
+                    parsed_vu if parsed_vu.tzinfo else parsed_vu.replace(tzinfo=UTC)
                 )
             else:
                 valid_until = default_valid_until
@@ -2512,8 +2465,8 @@ class NautilusMcpServer:
         symbol: str,
         strategy_config: ArchetypeStrategyConfig,
         risk_envelope: PlanRiskEnvelope,
-        plan_id: Optional[UUID] = None,
-        sizing_trace: Optional[Dict[str, Any]] = None,
+        plan_id: UUID | None = None,
+        sizing_trace: Dict[str, Any] | None = None,
     ) -> PlanItemContract:
         venue = (
             strategy_config.instrument_id.split(".", 1)[1].strip().upper()
@@ -2554,11 +2507,11 @@ class NautilusMcpServer:
                 float(raw_env["entry_price_band_low"])
                 + float(raw_env["entry_price_band_high"])
             )
-        if req_env.target_qty > Decimal("0"):
+        if req_env.target_qty > Decimal(0):
             implied = float(req_env.target_notional_usd / req_env.target_qty)
             if implied > 0.0:
                 return implied
-        if req_env.take_profit_price is not None and req_env.take_profit_price > Decimal("0"):
+        if req_env.take_profit_price is not None and req_env.take_profit_price > Decimal(0):
             return 0.5 * (
                 float(req_env.initial_stop_price) + float(req_env.take_profit_price)
             )
@@ -2570,7 +2523,7 @@ class NautilusMcpServer:
         self,
         *,
         increment: int = 1,
-        explicit_trials: Optional[int] = None,
+        explicit_trials: int | None = None,
     ) -> int:
         with self._lock:
             self._cumulative_trials += max(1, int(increment))
@@ -2643,7 +2596,7 @@ class NautilusMcpServer:
     def _load_current_portfolio_exposure(
         self,
         *,
-        trading_date: Optional[date] = None,
+        trading_date: date | None = None,
         market: str = "US_EQUITY",
     ) -> Dict[str, Any]:
         cap_float = float(self._capital_basis_usd)
@@ -3004,8 +2957,8 @@ class NautilusMcpServer:
         symbol: str,
         bar_timeframe: str,
         lookback_days: int = 60,
-        start_ns: Optional[int] = None,
-        end_ns: Optional[int] = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
     ) -> List[Bar]:
         if self._bar_provider is not None:
             bars = list(self._bar_provider(symbol, bar_timeframe, lookback_days))
@@ -3052,11 +3005,11 @@ class NautilusMcpServer:
     def _resolve_bars_and_equities_for_contract(
         self,
         strategy_config: ArchetypeStrategyConfig,
-        start_date: Optional[str] = None,
-        end_date: Optional[str] = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
         lookback_days: int = 60,
-        execution_spec: Optional[ExecutionSpec] = None,
-    ) -> Tuple[List[Bar], Optional[List[Equity]]]:
+        execution_spec: ExecutionSpec | None = None,
+    ) -> Tuple[List[Bar], List[Equity] | None]:
         start_ns = _parse_date_to_ns(start_date, end_of_day=False)
         end_ns = _parse_date_to_ns(end_date, end_of_day=True)
 
@@ -3177,9 +3130,9 @@ class NautilusMcpServer:
 
 
 def create_production_mcp_server(
-    dsn: Optional[str] = None,
-    environment: Optional[str] = None,
-    live_healthz_url: Optional[str] = None,
+    dsn: str | None = None,
+    environment: str | None = None,
+    live_healthz_url: str | None = None,
 ) -> NautilusMcpServer:
     """Instantiates `NautilusMcpServer` backed by PostgreSQL and `DataInfraConfig`."""
     resolved_dsn = resolve_database_dsn(dsn)

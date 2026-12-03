@@ -4,18 +4,30 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from datetime import timedelta
+from decimal import ROUND_CEILING
+from decimal import ROUND_FLOOR
+from decimal import ROUND_HALF_EVEN
+from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Dict, Mapping, Optional
+from typing import Any
+from typing import Dict
+from typing import Mapping
 from urllib.parse import urlparse
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from evolution_engine.config_center.envelope import Envelope, load_envelope
+from evolution_engine.config_center.envelope import Envelope
+from evolution_engine.config_center.envelope import load_envelope
 from evolution_engine.config_center.schema import SystemConfig
+
 
 NY_SESSION_TZ = ZoneInfo("America/New_York")
 
@@ -45,11 +57,12 @@ def compute_intraday_entry_valid_until(
     bar_timeframe: str = "15m",
     entry_ttl_bars: int = 2,
     *,
-    rth_open_utc: Optional[datetime] = None,
-    rth_close_utc: Optional[datetime] = None,
-    anchor_ts_utc: Optional[datetime] = None,
+    rth_open_utc: datetime | None = None,
+    rth_close_utc: datetime | None = None,
+    anchor_ts_utc: datetime | None = None,
 ) -> datetime:
-    """Computes the intraday entry `valid_until` UTC timestamp for a daily `TradingPlan` item.
+    """
+    Computes the intraday entry `valid_until` UTC timestamp for a daily `TradingPlan` item.
 
     Converts `entry_ttl_bars` into `entry_ttl_bars * bar_timeframe` duration anchored at
     regular trading hours open (`09:30:00 America/New_York`, or `anchor_ts_utc` when within RTH)
@@ -65,12 +78,12 @@ def compute_intraday_entry_valid_until(
             0,
             tzinfo=NY_SESSION_TZ,
         )
-        open_utc = rth_open_et.astimezone(timezone.utc)
+        open_utc = rth_open_et.astimezone(UTC)
     else:
         open_utc = (
-            rth_open_utc.astimezone(timezone.utc)
+            rth_open_utc.astimezone(UTC)
             if rth_open_utc.tzinfo is not None
-            else rth_open_utc.replace(tzinfo=timezone.utc)
+            else rth_open_utc.replace(tzinfo=UTC)
         )
 
     if rth_close_utc is None:
@@ -83,16 +96,15 @@ def compute_intraday_entry_valid_until(
             0,
             tzinfo=NY_SESSION_TZ,
         )
-        close_utc = rth_close_et.astimezone(timezone.utc)
+        close_utc = rth_close_et.astimezone(UTC)
     else:
         close_utc = (
-            rth_close_utc.astimezone(timezone.utc)
+            rth_close_utc.astimezone(UTC)
             if rth_close_utc.tzinfo is not None
-            else rth_close_utc.replace(tzinfo=timezone.utc)
+            else rth_close_utc.replace(tzinfo=UTC)
         )
 
-    if close_utc < open_utc:
-        close_utc = open_utc
+    close_utc = max(close_utc, open_utc)
 
     tf_key = str(bar_timeframe or "15m").strip()
     bar_delta = BAR_TIMEFRAME_DELTAS.get(tf_key, timedelta(minutes=15))
@@ -103,9 +115,9 @@ def compute_intraday_entry_valid_until(
 
     if anchor_ts_utc is not None:
         norm_anchor = (
-            anchor_ts_utc.astimezone(timezone.utc)
+            anchor_ts_utc.astimezone(UTC)
             if anchor_ts_utc.tzinfo is not None
-            else anchor_ts_utc.replace(tzinfo=timezone.utc)
+            else anchor_ts_utc.replace(tzinfo=UTC)
         )
         start_anchor = (
             open_utc if norm_anchor < open_utc else min(norm_anchor, close_utc)
@@ -144,7 +156,8 @@ def assert_paper_mode_for_manual_item(
     symbol: str = "",
     item_id: Any = "",
 ) -> None:
-    """Fail-closed execution-side PAPER-only allowlist guard for `OPERATOR_MANUAL_PAPER` items.
+    """
+    Fail-closed execution-side PAPER-only allowlist guard for `OPERATOR_MANUAL_PAPER` items.
 
     Requires at least one canonical trading-mode env var to be explicitly set to `PAPER`,
     zero non-PAPER/conflicting mode tokens (`LIVE`/`PROD`/`PRODUCTION`/unknown), and zero
@@ -213,7 +226,8 @@ MEAN_REVERSION_LIMIT_COLLAR_ATR = Decimal("0.10")
 def default_limit_collar_atr_for_archetype(
     archetype_id: StrategyArchetypeId | str,
 ) -> Decimal:
-    """Returns the canonical limit collar ATR multiplier for `archetype_id`:
+    """
+    Returns the canonical limit collar ATR multiplier for `archetype_id`:
     - `0.25` for breakout/momentum archetypes (`TREND_MOMENTUM`, `VOLATILITY_BREAKOUT`)
       and medium-horizon swing execution (`ALPHA_SWING_EXECUTION`)
     - `0.10` for mean reversion (`MEAN_REVERSION`)
@@ -265,10 +279,11 @@ def rule_612_tick_size(price: Decimal) -> Decimal:
 def quantize_price_rule_612(
     price: Decimal,
     *,
-    side: Optional[PlanSide | str] = None,
-    tick_size: Optional[Decimal] = None,
+    side: PlanSide | str | None = None,
+    tick_size: Decimal | None = None,
 ) -> Decimal:
-    """Quantizes `price` per Reg NMS Rule 612 (or explicit `tick_size`).
+    """
+    Quantizes `price` per Reg NMS Rule 612 (or explicit `tick_size`).
 
     When `side` is supplied, floors BUY (`LONG`) prices and ceils SELL (`SHORT`) prices
     so directional collars never become more aggressive than the unrounded limit.
@@ -277,7 +292,7 @@ def quantize_price_rule_612(
     px = _to_decimal(price, "price")
     if tick_size is not None:
         tick = _to_decimal(tick_size, "tick_size")
-        if tick <= Decimal("0"):
+        if tick <= Decimal(0):
             raise PlanContractValidationError(f"tick_size must be > 0, got {tick}")
     else:
         tick = rule_612_tick_size(px)
@@ -325,8 +340,10 @@ class ExecutionSpec:
 
     trigger_policy: TriggerPolicy = TriggerPolicy.FIRST_WINDOW_IMMEDIATE
     exec_algorithm: ExecAlgorithm = ExecAlgorithm.COLLARED_TWAP
-    window_quantile: Optional[Decimal] = None
+    window_quantile: Decimal | None = None
     bar_timeframe: str = "15m"
+    twap_horizon_secs: float = 900.0
+    twap_interval_secs: float = 60.0
 
     def __post_init__(self) -> None:
         raw_tp = (
@@ -357,7 +374,7 @@ class ExecutionSpec:
 
         if self.window_quantile is not None and str(self.window_quantile).strip() != "":
             wq = _to_decimal(self.window_quantile, "window_quantile")
-            if not (Decimal("0") < wq < Decimal("1")):
+            if not (Decimal(0) < wq < Decimal(1)):
                 raise PlanContractValidationError(
                     f"window_quantile ({wq}) must be in (0, 1)"
                 )
@@ -372,6 +389,20 @@ class ExecutionSpec:
             )
         object.__setattr__(self, "bar_timeframe", tf)
 
+        for field_name, raw_val in (
+            ("twap_horizon_secs", self.twap_horizon_secs),
+            ("twap_interval_secs", self.twap_interval_secs),
+        ):
+            if isinstance(raw_val, bool) or raw_val is None:
+                raise PlanContractValidationError(f"{field_name} must be a finite float > 0, got {raw_val!r}")
+            try:
+                parsed = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise PlanContractValidationError(f"{field_name} must be numeric, got {raw_val!r}") from exc
+            if not (math.isfinite(parsed) and parsed > 0.0):
+                raise PlanContractValidationError(f"{field_name} must be finite and > 0, got {parsed!r}")
+            object.__setattr__(self, field_name, parsed)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "trigger_policy": self.trigger_policy.value,
@@ -380,12 +411,14 @@ class ExecutionSpec:
                 float(self.window_quantile) if self.window_quantile is not None else None
             ),
             "bar_timeframe": self.bar_timeframe,
+            "twap_horizon_secs": float(self.twap_horizon_secs),
+            "twap_interval_secs": float(self.twap_interval_secs),
         }
 
     @classmethod
     def from_dict(
         cls,
-        data: Optional[Mapping[str, Any]],
+        data: Mapping[str, Any] | None,
         *,
         default_bar_timeframe: str = "15m",
     ) -> ExecutionSpec:
@@ -399,6 +432,8 @@ class ExecutionSpec:
         raw_ea = data.get("exec_algorithm") or ExecAlgorithm.COLLARED_TWAP.value
         raw_wq = data.get("window_quantile")
         raw_tf = data.get("bar_timeframe") or default_bar_timeframe
+        raw_horizon = data.get("twap_horizon_secs")
+        raw_interval = data.get("twap_interval_secs")
         return cls(
             trigger_policy=TriggerPolicy(str(raw_tp).strip().upper()),
             exec_algorithm=ExecAlgorithm(str(raw_ea).strip().upper()),
@@ -408,6 +443,8 @@ class ExecutionSpec:
                 else None
             ),
             bar_timeframe=str(raw_tf).strip(),
+            twap_horizon_secs=900.0 if raw_horizon is None else raw_horizon,
+            twap_interval_secs=60.0 if raw_interval is None else raw_interval,
         )
 
 
@@ -425,7 +462,8 @@ def _to_decimal(val: Any, field_name: str) -> Decimal:
 
 @dataclass(frozen=True)
 class ArchetypeStrategyConfig:
-    """Regime-calibrated, empirical-distribution-driven parameters for a pre-audited Strategy archetype.
+    """
+    Regime-calibrated, empirical-distribution-driven parameters for a pre-audited Strategy archetype.
 
     All thresholds are expressed as rolling empirical quantiles or volatility-scaled Z-scores/ATR multipliers
     (strictly adhering to Red Line R9: zero static retail magic numbers).
@@ -502,7 +540,7 @@ class ArchetypeStrategyConfig:
             raise PlanContractValidationError(
                 f"exit_quantile_threshold ({self.exit_quantile_threshold}) must be in [0.001, entry_quantile_threshold)"
             )
-        if self.atr_stop_multiplier <= Decimal("0"):
+        if self.atr_stop_multiplier <= Decimal(0):
             raise PlanContractValidationError(
                 f"atr_stop_multiplier ({self.atr_stop_multiplier}) must be > 0"
             )
@@ -562,39 +600,39 @@ class MarketableLimitCollar:
         object.__setattr__(
             self, "limit_collar_atr", _to_decimal(self.limit_collar_atr, "limit_collar_atr")
         )
-        if self.limit_collar_pct < Decimal("0"):
+        if self.limit_collar_pct < Decimal(0):
             raise PlanContractValidationError("limit_collar_pct must be >= 0")
-        if self.limit_collar_atr < Decimal("0"):
+        if self.limit_collar_atr < Decimal(0):
             raise PlanContractValidationError("limit_collar_atr must be >= 0")
 
     def compute_worst_limit_price(
         self,
         side: PlanSide,
         reference_price: Decimal,
-        atr: Optional[Decimal] = None,
+        atr: Decimal | None = None,
         *,
-        daily_atr_14: Optional[Decimal] = None,
-        tick_size: Optional[Decimal] = None,
+        daily_atr_14: Decimal | None = None,
+        tick_size: Decimal | None = None,
     ) -> Decimal:
         """Compute the worst permissible limit price per Reg NMS Rule 612 (`$0.0001` < `$1.00`, `$0.01` >= `$1.00`)."""
         ref_px = _to_decimal(reference_price, "reference_price")
-        if ref_px <= Decimal("0"):
+        if ref_px <= Decimal(0):
             raise PlanContractValidationError(f"reference_price must be > 0, got {ref_px}")
 
-        pct_offset = ref_px * (self.limit_collar_pct / Decimal("100"))
+        pct_offset = ref_px * (self.limit_collar_pct / Decimal(100))
         eff_atr = atr
         if eff_atr is None and daily_atr_14 is not None:
             cand_daily = _to_decimal(daily_atr_14, "daily_atr_14")
-            if cand_daily > Decimal("0"):
+            if cand_daily > Decimal(0):
                 eff_atr = cand_daily
         if eff_atr is not None:
             atr_dec = _to_decimal(eff_atr, "atr")
-            if atr_dec < Decimal("0"):
+            if atr_dec < Decimal(0):
                 raise PlanContractValidationError(f"atr must be >= 0, got {atr_dec}")
             atr_offset = atr_dec * self.limit_collar_atr
             allowed_offset = (
                 min(pct_offset, atr_offset)
-                if self.limit_collar_atr > Decimal("0")
+                if self.limit_collar_atr > Decimal(0)
                 else pct_offset
             )
         else:
@@ -623,7 +661,7 @@ class MarketableLimitCollar:
 
 def default_limit_collar_for_archetype(
     archetype_id: StrategyArchetypeId | str,
-    limit_collar_pct: Optional[Decimal | float | str] = None,
+    limit_collar_pct: Decimal | float | str | None = None,
 ) -> MarketableLimitCollar:
     """Constructs the canonical `MarketableLimitCollar` for `archetype_id`."""
     eff_pct = (
@@ -647,10 +685,10 @@ class PlanRiskEnvelope:
     target_notional_usd: Decimal
     max_risk_budget_usd: Decimal
     initial_stop_price: Decimal
-    take_profit_price: Optional[Decimal]
+    take_profit_price: Decimal | None
     collar: MarketableLimitCollar
     valid_until: datetime
-    daily_atr_14: Optional[Decimal] = None
+    daily_atr_14: Decimal | None = None
     execution_spec: ExecutionSpec = field(default_factory=ExecutionSpec)
 
     def __post_init__(self) -> None:
@@ -682,7 +720,7 @@ class PlanRiskEnvelope:
             )
         if self.daily_atr_14 is not None and str(self.daily_atr_14).strip() != "":
             atr_dec = _to_decimal(self.daily_atr_14, "daily_atr_14")
-            if atr_dec <= Decimal("0"):
+            if atr_dec <= Decimal(0):
                 raise PlanContractValidationError(
                     f"daily_atr_14 must be > 0 when provided, got {atr_dec}"
                 )
@@ -706,46 +744,46 @@ class PlanRiskEnvelope:
     @property
     def reference_price(self) -> Decimal:
         """Implied plan reference price (`target_notional_usd / target_qty`)."""
-        if self.target_qty > Decimal("0"):
+        if self.target_qty > Decimal(0):
             return self.target_notional_usd / self.target_qty
-        return Decimal("0")
+        return Decimal(0)
 
     @property
     def limit_collar_pct(self) -> Decimal:
         if "limit_collar_pct" in self.__dict__:
             return _to_decimal(self.__dict__["limit_collar_pct"], "limit_collar_pct")
-        return self.collar.limit_collar_pct if self.collar is not None else Decimal("0")
+        return self.collar.limit_collar_pct if self.collar is not None else Decimal(0)
 
     @property
     def limit_collar_atr(self) -> Decimal:
         if "limit_collar_atr" in self.__dict__:
             return _to_decimal(self.__dict__["limit_collar_atr"], "limit_collar_atr")
-        return self.collar.limit_collar_atr if self.collar is not None else Decimal("0")
+        return self.collar.limit_collar_atr if self.collar is not None else Decimal(0)
 
     def validate_intrinsic(self) -> None:
-        if self.target_qty <= Decimal("0"):
+        if self.target_qty <= Decimal(0):
             raise PlanContractValidationError(f"target_qty must be > 0, got {self.target_qty}")
-        if self.approved_qty_cap < Decimal("0") or self.approved_qty_cap > self.target_qty:
+        if self.approved_qty_cap < Decimal(0) or self.approved_qty_cap > self.target_qty:
             raise PlanContractValidationError(
                 f"approved_qty_cap ({self.approved_qty_cap}) must be in [0, target_qty ({self.target_qty})]"
             )
-        if self.target_notional_usd <= Decimal("0"):
+        if self.target_notional_usd <= Decimal(0):
             raise PlanContractValidationError(
                 f"target_notional_usd must be > 0, got {self.target_notional_usd}"
             )
         if (
-            self.max_risk_budget_usd <= Decimal("0")
+            self.max_risk_budget_usd <= Decimal(0)
             or self.max_risk_budget_usd > self.target_notional_usd
         ):
             raise PlanContractValidationError(
                 f"max_risk_budget_usd ({self.max_risk_budget_usd}) must be in (0, target_notional_usd ({self.target_notional_usd})]"
             )
-        if self.initial_stop_price <= Decimal("0"):
+        if self.initial_stop_price <= Decimal(0):
             raise PlanContractValidationError(
                 f"initial_stop_price must be > 0, got {self.initial_stop_price}"
             )
         if self.take_profit_price is not None:
-            if self.take_profit_price <= Decimal("0"):
+            if self.take_profit_price <= Decimal(0):
                 raise PlanContractValidationError("take_profit_price must be > 0")
             if self.side == PlanSide.LONG and self.take_profit_price <= self.initial_stop_price:
                 raise PlanContractValidationError(
@@ -758,8 +796,8 @@ class PlanRiskEnvelope:
 
     def validate_against_safety_envelope(
         self,
-        safety_envelope: Optional[Envelope] = None,
-        total_equity_usd: Optional[Decimal] = None,
+        safety_envelope: Envelope | None = None,
+        total_equity_usd: Decimal | None = None,
     ) -> None:
         """Fail-closed validation against `config/risk_envelope.json` hard bounds."""
         env = safety_envelope or load_envelope()
@@ -794,18 +832,18 @@ class PlanRiskEnvelope:
 
         if total_equity_usd is not None:
             eq = _to_decimal(total_equity_usd, "total_equity_usd")
-            if eq <= Decimal("0"):
+            if eq <= Decimal(0):
                 raise PlanContractValidationError(f"total_equity_usd must be > 0, got {eq}")
 
             single_name_bounds = num.get("risk.max_single_name_pct", {"min": 0.5, "max": 20.0})
-            max_single_name_usd = eq * (Decimal(str(single_name_bounds["max"])) / Decimal("100"))
+            max_single_name_usd = eq * (Decimal(str(single_name_bounds["max"])) / Decimal(100))
             if self.target_notional_usd > max_single_name_usd:
                 raise PlanContractValidationError(
                     f"target_notional_usd ({self.target_notional_usd}) exceeds max_single_name_pct cap ({max_single_name_usd})"
                 )
 
             risk_per_trade_bounds = num.get("risk.risk_per_trade_pct", {"min": 0.05, "max": 2.0})
-            max_risk_per_trade_usd = eq * (Decimal(str(risk_per_trade_bounds["max"])) / Decimal("100"))
+            max_risk_per_trade_usd = eq * (Decimal(str(risk_per_trade_bounds["max"])) / Decimal(100))
             if self.max_risk_budget_usd > max_risk_per_trade_usd:
                 raise PlanContractValidationError(
                     f"max_risk_budget_usd ({self.max_risk_budget_usd}) exceeds risk_per_trade_pct cap ({max_risk_per_trade_usd})"
@@ -814,7 +852,7 @@ class PlanRiskEnvelope:
     def with_reduced_qty_cap(self, new_cap: Decimal) -> PlanRiskEnvelope:
         """Return a new PlanRiskEnvelope with a monotonically reduced `approved_qty_cap`."""
         cap_dec = _to_decimal(new_cap, "new_cap")
-        if cap_dec < Decimal("0"):
+        if cap_dec < Decimal(0):
             raise PlanContractValidationError(f"approved_qty_cap cannot be negative: {cap_dec}")
         if cap_dec > self.approved_qty_cap:
             raise PlanContractValidationError(
@@ -856,7 +894,8 @@ class PlanRiskEnvelope:
 
 @dataclass(frozen=True)
 class PlanItemContract:
-    """The 1:1 Isomorphic Trading Plan Item Contract (`StrategyConfig + PlanRiskEnvelope`).
+    """
+    The 1:1 Isomorphic Trading Plan Item Contract (`StrategyConfig + PlanRiskEnvelope`).
 
     Used identically by `IsomorphicBacktestRunner` (pre-market `nautilus-mcp` validation)
     and `LiveNode` (`PreTradeRiskGate` + `CollaredTwapExecAlgorithm` + `Strategy` live execution).
@@ -873,11 +912,11 @@ class PlanItemContract:
     risk_envelope: PlanRiskEnvelope
     sizing_trace: Mapping[str, Any]
     status: str = "ARMED"
-    filled_qty: Decimal = Decimal("0")
-    reserved_notional_usd: Decimal = Decimal("0")
-    carry_over_status: Optional[str] = None
-    daily_atr_14: Optional[Decimal] = None
-    execution_spec: Optional[ExecutionSpec] = None
+    filled_qty: Decimal = Decimal(0)
+    reserved_notional_usd: Decimal = Decimal(0)
+    carry_over_status: str | None = None
+    daily_atr_14: Decimal | None = None
+    execution_spec: ExecutionSpec | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.item_id, UUID):
@@ -902,10 +941,10 @@ class PlanItemContract:
         object.__setattr__(self, "sizing_trace", MappingProxyType(raw_trace))
 
         # Synchronize daily_atr_14 between PlanItemContract and PlanRiskEnvelope
-        resolved_atr: Optional[Decimal] = self.risk_envelope.daily_atr_14
+        resolved_atr: Decimal | None = self.risk_envelope.daily_atr_14
         if self.daily_atr_14 is not None and str(self.daily_atr_14).strip() != "":
             item_atr = _to_decimal(self.daily_atr_14, "daily_atr_14")
-            if item_atr <= Decimal("0"):
+            if item_atr <= Decimal(0):
                 raise PlanContractValidationError(
                     f"daily_atr_14 must be > 0 when provided, got {item_atr}"
                 )
@@ -957,7 +996,7 @@ class PlanItemContract:
     def max_new_orders(self) -> int:
         """Maximum number of new entry orders permitted for this item (`0` when exit-only/carry-over)."""
         if (
-            self.risk_envelope.approved_qty_cap <= Decimal("0")
+            self.risk_envelope.approved_qty_cap <= Decimal(0)
             or str(self.carry_over_status or "").strip().upper()
             in ("CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT")
         ):
@@ -972,8 +1011,8 @@ class PlanItemContract:
 
     def validate(
         self,
-        safety_envelope: Optional[Envelope] = None,
-        total_equity_usd: Optional[Decimal] = None,
+        safety_envelope: Envelope | None = None,
+        total_equity_usd: Decimal | None = None,
     ) -> None:
         self.strategy_config.validate()
         self.risk_envelope.validate_against_safety_envelope(
@@ -989,7 +1028,7 @@ class PlanItemContract:
         """Serialize the isomorphic `StrategyConfig`, `MarketableLimitCollar`, and `ExecutionSpec` into `trigger_spec`."""
         ref_px = (
             float(self.risk_envelope.target_notional_usd / self.risk_envelope.target_qty)
-            if self.risk_envelope.target_qty > Decimal("0")
+            if self.risk_envelope.target_qty > Decimal(0)
             else 0.0
         )
         daily_atr_val = float(self.daily_atr_14) if self.daily_atr_14 is not None else None
@@ -1061,7 +1100,7 @@ class PlanItemContract:
             if raw_daily_atr is not None and str(raw_daily_atr).strip() != ""
             else None
         )
-        if daily_atr_14 is not None and daily_atr_14 <= Decimal("0"):
+        if daily_atr_14 is not None and daily_atr_14 <= Decimal(0):
             raise PlanContractValidationError(
                 f"daily_atr_14 must be > 0 when present, got {daily_atr_14}"
             )
@@ -1096,7 +1135,7 @@ class PlanItemContract:
         if isinstance(valid_until, str):
             valid_until = datetime.fromisoformat(valid_until)
         if valid_until.tzinfo is None:
-            valid_until = valid_until.replace(tzinfo=timezone.utc)
+            valid_until = valid_until.replace(tzinfo=UTC)
 
         side = PlanSide(str(row["side"]).lower())
         init_stop_raw = row.get("initial_stop_price")
@@ -1104,20 +1143,20 @@ class PlanItemContract:
         init_stop = (
             _to_decimal(init_stop_raw, "initial_stop_price")
             if init_stop_raw is not None and str(init_stop_raw).strip() != ""
-            else Decimal("0")
+            else Decimal(0)
         )
         curr_stop = (
             _to_decimal(curr_stop_raw, "current_stop_price")
             if curr_stop_raw is not None and str(curr_stop_raw).strip() != ""
-            else Decimal("0")
+            else Decimal(0)
         )
-        if init_stop > Decimal("0") and curr_stop > Decimal("0"):
+        if init_stop > Decimal(0) and curr_stop > Decimal(0):
             effective_stop = (
                 max(init_stop, curr_stop)
                 if side == PlanSide.LONG
                 else min(init_stop, curr_stop)
             )
-        elif curr_stop > Decimal("0"):
+        elif curr_stop > Decimal(0):
             effective_stop = curr_stop
         else:
             effective_stop = _to_decimal(row["initial_stop_price"], "initial_stop_price")
@@ -1128,9 +1167,7 @@ class PlanItemContract:
             else None
         )
         if tp_price is not None:
-            if side == PlanSide.LONG and tp_price <= effective_stop:
-                tp_price = None
-            elif side == PlanSide.SHORT and tp_price >= effective_stop:
+            if (side == PlanSide.LONG and tp_price <= effective_stop) or (side == PlanSide.SHORT and tp_price >= effective_stop):
                 tp_price = None
 
         risk_env = PlanRiskEnvelope(

@@ -1,4 +1,5 @@
-"""Offline 3x2 Pooled Regime Panel Calibrator & FrozenRegimeParamTable Repository (SPEC-0006 §2.2).
+"""
+Offline 3x2 Pooled Regime Panel Calibrator & FrozenRegimeParamTable Repository (SPEC-0006 §2.2).
 
 Replaces pre-market single-stock parameter grid optimization with offline pooled
 regime calibration across 3x2 volatility-liquidity buckets:
@@ -16,75 +17,82 @@ regime calibration across 3x2 volatility-liquidity buckets:
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
-from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
-from enum import Enum
 import json
 import logging
 import math
 import multiprocessing
 import os
+import re
 import statistics
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from enum import Enum
+from typing import Any
+from typing import Callable
+from typing import Dict
+from typing import List
+from typing import Mapping
+from typing import Sequence
+from typing import Tuple
 from zoneinfo import ZoneInfo
 
 import psycopg2
-from psycopg2.extras import Json
-from scipy.stats import t as _student_t
-
-from evolution_engine.alpha.stats_gates import (
-    MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS,
-    apply_benjamini_yekutieli_fdr_gate,
-    compute_by_harmonic_factor,
-    compute_newey_west_long_run_std,
-)
-from evolution_engine.common.rsi_kill_switches import (
-    FLAG_FREEZE_RSI_PROPOSALS,
-    is_pg_kill_switch_active,
-)
+from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
+from evolution_engine.alpha.stats_gates import apply_benjamini_yekutieli_fdr_gate
+from evolution_engine.alpha.stats_gates import compute_by_harmonic_factor
+from evolution_engine.alpha.stats_gates import compute_newey_west_long_run_std
+from evolution_engine.common.rsi_kill_switches import FLAG_FREEZE_RSI_PROPOSALS
+from evolution_engine.common.rsi_kill_switches import is_pg_kill_switch_active
 from evolution_engine.config_center.envelope import load_envelope
 from evolution_engine.config_center.schema import SystemConfig
 from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
 from market_data_service.store.clickhouse_store import _MIN_TRADABLE_RAW_PRICE
-from nautilus_trader.model import Bar, BarType, Price, Quantity
-from nautilus_trader.quant.contracts.models import (
-    PENNY_TICK_RULE_612,
-    ArchetypeStrategyConfig,
-    ExecAlgorithm,
-    ExecutionSpec,
-    MarketableLimitCollar,
-    PlanItemContract,
-    PlanRiskEnvelope,
-    PlanSide,
-    StrategyArchetypeId,
-    TriggerPolicy,
-    default_limit_collar_atr_for_archetype,
-    rule_612_tick_size,
-)
-from nautilus_trader.quant.nodes.backtest_runner import (
-    MAX_LIMIT_COLLAR_MISSED_FILL_RATE,
-    IsomorphicBacktestRunner,
-    StressFalsificationReport,
-    StressFalsifier,
-    _bar_step_ns,
-    _normal_ppf,
-    _sort_bars_deterministic,
-    compute_per_period_deflated_sharpe_ratio,
-    compute_rth_bar_close_ns,
-)
-from nautilus_trader.quant.strategies.empirical import (
-    empirical_rank_quantile,
-    rolling_atr,
-    rolling_linear_slope,
-    rolling_mad_zscore,
-    rolling_mean,
-    rolling_std,
-    rolling_vwap,
-)
+from psycopg2.extras import Json
+from scipy.stats import t as _student_t
+
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.quant.contracts.models import PENNY_TICK_RULE_612
+from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
+from nautilus_trader.quant.contracts.models import ExecAlgorithm
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import MarketableLimitCollar
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.contracts.models import TriggerPolicy
+from nautilus_trader.quant.contracts.models import default_limit_collar_atr_for_archetype
+from nautilus_trader.quant.contracts.models import rule_612_tick_size
+from nautilus_trader.quant.nodes.backtest_runner import MAX_LIMIT_COLLAR_MISSED_FILL_RATE
+from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
+from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
+from nautilus_trader.quant.nodes.backtest_runner import StressFalsifier
+from nautilus_trader.quant.nodes.backtest_runner import _bar_step_ns
+from nautilus_trader.quant.nodes.backtest_runner import _normal_ppf
+from nautilus_trader.quant.nodes.backtest_runner import _sort_bars_deterministic
+from nautilus_trader.quant.nodes.backtest_runner import compute_per_period_deflated_sharpe_ratio
+from nautilus_trader.quant.nodes.backtest_runner import compute_rth_bar_close_ns
+from nautilus_trader.quant.strategies.empirical import empirical_rank_quantile
+from nautilus_trader.quant.strategies.empirical import rolling_atr
+from nautilus_trader.quant.strategies.empirical import rolling_linear_slope
+from nautilus_trader.quant.strategies.empirical import rolling_mad_zscore
+from nautilus_trader.quant.strategies.empirical import rolling_mean
+from nautilus_trader.quant.strategies.empirical import rolling_std
+from nautilus_trader.quant.strategies.empirical import rolling_vwap
+
 
 ET_TZ = ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
@@ -113,6 +121,10 @@ QUARTERLY_PROPOSAL_STATUS_ROLLED_BACK: str = "ROLLED_BACK"
 
 _QCAL_PENDING_STYLE_PREFIX: str = "QCAL_PENDING:"
 _QCAL_SNAPSHOT_STYLE_PREFIX: str = "QCAL_SNAPSHOT:"
+_NON_HUMAN_APPROVER_RE = re.compile(
+    r"^(system|bot|auto|ai|llm|agent|claude|gemini|codex|gpt|opencode|antigravity|operator:lan|rsi|flywheel)([:_\-\s].*)?$",
+    re.IGNORECASE,
+)
 _ARCHETYPE_SHORT_CODE: Dict[StrategyArchetypeId, str] = {
     StrategyArchetypeId.TREND_MOMENTUM: "TM",
     StrategyArchetypeId.VOLATILITY_BREAKOUT: "VB",
@@ -129,7 +141,7 @@ class QuarterlyProposalStateError(ValueError):
     """Raised fail-closed on invalid L2 approval, rejection, or rollback transitions."""
 
 
-def resolve_significance_alpha(system_config: Optional[SystemConfig] = None) -> float:
+def resolve_significance_alpha(system_config: SystemConfig | None = None) -> float:
     """Resolve explicit `learning.significance_alpha` (never derived from `1 - min_dsr`; `DQ4`/`S5`)."""
     cfg = system_config if system_config is not None else SystemConfig()
     alpha = float(cfg.learning.significance_alpha)
@@ -140,7 +152,7 @@ def resolve_significance_alpha(system_config: Optional[SystemConfig] = None) -> 
     return alpha
 
 
-def resolve_min_independent_trading_days(system_config: Optional[SystemConfig] = None) -> int:
+def resolve_min_independent_trading_days(system_config: SystemConfig | None = None) -> int:
     """Resolve minimum independent trading days per regime cell before departing from `H0` (`>= 60`)."""
     cfg = system_config if system_config is not None else SystemConfig()
     return max(MIN_QUARTERLY_INDEPENDENT_TRADING_DAYS, int(cfg.validation.min_oos_sessions))
@@ -200,7 +212,7 @@ DEFAULT_EXECUTION_SPEC_GRID: Tuple[ExecutionSpec, ...] = (
 
 
 def normalize_quarterly_spec_grid(
-    raw_specs: Optional[Sequence[ExecutionSpec | Mapping[str, Any]]],
+    raw_specs: Sequence[ExecutionSpec | Mapping[str, Any]] | None,
     *,
     bar_timeframe: str = "15m",
     default_specs: Sequence[ExecutionSpec] = DEFAULT_EXECUTION_SPEC_GRID,
@@ -260,13 +272,14 @@ def compute_session_clustered_delta_stats(
     deltas_by_session: Mapping[date, Sequence[float]] | Sequence[Tuple[date, Sequence[float]]],
     *,
     horizon_sessions: int = 1,
-    significance_alpha: Optional[float] = None,
+    significance_alpha: float | None = None,
     family_trials: int = 1,
     rank_k: int = 1,
-    min_independent_trading_days: Optional[int] = None,
-    system_config: Optional[SystemConfig] = None,
+    min_independent_trading_days: int | None = None,
+    system_config: SystemConfig | None = None,
 ) -> SessionClusteredDeltaStats:
-    """Compute session-clustered SE + Bartlett HAC SE + empirical Breiman 1-SE `H0` hysteresis hurdle (`S5`/`R9`).
+    """
+    Compute session-clustered SE + Bartlett HAC SE + empirical Breiman 1-SE `H0` hysteresis hurdle (`S5`/`R9`).
 
     Groups paired deltas `R_pi - R_H0` by NY session date (eliminating same-day cross-sectional
     pseudo-replication), takes `effective_se = max(cluster_se, hac_se)` across the `G` distinct
@@ -515,8 +528,8 @@ def _to_epoch_ns(raw_ts: Any, fallback_ns: int) -> int:
     if raw_ts is None or isinstance(raw_ts, bool):
         return fallback_ns
     if isinstance(raw_ts, datetime):
-        dt = raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
-        return int(round(dt.astimezone(timezone.utc).timestamp() * 1_000_000_000))
+        dt = raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=UTC)
+        return int(round(dt.astimezone(UTC).timestamp() * 1_000_000_000))
     if hasattr(raw_ts, "__index__"):
         return _scale_epoch_int(int(raw_ts), fallback_ns)
     if isinstance(raw_ts, str):
@@ -529,8 +542,8 @@ def _to_epoch_ns(raw_ts: Any, fallback_ns: int) -> int:
             iso_txt = (txt[:-1] + "+00:00") if txt.endswith("Z") else txt
             dt = datetime.fromisoformat(iso_txt)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return int(round(dt.astimezone(timezone.utc).timestamp() * 1_000_000_000))
+                dt = dt.replace(tzinfo=UTC)
+            return int(round(dt.astimezone(UTC).timestamp() * 1_000_000_000))
         except ValueError:
             try:
                 raw_num = float(txt)
@@ -613,7 +626,7 @@ def _select_sector_stratified_candidates(
         sec_entries.sort(key=lambda item: (item[0], item[1]))
 
     sector_order = sorted(by_sector.keys(), key=lambda s: (s == "UNCLASSIFIED", s))
-    cursors: Dict[str, int] = {s: 0 for s in sector_order}
+    cursors: Dict[str, int] = dict.fromkeys(sector_order, 0)
     selected: List[Tuple[int, str]] = []
     limit = min(len(candidates), max_count)
 
@@ -823,7 +836,7 @@ class FrozenRegimeParamRecord:
     is_active: bool = True
     stress_report_json: Dict[str, Any] = field(default_factory=dict)
     calibrated_at: datetime = field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
     execution_spec: ExecutionSpec = field(default_factory=ExecutionSpec)
     h0_paired_delta_r: float = 0.0
@@ -871,14 +884,14 @@ class FrozenRegimeParamRecord:
             )
         if not self.stress_passed:
             raise ValueError("Cannot freeze regime parameters with stress_passed=False")
-        if self.stress_missed_fill_rate < Decimal("0") or self.stress_missed_fill_rate > Decimal(
+        if self.stress_missed_fill_rate < Decimal(0) or self.stress_missed_fill_rate > Decimal(
             str(MAX_LIMIT_COLLAR_MISSED_FILL_RATE)
         ):
             raise ValueError(
                 f"stress_missed_fill_rate {self.stress_missed_fill_rate} exceeds "
                 f"maximum {MAX_LIMIT_COLLAR_MISSED_FILL_RATE}"
             )
-        if self.limit_collar_atr_mult <= Decimal("0") or self.limit_collar_atr_mult > Decimal("0.50"):
+        if self.limit_collar_atr_mult <= Decimal(0) or self.limit_collar_atr_mult > Decimal("0.50"):
             raise ValueError(
                 f"limit_collar_atr_mult must be in (0, 0.50], got {self.limit_collar_atr_mult}"
             )
@@ -898,7 +911,7 @@ class FrozenRegimeParamRecord:
         self,
         instrument_id: str,
         *,
-        bar_timeframe: Optional[str] = None,
+        bar_timeframe: str | None = None,
     ) -> ArchetypeStrategyConfig:
         return ArchetypeStrategyConfig(
             archetype_id=self.archetype_id,
@@ -914,7 +927,7 @@ class FrozenRegimeParamRecord:
 
     def to_limit_collar(
         self,
-        limit_collar_pct: Optional[Decimal] = None,
+        limit_collar_pct: Decimal | None = None,
     ) -> MarketableLimitCollar:
         eff_pct = (
             Decimal(str(limit_collar_pct))
@@ -985,18 +998,18 @@ class FrozenRegimeParamRecord:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "FrozenRegimeParamRecord":
+    def from_dict(cls, data: Mapping[str, Any]) -> FrozenRegimeParamRecord:
         """Reconstruct a `FrozenRegimeParamRecord` from its serialized dictionary payload."""
         bar_tf = str(data.get("bar_timeframe") or "15m").strip() or "15m"
         raw_cal_at = data.get("calibrated_at")
         if isinstance(raw_cal_at, datetime):
-            cal_at = raw_cal_at if raw_cal_at.tzinfo is not None else raw_cal_at.replace(tzinfo=timezone.utc)
+            cal_at = raw_cal_at if raw_cal_at.tzinfo is not None else raw_cal_at.replace(tzinfo=UTC)
         elif isinstance(raw_cal_at, str) and raw_cal_at.strip():
             cal_at = datetime.fromisoformat(raw_cal_at.strip())
             if cal_at.tzinfo is None:
-                cal_at = cal_at.replace(tzinfo=timezone.utc)
+                cal_at = cal_at.replace(tzinfo=UTC)
         else:
-            cal_at = datetime.now(tz=timezone.utc)
+            cal_at = datetime.now(tz=UTC)
         raw_exec = data.get("execution_spec")
         exec_spec = ExecutionSpec.from_dict(
             raw_exec if isinstance(raw_exec, Mapping) else None,
@@ -1043,7 +1056,7 @@ class FrozenRegimeParamRecord:
 
 def records_differ_from_active(
     proposed: FrozenRegimeParamRecord,
-    active: Optional[FrozenRegimeParamRecord],
+    active: FrozenRegimeParamRecord | None,
 ) -> bool:
     """Return True when `proposed` departs from the currently active `frozen_regime_param_table` record."""
     if active is None:
@@ -1066,9 +1079,9 @@ def records_differ_from_active(
 
 
 def is_rsi_proposals_frozen(
-    dsn: Optional[str],
+    dsn: str | None,
     *,
-    cur: Optional[Any] = None,
+    cur: Any | None = None,
 ) -> bool:
     """Fail-closed check for `FREEZE_RSI_PROPOSALS` (env override OR PG `system_flags`)."""
     raw_env = os.environ.get(FLAG_FREEZE_RSI_PROPOSALS, "").strip().upper()
@@ -1082,7 +1095,7 @@ def is_rsi_proposals_frozen(
     )
 
 
-def _validate_proposal_id(proposal_id: Optional[str], quarter_label: str) -> str:
+def _validate_proposal_id(proposal_id: str | None, quarter_label: str) -> str:
     if proposal_id is None:
         q_slug = "".join(ch for ch in str(quarter_label or "q").lower() if ch.isalnum())[:8] or "q"
         return f"qcal-{q_slug}-{uuid.uuid4().hex[:12]}"
@@ -1113,12 +1126,12 @@ class QuarterlyRegimeCalibrationProposal:
     created_at: datetime
     proposed_records: Tuple[FrozenRegimeParamRecord, ...]
     previous_active_records: Tuple[FrozenRegimeParamRecord, ...] = ()
-    approver: Optional[str] = None
-    approved_at: Optional[datetime] = None
-    rejected_by: Optional[str] = None
-    rejected_at: Optional[datetime] = None
-    rolled_back_by: Optional[str] = None
-    rolled_back_at: Optional[datetime] = None
+    approver: str | None = None
+    approved_at: datetime | None = None
+    rejected_by: str | None = None
+    rejected_at: datetime | None = None
+    rolled_back_by: str | None = None
+    rolled_back_at: datetime | None = None
     decision_note: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -1154,14 +1167,14 @@ class QuarterlyPanelCalibrationSummary:
     cells_retained_h0: int
     cells_departing_h0: int
     cells_departing_active: int
-    staged_proposal: Optional[QuarterlyRegimeCalibrationProposal]
-    cell_results: Tuple["RegimeCellCalibrationResult", ...] = ()
+    staged_proposal: QuarterlyRegimeCalibrationProposal | None
+    cell_results: Tuple[RegimeCellCalibrationResult, ...] = ()
 
 
 class FrozenRegimeParamTable:
     """PostgreSQL-backed repository for `frozen_regime_param_table` supporting O(1) lookup."""
 
-    def __init__(self, dsn: Optional[str] = None) -> None:
+    def __init__(self, dsn: str | None = None) -> None:
         self._dsn = resolve_database_dsn(dsn)
 
     @property
@@ -1290,9 +1303,8 @@ class FrozenRegimeParamTable:
         record.validate()
         conn = self._connect()
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    self._upsert_record_cur(cur, record)
+            with conn, conn.cursor() as cur:
+                self._upsert_record_cur(cur, record)
         finally:
             conn.close()
 
@@ -1355,9 +1367,8 @@ class FrozenRegimeParamTable:
         """Mark records (canonical or alias style) for `(vol_bucket, liq_bucket, archetype)` inactive and stamp `calibrated_at = NOW()`."""
         conn = self._connect()
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    return self._deactivate_cell_cur(cur, vol_bucket, liq_bucket, dominant_style)
+            with conn, conn.cursor() as cur:
+                return self._deactivate_cell_cur(cur, vol_bucket, liq_bucket, dominant_style)
         finally:
             conn.close()
 
@@ -1374,9 +1385,9 @@ class FrozenRegimeParamTable:
         pooled_sharpe: float = 0.0,
         pooled_dsr: float = 0.0,
         stress_missed_fill_rate: float = 1.0,
-        representative_params: Optional[Mapping[str, Any]] = None,
-        audit_payload: Optional[Mapping[str, Any]] = None,
-        calibrated_at: Optional[datetime] = None,
+        representative_params: Mapping[str, Any] | None = None,
+        audit_payload: Mapping[str, Any] | None = None,
+        calibrated_at: datetime | None = None,
     ) -> None:
         """Persist a fail-closed `is_active = FALSE` audit row with `failure_reasons` for a failed calibration cell."""
         vb, lb, style_str, arch_id = self._normalize_cell_lookup_keys(
@@ -1440,7 +1451,7 @@ class FrozenRegimeParamTable:
         report_json["failure_reasons"] = eff_reasons
         report_json.setdefault("bar_timeframe", eff_tf)
         report_json.setdefault("execution_spec", exec_spec.to_dict())
-        cal_ts = calibrated_at or datetime.now(tz=timezone.utc)
+        cal_ts = calibrated_at or datetime.now(tz=UTC)
 
         conn = self._connect()
         try:
@@ -1556,9 +1567,9 @@ class FrozenRegimeParamTable:
             report_dict = {}
         cal_at = row[18]
         if not isinstance(cal_at, datetime):
-            cal_at = datetime.now(tz=timezone.utc)
+            cal_at = datetime.now(tz=UTC)
         elif cal_at.tzinfo is None:
-            cal_at = cal_at.replace(tzinfo=timezone.utc)
+            cal_at = cal_at.replace(tzinfo=UTC)
         bar_tf = str(row[4])
         collar_pct = (
             Decimal(str(row[19]))
@@ -1623,7 +1634,7 @@ class FrozenRegimeParamTable:
         vol_bucket: VolBucket | str,
         liq_bucket: LiqBucket | str,
         dominant_style: str | StrategyArchetypeId,
-    ) -> Optional[FrozenRegimeParamRecord]:
+    ) -> FrozenRegimeParamRecord | None:
         vb, lb, style_str, arch_id = cls._normalize_cell_lookup_keys(
             vol_bucket,
             liq_bucket,
@@ -1675,7 +1686,7 @@ class FrozenRegimeParamTable:
         vol_bucket: VolBucket | str,
         liq_bucket: LiqBucket | str,
         dominant_style: str | StrategyArchetypeId,
-    ) -> Optional[FrozenRegimeParamRecord]:
+    ) -> FrozenRegimeParamRecord | None:
         """O(1) composite-PK lookup for `(vol_bucket, liq_bucket, dominant_style)`."""
         conn = self._connect()
         try:
@@ -1738,16 +1749,16 @@ class FrozenRegimeParamTable:
         return {}
 
     @staticmethod
-    def _parse_optional_dt(raw_val: Any) -> Optional[datetime]:
+    def _parse_optional_dt(raw_val: Any) -> datetime | None:
         if raw_val is None:
             return None
         if isinstance(raw_val, datetime):
-            return raw_val if raw_val.tzinfo is not None else raw_val.replace(tzinfo=timezone.utc)
+            return raw_val if raw_val.tzinfo is not None else raw_val.replace(tzinfo=UTC)
         txt = str(raw_val).strip()
         if not txt:
             return None
         dt = datetime.fromisoformat(txt)
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
     @classmethod
     def _assemble_proposal_from_rows(
@@ -1759,14 +1770,14 @@ class FrozenRegimeParamTable:
         previous_records: List[FrozenRegimeParamRecord] = []
         status = QUARTERLY_PROPOSAL_STATUS_PENDING
         quarter_label = ""
-        as_of_dt = datetime.now(tz=timezone.utc).date()
-        created_at = datetime.now(tz=timezone.utc)
-        approver: Optional[str] = None
-        approved_at: Optional[datetime] = None
-        rejected_by: Optional[str] = None
-        rejected_at: Optional[datetime] = None
-        rolled_back_by: Optional[str] = None
-        rolled_back_at: Optional[datetime] = None
+        as_of_dt = datetime.now(tz=UTC).date()
+        created_at = datetime.now(tz=UTC)
+        approver: str | None = None
+        approved_at: datetime | None = None
+        rejected_by: str | None = None
+        rejected_at: datetime | None = None
+        rolled_back_by: str | None = None
+        rolled_back_at: datetime | None = None
         decision_note = ""
         metadata: Dict[str, Any] = {}
 
@@ -1922,12 +1933,13 @@ class FrozenRegimeParamTable:
         self,
         records: Sequence[FrozenRegimeParamRecord],
         *,
-        quarter_label: Optional[str] = None,
-        as_of_date: Optional[date | str] = None,
-        proposal_id: Optional[str] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
+        quarter_label: str | None = None,
+        as_of_date: date | str | None = None,
+        proposal_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> QuarterlyRegimeCalibrationProposal:
-        """Stage proposed regime cell updates as `PENDING_APPROVAL` without altering live active rows (`I6.2`).
+        """
+        Stage proposed regime cell updates as `PENDING_APPROVAL` without altering live active rows (`I6.2`).
 
         Fails closed with `QuarterlyProposalBlockedError` whenever `FREEZE_RSI_PROPOSALS` is active.
         """
@@ -1956,7 +1968,7 @@ class FrozenRegimeParamTable:
 
         eff_quarter = str(quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
         clean_id = _validate_proposal_id(proposal_id, eff_quarter)
-        now_utc = datetime.now(tz=timezone.utc)
+        now_utc = datetime.now(tz=UTC)
         extra_meta = dict(metadata or {})
 
         conn = self._connect()
@@ -2040,7 +2052,7 @@ class FrozenRegimeParamTable:
     def get_quarterly_proposal(
         self,
         proposal_id: str,
-    ) -> Optional[QuarterlyRegimeCalibrationProposal]:
+    ) -> QuarterlyRegimeCalibrationProposal | None:
         """Fetch a staged/decided quarterly regime calibration proposal by `proposal_id`."""
         clean_id = _validate_proposal_id(proposal_id, "q")
         conn = self._connect()
@@ -2066,7 +2078,7 @@ class FrozenRegimeParamTable:
     def list_quarterly_proposals(
         self,
         *,
-        status: Optional[str] = None,
+        status: str | None = None,
     ) -> List[QuarterlyRegimeCalibrationProposal]:
         """List quarterly regime calibration proposals ordered by `created_at DESC`."""
         target_status = str(status).strip().upper() if status is not None else None
@@ -2113,15 +2125,26 @@ class FrozenRegimeParamTable:
         """L2 human sign-off: atomically snapshot prior active cell(s) and promote staged proposal to live active table."""
         clean_id = _validate_proposal_id(proposal_id, "q")
         clean_approver = str(approver or "").strip()
-        if not clean_approver:
-            raise ValueError("approver must be a non-empty human identifier for L2 regime approval")
+        if not clean_approver or _NON_HUMAN_APPROVER_RE.match(clean_approver):
+            raise QuarterlyProposalBlockedError(
+                f"approver must be an explicit non-automated human identifier for L2 regime approval, got {approver!r}"
+            )
         clean_note = str(decision_note or "").strip()
-        now_utc = datetime.now(tz=timezone.utc)
+        now_utc = datetime.now(tz=UTC)
+
+        if is_rsi_proposals_frozen(self._dsn):
+            raise QuarterlyProposalBlockedError(
+                f"Quarterly regime calibration approval blocked: {FLAG_FREEZE_RSI_PROPOSALS} is active"
+            )
 
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
+                    if is_rsi_proposals_frozen(self._dsn, cur=cur):
+                        raise QuarterlyProposalBlockedError(
+                            f"Quarterly regime calibration approval blocked: {FLAG_FREEZE_RSI_PROPOSALS} is active"
+                        )
                     cur.execute(
                         """
                         SELECT vol_bucket, liq_bucket, dominant_style, stress_report_json
@@ -2248,7 +2271,7 @@ class FrozenRegimeParamTable:
         if not clean_reviewer:
             raise ValueError("reviewer must be a non-empty identifier")
         clean_reason = str(reason or "").strip()
-        now_utc = datetime.now(tz=timezone.utc)
+        now_utc = datetime.now(tz=UTC)
 
         conn = self._connect()
         try:
@@ -2314,7 +2337,7 @@ class FrozenRegimeParamTable:
         if not clean_actor:
             raise ValueError("actor must be a non-empty identifier for quarterly regime rollback")
         clean_reason = str(reason or "").strip()
-        now_utc = datetime.now(tz=timezone.utc)
+        now_utc = datetime.now(tz=UTC)
 
         conn = self._connect()
         try:
@@ -2412,8 +2435,8 @@ def approve_quarterly_regime_calibration(
     *,
     approver: str,
     decision_note: str = "",
-    dsn: Optional[str] = None,
-    param_table: Optional[FrozenRegimeParamTable] = None,
+    dsn: str | None = None,
+    param_table: FrozenRegimeParamTable | None = None,
 ) -> QuarterlyRegimeCalibrationProposal:
     """L2 human approval entrypoint promoting a staged quarterly calibration proposal to live active table."""
     table = param_table if param_table is not None else FrozenRegimeParamTable(dsn=dsn)
@@ -2429,8 +2452,8 @@ def reject_quarterly_regime_calibration(
     *,
     reviewer: str,
     reason: str = "",
-    dsn: Optional[str] = None,
-    param_table: Optional[FrozenRegimeParamTable] = None,
+    dsn: str | None = None,
+    param_table: FrozenRegimeParamTable | None = None,
 ) -> QuarterlyRegimeCalibrationProposal:
     """Reject a staged `PENDING_APPROVAL` quarterly calibration proposal."""
     table = param_table if param_table is not None else FrozenRegimeParamTable(dsn=dsn)
@@ -2446,8 +2469,8 @@ def rollback_quarterly_regime_calibration(
     *,
     actor: str,
     reason: str = "",
-    dsn: Optional[str] = None,
-    param_table: Optional[FrozenRegimeParamTable] = None,
+    dsn: str | None = None,
+    param_table: FrozenRegimeParamTable | None = None,
 ) -> QuarterlyRegimeCalibrationProposal:
     """Rollback an approved quarterly calibration proposal to its pre-approval snapshot."""
     table = param_table if param_table is not None else FrozenRegimeParamTable(dsn=dsn)
@@ -2474,7 +2497,7 @@ class RegimeCandidateEvaluation:
     stress_missed_fill_rate: float
     failure_reasons: Tuple[str, ...]
     stress_reports: Tuple[StressFalsificationReport, ...]
-    frozen_record: Optional[FrozenRegimeParamRecord] = None
+    frozen_record: FrozenRegimeParamRecord | None = None
     execution_spec: ExecutionSpec = field(default_factory=ExecutionSpec)
     h0_paired_delta_r: float = 0.0
     h0_paired_nw_t_stat: float = 0.0
@@ -2497,14 +2520,14 @@ class RegimeCellCalibrationResult:
     liq_bucket: LiqBucket
     dominant_style: str
     archetype_id: StrategyArchetypeId
-    selected_record: Optional[FrozenRegimeParamRecord]
+    selected_record: FrozenRegimeParamRecord | None
     evaluated_candidates: Tuple[RegimeCandidateEvaluation, ...]
     persisted: bool
     independent_trading_days: int = 0
     retained_h0: bool = True
     h0_retention_reason: str = ""
-    staged_proposal_id: Optional[str] = None
-    staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
+    staged_proposal_id: str | None = None
+    staged_proposal: QuarterlyRegimeCalibrationProposal | None = None
 
 
 @dataclass(frozen=True)
@@ -2523,15 +2546,15 @@ class _PanelCalibrationContext:
     """Internal context forwarded from `calibrate_from_panel_matrices` without altering `calibrate_regime_cell` call signature."""
 
     execution_spec_grid: Tuple[ExecutionSpec, ...]
-    bars_1m_by_symbol: Optional[Mapping[str, Sequence[Bar]]] = None
-    bars_1d_by_symbol: Optional[Mapping[str, Sequence[Bar]]] = None
-    alpha_scores_by_symbol: Optional[Mapping[str, Sequence[Tuple[int, float]]]] = None
-    total_family_trials: Optional[int] = None
+    bars_1m_by_symbol: Mapping[str, Sequence[Bar]] | None = None
+    bars_1d_by_symbol: Mapping[str, Sequence[Bar]] | None = None
+    alpha_scores_by_symbol: Mapping[str, Sequence[Tuple[int, float]]] | None = None
+    total_family_trials: int | None = None
     holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS
     panel_staging_deferred: bool = False
-    quarter_label: Optional[str] = None
-    as_of_date: Optional[date] = None
-    system_config: Optional[SystemConfig] = None
+    quarter_label: str | None = None
+    as_of_date: date | None = None
+    system_config: SystemConfig | None = None
 
 
 class CausalMarketMicrostructureEstimator:
@@ -2541,15 +2564,15 @@ class CausalMarketMicrostructureEstimator:
     def _ny_date_from_ns(ts_ns: int) -> date:
         if ts_ns > 100_000_000_000_000_000:
             if ts_ns % 86_400_000_000_000 == 0:
-                return datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).date()
-            return datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).astimezone(ET_TZ).date()
-        return datetime(1970, 1, 1, tzinfo=timezone.utc).date()
+                return datetime.fromtimestamp(ts_ns / 1e9, tz=UTC).date()
+            return datetime.fromtimestamp(ts_ns / 1e9, tz=UTC).astimezone(ET_TZ).date()
+        return datetime(1970, 1, 1, tzinfo=UTC).date()
 
     @classmethod
     def _aggregate_daily_ohlcv(
         cls,
         bars: Sequence[Bar],
-        cutoff_ts_ns: Optional[int] = None,
+        cutoff_ts_ns: int | None = None,
     ) -> List[Tuple[date, float, float, float, float, float]]:
         sorted_b = sorted(
             [
@@ -2586,9 +2609,9 @@ class CausalMarketMicrostructureEstimator:
         cls,
         primary_bars: Sequence[Bar],
         *,
-        bars_1d: Optional[Sequence[Bar]] = None,
-        cutoff_ts_ns: Optional[int] = None,
-    ) -> Optional[Decimal]:
+        bars_1d: Sequence[Bar] | None = None,
+        cutoff_ts_ns: int | None = None,
+    ) -> Decimal | None:
         """Computes `ATR_14` strictly from `1d` bars (or NY-session `1d` aggregates — NEVER `15m` bar ATR)."""
         if bars_1d:
             d_bars = sorted(
@@ -2626,10 +2649,10 @@ class CausalMarketMicrostructureEstimator:
         cls,
         primary_bars: Sequence[Bar],
         *,
-        bars_1d: Optional[Sequence[Bar]] = None,
-        cutoff_ts_ns: Optional[int] = None,
+        bars_1d: Sequence[Bar] | None = None,
+        cutoff_ts_ns: int | None = None,
         ref_px: float = 100.0,
-        daily_atr_14: Optional[Decimal] = None,
+        daily_atr_14: Decimal | None = None,
     ) -> Dict[str, float]:
         """Estimates empirical `(half_spread_bps, impact_coefficient_y, adv_20_shares, daily_sigma)` strictly causally."""
         causal_bars = sorted(
@@ -2780,7 +2803,7 @@ class ConditionalSwingEventExtractor:
             return (closes[-1] - closes[-slow_n]) / scale
         # MEAN_REVERSION: higher score for deeper oversold residual
         slow_n = min(15, len(closes))
-        typ = [(h + lo + c) / 3.0 for h, lo, c in zip(highs[-slow_n:], lows[-slow_n:], closes[-slow_n:])]
+        typ = [(h + lo + c) / 3.0 for h, lo, c in zip(highs[-slow_n:], lows[-slow_n:], closes[-slow_n:], strict=False)]
         anchor = rolling_vwap(typ, vols[-slow_n:], slow_n)
         res = [c - anchor for c in closes[-min(len(closes), 20) :]]
         mad_z = rolling_mad_zscore(res, closes[-1] - anchor)
@@ -2794,7 +2817,7 @@ class ConditionalSwingEventExtractor:
         archetype_id: StrategyArchetypeId,
         warmup_bars_min: int,
         horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
-        alpha_scores_by_symbol: Optional[Mapping[str, Sequence[Tuple[int, float]]]] = None,
+        alpha_scores_by_symbol: Mapping[str, Sequence[Tuple[int, float]]] | None = None,
         min_required_events: int = MIN_POOLED_REGIME_SAMPLE_TRADES,
     ) -> List[ConditionalSwingEvent]:
         if not primary_bars_by_symbol:
@@ -2880,7 +2903,7 @@ class ConditionalSwingEventExtractor:
                 # Find session with exact NY session date match for tau_ns
                 sym_starts = [s[0] for s in sess_list]
                 raw_pos = bisect.bisect_left(sym_starts, tau_ns)
-                pos: Optional[int] = None
+                pos: int | None = None
                 for cand in (raw_pos, raw_pos - 1):
                     if 0 <= cand < len(sess_list) and (
                         CausalMarketMicrostructureEstimator._ny_date_from_ns(sess_list[cand][0])
@@ -2899,7 +2922,7 @@ class ConditionalSwingEventExtractor:
                 bar_cut = bisect.bisect_left(sym_ts_index[sym], win_start)
                 if bar_cut < 6:
                     continue
-                if sym in alpha_lookup and alpha_lookup[sym]:
+                if alpha_lookup.get(sym):
                     a_seq = alpha_lookup[sym]
                     a_pos = bisect.bisect_left([x[0] for x in a_seq], win_start) - 1
                     score = a_seq[a_pos][1] if a_pos >= 0 else 0.0
@@ -3057,7 +3080,7 @@ def _log_cell_calibration_outcome(
     vol_bucket: VolBucket,
     liq_bucket: LiqBucket,
     dominant_style: str,
-    selected_record: Optional[FrozenRegimeParamRecord],
+    selected_record: FrozenRegimeParamRecord | None,
     audit_summary: Mapping[str, Any],
 ) -> None:
     if selected_record is not None:
@@ -3089,7 +3112,7 @@ def _log_cell_calibration_outcome(
 
 def _run_panel_cell_calibration_task(
     task: Mapping[str, Any],
-) -> Tuple[VolBucket, LiqBucket, str, StrategyArchetypeId, Optional[FrozenRegimeParamRecord], Dict[str, Any]]:
+) -> Tuple[VolBucket, LiqBucket, str, StrategyArchetypeId, FrozenRegimeParamRecord | None, Dict[str, Any]]:
     """Spawned worker entrypoint for parallel 3x2 `(vol_bucket, liq_bucket, archetype_id)` cell calibration."""
     runner_cfg = task["runner_config"]
     worker_runner = IsomorphicBacktestRunner(
@@ -3150,7 +3173,8 @@ def _run_panel_cell_calibration_task(
 
 
 class OfflineRegimePanelCalibrator:
-    """Stage 2.4 Offline 3x2 Pooled Regime Panel Calibrator.
+    """
+    Stage 2.4 Offline 3x2 Pooled Regime Panel Calibrator.
 
     Evaluates archetype parameter candidates across pooled Top-5% swing windows
     within each `(VolBucket, LiqBucket, dominant_style)` cell using
@@ -3161,16 +3185,16 @@ class OfflineRegimePanelCalibrator:
 
     def __init__(
         self,
-        dsn: Optional[str] = None,
+        dsn: str | None = None,
         *,
-        runner: Optional[IsomorphicBacktestRunner] = None,
-        falsifier: Optional[StressFalsifier] = None,
-        param_table: Optional[FrozenRegimeParamTable] = None,
+        runner: IsomorphicBacktestRunner | None = None,
+        falsifier: StressFalsifier | None = None,
+        param_table: FrozenRegimeParamTable | None = None,
         min_pooled_sample_trades: int = MIN_POOLED_REGIME_SAMPLE_TRADES,
         max_missed_fill_rate: float = MAX_LIMIT_COLLAR_MISSED_FILL_RATE,
         venue_name: str = "ALPACA",
-        system_config: Optional[SystemConfig] = None,
-        min_independent_trading_days: Optional[int] = None,
+        system_config: SystemConfig | None = None,
+        min_independent_trading_days: int | None = None,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
         self._system_config = system_config if system_config is not None else SystemConfig()
@@ -3194,15 +3218,15 @@ class OfflineRegimePanelCalibrator:
         self._min_pooled_sample_trades = max(1, int(min_pooled_sample_trades))
         self._max_missed_fill_rate = min(1.0, max(0.0, float(max_missed_fill_rate)))
         self._venue_name = str(venue_name or "ALPACA").strip().upper()
-        self._pending_panel_context: Optional[_PanelCalibrationContext] = None
-        self._last_staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
+        self._pending_panel_context: _PanelCalibrationContext | None = None
+        self._last_staged_proposal: QuarterlyRegimeCalibrationProposal | None = None
 
     @property
-    def param_table(self) -> Optional[FrozenRegimeParamTable]:
+    def param_table(self) -> FrozenRegimeParamTable | None:
         return self._param_table
 
     @property
-    def last_staged_proposal(self) -> Optional[QuarterlyRegimeCalibrationProposal]:
+    def last_staged_proposal(self) -> QuarterlyRegimeCalibrationProposal | None:
         return self._last_staged_proposal
 
     def _clear_runner_last_refs(self) -> None:
@@ -3228,9 +3252,9 @@ class OfflineRegimePanelCalibrator:
         archetype_id: StrategyArchetypeId,
         params: Mapping[str, Any],
         bars: Sequence[Bar],
-        bars_1d: Optional[Sequence[Bar]] = None,
-        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
-        cutoff_ts_ns: Optional[int] = None,
+        bars_1d: Sequence[Bar] | None = None,
+        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
+        cutoff_ts_ns: int | None = None,
     ) -> Tuple[PlanItemContract, Decimal]:
         sym = str(symbol).strip().upper().split(".", 1)[0]
         inst_id = str(params.get("instrument_id") or f"{sym}.{self._venue_name}").strip()
@@ -3292,7 +3316,7 @@ class OfflineRegimePanelCalibrator:
             # Anchor on trailing causal slice right before event cutoff
             init_n = min(max(lookback_window, 14), len(causal_primary))
             anchor_slice = causal_primary[-init_n:]
-            eff_cutoff_ts_ns: Optional[int] = (
+            eff_cutoff_ts_ns: int | None = (
                 int(cutoff_ts_ns)
                 if any(int(b.ts_init) <= int(cutoff_ts_ns) for b in primary_all)
                 else (int(anchor_slice[-1].ts_init) if anchor_slice else int(cutoff_ts_ns))
@@ -3417,9 +3441,9 @@ class OfflineRegimePanelCalibrator:
         )
         last_ts_ns = int(sorted_all[-1].ts_init) if sorted_all else 0
         valid_until = (
-            datetime.fromtimestamp(last_ts_ns / 1e9, tz=timezone.utc) + timedelta(days=5)
+            datetime.fromtimestamp(last_ts_ns / 1e9, tz=UTC) + timedelta(days=5)
             if last_ts_ns > 100_000_000_000_000_000
-            else datetime.now(tz=timezone.utc) + timedelta(days=365)
+            else datetime.now(tz=UTC) + timedelta(days=365)
         )
         env = PlanRiskEnvelope(
             side=PlanSide.LONG,
@@ -3463,19 +3487,19 @@ class OfflineRegimePanelCalibrator:
         liq_bucket: LiqBucket | str,
         dominant_style: str | StrategyArchetypeId,
         symbol_bars: Mapping[str, Sequence[Bar]] | Sequence[Bar],
-        candidate_param_grid: Optional[Sequence[Mapping[str, Any]]] = None,
-        raw_low_by_symbol_ts_ns: Optional[Mapping[str, Mapping[int, float]]] = None,
+        candidate_param_grid: Sequence[Mapping[str, Any]] | None = None,
+        raw_low_by_symbol_ts_ns: Mapping[str, Mapping[int, float]] | None = None,
         persist: bool = True,
-        execution_spec_grid: Optional[Sequence[ExecutionSpec | Mapping[str, Any]]] = None,
-        bars_1m_by_symbol: Optional[Mapping[str, Sequence[Bar]]] = None,
-        bars_1d_by_symbol: Optional[Mapping[str, Sequence[Bar]]] = None,
-        alpha_scores_by_symbol: Optional[Mapping[str, Sequence[Tuple[int, float]]]] = None,
-        conditional_events: Optional[Sequence[ConditionalSwingEvent | Tuple[Any, ...]]] = None,
-        total_family_trials: Optional[int] = None,
+        execution_spec_grid: Sequence[ExecutionSpec | Mapping[str, Any]] | None = None,
+        bars_1m_by_symbol: Mapping[str, Sequence[Bar]] | None = None,
+        bars_1d_by_symbol: Mapping[str, Sequence[Bar]] | None = None,
+        alpha_scores_by_symbol: Mapping[str, Sequence[Tuple[int, float]]] | None = None,
+        conditional_events: Sequence[ConditionalSwingEvent | Tuple[Any, ...]] | None = None,
+        total_family_trials: int | None = None,
         holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
-        quarter_label: Optional[str] = None,
-        as_of_date: Optional[date] = None,
-        system_config: Optional[SystemConfig] = None,
+        quarter_label: str | None = None,
+        as_of_date: date | None = None,
+        system_config: SystemConfig | None = None,
     ) -> RegimeCellCalibrationResult:
         """Calibrates a single `(vol_bucket, liq_bucket, dominant_style)` cell and stages departing winners for L2 approval."""
         vb = (
@@ -3667,7 +3691,7 @@ class OfflineRegimePanelCalibrator:
                 )
                 passed = len(failures) == 0
 
-                frozen_rec: Optional[FrozenRegimeParamRecord] = None
+                frozen_rec: FrozenRegimeParamRecord | None = None
                 if passed:
                     bar_tf = str(params.get("bar_timeframe", "15m"))
                     rec_exec_spec = ExecutionSpec(bar_timeframe=bar_tf)
@@ -3710,7 +3734,7 @@ class OfflineRegimePanelCalibrator:
                             "execution_spec": rec_exec_spec.to_dict(),
                             "reports": [r.to_dict() for r in reports],
                         },
-                        calibrated_at=datetime.now(tz=timezone.utc),
+                        calibrated_at=datetime.now(tz=UTC),
                         execution_spec=rec_exec_spec,
                     )
 
@@ -3745,7 +3769,7 @@ class OfflineRegimePanelCalibrator:
         )
         selected = survivors[0].frozen_record if survivors else None
         persisted = False
-        staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
+        staged_proposal: QuarterlyRegimeCalibrationProposal | None = None
         if persist and self._param_table is not None and not panel_staging_deferred:
             if selected is not None:
                 existing_active = (
@@ -3753,11 +3777,7 @@ class OfflineRegimePanelCalibrator:
                     if hasattr(self._param_table, "get_frozen_params")
                     else None
                 )
-                if (
-                    existing_active is not None
-                    and records_differ_from_active(selected, existing_active)
-                    and hasattr(self._param_table, "stage_quarterly_proposal")
-                ):
+                if records_differ_from_active(selected, existing_active):
                     staged_proposal = self._param_table.stage_quarterly_proposal(
                         [selected],
                         quarter_label=eff_quarter_label,
@@ -3768,9 +3788,6 @@ class OfflineRegimePanelCalibrator:
                         },
                     )
                     self._last_staged_proposal = staged_proposal
-                else:
-                    self._param_table.upsert_record(selected)
-                    persisted = True
             elif hasattr(self._param_table, "deactivate_cell"):
                 self._param_table.deactivate_cell(vb, lb, style_key)
 
@@ -3797,21 +3814,22 @@ class OfflineRegimePanelCalibrator:
         arch_id: StrategyArchetypeId,
         bars_by_symbol: Mapping[str, Sequence[Bar]],
         grid: Sequence[Mapping[str, Any]],
-        raw_low_by_symbol_ts_ns: Optional[Mapping[str, Mapping[int, float]]],
+        raw_low_by_symbol_ts_ns: Mapping[str, Mapping[int, float]] | None,
         persist: bool,
-        execution_spec_grid: Optional[Sequence[ExecutionSpec | Mapping[str, Any]]],
-        bars_1m_by_symbol: Optional[Mapping[str, Sequence[Bar]]],
-        bars_1d_by_symbol: Optional[Mapping[str, Sequence[Bar]]],
-        alpha_scores_by_symbol: Optional[Mapping[str, Sequence[Tuple[int, float]]]],
-        conditional_events: Optional[Sequence[ConditionalSwingEvent | Tuple[Any, ...]]],
-        total_family_trials: Optional[int],
+        execution_spec_grid: Sequence[ExecutionSpec | Mapping[str, Any]] | None,
+        bars_1m_by_symbol: Mapping[str, Sequence[Bar]] | None,
+        bars_1d_by_symbol: Mapping[str, Sequence[Bar]] | None,
+        alpha_scores_by_symbol: Mapping[str, Sequence[Tuple[int, float]]] | None,
+        conditional_events: Sequence[ConditionalSwingEvent | Tuple[Any, ...]] | None,
+        total_family_trials: int | None,
         holding_horizon_sessions: int,
-        quarter_label: Optional[str] = None,
-        as_of_date: Optional[date] = None,
-        system_config: Optional[SystemConfig] = None,
+        quarter_label: str | None = None,
+        as_of_date: date | None = None,
+        system_config: SystemConfig | None = None,
         panel_staging_deferred: bool = False,
     ) -> RegimeCellCalibrationResult:
-        """Executes 3x2 Walk-Forward counterfactual calibration on conditional Top-K swing events vs `H_0`.
+        """
+        Executes 3x2 Walk-Forward counterfactual calibration on conditional Top-K swing events vs `H_0`.
 
         Enforces `I6.2` / `S5` statistical and governance gates:
         - Discrete candidate grid strictly bounded to `<= MAX_QUARTERLY_CALIBRATOR_SPECS` (12) with `H0` at index 0.
@@ -3925,7 +3943,7 @@ class OfflineRegimePanelCalibrator:
         if len(events) < self._min_pooled_sample_trades:
             raw_ev_days = len(
                 {
-                    datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=timezone.utc)
+                    datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=UTC)
                     .astimezone(ET_TZ)
                     .date()
                     for ev in events
@@ -3994,7 +4012,7 @@ class OfflineRegimePanelCalibrator:
         n_total = len(events)
         min_req = self._min_pooled_sample_trades
         all_ev_dates = [
-            datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=timezone.utc)
+            datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=UTC)
             .astimezone(ET_TZ)
             .date()
             for ev in events
@@ -4016,13 +4034,14 @@ class OfflineRegimePanelCalibrator:
             if f_start < f_end:
                 fold_ranges.append((f_start, f_end))
 
+        cell_searched_trials = max(1, len(grid)) * max(1, len(raw_exec_list))
         eff_family_trials = (
-            max(int(total_family_trials), len(raw_exec_list))
+            max(int(total_family_trials), cell_searched_trials)
             if total_family_trials is not None
-            else len(raw_exec_list)
+            else cell_searched_trials
         )
 
-        def _spec_key(es: ExecutionSpec) -> Tuple[str, str, Optional[str], str]:
+        def _spec_key(es: ExecutionSpec) -> Tuple[str, str, str | None, str]:
             return (
                 es.trigger_policy.value,
                 es.exec_algorithm.value,
@@ -4053,7 +4072,7 @@ class OfflineRegimePanelCalibrator:
                 cutoff_ts_ns=max(0, int(ev.start_ns) - 1),
             )
             win_valid_dt = datetime.fromtimestamp(
-                ev.end_ns / 1_000_000_000.0, tz=timezone.utc
+                ev.end_ns / 1_000_000_000.0, tz=UTC
             ) + timedelta(days=1)
             win_item = replace(
                 base_item,
@@ -4093,13 +4112,13 @@ class OfflineRegimePanelCalibrator:
             return win_item, r_val, filled
 
         oos_events_all: List[ConditionalSwingEvent] = []
-        oos_r_by_spec: Dict[Tuple[str, str, Optional[str], str], List[float]] = {
+        oos_r_by_spec: Dict[Tuple[str, str, str | None, str], List[float]] = {
             _spec_key(es): [] for es in raw_exec_list
         }
-        oos_filled_by_spec: Dict[Tuple[str, str, Optional[str], str], List[bool]] = {
+        oos_filled_by_spec: Dict[Tuple[str, str, str | None, str], List[bool]] = {
             _spec_key(es): [] for es in raw_exec_list
         }
-        oos_items_by_spec: Dict[Tuple[str, str, Optional[str], str], List[PlanItemContract]] = {
+        oos_items_by_spec: Dict[Tuple[str, str, str | None, str], List[PlanItemContract]] = {
             _spec_key(es): [] for es in raw_exec_list
         }
         fold_selected_params: List[Dict[str, Any]] = []
@@ -4118,7 +4137,7 @@ class OfflineRegimePanelCalibrator:
                 best_params = dict(grid[0])
                 if is_events and len(grid) > 1:
                     is_sample = is_events
-                    best_is_score: Optional[Tuple[float, float]] = None
+                    best_is_score: Tuple[float, float] | None = None
                     for cand_p in grid:
                         cand_dict = dict(cand_p)
                         is_rs = [_run_single_event(ev, cand_dict, h0_spec)[1] for ev in is_sample]
@@ -4143,7 +4162,7 @@ class OfflineRegimePanelCalibrator:
 
             n_oos = len(oos_events_all)
             ev_dates = [
-                datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=timezone.utc)
+                datetime.fromtimestamp(ev.start_ns / 1_000_000_000.0, tz=UTC)
                 .astimezone(ET_TZ)
                 .date()
                 for ev in oos_events_all
@@ -4171,7 +4190,7 @@ class OfflineRegimePanelCalibrator:
 
             p_values_by_spec_name: Dict[str, float] = {}
             delta_series_by_spec_name: Dict[str, List[float]] = {}
-            stats_by_spec_key: Dict[Tuple[str, str, Optional[str], str], Dict[str, Any]] = {}
+            stats_by_spec_key: Dict[Tuple[str, str, str | None, str], Dict[str, Any]] = {}
 
             for es in raw_exec_list:
                 s_key = _spec_key(es)
@@ -4242,6 +4261,7 @@ class OfflineRegimePanelCalibrator:
                     compute_per_period_deflated_sharpe_ratio(
                         eval_rs,
                         effective_trials=eff_family_trials,
+                        horizon_periods=sharpe_h_lags,
                     )
                     if eval_rs
                     else 0.0
@@ -4363,9 +4383,9 @@ class OfflineRegimePanelCalibrator:
                 reverse=True,
             )
 
-            chosen_stat: Optional[Dict[str, Any]] = None
-            chosen_stress_report: Optional[StressFalsificationReport] = None
-            stress_reports_by_key: Dict[Tuple[str, str, Optional[str], str], StressFalsificationReport] = {}
+            chosen_stat: Dict[str, Any] | None = None
+            chosen_stress_report: StressFalsificationReport | None = None
+            stress_reports_by_key: Dict[Tuple[str, str, str | None, str], StressFalsificationReport] = {}
 
             for cand_st in qualifying_non_h0:
                 es = cand_st["spec"]
@@ -4416,7 +4436,7 @@ class OfflineRegimePanelCalibrator:
                     chosen_stress_report = h0_rep
 
             evaluations: List[RegimeCandidateEvaluation] = []
-            selected_record: Optional[FrozenRegimeParamRecord] = None
+            selected_record: FrozenRegimeParamRecord | None = None
             for es in raw_exec_list:
                 s_key = _spec_key(es)
                 st = stats_by_spec_key[s_key]
@@ -4474,7 +4494,7 @@ class OfflineRegimePanelCalibrator:
                     else 0.0
                 )
 
-                frozen_rec: Optional[FrozenRegimeParamRecord] = None
+                frozen_rec: FrozenRegimeParamRecord | None = None
                 if is_chosen and chosen_stress_report is not None:
                     frozen_rec = FrozenRegimeParamRecord(
                         vol_bucket=vb,
@@ -4524,7 +4544,7 @@ class OfflineRegimePanelCalibrator:
                             "spec_grid_size": len(raw_exec_list),
                             "reports": [chosen_stress_report.to_dict()],
                         },
-                        calibrated_at=datetime.now(tz=timezone.utc),
+                        calibrated_at=datetime.now(tz=UTC),
                         execution_spec=es,
                         h0_paired_delta_r=float(st["mean_delta_r"]),
                         h0_paired_nw_t_stat=float(st["t_nw"]),
@@ -4579,7 +4599,7 @@ class OfflineRegimePanelCalibrator:
         )
         audit_summary = _summarize_cell_calibration_outcome(res_preview, bar_timeframe=bar_tf)
         persisted = False
-        staged_proposal: Optional[QuarterlyRegimeCalibrationProposal] = None
+        staged_proposal: QuarterlyRegimeCalibrationProposal | None = None
         if persist and self._param_table is not None and not panel_staging_deferred:
             existing_active = (
                 self._param_table.get_frozen_params(vb, lb, style_key)
@@ -4623,23 +4643,22 @@ class OfflineRegimePanelCalibrator:
                         independent_trading_days,
                         retained_h0,
                     )
+            elif existing_active is None:
+                _persist_failed_cell_audit(
+                    self._param_table,
+                    vol_bucket=vb,
+                    liq_bucket=lb,
+                    dominant_style=style_key,
+                    audit_summary=audit_summary,
+                )
             else:
-                if existing_active is None:
-                    _persist_failed_cell_audit(
-                        self._param_table,
-                        vol_bucket=vb,
-                        liq_bucket=lb,
-                        dominant_style=style_key,
-                        audit_summary=audit_summary,
-                    )
-                else:
-                    logger.warning(
-                        "[RegimeCalibrator] PRESERVED active cell (%s, %s, %s) despite calibration failure "
-                        "(L2 human sign-off required to alter active table)",
-                        vb.value,
-                        lb.value,
-                        style_key,
-                    )
+                logger.warning(
+                    "[RegimeCalibrator] PRESERVED active cell (%s, %s, %s) despite calibration failure "
+                    "(L2 human sign-off required to alter active table)",
+                    vb.value,
+                    lb.value,
+                    style_key,
+                )
         if persist and not panel_staging_deferred:
             _log_cell_calibration_outcome(
                 vol_bucket=vb,
@@ -4671,10 +4690,8 @@ class OfflineRegimePanelCalibrator:
             Mapping[str, Sequence[Bar]] | Sequence[Bar],
         ],
         *,
-        candidate_grids_by_style: Optional[
-            Mapping[str | StrategyArchetypeId, Sequence[Mapping[str, Any]]]
-        ] = None,
-        raw_low_by_symbol_ts_ns: Optional[Mapping[str, Mapping[int, float]]] = None,
+        candidate_grids_by_style: Mapping[str | StrategyArchetypeId, Sequence[Mapping[str, Any]]] | None = None,
+        raw_low_by_symbol_ts_ns: Mapping[str, Mapping[int, float]] | None = None,
         persist: bool = True,
     ) -> Dict[Tuple[str, str, str], RegimeCellCalibrationResult]:
         """Calibrates all provided `(vol_bucket, liq_bucket, dominant_style)` cells across the 3x2 panel."""
@@ -4686,7 +4703,7 @@ class OfflineRegimePanelCalibrator:
                 if isinstance(style_raw, StrategyArchetypeId)
                 else str(style_raw).strip().upper()
             )
-            grid: Optional[Sequence[Mapping[str, Any]]] = None
+            grid: Sequence[Mapping[str, Any]] | None = None
             if candidate_grids_by_style is not None:
                 grid = (
                     candidate_grids_by_style.get(style_raw)
@@ -4841,8 +4858,8 @@ class OfflineRegimePanelCalibrator:
         self,
         all_vol_buckets: Sequence[VolBucket],
         all_liq_buckets: Sequence[LiqBucket],
-        target_archetypes: Optional[Sequence[StrategyArchetypeId]] = None,
-        allowed_cells: Optional[set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]]] = None,
+        target_archetypes: Sequence[StrategyArchetypeId] | None = None,
+        allowed_cells: set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]] | None = None,
     ) -> None:
         if self._param_table is None or not hasattr(self._param_table, "deactivate_cell"):
             return
@@ -4870,7 +4887,7 @@ class OfflineRegimePanelCalibrator:
         timestamps: Sequence[Any],
         target_symbols: Sequence[str],
         bar_timeframe: str,
-        max_bars: Optional[int] = None,
+        max_bars: int | None = None,
     ) -> Tuple[Dict[str, List[Bar]], Dict[str, Dict[int, float]]]:
         import numpy as np
 
@@ -4958,26 +4975,14 @@ class OfflineRegimePanelCalibrator:
         timestamps: Sequence[Any],
         *,
         bar_timeframe: str = "15m",
-        sector_map: Optional[Mapping[str, str]] = None,
+        sector_map: Mapping[str, str] | None = None,
         max_bars: int = 520,
-    ) -> Optional[
-        Tuple[
-            Dict[Tuple[VolBucket, LiqBucket], List[Tuple[int, str, float, float, str]]],
-            int,
-            str,
-            int,
-            Any,
-            Any,
-            Any,
-            Any,
-            Any,
-            Any,
-        ]
-    ]:
+    ) -> Tuple[Dict[Tuple[VolBucket, LiqBucket], List[Tuple[int, str, float, float, str]]], int, str, int, Any, Any, Any, Any, Any, Any] | None:
         """Classify eligible panel columns into `3x2` `(VolBucket, LiqBucket)` candidate lists."""
         if not symbols or not timestamps or "close" not in panel_matrices:
             return None
         import warnings
+
         import numpy as np
 
         all_vol_buckets = (VolBucket.LOW_VOL, VolBucket.MID_VOL, VolBucket.HIGH_VOL)
@@ -5167,7 +5172,7 @@ class OfflineRegimePanelCalibrator:
         timestamps: Sequence[Any],
         *,
         bar_timeframe: str = "15m",
-        sector_map: Optional[Mapping[str, str]] = None,
+        sector_map: Mapping[str, str] | None = None,
         max_symbols_per_bucket: int = 16,
         max_bars: int = 520,
     ) -> List[str]:
@@ -5197,23 +5202,23 @@ class OfflineRegimePanelCalibrator:
         timestamps: Sequence[Any],
         *,
         bar_timeframe: str = "15m",
-        sector_map: Optional[Mapping[str, str]] = None,
+        sector_map: Mapping[str, str] | None = None,
         max_symbols_per_bucket: int = 16,
         max_bars: int = 520,
         persist: bool = True,
-        panel_matrices_1m: Optional[Mapping[str, Any]] = None,
-        timestamps_1m: Optional[Sequence[Any]] = None,
-        symbols_1m: Optional[Sequence[str]] = None,
-        panel_matrices_1d: Optional[Mapping[str, Any]] = None,
-        timestamps_1d: Optional[Sequence[Any]] = None,
-        symbols_1d: Optional[Sequence[str]] = None,
-        alpha_scores: Optional[Any] = None,
+        panel_matrices_1m: Mapping[str, Any] | None = None,
+        timestamps_1m: Sequence[Any] | None = None,
+        symbols_1m: Sequence[str] | None = None,
+        panel_matrices_1d: Mapping[str, Any] | None = None,
+        timestamps_1d: Sequence[Any] | None = None,
+        symbols_1d: Sequence[str] | None = None,
+        alpha_scores: Any | None = None,
         holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
-        only_cells: Optional[Sequence[Tuple[Any, Any, Any]]] = None,
-        on_cell_complete: Optional[Callable[[Any], None]] = None,
-        quarter_label: Optional[str] = None,
-        as_of_date: Optional[date] = None,
-        system_config: Optional[SystemConfig] = None,
+        only_cells: Sequence[Tuple[Any, Any, Any]] | None = None,
+        on_cell_complete: Callable[[Any], None] | None = None,
+        quarter_label: str | None = None,
+        as_of_date: date | None = None,
+        system_config: SystemConfig | None = None,
     ) -> int:
         """Partitions a 2D panel `(T, N)` into 3x2 `(VolBucket, LiqBucket)` buckets and stages departing winners for L2 approval."""
         import numpy as np
@@ -5255,8 +5260,8 @@ class OfflineRegimePanelCalibrator:
             raw_lows,
         ) = partitioned
         eff_horizon_sessions = max(1, int(holding_horizon_sessions))
-        allowed_cells: Optional[set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]]] = None
-        allowed_buckets: Optional[set[Tuple[VolBucket, LiqBucket]]] = None
+        allowed_cells: set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]] | None = None
+        allowed_buckets: set[Tuple[VolBucket, LiqBucket]] | None = None
         if only_cells is not None:
             allowed_cells = set()
             allowed_buckets = set()
@@ -5348,7 +5353,7 @@ class OfflineRegimePanelCalibrator:
                     selected_syms_set.add(sym)
 
         selected_syms_list = sorted(selected_syms_set)
-        bars_1m_by_sym: Optional[Dict[str, List[Bar]]] = None
+        bars_1m_by_sym: Dict[str, List[Bar]] | None = None
         if panel_matrices_1m is not None and timestamps_1m is not None and selected_syms_list:
             b1m, raw_low_1m = self._build_symbol_bars_from_matrices(
                 panel_matrices=panel_matrices_1m,
@@ -5363,7 +5368,7 @@ class OfflineRegimePanelCalibrator:
                 for sym_1m, r1m_map in raw_low_1m.items():
                     raw_low_by_sym.setdefault(sym_1m, {}).update(r1m_map)
 
-        bars_1d_by_sym: Optional[Dict[str, List[Bar]]] = None
+        bars_1d_by_sym: Dict[str, List[Bar]] | None = None
         if panel_matrices_1d is not None and timestamps_1d is not None and selected_syms_list:
             b1d, _ = self._build_symbol_bars_from_matrices(
                 panel_matrices=panel_matrices_1d,
@@ -5375,7 +5380,7 @@ class OfflineRegimePanelCalibrator:
             if b1d:
                 bars_1d_by_sym = b1d
 
-        alpha_scores_by_sym: Optional[Dict[str, List[Tuple[int, float]]]] = None
+        alpha_scores_by_sym: Dict[str, List[Tuple[int, float]]] | None = None
         raw_alpha = alpha_scores if alpha_scores is not None else panel_matrices.get("alpha_score")
         if raw_alpha is not None and selected_syms_list:
             if isinstance(raw_alpha, Mapping):
@@ -5554,6 +5559,13 @@ class OfflineRegimePanelCalibrator:
         if not cell_tasks:
             return 0
 
+        total_panel_trials = sum(
+            max(1, len(t["candidate_param_grid"])) * max(1, len(t["execution_spec_grid"]))
+            for t in cell_tasks
+        )
+        for task in cell_tasks:
+            task["total_family_trials"] = total_panel_trials
+
         is_default_cell_calibrator = (
             getattr(self.calibrate_regime_cell, "__func__", None)
             is OfflineRegimePanelCalibrator.calibrate_regime_cell
@@ -5678,9 +5690,8 @@ class OfflineRegimePanelCalibrator:
                                 dominant_style=res.dominant_style,
                                 audit_summary=audit_summary,
                             )
-                else:
-                    if res.persisted:
-                        persisted_count += 1
+                elif res.persisted:
+                    persisted_count += 1
                 collected_results.append(res)
                 if on_cell_complete is not None:
                     on_cell_complete(res)
@@ -5732,25 +5743,26 @@ class OfflineRegimePanelCalibrator:
         timestamps: Sequence[Any],
         *,
         bar_timeframe: str = "15m",
-        sector_map: Optional[Mapping[str, str]] = None,
+        sector_map: Mapping[str, str] | None = None,
         max_symbols_per_bucket: int = 16,
         max_bars: int = QUARTERLY_REGIME_CALIBRATION_LOOKBACK_BARS_15M,
         persist: bool = True,
-        panel_matrices_1m: Optional[Mapping[str, Any]] = None,
-        timestamps_1m: Optional[Sequence[Any]] = None,
-        symbols_1m: Optional[Sequence[str]] = None,
-        panel_matrices_1d: Optional[Mapping[str, Any]] = None,
-        timestamps_1d: Optional[Sequence[Any]] = None,
-        symbols_1d: Optional[Sequence[str]] = None,
-        alpha_scores: Optional[Any] = None,
+        panel_matrices_1m: Mapping[str, Any] | None = None,
+        timestamps_1m: Sequence[Any] | None = None,
+        symbols_1m: Sequence[str] | None = None,
+        panel_matrices_1d: Mapping[str, Any] | None = None,
+        timestamps_1d: Sequence[Any] | None = None,
+        symbols_1d: Sequence[str] | None = None,
+        alpha_scores: Any | None = None,
         holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS,
-        only_cells: Optional[Sequence[Tuple[Any, Any, Any]]] = None,
-        on_cell_complete: Optional[Callable[[Any], None]] = None,
-        quarter_label: Optional[str] = None,
-        as_of_date: Optional[date] = None,
-        system_config: Optional[SystemConfig] = None,
+        only_cells: Sequence[Tuple[Any, Any, Any]] | None = None,
+        on_cell_complete: Callable[[Any], None] | None = None,
+        quarter_label: str | None = None,
+        as_of_date: date | None = None,
+        system_config: SystemConfig | None = None,
     ) -> QuarterlyPanelCalibrationSummary:
-        """Offline quarterly discrete regime panel calibration entrypoint (`I6.2` / `S5`).
+        """
+        Offline quarterly discrete regime panel calibration entrypoint (`I6.2` / `S5`).
 
         Runs bounded `<= 12`-spec calibration with `>= 60` independent trading days/cell,
         session-clustered BY-FDR (`learning.significance_alpha`), Breiman 1-SE `H0` hysteresis,
@@ -5794,3 +5806,84 @@ class OfflineRegimePanelCalibrator:
             staged_proposal=self._last_staged_proposal,
             cell_results=results,
         )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Production operator CLI for reviewing and acting on staged quarterly regime calibration proposals."""
+    parser = argparse.ArgumentParser(
+        description="Quarterly Regime Calibration L2 Proposal Review CLI"
+    )
+    parser.add_argument(
+        "--dsn",
+        default=None,
+        help="PostgreSQL DSN (defaults to resolve_database_dsn())",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    list_cmd = sub.add_parser("list", help="List staged/decided quarterly calibration proposals")
+    list_cmd.add_argument(
+        "--status",
+        default=None,
+        choices=[
+            QUARTERLY_PROPOSAL_STATUS_PENDING,
+            QUARTERLY_PROPOSAL_STATUS_APPROVED,
+            QUARTERLY_PROPOSAL_STATUS_REJECTED,
+            QUARTERLY_PROPOSAL_STATUS_ROLLED_BACK,
+        ],
+        help="Optional status filter",
+    )
+
+    approve_cmd = sub.add_parser("approve", help="Approve a PENDING_APPROVAL quarterly proposal")
+    approve_cmd.add_argument("--proposal-id", required=True, help="Quarterly proposal ID")
+    approve_cmd.add_argument("--approver", required=True, help="Human L2 approver identifier")
+    approve_cmd.add_argument("--note", default="", help="Optional decision note")
+
+    reject_cmd = sub.add_parser("reject", help="Reject a PENDING_APPROVAL quarterly proposal")
+    reject_cmd.add_argument("--proposal-id", required=True, help="Quarterly proposal ID")
+    reject_cmd.add_argument("--approver", required=True, help="Human L2 reviewer identifier")
+    reject_cmd.add_argument("--reason", default="", help="Optional rejection reason")
+
+    rollback_cmd = sub.add_parser("rollback", help="Rollback an APPROVED quarterly proposal")
+    rollback_cmd.add_argument("--proposal-id", required=True, help="Quarterly proposal ID")
+    rollback_cmd.add_argument("--approver", required=True, help="Human L2 operator identifier")
+    rollback_cmd.add_argument("--reason", default="", help="Optional rollback reason")
+
+    args = parser.parse_args(argv)
+    resolved_dsn = resolve_database_dsn(args.dsn)
+    if args.command == "list":
+        table = FrozenRegimeParamTable(dsn=resolved_dsn)
+        proposals = table.list_quarterly_proposals(status=args.status)
+        print(json.dumps([p.to_dict() for p in proposals], indent=2))
+        return 0
+    if args.command == "approve":
+        prop = approve_quarterly_regime_calibration(
+            args.proposal_id,
+            approver=args.approver,
+            decision_note=args.note,
+            dsn=resolved_dsn,
+        )
+        print(json.dumps(prop.to_dict(), indent=2))
+        return 0
+    if args.command == "reject":
+        prop = reject_quarterly_regime_calibration(
+            args.proposal_id,
+            reviewer=args.approver,
+            reason=args.reason,
+            dsn=resolved_dsn,
+        )
+        print(json.dumps(prop.to_dict(), indent=2))
+        return 0
+    if args.command == "rollback":
+        prop = rollback_quarterly_regime_calibration(
+            args.proposal_id,
+            actor=args.approver,
+            reason=args.reason,
+            dsn=resolved_dsn,
+        )
+        print(json.dumps(prop.to_dict(), indent=2))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

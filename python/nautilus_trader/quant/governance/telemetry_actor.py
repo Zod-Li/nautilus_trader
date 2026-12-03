@@ -1,4 +1,5 @@
-"""Nautilus v2 PostgreSQL telemetry actor and protective OCO coverage monitor.
+"""
+Nautilus v2 PostgreSQL telemetry actor and protective OCO coverage monitor.
 
 Subscribes to Nautilus order and position lifecycle events (`OrderSubmitted`,
 `OrderAccepted`, `OrderDenied`, `OrderCanceled`, `OrderRejected`, `OrderFilled`,
@@ -11,76 +12,76 @@ coverage via `ProtectiveOcoMonitor`.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from decimal import Decimal
 import json
 import logging
-import os
 import queue
 import threading
 import time
 import types
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
-from uuid import UUID
 import weakref
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+from typing import Callable
+from typing import Dict
+from typing import List
+from typing import Mapping
+from typing import Set
+from typing import Tuple
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-from nautilus_trader.common import DataActor, DataActorConfig
-from nautilus_trader.model import (
-    ActorId,
-    ClientOrderId,
-    OrderAccepted,
-    OrderCanceled,
-    OrderDenied,
-    OrderExpired,
-    OrderFilled,
-    OrderInitialized,
-    OrderRejected,
-    OrderSubmitted,
-    OrderUpdated,
-    PositionChanged,
-    PositionClosed,
-    PositionOpened,
-)
+from nautilus_trader.common import DataActor
+from nautilus_trader.common import DataActorConfig
+from nautilus_trader.model import ActorId
+from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import OrderAccepted
+from nautilus_trader.model import OrderCanceled
+from nautilus_trader.model import OrderDenied
+from nautilus_trader.model import OrderExpired
+from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderInitialized
+from nautilus_trader.model import OrderRejected
+from nautilus_trader.model import OrderSubmitted
+from nautilus_trader.model import OrderUpdated
+from nautilus_trader.model import PositionChanged
+from nautilus_trader.model import PositionClosed
+from nautilus_trader.model import PositionOpened
+
+
 try:
     from nautilus_trader.model import AccountState
 except ImportError:  # pragma: no cover
     AccountState = None  # type: ignore[assignment,misc]
 
 from evolution_engine.db.dsn import resolve_database_dsn
+
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
-from nautilus_trader.quant.contracts.time_semantics import (
-    BAR_FINALIZATION_GRACE_SECS,
-    compute_wall_clock_expiry_finalize_ns,
-)
-from nautilus_trader.quant.execution_algorithms.friction import (
-    RoundLotPolicy,
-    _is_sell_side,
-    classify_effective_liquidity_role,
-    compute_shadow_benchmark_fee,
-    resolve_fee_policy,
-)
-from nautilus_trader.quant.governance.bounded_collections import (
-    _BoundedFifoDict,
-    _BoundedFifoSet,
-)
-from nautilus_trader.quant.governance.execution_event_bus import (
-    DEFAULT_EXECUTION_EVENT_TOPIC,
-    ExecutionEvent,
-    ExecutionEventPublisher,
-    build_execution_event_publisher,
-    normalize_execution_event_type,
-)
+from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
+from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
+from nautilus_trader.quant.execution_algorithms.friction import RoundLotPolicy
+from nautilus_trader.quant.execution_algorithms.friction import _is_sell_side
+from nautilus_trader.quant.execution_algorithms.friction import classify_effective_liquidity_role
+from nautilus_trader.quant.execution_algorithms.friction import compute_shadow_benchmark_fee
+from nautilus_trader.quant.execution_algorithms.friction import resolve_fee_policy
+from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
+from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
+from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
+from nautilus_trader.quant.governance.execution_event_bus import ExecutionEvent
+from nautilus_trader.quant.governance.execution_event_bus import ExecutionEventPublisher
+from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
+from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
-from nautilus_trader.quant.governance.tca_context import (
-    OrderTcaContextRegistry,
-    OrderTcaRecord,
-)
+from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
+from nautilus_trader.quant.governance.tca_context import OrderTcaRecord
+
 
 logger = logging.getLogger(__name__)
 
@@ -92,23 +93,23 @@ class _AsyncTelemetryDbWorker:
         self,
         dsn: str,
         connect_timeout_secs: int = 3,
-        on_db_error_callback: Optional[Callable[[str, str], None]] = None,
+        on_db_error_callback: Callable[[str, str], None] | None = None,
     ) -> None:
         self._dsn = dsn
         self._connect_timeout_secs = max(1, int(connect_timeout_secs))
-        self._on_db_error_callback: Optional[Callable[[str, str], None]] = None
-        self._on_db_error_weak: Optional[weakref.WeakMethod[Any]] = None
+        self._on_db_error_callback: Callable[[str, str], None] | None = None
+        self._on_db_error_weak: weakref.WeakMethod[Any] | None = None
         if on_db_error_callback is not None:
             if isinstance(on_db_error_callback, types.MethodType):
                 self._on_db_error_weak = weakref.WeakMethod(on_db_error_callback)
             else:
                 self._on_db_error_callback = on_db_error_callback
-        self._queue: "queue.Queue[Optional[Tuple[Callable[[Any], None], Optional[threading.Event]]]]" = queue.Queue()
+        self._queue: queue.Queue[Tuple[Callable[[Any], None], threading.Event | None] | None] = queue.Queue()
         self._state_lock = threading.Lock()
         self._retry_buffer: List[Callable[[Any], None]] = []
         self._consecutive_failures: int = 0
         self._next_retry_monotonic: float = 0.0
-        self._conn: Optional[Any] = None
+        self._conn: Any | None = None
         self._thread = threading.Thread(
             target=self._run_loop,
             name="nautilus-telemetry-async-db-writer",
@@ -116,7 +117,7 @@ class _AsyncTelemetryDbWorker:
         )
         self._thread.start()
 
-    def _resolve_db_error_callback(self) -> Optional[Callable[[str, str], None]]:
+    def _resolve_db_error_callback(self) -> Callable[[str, str], None] | None:
         if self._on_db_error_callback is not None:
             return self._on_db_error_callback
         if self._on_db_error_weak is not None:
@@ -172,10 +173,9 @@ class _AsyncTelemetryDbWorker:
             return
         try:
             conn = self._ensure_conn()
-            with conn:
-                with conn.cursor() as cur:
-                    for fn in combined:
-                        fn(cur)
+            with conn, conn.cursor() as cur:
+                for fn in combined:
+                    fn(cur)
             with self._state_lock:
                 self._consecutive_failures = 0
                 self._next_retry_monotonic = 0.0
@@ -322,11 +322,11 @@ class ProtectiveOrderCoverage:
     symbol: str
     broker: str = "alpaca"
     broker_order_id: str = ""
-    covered_qty: Decimal = Decimal("0")
-    stop_price: Decimal = Decimal("0")
-    take_profit_price: Optional[Decimal] = None
+    covered_qty: Decimal = Decimal(0)
+    stop_price: Decimal = Decimal(0)
+    take_profit_price: Decimal | None = None
     status: str = "ACTIVE"
-    item_id: Optional[UUID] = None
+    item_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -340,11 +340,12 @@ class OcoCheckResult:
     status: str
     is_covered: bool
     triggered_entry_freeze: bool
-    reason: Optional[str] = None
+    reason: str | None = None
 
 
 class ProtectiveOcoMonitor:
-    """Monitors non-zero positions for protective stop-loss/OCO coverage.
+    """
+    Monitors non-zero positions for protective stop-loss/OCO coverage.
 
     Invariants:
     - Every open position (`pos_qty > 0`) must have an active protective stop order
@@ -360,14 +361,14 @@ class ProtectiveOcoMonitor:
 
     def __init__(
         self,
-        dsn: Optional[str] = None,
+        dsn: str | None = None,
         broker: str = "alpaca",
         market: str = "US_EQUITY",
         connect_timeout_secs: int = 3,
-        on_entry_freeze_callback: Optional[Callable[[str, str], None]] = None,
+        on_entry_freeze_callback: Callable[[str, str], None] | None = None,
         *,
         persist_to_db: bool = True,
-        on_protective_event: Optional[Callable[[ProtectiveOrderCoverage, str], None]] = None,
+        on_protective_event: Callable[[ProtectiveOrderCoverage, str], None] | None = None,
     ) -> None:
         self._persist_to_db = bool(persist_to_db)
         self._dsn = (
@@ -383,16 +384,14 @@ class ProtectiveOcoMonitor:
             if on_entry_freeze_callback is not None
             else None
         )
-        self._on_protective_event: Optional[
-            Callable[[ProtectiveOrderCoverage, str], None]
-        ] = on_protective_event
+        self._on_protective_event: Callable[[ProtectiveOrderCoverage, str], None] | None = on_protective_event
         self._entry_freeze_callbacks: List[Any] = []
         self._positions_qty: Dict[str, Decimal] = {}
         self._unapplied_pos_reduction_by_symbol: Dict[str, Decimal] = {}
         self._coverage_by_symbol: Dict[str, ProtectiveOrderCoverage] = {}
         self._protective_orders_by_id: Dict[str, ProtectiveOrderCoverage] = {}
         self._safe_exit_symbols: Set[str] = set()
-        self._async_writer: Optional[_AsyncTelemetryDbWorker] = (
+        self._async_writer: _AsyncTelemetryDbWorker | None = (
             _AsyncTelemetryDbWorker(
                 dsn=self._dsn,
                 connect_timeout_secs=self._connect_timeout_secs,
@@ -429,7 +428,7 @@ class ProtectiveOcoMonitor:
         return cb
 
     @staticmethod
-    def _resolve_callback(entry: Any) -> Optional[Callable[[str, str], None]]:
+    def _resolve_callback(entry: Any) -> Callable[[str, str], None] | None:
         if isinstance(entry, weakref.WeakMethod):
             return entry()
         return entry
@@ -454,7 +453,7 @@ class ProtectiveOcoMonitor:
         self._entry_freeze_callbacks = alive_entries
 
     def remove_entry_freeze_callback(
-        self, callback: Optional[Callable[[str, str], None]]
+        self, callback: Callable[[str, str], None] | None
     ) -> None:
         if callback is None:
             return
@@ -516,7 +515,7 @@ class ProtectiveOcoMonitor:
 
     def get_position_qty(self, symbol: str) -> Decimal:
         norm = _normalize_symbol(symbol)
-        return self._positions_qty.get(norm, Decimal("0"))
+        return self._positions_qty.get(norm, Decimal(0))
 
     @staticmethod
     def _table_exists(cur: Any, table_name: str) -> bool:
@@ -556,7 +555,7 @@ class ProtectiveOcoMonitor:
                         if not norm_sym:
                             continue
                         raw_item_id = row.get("item_id")
-                        parsed_item_id: Optional[UUID] = None
+                        parsed_item_id: UUID | None = None
                         if raw_item_id:
                             try:
                                 parsed_item_id = (
@@ -593,11 +592,11 @@ class ProtectiveOcoMonitor:
             )
             raise
 
-    def get_coverage(self, symbol: str) -> Optional[ProtectiveOrderCoverage]:
+    def get_coverage(self, symbol: str) -> ProtectiveOrderCoverage | None:
         norm = _normalize_symbol(symbol)
         return self._coverage_by_symbol.get(norm)
 
-    def refresh_coverage_from_db(self, symbol: Optional[str] = None) -> None:
+    def refresh_coverage_from_db(self, symbol: str | None = None) -> None:
         """Refreshes protective order coverage from PostgreSQL (`protective_orders`)."""
         if symbol:
             self.refresh_symbol_coverage_from_db(symbol)
@@ -608,7 +607,7 @@ class ProtectiveOcoMonitor:
 
     def refresh_symbol_coverage_from_db(
         self, symbol: str
-    ) -> Optional[ProtectiveOrderCoverage]:
+    ) -> ProtectiveOrderCoverage | None:
         norm_sym = _normalize_symbol(symbol)
         if not norm_sym or not self._persist_to_db or not self._dsn:
             return None
@@ -621,51 +620,50 @@ class ProtectiveOcoMonitor:
                     connect_timeout=timeout_secs,
                     options="-c statement_timeout=1500",
                 )
-            ) as conn:
-                with conn.cursor() as cur:
-                    if not self._table_exists(cur, "protective_orders"):
-                        return None
-                    cur.execute(
-                        """
+            ) as conn, conn.cursor() as cur:
+                if not self._table_exists(cur, "protective_orders"):
+                    return None
+                cur.execute(
+                    """
                         SELECT broker, symbol, item_id, broker_order_id,
                                qty, stop_price, take_profit_price, status
                         FROM protective_orders
                         WHERE LOWER(broker) = LOWER(%s) AND symbol = %s
                         """,
-                        (self._broker, norm_sym),
-                    )
-                    row = cur.fetchone()
-                    if not row:
-                        return None
-                    raw_item_id = row.get("item_id")
-                    parsed_item_id: Optional[UUID] = None
-                    if raw_item_id:
-                        try:
-                            parsed_item_id = (
-                                raw_item_id
-                                if isinstance(raw_item_id, UUID)
-                                else UUID(str(raw_item_id))
-                            )
-                        except (TypeError, ValueError):
-                            parsed_item_id = None
-                    cov = ProtectiveOrderCoverage(
-                        symbol=norm_sym,
-                        broker=str(row.get("broker") or self._broker),
-                        broker_order_id=str(row.get("broker_order_id") or "").strip(),
-                        covered_qty=_to_decimal(row.get("qty"), "0"),
-                        stop_price=_to_decimal(row.get("stop_price"), "0"),
-                        take_profit_price=(
-                            _to_decimal(row.get("take_profit_price"), "0")
-                            if row.get("take_profit_price") is not None
-                            else None
-                        ),
-                        status=str(row.get("status") or "MISSING").strip().upper(),
-                        item_id=parsed_item_id,
-                    )
-                    self._coverage_by_symbol[norm_sym] = cov
-                    if cov.broker_order_id:
-                        self._protective_orders_by_id[cov.broker_order_id] = cov
-                    return cov
+                    (self._broker, norm_sym),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                raw_item_id = row.get("item_id")
+                parsed_item_id: UUID | None = None
+                if raw_item_id:
+                    try:
+                        parsed_item_id = (
+                            raw_item_id
+                            if isinstance(raw_item_id, UUID)
+                            else UUID(str(raw_item_id))
+                        )
+                    except (TypeError, ValueError):
+                        parsed_item_id = None
+                cov = ProtectiveOrderCoverage(
+                    symbol=norm_sym,
+                    broker=str(row.get("broker") or self._broker),
+                    broker_order_id=str(row.get("broker_order_id") or "").strip(),
+                    covered_qty=_to_decimal(row.get("qty"), "0"),
+                    stop_price=_to_decimal(row.get("stop_price"), "0"),
+                    take_profit_price=(
+                        _to_decimal(row.get("take_profit_price"), "0")
+                        if row.get("take_profit_price") is not None
+                        else None
+                    ),
+                    status=str(row.get("status") or "MISSING").strip().upper(),
+                    item_id=parsed_item_id,
+                )
+                self._coverage_by_symbol[norm_sym] = cov
+                if cov.broker_order_id:
+                    self._protective_orders_by_id[cov.broker_order_id] = cov
+                return cov
         except Exception as exc:
             logger.error(
                 "ProtectiveOcoMonitor failed to refresh protective_orders for %s: %s",
@@ -680,9 +678,9 @@ class ProtectiveOcoMonitor:
         symbol: str,
         covered_qty: Any,
         stop_price: Any,
-        take_profit_price: Optional[Any] = None,
+        take_profit_price: Any | None = None,
         broker_order_id: str = "",
-        item_id: Optional[UUID] = None,
+        item_id: UUID | None = None,
         status: str = "ACTIVE",
         persist: bool = True,
     ) -> ProtectiveOrderCoverage:
@@ -690,8 +688,8 @@ class ProtectiveOcoMonitor:
         norm_sym = _normalize_symbol(symbol)
         if not norm_sym:
             raise ValueError("symbol must be non-empty")
-        qty_dec = max(Decimal("0"), abs(_to_decimal(covered_qty, "0")))
-        stop_dec = max(Decimal("0"), _to_decimal(stop_price, "0"))
+        qty_dec = max(Decimal(0), abs(_to_decimal(covered_qty, "0")))
+        stop_dec = max(Decimal(0), _to_decimal(stop_price, "0"))
         tp_dec = (
             _to_decimal(take_profit_price, "0")
             if take_profit_price is not None
@@ -722,8 +720,8 @@ class ProtectiveOcoMonitor:
         if persist:
             self._persist_protective_order(coverage)
 
-        pos_qty = self._positions_qty.get(norm_sym, Decimal("0"))
-        if pos_qty > Decimal("0"):
+        pos_qty = self._positions_qty.get(norm_sym, Decimal(0))
+        if pos_qty > Decimal(0):
             self.verify_position_coverage(
                 symbol=norm_sym,
                 pos_qty=pos_qty,
@@ -733,13 +731,13 @@ class ProtectiveOcoMonitor:
 
     def invalidate_protective_order(
         self,
-        symbol: Optional[str] = None,
-        broker_order_id: Optional[str] = None,
+        symbol: str | None = None,
+        broker_order_id: str | None = None,
         reason: str = "Protective OCO order canceled/rejected/expired",
-    ) -> Optional[OcoCheckResult]:
+    ) -> OcoCheckResult | None:
         """Marks a protective order as lost (`covered_qty = 0`) and checks position exposure."""
         target_sym = _normalize_symbol(symbol) if symbol else ""
-        existing: Optional[ProtectiveOrderCoverage] = None
+        existing: ProtectiveOrderCoverage | None = None
         if broker_order_id and broker_order_id in self._protective_orders_by_id:
             existing = self._protective_orders_by_id.pop(broker_order_id)
             if not target_sym:
@@ -782,8 +780,8 @@ class ProtectiveOcoMonitor:
                 broker_order_id
                 or (existing.broker_order_id if existing is not None else "")
             ),
-            covered_qty=Decimal("0"),
-            stop_price=existing.stop_price if existing is not None else Decimal("0"),
+            covered_qty=Decimal(0),
+            stop_price=existing.stop_price if existing is not None else Decimal(0),
             take_profit_price=(
                 existing.take_profit_price if existing is not None else None
             ),
@@ -792,8 +790,8 @@ class ProtectiveOcoMonitor:
         )
         self._coverage_by_symbol[target_sym] = lost_coverage
 
-        pos_qty = self._positions_qty.get(target_sym, Decimal("0"))
-        if pos_qty > Decimal("0"):
+        pos_qty = self._positions_qty.get(target_sym, Decimal(0))
+        if pos_qty > Decimal(0):
             return self.verify_position_coverage(
                 symbol=target_sym,
                 pos_qty=pos_qty,
@@ -807,12 +805,12 @@ class ProtectiveOcoMonitor:
         norm_sym = _normalize_symbol(symbol)
         if not norm_sym:
             return
-        prev_qty = self._positions_qty.get(norm_sym, Decimal("0"))
-        if new_qty <= Decimal("0") or new_qty > prev_qty:
-            self._unapplied_pos_reduction_by_symbol[norm_sym] = Decimal("0")
+        prev_qty = self._positions_qty.get(norm_sym, Decimal(0))
+        if new_qty <= Decimal(0) or new_qty > prev_qty:
+            self._unapplied_pos_reduction_by_symbol[norm_sym] = Decimal(0)
         elif prev_qty > new_qty:
             self._unapplied_pos_reduction_by_symbol[norm_sym] = (
-                self._unapplied_pos_reduction_by_symbol.get(norm_sym, Decimal("0"))
+                self._unapplied_pos_reduction_by_symbol.get(norm_sym, Decimal(0))
                 + (prev_qty - new_qty)
             )
         self._positions_qty[norm_sym] = new_qty
@@ -821,10 +819,11 @@ class ProtectiveOcoMonitor:
         self,
         symbol: str,
         pos_qty: Any,
-        item_id: Optional[UUID] = None,
-        override_reason: Optional[str] = None,
+        item_id: UUID | None = None,
+        override_reason: str | None = None,
     ) -> OcoCheckResult:
-        """Verifies protective stop coverage for `symbol` with open quantity `pos_qty`.
+        """
+        Verifies protective stop coverage for `symbol` with open quantity `pos_qty`.
 
         If `pos_qty == 0`, closes the protective order record.
         If `pos_qty > covered_qty` or `stop_price <= 0` or `status != 'ACTIVE'`,
@@ -839,13 +838,13 @@ class ProtectiveOcoMonitor:
 
         coverage = self.get_coverage(norm_sym)
 
-        if abs_pos_qty == Decimal("0"):
+        if abs_pos_qty == Decimal(0):
             closed_cov = ProtectiveOrderCoverage(
                 symbol=norm_sym,
                 broker=self._broker,
                 broker_order_id=coverage.broker_order_id if coverage else "",
-                covered_qty=Decimal("0"),
-                stop_price=coverage.stop_price if coverage else Decimal("0"),
+                covered_qty=Decimal(0),
+                stop_price=coverage.stop_price if coverage else Decimal(0),
                 take_profit_price=coverage.take_profit_price if coverage else None,
                 status="CLOSED",
                 item_id=item_id or (coverage.item_id if coverage else None),
@@ -854,8 +853,8 @@ class ProtectiveOcoMonitor:
             self._persist_protective_order(closed_cov)
             return OcoCheckResult(
                 symbol=norm_sym,
-                pos_qty=Decimal("0"),
-                covered_qty=Decimal("0"),
+                pos_qty=Decimal(0),
+                covered_qty=Decimal(0),
                 stop_price=closed_cov.stop_price,
                 status="CLOSED",
                 is_covered=True,
@@ -869,9 +868,9 @@ class ProtectiveOcoMonitor:
                 and coverage.status in ("ACTIVE", "REPLACING")
                 and bool(str(coverage.broker_order_id or "").strip())
             )
-            else Decimal("0")
+            else Decimal(0)
         )
-        stop_price = coverage.stop_price if coverage is not None else Decimal("0")
+        stop_price = coverage.stop_price if coverage is not None else Decimal(0)
         eff_item_id = item_id or (coverage.item_id if coverage is not None else None)
 
         if (
@@ -879,7 +878,7 @@ class ProtectiveOcoMonitor:
             and coverage.status in ("ACTIVE", "REPLACING")
             and bool(str(coverage.broker_order_id or "").strip())
             and covered_qty >= abs_pos_qty
-            and stop_price > Decimal("0")
+            and stop_price > Decimal(0)
         ):
             self._persist_protective_order(coverage)
             return OcoCheckResult(
@@ -892,7 +891,7 @@ class ProtectiveOcoMonitor:
                 triggered_entry_freeze=False,
             )
 
-        uncovered_qty = max(Decimal("0"), abs_pos_qty - covered_qty)
+        uncovered_qty = max(Decimal(0), abs_pos_qty - covered_qty)
         mismatch_reason = override_reason or (
             f"RECONCILIATION_MISMATCH: naked/under-protected position for {norm_sym} "
             f"(pos_qty={abs_pos_qty}, covered_qty={covered_qty}, "
@@ -930,7 +929,7 @@ class ProtectiveOcoMonitor:
 
     def set_protective_event_callback(
         self,
-        callback: Optional[Callable[[ProtectiveOrderCoverage, str], None]],
+        callback: Callable[[ProtectiveOrderCoverage, str], None] | None,
     ) -> None:
         self._on_protective_event = callback
 
@@ -992,7 +991,7 @@ class ProtectiveOcoMonitor:
 
         self._async_writer.submit(_task)
 
-    def _resolve_active_item_id(self, cur: Any, symbol: str) -> Optional[str]:
+    def _resolve_active_item_id(self, cur: Any, symbol: str) -> str | None:
         cur.execute(
             """
             SELECT i.item_id
@@ -1140,21 +1139,21 @@ class PostgresTelemetryActorConfig(DataActorConfig):
 
     def __new__(
         cls,
-        actor_id: Optional[str | ActorId] = None,
-        dsn: Optional[str] = None,
+        actor_id: str | ActorId | None = None,
+        dsn: str | None = None,
         broker: str = "alpaca",
         environment: str = "PAPER",
         market: str = "US_EQUITY",
-        trading_date: Optional[date] = None,
+        trading_date: date | None = None,
         connect_timeout_secs: int = 3,
         enforce_protective_oco_on_position_events: bool = True,
         persist_to_db: bool = True,
         broker_profile: str = "ALPACA_REG_ONLY",
         shadow_broker_profile: str = "IBKR_PRO_FIXED",
-        quote_stale_ms: Optional[int] = None,
+        quote_stale_ms: int | None = None,
         log_events: bool = True,
         log_commands: bool = True,
-        kafka_brokers: Optional[str] = None,
+        kafka_brokers: str | None = None,
         kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
     ):
         _ = (
@@ -1184,21 +1183,21 @@ class PostgresTelemetryActorConfig(DataActorConfig):
 
     def __init__(
         self,
-        actor_id: Optional[str | ActorId] = None,
-        dsn: Optional[str] = None,
+        actor_id: str | ActorId | None = None,
+        dsn: str | None = None,
         broker: str = "alpaca",
         environment: str = "PAPER",
         market: str = "US_EQUITY",
-        trading_date: Optional[date] = None,
+        trading_date: date | None = None,
         connect_timeout_secs: int = 3,
         enforce_protective_oco_on_position_events: bool = True,
         persist_to_db: bool = True,
         broker_profile: str = "ALPACA_REG_ONLY",
         shadow_broker_profile: str = "IBKR_PRO_FIXED",
-        quote_stale_ms: Optional[int] = None,
+        quote_stale_ms: int | None = None,
         log_events: bool = True,
         log_commands: bool = True,
-        kafka_brokers: Optional[str] = None,
+        kafka_brokers: str | None = None,
         kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
     ) -> None:
         self.dsn = dsn
@@ -1227,13 +1226,13 @@ class PostgresTelemetryActorConfig(DataActorConfig):
         )
 
 
-_ACTIVE_TELEMETRY_ACTORS: "weakref.WeakSet[PostgresTelemetryActor]" = weakref.WeakSet()
+_ACTIVE_TELEMETRY_ACTORS: weakref.WeakSet[PostgresTelemetryActor] = weakref.WeakSet()
 
 
 def find_active_telemetry_actor(
-    cache: Optional[Any] = None,
-    clock: Optional[Any] = None,
-) -> Optional["PostgresTelemetryActor"]:
+    cache: Any | None = None,
+    clock: Any | None = None,
+) -> PostgresTelemetryActor | None:
     """Finds a live, registered `PostgresTelemetryActor` sharing the exact kernel `cache` or `clock`."""
     if cache is None and clock is None:
         return None
@@ -1258,20 +1257,21 @@ def find_active_telemetry_actor(
 
 
 class PostgresTelemetryActor(DataActor):
-    """Nautilus v2 `DataActor` that synchronizes orders, fills, positions, plan events,
+    """
+    Nautilus v2 `DataActor` that synchronizes orders, fills, positions, plan events,
     and protective OCO status into PostgreSQL via `resolve_database_dsn()`.
     """
 
     def __new__(
         cls,
-        config: Optional[PostgresTelemetryActorConfig] = None,
-        oco_monitor: Optional[ProtectiveOcoMonitor] = None,
-        plan_gate_backend: Optional[Any] = None,
-        plan_repo: Optional[PlanContractRepository] = None,
-        cancel_symbol_entries_callback: Optional[Callable[[str], Any]] = None,
-        execution_publisher: Optional[ExecutionEventPublisher] = None,
-        tca_registry: Optional[OrderTcaContextRegistry] = None,
-    ) -> "PostgresTelemetryActor":
+        config: PostgresTelemetryActorConfig | None = None,
+        oco_monitor: ProtectiveOcoMonitor | None = None,
+        plan_gate_backend: Any | None = None,
+        plan_repo: PlanContractRepository | None = None,
+        cancel_symbol_entries_callback: Callable[[str], Any] | None = None,
+        execution_publisher: ExecutionEventPublisher | None = None,
+        tca_registry: OrderTcaContextRegistry | None = None,
+    ) -> PostgresTelemetryActor:
         _ = (
             oco_monitor,
             plan_gate_backend,
@@ -1285,13 +1285,13 @@ class PostgresTelemetryActor(DataActor):
 
     def __init__(
         self,
-        config: Optional[PostgresTelemetryActorConfig] = None,
-        oco_monitor: Optional[ProtectiveOcoMonitor] = None,
-        plan_gate_backend: Optional[Any] = None,
-        plan_repo: Optional[PlanContractRepository] = None,
-        cancel_symbol_entries_callback: Optional[Callable[[str], Any]] = None,
-        execution_publisher: Optional[ExecutionEventPublisher] = None,
-        tca_registry: Optional[OrderTcaContextRegistry] = None,
+        config: PostgresTelemetryActorConfig | None = None,
+        oco_monitor: ProtectiveOcoMonitor | None = None,
+        plan_gate_backend: Any | None = None,
+        plan_repo: PlanContractRepository | None = None,
+        cancel_symbol_entries_callback: Callable[[str], Any] | None = None,
+        execution_publisher: ExecutionEventPublisher | None = None,
+        tca_registry: OrderTcaContextRegistry | None = None,
     ) -> None:
         effective_config = config or PostgresTelemetryActorConfig()
         super().__init__(effective_config)
@@ -1329,9 +1329,9 @@ class PostgresTelemetryActor(DataActor):
             connect_timeout_secs=self._connect_timeout_secs,
             persist_to_db=self._persist_to_db,
         )
-        self._plan_gate_backend: Optional[Any] = plan_gate_backend
-        self._plan_repo: Optional[PlanContractRepository] = plan_repo
-        self._cancel_symbol_entries_callback: Optional[Callable[[str], Any]] = (
+        self._plan_gate_backend: Any | None = plan_gate_backend
+        self._plan_repo: PlanContractRepository | None = plan_repo
+        self._cancel_symbol_entries_callback: Callable[[str], Any] | None = (
             cancel_symbol_entries_callback
         )
         self._processed_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
@@ -1342,7 +1342,7 @@ class PostgresTelemetryActor(DataActor):
         self._scheduled_expiry_item_ids: Set[str] = set()
         self._expiry_targets_by_timer: Dict[str, Tuple[str, UUID, int]] = {}
         self._pending_expiry_by_symbol: Dict[str, Tuple[UUID, int]] = {}
-        self._plan_item_cache: Dict[Tuple[Optional[date], str, str], Tuple[Any, Any]] = {}
+        self._plan_item_cache: Dict[Tuple[date | None, str, str], Tuple[Any, Any]] = {}
         self._order_meta: _BoundedFifoDict = _BoundedFifoDict(
             8192,
             can_evict=lambda _k, meta: not isinstance(meta, dict)
@@ -1362,8 +1362,8 @@ class PostgresTelemetryActor(DataActor):
         self._subscribed_msgbuses: Set[int] = set()
         self._is_started: bool = False
         self._owner_thread_id: int = threading.get_ident()
-        self._cached_cache: Optional[Any] = None
-        self._cached_clock: Optional[Any] = None
+        self._cached_cache: Any | None = None
+        self._cached_clock: Any | None = None
         self._cache_identity_key: str = f"__nautilus_telemetry_actor__{id(self)}"
         self._cache_identity_bytes: bytes = str(id(self)).encode("utf-8")
         self._async_writer = self._oco_monitor._async_writer
@@ -1371,7 +1371,7 @@ class PostgresTelemetryActor(DataActor):
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
         if execution_publisher is not None:
-            self._execution_publisher: Optional[ExecutionEventPublisher] = (
+            self._execution_publisher: ExecutionEventPublisher | None = (
                 execution_publisher
             )
         elif self._persist_to_db:
@@ -1448,16 +1448,16 @@ class PostgresTelemetryActor(DataActor):
             )
             set_freeze(True, reason=reason, updated_by=updated_by)
 
-    def attach_plan_gate_backend(self, backend: Optional[Any]) -> None:
+    def attach_plan_gate_backend(self, backend: Any | None) -> None:
         self._plan_gate_backend = backend
         if backend is not None and self._oco_monitor is not None:
             self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
 
-    def attach_plan_repo(self, repo: Optional[PlanContractRepository]) -> None:
+    def attach_plan_repo(self, repo: PlanContractRepository | None) -> None:
         self._plan_repo = repo
 
     def set_cancel_symbol_entries_callback(
-        self, callback: Optional[Callable[[str], Any]]
+        self, callback: Callable[[str], Any] | None
     ) -> None:
         self._cancel_symbol_entries_callback = callback
 
@@ -1467,7 +1467,7 @@ class PostgresTelemetryActor(DataActor):
         )
 
     @property
-    def trading_date(self) -> Optional[date]:
+    def trading_date(self) -> date | None:
         return self._trading_date
 
     def _clear_plan_item_cache_worker_only(self) -> None:
@@ -1476,7 +1476,7 @@ class PostgresTelemetryActor(DataActor):
         else:
             self._plan_item_cache.clear()
 
-    def set_trading_date(self, trading_date: Optional[date]) -> None:
+    def set_trading_date(self, trading_date: date | None) -> None:
         """Hot-reloads the active `trading_date` on `PostgresTelemetryActor` during daily rollover."""
         self._trading_date = trading_date
         self._telemetry_config.trading_date = trading_date
@@ -1551,12 +1551,12 @@ class PostgresTelemetryActor(DataActor):
         self,
         symbol_or_old_cid: str,
         old_or_new_cid: str = "",
-        new_cid: Optional[str] = None,
+        new_cid: str | None = None,
         new_covered_qty: Any = None,
         stop_price: Any = None,
-        status: Optional[str] = None,
+        status: str | None = None,
         *,
-        symbol: Optional[str] = None,
+        symbol: str | None = None,
     ) -> None:
         """Records that `old_cid` is being replaced by a resized stop order so its cancellation does not freeze."""
         s1 = str(symbol_or_old_cid or "").strip()
@@ -1570,7 +1570,7 @@ class PostgresTelemetryActor(DataActor):
             old_cid = s2
             resolved_new_cid = str(new_cid or "").strip()
 
-        prev_stop_px = self._active_stop_price_by_leg.get(str(old_cid), Decimal("0"))
+        prev_stop_px = self._active_stop_price_by_leg.get(str(old_cid), Decimal(0))
         if not norm_sym and old_cid:
             for cand_sym, legs in self._active_stop_legs_by_symbol.items():
                 if str(old_cid) in legs:
@@ -1596,9 +1596,9 @@ class PostgresTelemetryActor(DataActor):
         qty_dec = (
             _to_decimal(new_covered_qty, "0")
             if new_covered_qty is not None
-            else Decimal("0")
+            else Decimal(0)
         )
-        if norm_sym and resolved_new_cid and qty_dec > Decimal("0"):
+        if norm_sym and resolved_new_cid and qty_dec > Decimal(0):
             self._terminated_stop_cids.discard(resolved_new_cid)
             self._replaced_stop_cids.discard(resolved_new_cid)
             legs = self._active_stop_legs_by_symbol.setdefault(norm_sym, {})
@@ -1611,20 +1611,20 @@ class PostgresTelemetryActor(DataActor):
             stop_px_dec = (
                 _to_decimal(stop_price, "0")
                 if stop_price is not None
-                else Decimal("0")
+                else Decimal(0)
             )
-            if stop_px_dec <= Decimal("0"):
+            if stop_px_dec <= Decimal(0):
                 existing_cov = self._oco_monitor.get_coverage(norm_sym)
                 stop_px_dec = (
                     prev_stop_px
-                    if prev_stop_px > Decimal("0")
+                    if prev_stop_px > Decimal(0)
                     else (
                         existing_cov.stop_price
                         if existing_cov is not None
-                        else Decimal("0")
+                        else Decimal(0)
                     )
                 )
-            if stop_px_dec > Decimal("0"):
+            if stop_px_dec > Decimal(0):
                 if not is_deferred_placeholder:
                     self._active_stop_price_by_leg[resolved_new_cid] = stop_px_dec
                 real_covered_qty = sum(
@@ -1633,10 +1633,10 @@ class PostgresTelemetryActor(DataActor):
                         for leg_cid, q in legs.items()
                         if not str(leg_cid).startswith("deferred-replace-")
                     ),
-                    Decimal("0"),
+                    Decimal(0),
                 )
                 covered_for_monitor = (
-                    real_covered_qty if real_covered_qty > Decimal("0") else qty_dec
+                    real_covered_qty if real_covered_qty > Decimal(0) else qty_dec
                 )
                 target_status = (
                     str(status).strip().upper()
@@ -1694,7 +1694,7 @@ class PostgresTelemetryActor(DataActor):
                 self._cached_cache is not None or self._cached_clock is not None
             )
 
-    def _safe_cache(self) -> Optional[Any]:
+    def _safe_cache(self) -> Any | None:
         if not self._is_owner_thread():
             return None
         try:
@@ -1705,7 +1705,7 @@ class PostgresTelemetryActor(DataActor):
         except Exception:
             return self._cached_cache
 
-    def _safe_clock(self) -> Optional[Any]:
+    def _safe_clock(self) -> Any | None:
         if not self._is_owner_thread():
             return None
         try:
@@ -1846,13 +1846,13 @@ class PostgresTelemetryActor(DataActor):
                 ts_ns = int(clk.timestamp_ns())
                 if ts_ns > 0:
                     return (
-                        datetime.fromtimestamp(ts_ns / 1_000_000_000.0, tz=timezone.utc)
+                        datetime.fromtimestamp(ts_ns / 1_000_000_000.0, tz=UTC)
                         .astimezone(ZoneInfo("America/New_York"))
                         .date()
                     )
             except Exception:
                 pass
-        return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York")).date()
+        return datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
 
     @staticmethod
     def _is_entry_order_obj(order: Any) -> bool:
@@ -1929,12 +1929,13 @@ class PostgresTelemetryActor(DataActor):
                 if is_primary_init:
                     continue
             leaves_qty = _to_decimal(getattr(order, "leaves_qty", None), "0")
-            if leaves_qty > Decimal("0"):
+            if leaves_qty > Decimal(0):
                 count += 1
         return count
 
     def reconcile_startup_reservations(self) -> None:
-        """Reconciles per-symbol entry reservations on startup against cache, PG orders, and broker positions.
+        """
+        Reconciles per-symbol entry reservations on startup against cache, PG orders, and broker positions.
 
         Formula: `max(cache_fills_today, pg_orders_filled_today, max(0, |pos_broker| - |carry_over|)) + open_leaves`.
         Fails closed (`ENTRY_FREEZE`) on PostgreSQL query failure when `persist_to_db=True`.
@@ -1955,7 +1956,7 @@ class PostgresTelemetryActor(DataActor):
             0,
             tzinfo=ZoneInfo("America/New_York"),
         )
-        session_start_ns = int(ny_midnight.astimezone(timezone.utc).timestamp() * 1_000_000_000)
+        session_start_ns = int(ny_midnight.astimezone(UTC).timestamp() * 1_000_000_000)
 
         cache = self._safe_cache()
         try:
@@ -1972,7 +1973,7 @@ class PostgresTelemetryActor(DataActor):
             open_positions = []
 
         pg_filled_by_key: Dict[Tuple[str, str], Decimal] = {}
-        pg_pos_by_sym: Dict[str, Tuple[Decimal, Optional[date]]] = {}
+        pg_pos_by_sym: Dict[str, Tuple[Decimal, date | None]] = {}
         db_carry_over_by_sym: Dict[str, Decimal] = {}
         if self._persist_to_db and self._dsn:
             try:
@@ -2003,7 +2004,7 @@ class PostgresTelemetryActor(DataActor):
                                 r_act = str(row.get("act") or "").strip().upper()
                                 if r_sym and r_act:
                                     pg_filled_by_key[(r_sym, r_act)] = max(
-                                        Decimal("0"),
+                                        Decimal(0),
                                         _to_decimal(row.get("total_filled"), "0"),
                                     )
                         if ProtectiveOcoMonitor._table_exists(cur, "trading_positions"):
@@ -2023,13 +2024,13 @@ class PostgresTelemetryActor(DataActor):
                                 p_sym = str(row.get("sym") or "").strip().upper()
                                 if p_sym:
                                     p_qty = max(
-                                        Decimal("0"),
+                                        Decimal(0),
                                         _to_decimal(row.get("abs_qty"), "0"),
                                     )
                                     p_date = row.get("pos_date")
                                     if isinstance(p_date, datetime):
                                         p_date = p_date.date()
-                                    if p_qty > Decimal("0"):
+                                    if p_qty > Decimal(0):
                                         pg_pos_by_sym[p_sym] = (p_qty, p_date)
                         if ProtectiveOcoMonitor._table_exists(cur, "trading_plan_items") and ProtectiveOcoMonitor._table_exists(cur, "trading_plans"):
                             cur.execute(
@@ -2062,7 +2063,7 @@ class PostgresTelemetryActor(DataActor):
                                 if r_co_qty is not None and str(r_co_qty).strip() != "":
                                     co_dec = abs(_to_decimal(r_co_qty, "0"))
                                     db_carry_over_by_sym[c_sym] = max(
-                                        db_carry_over_by_sym.get(c_sym, Decimal("0")),
+                                        db_carry_over_by_sym.get(c_sym, Decimal(0)),
                                         co_dec,
                                     )
                                 elif r_kind in ("CARRY_OVER", "POSITION_MGMT") or r_co_status in (
@@ -2071,10 +2072,10 @@ class PostgresTelemetryActor(DataActor):
                                     "RENEWED_ACTIVE",
                                 ):
                                     co_dec = abs(_to_decimal(row.get("filled_qty"), "0"))
-                                    if co_dec == Decimal("0") and c_sym in pg_pos_by_sym:
+                                    if co_dec == Decimal(0) and c_sym in pg_pos_by_sym:
                                         co_dec = pg_pos_by_sym[c_sym][0]
                                     db_carry_over_by_sym[c_sym] = max(
-                                        db_carry_over_by_sym.get(c_sym, Decimal("0")),
+                                        db_carry_over_by_sym.get(c_sym, Decimal(0)),
                                         co_dec,
                                     )
                 finally:
@@ -2106,7 +2107,7 @@ class PostgresTelemetryActor(DataActor):
                 "BUY" if item.risk_envelope.side == PlanSide.LONG else "SELL"
             )
 
-            cache_fills_today = Decimal("0")
+            cache_fills_today = Decimal(0)
             for order in all_orders:
                 if _normalize_symbol(getattr(order, "instrument_id", "")) != sym:
                     continue
@@ -2123,14 +2124,14 @@ class PostgresTelemetryActor(DataActor):
                 if ts_init > 0 and ts_init < session_start_ns:
                     continue
                 cache_fills_today += max(
-                    Decimal("0"), _to_decimal(getattr(order, "filled_qty", None), "0")
+                    Decimal(0), _to_decimal(getattr(order, "filled_qty", None), "0")
                 )
 
             pg_orders_filled_today = pg_filled_by_key.get(
-                (sym, expected_action), Decimal("0")
+                (sym, expected_action), Decimal(0)
             )
 
-            abs_pos_broker = Decimal("0")
+            abs_pos_broker = Decimal(0)
             for pos in open_positions:
                 if bool(getattr(pos, "is_closed", False)):
                     continue
@@ -2152,7 +2153,7 @@ class PostgresTelemetryActor(DataActor):
             ).strip().upper()
             raw_co_qty = item.sizing_trace.get("carry_over_position_qty")
             pg_pos_entry = pg_pos_by_sym.get(sym)
-            pg_pos_qty = pg_pos_entry[0] if pg_pos_entry is not None else Decimal("0")
+            pg_pos_qty = pg_pos_entry[0] if pg_pos_entry is not None else Decimal(0)
             pg_pos_date = pg_pos_entry[1] if pg_pos_entry is not None else None
             db_co_qty = db_carry_over_by_sym.get(sym)
             if raw_co_qty is not None and str(raw_co_qty).strip() != "":
@@ -2165,23 +2166,23 @@ class PostgresTelemetryActor(DataActor):
                 abs_carry_over = max(
                     abs(_to_decimal(item.filled_qty, "0")),
                     pg_pos_qty,
-                    db_co_qty or Decimal("0"),
+                    db_co_qty or Decimal(0),
                 )
             elif db_co_qty is not None:
                 abs_carry_over = max(db_co_qty, pg_pos_qty)
-            elif pg_pos_qty > Decimal("0") and (
+            elif pg_pos_qty > Decimal(0) and (
                 (pg_pos_date is not None and pg_pos_date < session_date)
                 or (
-                    pg_orders_filled_today > Decimal("0")
+                    pg_orders_filled_today > Decimal(0)
                     and pg_pos_qty < abs_pos_broker
                     and (abs_pos_broker - pg_pos_qty) >= pg_orders_filled_today
                 )
             ):
                 abs_carry_over = pg_pos_qty
             else:
-                abs_carry_over = Decimal("0")
+                abs_carry_over = Decimal(0)
 
-            open_leaves = Decimal("0")
+            open_leaves = Decimal(0)
             for order in open_orders:
                 if _normalize_symbol(getattr(order, "instrument_id", "")) != sym:
                     continue
@@ -2195,13 +2196,13 @@ class PostgresTelemetryActor(DataActor):
                 if status_str == "INITIALIZED":
                     continue
                 ord_qty = max(
-                    Decimal("0"), _to_decimal(getattr(order, "quantity", None), "0")
+                    Decimal(0), _to_decimal(getattr(order, "quantity", None), "0")
                 )
                 ord_filled = max(
-                    Decimal("0"), _to_decimal(getattr(order, "filled_qty", None), "0")
+                    Decimal(0), _to_decimal(getattr(order, "filled_qty", None), "0")
                 )
-                leaves = max(Decimal("0"), ord_qty - ord_filled)
-                if leaves > Decimal("0"):
+                leaves = max(Decimal(0), ord_qty - ord_filled)
+                if leaves > Decimal(0):
                     open_leaves += leaves
                     cid = str(getattr(order, "client_order_id", "") or "")
                     if cid and (
@@ -2210,9 +2211,9 @@ class PostgresTelemetryActor(DataActor):
                     ):
                         self._startup_entry_reservations[cid] = (sym, ord_qty)
 
-            net_new_pos = max(Decimal("0"), abs_pos_broker - abs_carry_over)
+            net_new_pos = max(Decimal(0), abs_pos_broker - abs_carry_over)
             pyramid_enabled = bool(item.sizing_trace.get("pyramid_enabled", False))
-            if co_status == "RENEWED_ACTIVE" and abs_carry_over > Decimal("0"):
+            if co_status == "RENEWED_ACTIVE" and abs_carry_over > Decimal(0):
                 actual_filled_and_leaves = (
                     max(
                         abs_carry_over + max(cache_fills_today, pg_orders_filled_today),
@@ -2307,12 +2308,12 @@ class PostgresTelemetryActor(DataActor):
         self,
         item_id: UUID,
         *,
-        valid_until_ns: Optional[int] = None,
+        valid_until_ns: int | None = None,
     ) -> None:
         if not self._persist_to_db or self._async_writer is None:
             return
         plan_repo = self._plan_repo
-        extra_payload: Optional[Dict[str, Any]] = None
+        extra_payload: Dict[str, Any] | None = None
         if valid_until_ns is not None and valid_until_ns > 0:
             extra_payload = {
                 "valid_until_ns": int(valid_until_ns),
@@ -2783,7 +2784,7 @@ class PostgresTelemetryActor(DataActor):
         if self.is_safe_exit_active(norm_sym):
             return
         open_qty = self._sync_open_position_qty_from_cache(norm_sym)
-        if open_qty <= Decimal("0"):
+        if open_qty <= Decimal(0):
             return
         self._sync_protective_orders_from_cache(norm_sym)
         cov = self._oco_monitor.get_coverage(norm_sym)
@@ -2792,7 +2793,7 @@ class PostgresTelemetryActor(DataActor):
             and cov.status in ("ACTIVE", "REPLACING")
             and bool(str(cov.broker_order_id or "").strip())
             and cov.covered_qty >= open_qty
-            and cov.stop_price > Decimal("0")
+            and cov.stop_price > Decimal(0)
         )
         if already_covered:
             self._oco_monitor.verify_position_coverage(symbol=norm_sym, pos_qty=open_qty)
@@ -2965,10 +2966,10 @@ class PostgresTelemetryActor(DataActor):
         stop_px: Any,
     ) -> None:
         sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
-        if not sym or leaves_qty <= Decimal("0"):
+        if not sym or leaves_qty <= Decimal(0):
             return
-        stop_dec = _to_decimal(stop_px, "0") if stop_px is not None else Decimal("0")
-        if stop_dec <= Decimal("0"):
+        stop_dec = _to_decimal(stop_px, "0") if stop_px is not None else Decimal(0)
+        if stop_dec <= Decimal(0):
             return
         cid = str(meta.get("client_order_id") or "")
         vid = str(meta.get("venue_order_id") or "")
@@ -2990,7 +2991,7 @@ class PostgresTelemetryActor(DataActor):
             self._active_stop_price_by_leg[cid] = stop_dec
         if vid:
             self._active_stop_price_by_leg[vid] = stop_dec
-        total_covered_qty = sum(legs.values(), Decimal("0"))
+        total_covered_qty = sum(legs.values(), Decimal(0))
         self._oco_monitor.register_protective_order(
             symbol=sym,
             covered_qty=total_covered_qty,
@@ -3025,25 +3026,25 @@ class PostgresTelemetryActor(DataActor):
         self._sync_protective_orders_from_cache(sym)
         pos_qty = self._sync_open_position_qty_from_cache(sym)
         active_legs = self._active_stop_legs_by_symbol.get(sym, {})
-        remaining_covered_qty = sum(active_legs.values(), Decimal("0"))
+        remaining_covered_qty = sum(active_legs.values(), Decimal(0))
 
-        if remaining_covered_qty > Decimal("0") and (
-            pos_qty == Decimal("0") or remaining_covered_qty >= pos_qty
+        if remaining_covered_qty > Decimal(0) and (
+            pos_qty == Decimal(0) or remaining_covered_qty >= pos_qty
         ):
             active_leg_id = next(iter(active_legs.keys()), vid or cid)
             existing_cov = self._oco_monitor.get_coverage(sym)
             active_stop_px = self._active_stop_price_by_leg.get(
                 active_leg_id,
-                existing_cov.stop_price if existing_cov is not None else Decimal("0"),
+                existing_cov.stop_price if existing_cov is not None else Decimal(0),
             )
-            if active_stop_px <= Decimal("0"):
+            if active_stop_px <= Decimal(0):
                 raw_px = (
                     meta.get("trigger_price")
                     or meta.get("limit_price")
                     or meta.get("stop_loss_price")
                 )
-                active_stop_px = _to_decimal(raw_px, "0") if raw_px is not None else Decimal("0")
-            if active_stop_px > Decimal("0"):
+                active_stop_px = _to_decimal(raw_px, "0") if raw_px is not None else Decimal(0)
+            if active_stop_px > Decimal(0):
                 self._oco_monitor.register_protective_order(
                     symbol=sym,
                     covered_qty=remaining_covered_qty,
@@ -3097,7 +3098,7 @@ class PostgresTelemetryActor(DataActor):
                 and prev_cov.broker_order_id not in self._terminated_stop_cids
                 and prev_cov.status == "ACTIVE"
                 and prev_cov.covered_qty >= pos_qty
-                and prev_cov.stop_price > Decimal("0")
+                and prev_cov.stop_price > Decimal(0)
             ):
                 legs_map = self._active_stop_legs_by_symbol.setdefault(sym, {})
                 legs_map[prev_cov.broker_order_id] = prev_cov.covered_qty
@@ -3106,12 +3107,12 @@ class PostgresTelemetryActor(DataActor):
                 )
                 return
 
-        if remaining_covered_qty > Decimal("0") and remaining_covered_qty < pos_qty:
+        if remaining_covered_qty > Decimal(0) and remaining_covered_qty < pos_qty:
             active_leg_id = next(iter(active_legs.keys()), vid or cid)
             existing_cov = self._oco_monitor.get_coverage(sym)
             active_stop_px = self._active_stop_price_by_leg.get(
                 active_leg_id,
-                existing_cov.stop_price if existing_cov is not None else Decimal("0"),
+                existing_cov.stop_price if existing_cov is not None else Decimal(0),
             )
             reduced_cov = ProtectiveOrderCoverage(
                 symbol=sym,
@@ -3181,7 +3182,7 @@ class PostgresTelemetryActor(DataActor):
         cid = str(meta.get("client_order_id") or "")
         cum_filled = sum(
             (q for q, _ in self._fills_by_cid.get(cid, {}).values()),
-            Decimal("0"),
+            Decimal(0),
         )
         order_filled = max(
             _to_decimal(meta.get("filled_qty"), "0"),
@@ -3192,26 +3193,26 @@ class PostgresTelemetryActor(DataActor):
         leaves_qty = (
             min(
                 _to_decimal(leaves_attr, "0"),
-                max(Decimal("0"), total_qty - order_filled),
+                max(Decimal(0), total_qty - order_filled),
             )
             if leaves_attr is not None
-            else max(Decimal("0"), total_qty - order_filled)
+            else max(Decimal(0), total_qty - order_filled)
         )
-        if leaves_qty <= Decimal("0"):
+        if leaves_qty <= Decimal(0):
             return meta
         stop_px = (
             meta.get("trigger_price")
             or meta.get("limit_price")
             or meta.get("stop_loss_price")
         )
-        stop_dec = _to_decimal(stop_px, "0") if stop_px is not None else Decimal("0")
-        if stop_dec > Decimal("0"):
+        stop_dec = _to_decimal(stop_px, "0") if stop_px is not None else Decimal(0)
+        if stop_dec > Decimal(0):
             self._register_active_stop_leg(meta, leaves_qty, stop_dec)
         return meta
 
     def _sync_protective_orders_from_cache(
         self,
-        symbol: Optional[str] = None,
+        symbol: str | None = None,
     ) -> None:
         """Scans `self.cache.orders()` for active protective stop orders matching `symbol`."""
         cache = self._safe_cache()
@@ -3233,7 +3234,7 @@ class PostgresTelemetryActor(DataActor):
         """Ensures `_oco_monitor._positions_qty[symbol]` reflects open positions in `self.cache`."""
         norm_sym = _normalize_symbol(symbol)
         if not norm_sym:
-            return Decimal("0")
+            return Decimal(0)
         existing_qty = self._oco_monitor.get_position_qty(norm_sym)
         cache = self._safe_cache()
         if cache is None:
@@ -3243,7 +3244,7 @@ class PostgresTelemetryActor(DataActor):
         except Exception:
             return existing_qty
         found_symbol = False
-        total_open = Decimal("0")
+        total_open = Decimal(0)
         for pos in positions:
             pos_sym = _normalize_symbol(
                 getattr(pos, "instrument_id", "") or getattr(pos, "symbol", "")
@@ -3261,7 +3262,7 @@ class PostgresTelemetryActor(DataActor):
         return existing_qty
 
     @staticmethod
-    def _positive_ns(value: Any) -> Optional[int]:
+    def _positive_ns(value: Any) -> int | None:
         if value is None or isinstance(value, bool):
             return None
         try:
@@ -3355,11 +3356,11 @@ class PostgresTelemetryActor(DataActor):
         eff_vid = order_vid or prev_vid
         eff_qty = (
             _to_decimal(prev_meta.get("quantity"), "0")
-            if is_stale_cache_snapshot and _to_decimal(prev_meta.get("quantity"), "0") > Decimal("0")
+            if is_stale_cache_snapshot and _to_decimal(prev_meta.get("quantity"), "0") > Decimal(0)
             else qty
         )
         eff_filled_qty = max(filled_qty, _to_decimal(prev_meta.get("filled_qty"), "0"))
-        eff_leaves_qty = max(Decimal("0"), _to_decimal(eff_qty, "0") - eff_filled_qty)
+        eff_leaves_qty = max(Decimal(0), _to_decimal(eff_qty, "0") - eff_filled_qty)
         eff_limit_px = (
             prev_meta.get("limit_price")
             if is_stale_cache_snapshot and prev_meta.get("limit_price") is not None
@@ -3448,7 +3449,7 @@ class PostgresTelemetryActor(DataActor):
         cached_qty = _to_decimal(cached_meta.get("quantity"), "0")
         if order_qty_raw is not None:
             qty = _to_decimal(order_qty_raw, "0")
-        elif cached_qty > Decimal("0"):
+        elif cached_qty > Decimal(0):
             qty = cached_qty
         else:
             qty = _to_decimal(getattr(event, "last_qty", None), "0")
@@ -3564,7 +3565,7 @@ class PostgresTelemetryActor(DataActor):
             "status": merged_status,
             "quantity": qty,
             "filled_qty": filled_qty_dec,
-            "leaves_qty": max(Decimal("0"), qty_dec - filled_qty_dec),
+            "leaves_qty": max(Decimal(0), qty_dec - filled_qty_dec),
             "limit_price": limit_px,
             "trigger_price": trigger_px,
             "stop_loss_price": stop_loss_px,
@@ -3692,8 +3693,8 @@ class PostgresTelemetryActor(DataActor):
         if isinstance(balances, Mapping):
             balances = list(balances.values())
 
-        bal_total: Optional[Decimal] = None
-        bal_free: Optional[Decimal] = None
+        bal_total: Decimal | None = None
+        bal_free: Decimal | None = None
         if isinstance(balances, (list, tuple)) and balances:
             b0 = balances[0]
             if isinstance(b0, Mapping):
@@ -3719,39 +3720,39 @@ class PostgresTelemetryActor(DataActor):
                     currency = str(cur_attr).strip().upper()
 
         cash_raw = _get_val("cash_balance", "cash", "free_balance", "balance")
-        cash_dec: Optional[Decimal] = (
+        cash_dec: Decimal | None = (
             _to_decimal(cash_raw, "0")
             if cash_raw is not None
             else (bal_total if bal_total is not None else bal_free)
         )
         equity_raw = _get_val("equity", "total_equity", "net_liquidation")
-        equity_dec: Optional[Decimal] = (
+        equity_dec: Decimal | None = (
             _to_decimal(equity_raw, "0") if equity_raw is not None else None
         )
         bp_raw = _get_val("buying_power")
-        bp_dec: Optional[Decimal] = (
+        bp_dec: Decimal | None = (
             _to_decimal(bp_raw, "0")
             if bp_raw is not None
             else (bal_free if bal_free is not None else None)
         )
         mv_raw = _get_val("total_market_value", "market_value")
-        mv_dec: Optional[Decimal] = (
+        mv_dec: Decimal | None = (
             _to_decimal(mv_raw, "0") if mv_raw is not None else None
         )
         cb_raw = _get_val("total_cost_basis", "cost_basis")
-        cb_dec: Optional[Decimal] = (
+        cb_dec: Decimal | None = (
             _to_decimal(cb_raw, "0") if cb_raw is not None else None
         )
         upnl_raw = _get_val("unrealized_pnl", "unrealized_pl")
-        upnl_dec: Optional[Decimal] = (
+        upnl_dec: Decimal | None = (
             _to_decimal(upnl_raw, "0") if upnl_raw is not None else None
         )
         rpnl_raw = _get_val("realized_pnl", "realized_pl")
-        rpnl_dec: Optional[Decimal] = (
+        rpnl_dec: Decimal | None = (
             _to_decimal(rpnl_raw, "0") if rpnl_raw is not None else None
         )
         init_cap_raw = _get_val("initial_capital")
-        init_cap_dec: Optional[Decimal] = (
+        init_cap_dec: Decimal | None = (
             _to_decimal(init_cap_raw, "100000") if init_cap_raw is not None else None
         )
 
@@ -3772,7 +3773,7 @@ class PostgresTelemetryActor(DataActor):
     def _upsert_trading_account_in_tx(
         self,
         cur: Any,
-        account_snapshot: Optional[Mapping[str, Any]] = None,
+        account_snapshot: Mapping[str, Any] | None = None,
     ) -> None:
         if not ProtectiveOcoMonitor._table_exists(cur, "trading_accounts"):
             return
@@ -3990,9 +3991,9 @@ class PostgresTelemetryActor(DataActor):
 
         fills_sum = sum(
             (q for q, _ in self._fills_by_cid.get(cid, {}).values()),
-            Decimal("0"),
+            Decimal(0),
         )
-        cached_order_filled = Decimal("0")
+        cached_order_filled = Decimal(0)
         cache = self._safe_cache()
         if cache is not None:
             try:
@@ -4026,8 +4027,8 @@ class PostgresTelemetryActor(DataActor):
                 self._startup_entry_reservations.pop(cid, None)
             elif cid in self._startup_entry_reservations:
                 startup_sym, startup_qty = self._startup_entry_reservations.pop(cid)
-                unfilled = max(Decimal("0"), startup_qty - cum_filled)
-                if unfilled > Decimal("0"):
+                unfilled = max(Decimal(0), startup_qty - cum_filled)
+                if unfilled > Decimal(0):
                     self._plan_gate_backend.release_reservation(
                         startup_sym,
                         unfilled,
@@ -4052,19 +4053,19 @@ class PostgresTelemetryActor(DataActor):
             or meta.get("stop_loss_price")
         )
         leaves_qty = max(
-            Decimal("0"),
+            Decimal(0),
             _to_decimal(meta.get("leaves_qty"), "0")
             if meta.get("leaves_qty") is not None
             else _to_decimal(meta.get("quantity"), "0")
             - _to_decimal(meta.get("filled_qty"), "0"),
         )
         if (
-            leaves_qty > Decimal("0")
+            leaves_qty > Decimal(0)
             and stop_px is not None
-            and _to_decimal(stop_px, "0") > Decimal("0")
+            and _to_decimal(stop_px, "0") > Decimal(0)
         ):
             self._register_active_stop_leg(meta, leaves_qty, stop_px)
-        elif leaves_qty <= Decimal("0"):
+        elif leaves_qty <= Decimal(0):
             self._invalidate_stop_leg(meta, reason=zero_leaves_reason)
 
     def on_order_submitted(self, event: OrderSubmitted) -> None:
@@ -4178,7 +4179,7 @@ class PostgresTelemetryActor(DataActor):
             return
         self.end_safe_exit(sym)
         pos_qty = self._sync_open_position_qty_from_cache(sym)
-        if pos_qty > Decimal("0"):
+        if pos_qty > Decimal(0):
             cid = str(meta.get("client_order_id") or "")
             vid = str(meta.get("venue_order_id") or "")
             self._oco_monitor.invalidate_protective_order(
@@ -4328,61 +4329,61 @@ class PostgresTelemetryActor(DataActor):
         # O(1) in-memory cumulative fill & VWAP calculation
         cid_fills = self._fills_by_cid.setdefault(cid, {})
         cid_fills[trade_id or event_id] = (last_qty, last_px)
-        cum_qty = sum((q for q, _ in cid_fills.values()), Decimal("0"))
-        cum_notional = sum((q * p for q, p in cid_fills.values()), Decimal("0"))
-        avg_px = (cum_notional / cum_qty) if cum_qty > Decimal("0") else last_px
+        cum_qty = sum((q for q, _ in cid_fills.values()), Decimal(0))
+        cum_notional = sum((q * p for q, p in cid_fills.values()), Decimal(0))
+        avg_px = (cum_notional / cum_qty) if cum_qty > Decimal(0) else last_px
         order_status = (
             "FILLED"
-            if (total_qty > Decimal("0") and cum_qty >= total_qty)
+            if (total_qty > Decimal(0) and cum_qty >= total_qty)
             else "PARTIALLY_FILLED"
         )
         if cid in self._order_meta:
             self._order_meta[cid]["filled_qty"] = cum_qty
             self._order_meta[cid]["status"] = order_status
-        if total_qty > Decimal("0") and cum_qty >= total_qty and cid:
+        if total_qty > Decimal(0) and cum_qty >= total_qty and cid:
             self._startup_entry_reservations.pop(cid, None)
 
         if _is_protective_stop_meta(meta):
             sym = meta["symbol"]
             cur_pos_qty = self._oco_monitor.get_position_qty(sym)
             unapplied_red = self._oco_monitor._unapplied_pos_reduction_by_symbol.get(
-                sym, Decimal("0")
+                sym, Decimal(0)
             )
             already_reduced = min(last_qty, unapplied_red)
-            if already_reduced > Decimal("0"):
+            if already_reduced > Decimal(0):
                 self._oco_monitor._unapplied_pos_reduction_by_symbol[sym] = (
                     unapplied_red - already_reduced
                 )
-            deduct_qty = max(Decimal("0"), last_qty - already_reduced)
-            new_pos_qty = max(Decimal("0"), cur_pos_qty - deduct_qty)
+            deduct_qty = max(Decimal(0), last_qty - already_reduced)
+            new_pos_qty = max(Decimal(0), cur_pos_qty - deduct_qty)
             self._oco_monitor._positions_qty[sym] = new_pos_qty
-            leaves_qty = max(Decimal("0"), total_qty - cum_qty)
+            leaves_qty = max(Decimal(0), total_qty - cum_qty)
             legs = self._active_stop_legs_by_symbol.setdefault(sym, {})
             if cid:
                 legs.pop(cid, None)
             if vid:
                 legs.pop(vid, None)
-            if leaves_qty <= Decimal("0"):
+            if leaves_qty <= Decimal(0):
                 if cid:
                     self._replaced_stop_cids.discard(cid)
                 if vid:
                     self._replaced_stop_cids.discard(vid)
             else:
                 legs[cid or vid] = leaves_qty
-            total_remaining_cov = sum(legs.values(), Decimal("0"))
+            total_remaining_cov = sum(legs.values(), Decimal(0))
             stop_px = (
                 meta.get("trigger_price")
                 or meta.get("limit_price")
                 or meta.get("stop_loss_price")
-                or Decimal("0")
+                or Decimal(0)
             )
-            if new_pos_qty == Decimal("0"):
+            if new_pos_qty == Decimal(0):
                 legs.clear()
                 closed_cov = ProtectiveOrderCoverage(
                     symbol=sym,
                     broker=self._broker,
                     broker_order_id=vid or cid,
-                    covered_qty=Decimal("0"),
+                    covered_qty=Decimal(0),
                     stop_price=_to_decimal(stop_px, "0"),
                     status="CLOSED",
                 )
@@ -4403,11 +4404,11 @@ class PostgresTelemetryActor(DataActor):
         ).strip().upper() in {"EXIT", "FLATTEN", "CLOSE"}:
             sym = meta["symbol"]
             unapplied_red = self._oco_monitor._unapplied_pos_reduction_by_symbol.get(
-                sym, Decimal("0")
+                sym, Decimal(0)
             )
-            if unapplied_red > Decimal("0"):
+            if unapplied_red > Decimal(0):
                 self._oco_monitor._unapplied_pos_reduction_by_symbol[sym] = max(
-                    Decimal("0"), unapplied_red - last_qty
+                    Decimal(0), unapplied_red - last_qty
                 )
 
         session_trading_date = self._trading_date
@@ -4644,7 +4645,7 @@ class PostgresTelemetryActor(DataActor):
                 "qty": float(qty),
                 "avg_entry_price": float(avg_px_open),
                 "realized_pl": float(realized_pnl),
-                "is_closed": qty <= Decimal("0"),
+                "is_closed": qty <= Decimal(0),
             },
         )
         self._processed_event_ids.add(event_id)
@@ -4667,7 +4668,7 @@ class PostgresTelemetryActor(DataActor):
         side_raw = str(getattr(event, "entry", None) or getattr(event, "side", "LONG"))
         side = "short" if ("SHORT" in side_raw.upper() or "SELL" in side_raw.upper()) else "long"
         qty = (
-            Decimal("0")
+            Decimal(0)
             if is_closed
             else abs(_to_decimal(getattr(event, "quantity", None), "0"))
         )
@@ -4697,11 +4698,11 @@ class PostgresTelemetryActor(DataActor):
             self._pending_oco_verify_qty.pop(symbol, None)
             self._pending_stop_invalidation.pop(symbol, None)
             self.end_safe_exit(symbol)
-            self._oco_monitor._positions_qty[symbol] = Decimal("0")
+            self._oco_monitor._positions_qty[symbol] = Decimal(0)
             if not self._has_open_protective_stop_for_symbol(symbol):
                 self._active_stop_legs_by_symbol.pop(symbol, None)
                 self._oco_monitor.verify_position_coverage(
-                    symbol=symbol, pos_qty=Decimal("0")
+                    symbol=symbol, pos_qty=Decimal(0)
                 )
             if self._plan_gate_backend is not None and hasattr(
                 self._plan_gate_backend, "release_closed_position_capacity"
@@ -4719,7 +4720,7 @@ class PostgresTelemetryActor(DataActor):
                 and cov.status in ("ACTIVE", "REPLACING")
                 and bool(str(cov.broker_order_id or "").strip())
                 and cov.covered_qty >= qty
-                and cov.stop_price > Decimal("0")
+                and cov.stop_price > Decimal(0)
             )
             if (
                 already_covered
@@ -4741,7 +4742,7 @@ class PostgresTelemetryActor(DataActor):
             return
         is_closed = bool(getattr(pos, "is_closed", False))
         qty = (
-            Decimal("0")
+            Decimal(0)
             if is_closed
             else abs(_to_decimal(getattr(pos, "quantity", None), "0"))
         )
@@ -4756,11 +4757,11 @@ class PostgresTelemetryActor(DataActor):
         self._oco_monitor.record_position_qty_sync(symbol, qty)
         if is_closed:
             self.end_safe_exit(symbol)
-            self._oco_monitor._positions_qty[symbol] = Decimal("0")
+            self._oco_monitor._positions_qty[symbol] = Decimal(0)
             if not self._has_open_protective_stop_for_symbol(symbol):
                 self._active_stop_legs_by_symbol.pop(symbol, None)
                 self._oco_monitor.verify_position_coverage(
-                    symbol=symbol, pos_qty=Decimal("0")
+                    symbol=symbol, pos_qty=Decimal(0)
                 )
         plan_event_type = (
             "POSITION_CLOSED"
@@ -4788,7 +4789,7 @@ class PostgresTelemetryActor(DataActor):
                 side=side,
                 qty=open_qty,
                 avg_px_open=avg_px_open,
-                realized_pnl=Decimal("0"),
+                realized_pnl=Decimal(0),
                 ts_bar=ts_opened,
                 plan_event_type="POSITION_OPENED",
                 event_id=f"pos_open_snap:{pos_id}:{ts_opened}",
@@ -4824,7 +4825,7 @@ class PostgresTelemetryActor(DataActor):
         plan_event_type: str,
         event_id: str,
         reason: str,
-        alert_spec: Optional[Dict[str, Any]] = None,
+        alert_spec: Dict[str, Any] | None = None,
     ) -> None:
         norm_st = str(status or "").strip().upper()
         if isinstance(meta, dict) and norm_st:
@@ -4940,7 +4941,7 @@ class PostgresTelemetryActor(DataActor):
         fill_ts_ns: int,
         fallback_cum_qty: Decimal,
         fallback_cum_notional: Decimal,
-        tca_record: Optional[OrderTcaRecord],
+        tca_record: OrderTcaRecord | None,
     ) -> None:
         if not order_id:
             return
@@ -4965,7 +4966,7 @@ class PostgresTelemetryActor(DataActor):
             (agg["cum_notional"] if isinstance(agg, Mapping) else agg[1]) if agg is not None else None,
             "0",
         )
-        if db_qty > Decimal("0") and db_notional > Decimal("0"):
+        if db_qty > Decimal(0) and db_notional > Decimal(0):
             cum_qty = db_qty
             cum_notional = db_notional
             raw_first = agg["first_fill_ts_ns"] if isinstance(agg, Mapping) else agg[2]
@@ -4978,19 +4979,19 @@ class PostgresTelemetryActor(DataActor):
             first_fill_ts_ns = fill_ts_ns if fill_ts_ns > 0 else None
             last_fill_ts_ns = fill_ts_ns if fill_ts_ns > 0 else None
 
-        if cum_qty <= Decimal("0") or cum_notional <= Decimal("0"):
+        if cum_qty <= Decimal(0) or cum_notional <= Decimal(0):
             return
 
         avg_fill_px = cum_notional / cum_qty
         dec = tca_record.decision if tca_record is not None else None
         arr = tca_record.arrival if tca_record is not None else None
-        existing_tca: Optional[Mapping[str, Any]] = None
+        existing_tca: Mapping[str, Any] | None = None
         needs_existing_tca = (
             tca_record is None
             or dec is None
             or arr is None
             or dec.parent_original_qty is None
-            or dec.parent_original_qty <= Decimal("0")
+            or dec.parent_original_qty <= Decimal(0)
             or not dec.plan_id
             or not dec.plan_item_id
             or not (arr.order_type or dec.order_type)
@@ -5033,13 +5034,13 @@ class PostgresTelemetryActor(DataActor):
                         "quote_quality",
                         "quote_age_ms",
                     )
-                    existing_tca = dict(zip(cols, existing_row))
+                    existing_tca = dict(zip(cols, existing_row, strict=False))
 
-        def _existing_dec(key: str) -> Optional[Decimal]:
+        def _existing_dec(key: str) -> Decimal | None:
             if existing_tca is None or existing_tca.get(key) is None:
                 return None
             val = _to_decimal(existing_tca.get(key), "0")
-            return val if val > Decimal("0") else None
+            return val if val > Decimal(0) else None
 
         order_type = (
             (arr.order_type if arr and arr.order_type else None)
@@ -5132,7 +5133,7 @@ class PostgresTelemetryActor(DataActor):
         arrival_quote_ts_ns = arr.arrival_quote_ts_ns if arr else None
 
         is_stop_order = "STOP" in str(order_type or "").upper()
-        if is_stop_order and stop_trigger_px is not None and stop_trigger_px > Decimal("0"):
+        if is_stop_order and stop_trigger_px is not None and stop_trigger_px > Decimal(0):
             # Deferred stop-market orders benchmark trigger execution against stop_trigger_price,
             # never placement-time entry quotes or stale placement midpoints.
             decision_mid = stop_trigger_px
@@ -5145,33 +5146,33 @@ class PostgresTelemetryActor(DataActor):
             if decision_mid is None:
                 decision_mid = (
                     stop_trigger_px
-                    if (stop_trigger_px is not None and stop_trigger_px > Decimal("0"))
+                    if (stop_trigger_px is not None and stop_trigger_px > Decimal(0))
                     else ref_px
                 )
             arrival_price = (
                 arrival_mid
-                if (arrival_mid is not None and arrival_mid > Decimal("0"))
+                if (arrival_mid is not None and arrival_mid > Decimal(0))
                 else (
                     _existing_dec("arrival_price")
                     if existing_tca is not None and _existing_dec("arrival_price") is not None
                     else (
                         decision_mid
-                        if (decision_mid is not None and decision_mid > Decimal("0"))
+                        if (decision_mid is not None and decision_mid > Decimal(0))
                         else avg_fill_px
                     )
                 )
             )
         is_sell = _is_sell_side(side)
-        dir_sign = Decimal("-1") if is_sell else Decimal("1")
-        bps_scale = Decimal("10000")
+        dir_sign = Decimal(-1) if is_sell else Decimal(1)
+        bps_scale = Decimal(10000)
 
-        arrival_touch: Optional[Decimal] = None
-        if arrival_bid is not None and arrival_ask is not None and arrival_ask >= arrival_bid > Decimal("0"):
+        arrival_touch: Decimal | None = None
+        if arrival_bid is not None and arrival_ask is not None and arrival_ask >= arrival_bid > Decimal(0):
             arrival_touch = arrival_bid if is_sell else arrival_ask
         elif not is_stop_order and existing_tca is not None:
             arrival_touch = _existing_dec("arrival_touch")
 
-        quote_age_ms: Optional[int] = None
+        quote_age_ms: int | None = None
         if arrival_ts_ns and arrival_quote_ts_ns and arrival_ts_ns > 0 and arrival_quote_ts_ns > 0:
             quote_age_ms = max(0, (int(arrival_ts_ns) - int(arrival_quote_ts_ns)) // 1_000_000)
         elif existing_tca is not None and existing_tca.get("quote_age_ms") is not None:
@@ -5202,43 +5203,43 @@ class PostgresTelemetryActor(DataActor):
 
         slippage_bps = (
             dir_sign * ((avg_fill_px - arrival_price) / arrival_price) * bps_scale
-            if arrival_price > Decimal("0")
-            else Decimal("0")
+            if arrival_price > Decimal(0)
+            else Decimal(0)
         )
         delay_drift_bps = (
             dir_sign * ((arrival_mid - decision_mid) / decision_mid) * bps_scale
-            if (arrival_mid is not None and decision_mid is not None and arrival_mid > Decimal("0") and decision_mid > Decimal("0"))
-            else Decimal("0")
+            if (arrival_mid is not None and decision_mid is not None and arrival_mid > Decimal(0) and decision_mid > Decimal(0))
+            else Decimal(0)
         )
         half_spread_bps = (
-            (arrival_spread_bps / Decimal("2"))
+            (arrival_spread_bps / Decimal(2))
             if arrival_spread_bps is not None
-            else Decimal("0")
+            else Decimal(0)
         )
         price_improvement_bps = (
             -dir_sign * ((avg_fill_px - arrival_touch) / arrival_touch) * bps_scale
-            if (arrival_touch is not None and arrival_touch > Decimal("0"))
-            else Decimal("0")
+            if (arrival_touch is not None and arrival_touch > Decimal(0))
+            else Decimal(0)
         )
-        effective_spread_ratio: Optional[float] = None
+        effective_spread_ratio: float | None = None
         if (
             arrival_bid is not None
             and arrival_ask is not None
             and arrival_mid is not None
             and arrival_ask > arrival_bid
-            and arrival_mid > Decimal("0")
+            and arrival_mid > Decimal(0)
         ):
             effective_spread_ratio = float(
-                (Decimal("2") * dir_sign * (avg_fill_px - arrival_mid)) / (arrival_ask - arrival_bid)
+                (Decimal(2) * dir_sign * (avg_fill_px - arrival_mid)) / (arrival_ask - arrival_bid)
             )
 
         routed_order_qty = _to_decimal(meta.get("quantity"), "0")
         dec_parent_qty = (
             dec.parent_original_qty
-            if (dec and dec.parent_original_qty is not None and dec.parent_original_qty > Decimal("0"))
-            else Decimal("0")
+            if (dec and dec.parent_original_qty is not None and dec.parent_original_qty > Decimal(0))
+            else Decimal(0)
         )
-        existing_parent_qty = _existing_dec("parent_original_qty") or Decimal("0")
+        existing_parent_qty = _existing_dec("parent_original_qty") or Decimal(0)
         effective_order_qty = max(routed_order_qty, dec_parent_qty, existing_parent_qty, cum_qty)
         lot_tier_qty = effective_order_qty
         round_lot_size, lot_tier = RoundLotPolicy.classify_lot_tier(lot_tier_qty, arrival_price)
@@ -5268,7 +5269,7 @@ class PostgresTelemetryActor(DataActor):
         )
         reg_fee_usd = (costs.sec_fee_usd + costs.finra_taf_usd)
 
-        def _maybe_uuid(raw: Optional[str]) -> Optional[str]:
+        def _maybe_uuid(raw: str | None) -> str | None:
             if not raw:
                 return None
             try:
@@ -5292,7 +5293,7 @@ class PostgresTelemetryActor(DataActor):
         slice_seq = int(dec.slice_index) if (dec and dec.slice_index is not None and dec.slice_index >= 1) else 1
         parent_orig_qty = (
             dec.parent_original_qty
-            if (dec and dec.parent_original_qty is not None and dec.parent_original_qty > Decimal("0"))
+            if (dec and dec.parent_original_qty is not None and dec.parent_original_qty > Decimal(0))
             else effective_order_qty
         )
         alpha_decision_ts_ns = (dec.armed_ts_ns if dec and dec.armed_ts_ns else None) or (
@@ -5309,9 +5310,9 @@ class PostgresTelemetryActor(DataActor):
         venue_id = str(self._broker or "ALPACA").strip().upper() or "ALPACA"
         exec_ns = last_fill_ts_ns or fill_ts_ns or 0
         executed_at = (
-            datetime.fromtimestamp(exec_ns / 1_000_000_000, tz=timezone.utc)
+            datetime.fromtimestamp(exec_ns / 1_000_000_000, tz=UTC)
             if exec_ns > 100_000_000_000_000_000
-            else datetime.now(timezone.utc)
+            else datetime.now(UTC)
         )
 
         cur.execute(
@@ -5436,8 +5437,8 @@ class PostgresTelemetryActor(DataActor):
         cur: Any,
         meta: Dict[str, Any],
         status: str,
-        filled_qty: Optional[Decimal],
-        filled_avg_price: Optional[Decimal],
+        filled_qty: Decimal | None,
+        filled_avg_price: Decimal | None,
         raw_response: Dict[str, Any],
         session_trading_date: Any = _UNSET_SESSION_DATE,
     ) -> None:

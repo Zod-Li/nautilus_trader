@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, FrozenSet, List, Tuple
+import re
+from typing import Any
+from typing import Dict
+from typing import FrozenSet
+from typing import List
+from typing import Tuple
 
-from nautilus_trader.quant.contracts.models import (
-    SUPPORTED_TIMEFRAMES,
-    ExecAlgorithm,
-    StrategyArchetypeId,
-    TriggerPolicy,
-)
+from nautilus_trader.quant.contracts.models import SUPPORTED_TIMEFRAMES
+from nautilus_trader.quant.contracts.models import ExecAlgorithm
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.contracts.models import TriggerPolicy
+
 
 ALLOWED_BAR_TIMEFRAMES = SUPPORTED_TIMEFRAMES
 
@@ -32,8 +36,11 @@ FORBIDDEN_CODE_TOKENS: Tuple[str, ...] = (
     "os.system",
     "import os",
     "import sys",
-    "class ",
     "def on_bar",
+)
+
+FORBIDDEN_CLASS_DEF_RE: re.Pattern[str] = re.compile(
+    r"(?m)^\s*class\s+[A-Za-z_]\w*\s*[:(]"
 )
 
 
@@ -54,6 +61,10 @@ def assert_no_code_injection(payload: Any, path: str = "root") -> None:
                 raise McpSecurityViolationError(
                     f"Forbidden code token {token!r} detected in MCP argument at {path}"
                 )
+        if FORBIDDEN_CLASS_DEF_RE.search(payload):
+            raise McpSecurityViolationError(
+                f"Forbidden class definition detected in MCP argument at {path}"
+            )
     elif isinstance(payload, dict):
         for k, v in payload.items():
             assert_no_code_injection(k, f"{path}.{k}")

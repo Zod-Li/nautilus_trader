@@ -1,4 +1,5 @@
-"""Isomorphic Backtest Runner, Walk-Forward Calibrator, and Counterfactual Stress Falsifier.
+"""
+Isomorphic Backtest Runner, Walk-Forward Calibrator, and Counterfactual Stress Falsifier.
 
 Implements SPEC-0007 isomorphic backtest verification:
 - Runs the 1:1 isomorphic combination `BacktestEngine` + `Strategy(StrategyConfig)` +
@@ -20,80 +21,82 @@ import logging
 import math
 import os
 import statistics
+import threading
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from typing import Any
+from typing import Dict
+from typing import List
+from typing import Mapping
+from typing import Sequence
+from typing import Tuple
 from urllib.error import URLError
 from urllib.parse import quote
+from urllib.parse import urlparse
 from urllib.request import urlopen
-import uuid
-from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-logger = logging.getLogger(__name__)
-
 from evolution_engine.config_center.schema import SystemConfig
-from nautilus_trader.quant.contracts.models import (
-    ArchetypeStrategyConfig,
-    ExecutionSpec,
-    PlanItemContract,
-    PlanRiskEnvelope,
-    PlanSide,
-    StrategyArchetypeId,
-    rule_612_tick_size,
-)
+from market_data_service.calendar.nyse import AlpacaCalendar
+from market_data_service.calendar.nyse import CalendarServiceUnavailableError
+
+from nautilus_trader.adapters.datainfra import DataInfraCatalog
+from nautilus_trader.adapters.datainfra import DataInfraConfig
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.common import LoggerConfig
+from nautilus_trader.common import LogLevel
+from nautilus_trader.execution import DefaultFillModel
+from nautilus_trader.execution import FillModel
+from nautilus_trader.execution import OneTickSlippageFillModel
+from nautilus_trader.execution import StaticLatencyModel
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import Bar
+from nautilus_trader.model import Currency
+from nautilus_trader.model import Equity
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
+from nautilus_trader.model import Money
+from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import Venue
+from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.contracts.models import rule_612_tick_size
+from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
+from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithm
+from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithmConfig
+from nautilus_trader.quant.execution_algorithms.friction import IbkrProFeeSchedule
+from nautilus_trader.quant.execution_algorithms.friction import IbkrProFixedUsEquityFeeModel
+from nautilus_trader.quant.execution_algorithms.friction import MarketImpactSpec
+from nautilus_trader.quant.execution_algorithms.friction import compute_half_spread_and_sqrt_impact
+from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
+from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
+from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
+from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
+from nautilus_trader.quant.governance.telemetry_actor import ProtectiveOcoMonitor
 from nautilus_trader.quant.strategies.base import format_datainfra_bar_type
 from nautilus_trader.quant.strategies.empirical import rolling_atr
-from nautilus_trader.quant.execution_algorithms.collared_twap import (
-    COLLARED_TWAP_EXEC_ALGORITHM_ID,
-    CollaredTwapExecAlgorithm,
-    CollaredTwapExecAlgorithmConfig,
-)
-from nautilus_trader.quant.execution_algorithms.friction import (
-    IbkrProFeeSchedule,
-    IbkrProFixedUsEquityFeeModel,
-    MarketImpactSpec,
-    compute_half_spread_and_sqrt_impact,
-)
-from nautilus_trader.quant.governance.plan_gate_backend import (
-    PostgresPlanGateBackend,
-)
-from nautilus_trader.quant.governance.tca_context import (
-    OrderTcaContextRegistry,
-)
-from nautilus_trader.quant.governance.telemetry_actor import (
-    PostgresTelemetryActor,
-    PostgresTelemetryActorConfig,
-    ProtectiveOcoMonitor,
-)
-from nautilus_trader.quant.strategies.registry import (
-    instantiate_strategy_from_contract,
-)
-from nautilus_trader.adapters.datainfra import DataInfraCatalog, DataInfraConfig
-from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
-from nautilus_trader.common import LoggerConfig, LogLevel
-from nautilus_trader.execution import (
-    BestPriceFillModel,
-    FillModel,
-    OneTickSlippageFillModel,
-    StaticLatencyModel,
-)
+from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
 from nautilus_trader.risk import RiskEngineConfig
-from nautilus_trader.model import (
-    AccountType,
-    Bar,
-    Currency,
-    Equity,
-    InstrumentId,
-    InstrumentStatus,
-    Money,
-    OmsType,
-    OrderStatus,
-    Price,
-    Quantity,
-    QuoteTick,
-    Venue,
-)
+
+
+logger = logging.getLogger(__name__)
 
 EULER_MASCHERONI: float = 0.5772156649015329
 
@@ -164,15 +167,59 @@ def _normal_ppf(p: float) -> float:
     )
 
 
+def _compute_bartlett_deattenuation_factor(horizon_periods: int, l_eff: int) -> float:
+    h = max(1, int(horizon_periods))
+    if h <= 1:
+        return 1.0
+    le = max(0, int(l_eff))
+    k_max = min(h - 1, le)
+    if k_max <= 0:
+        return float(h)
+    denom_k = float(le + 1)
+    attenuated_sum = 1.0
+    for k in range(1, k_max + 1):
+        attenuated_sum += 2.0 * (1.0 - float(k) / float(h)) * (1.0 - float(k) / denom_k)
+    return float(h) / max(1e-12, attenuated_sum)
+
+
+def _compute_bartlett_hac_var_ratio(
+    period_returns: Sequence[float],
+    horizon_periods: int,
+) -> float:
+    n = len(period_returns)
+    h_eff = max(1, int(horizon_periods))
+    if n < 3 or h_eff <= 1:
+        return 1.0
+    mean_r = statistics.fmean(period_returns)
+    u = [float(r) - mean_r for r in period_returns]
+    gamma_0 = sum(x * x for x in u) / float(n)
+    if gamma_0 <= 1e-24:
+        return float(h_eff)
+    l_eff = min(h_eff, n - 1)
+    v_nw = gamma_0
+    denom_w = float(l_eff + 1)
+    for k in range(1, l_eff + 1):
+        gamma_k = sum(u[i] * u[i - k] for i in range(k, n)) / float(n)
+        weight_k = max(0.0, 1.0 - float(k) / denom_w)
+        v_nw += 2.0 * weight_k * gamma_k
+    v_hat = max(v_nw, 0.5 * gamma_0) * _compute_bartlett_deattenuation_factor(h_eff, l_eff)
+    sample_var = sum(x * x for x in u) / float(n - 1)
+    hac_ratio = v_hat / max(1e-24, sample_var)
+    return max(float(h_eff), hac_ratio)
+
+
 def compute_per_period_deflated_sharpe_ratio(
     period_returns: Sequence[float],
     effective_trials: int = 1,
+    horizon_periods: int = 1,
 ) -> float:
-    r"""Computes the non-annualized Per-Period Deflated Sharpe Ratio (Bailey & Lopez de Prado).
+    r"""
+    Computes the non-annualized Per-Period Deflated Sharpe Ratio (Bailey & Lopez de Prado).
 
     Both $\widehat{SR}$ and the expected maximum Sharpe benchmark $\widehat{SR}_0$
-    are evaluated strictly on the non-annualized per-period scale so sample size
-    $\sqrt{T - 1}$ is never distorted by annualization factors.
+    are evaluated strictly on the non-annualized per-period scale, applying
+    Bartlett-HAC / `h`-block SE scaling when `horizon_periods > 1` so overlapping
+    multi-day periods do not inflate DSR.
     """
     n = len(period_returns)
     if n < 3:
@@ -182,6 +229,10 @@ def compute_per_period_deflated_sharpe_ratio(
     if std_ret <= 1e-12:
         return 1.0 if mean_ret > 0.0 else 0.0
 
+    h_eff = max(1, int(round(horizon_periods)))
+    var_ratio = _compute_bartlett_hac_var_ratio(period_returns, h_eff) if h_eff > 1 else 1.0
+    eff_n_minus_1 = max(1.0, float(n - 1) / var_ratio)
+
     sr_hat = mean_ret / std_ret
     n_trials = max(1, int(effective_trials))
     if n_trials <= 1:
@@ -190,7 +241,7 @@ def compute_per_period_deflated_sharpe_ratio(
         z1 = _normal_ppf(1.0 - 1.0 / float(n_trials))
         z2 = _normal_ppf(1.0 - 1.0 / (float(n_trials) * math.e))
         sr_zero = (1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2
-        sr_zero = sr_zero / math.sqrt(float(n - 1))
+        sr_zero = sr_zero / math.sqrt(eff_n_minus_1)
 
     centered = [(r - mean_ret) / std_ret for r in period_returns]
     skew = sum(z**3 for z in centered) / float(n)
@@ -198,7 +249,7 @@ def compute_per_period_deflated_sharpe_ratio(
 
     denom_sq = 1.0 - skew * sr_hat + ((kurt - 1.0) / 4.0) * (sr_hat**2)
     denom = math.sqrt(max(denom_sq, 1e-9))
-    z_stat = ((sr_hat - sr_zero) * math.sqrt(float(n - 1))) / denom
+    z_stat = ((sr_hat - sr_zero) * math.sqrt(eff_n_minus_1)) / denom
     return float(_normal_cdf(z_stat))
 
 
@@ -279,13 +330,13 @@ def _sort_bars_deterministic(bars: Sequence[Bar]) -> List[Bar]:
 def _create_default_equity(
     symbol: str,
     venue_str: str = "ALPACA",
-    ref_price: Optional[float] = None,
+    ref_price: float | None = None,
 ) -> Equity:
     inst_id = InstrumentId.from_str(f"{symbol}.{venue_str}")
     ref_dec = (
         Decimal(str(ref_price))
         if ref_price is not None and float(ref_price) > 0.0
-        else Decimal("100")
+        else Decimal(100)
     )
     tick = rule_612_tick_size(ref_dec)
     tick_str = f"{tick:.4f}".rstrip("0").rstrip(".") if tick < Decimal("0.01") else "0.01"
@@ -318,46 +369,75 @@ _TIMEFRAME_STEP_NS: Dict[str, int] = {
 }
 
 
-def is_nyse_early_close_date(trading_date: date) -> bool:
-    """Returns `True` for scheduled NYSE 13:00 ET half-day closes (Black Friday, Jul 3, Dec 24)."""
-    is_weekday = trading_date.weekday() < 5
-    is_black_friday = (
-        trading_date.month == 11
-        and trading_date.weekday() == 4
-        and 23 <= trading_date.day <= 29
+_RTH_CALENDAR_LOCK = threading.Lock()
+_RTH_CALENDARS_BY_URL: Dict[str, AlpacaCalendar] = {}
+
+
+def _loopback_bypass_calendar_http_get(url: str, timeout: float = 1.5) -> Any:
+    host = (urlparse(url).hostname or "").strip().lower()
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if host in ("127.0.0.1", "localhost", "::1")
+        else urllib.request.build_opener()
     )
-    is_july_3 = trading_date.month == 7 and trading_date.day == 3 and is_weekday
-    is_dec_24 = trading_date.month == 12 and trading_date.day == 24 and is_weekday
-    return is_black_friday or is_july_3 or is_dec_24
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with opener.open(req, timeout=max(0.1, float(timeout))) as resp:
+        getcode_fn = getattr(resp, "getcode", None)
+        status = getattr(resp, "status", None) or (getcode_fn() if callable(getcode_fn) else 200)
+        if status is not None and int(status) != 200:
+            raise CalendarServiceUnavailableError(
+                f"calendar-service returned HTTP {status} for {url}"
+            )
+        return json.loads(resp.read().decode("utf-8"))
 
 
-def compute_rth_bar_close_ns(raw_open_ns: int, step_ns: int) -> int:
-    """Converts bar open timestamp to canonical NYSE RTH bar-close `ts_init` nanoseconds."""
+def _get_shared_rth_calendar(
+    calendar_service_url: str | None = None,
+) -> AlpacaCalendar:
+    resolved_url = (
+        str(
+            calendar_service_url
+            or os.environ.get("DATAINFRA_CALENDAR_SERVICE_URL")
+            or os.environ.get("CALENDAR_SERVICE_URL")
+            or "http://127.0.0.1:8012"
+        )
+        .strip()
+        .rstrip("/")
+    )
+    with _RTH_CALENDAR_LOCK:
+        cal = _RTH_CALENDARS_BY_URL.get(resolved_url)
+        if cal is None:
+            cal = AlpacaCalendar(
+                calendar_service_url=resolved_url,
+                http_get=_loopback_bypass_calendar_http_get,
+            )
+            _RTH_CALENDARS_BY_URL[resolved_url] = cal
+        return cal
+
+
+def compute_rth_bar_close_ns(
+    raw_open_ns: int,
+    step_ns: int,
+    *,
+    calendar_service_url: str | None = None,
+    calendar: AlpacaCalendar | None = None,
+) -> int:
+    """Converts bar open timestamp to canonical NYSE RTH bar-close `ts_init` ns via `:8012`."""
     eff_step = max(1, int(step_ns))
+    cal = calendar or _get_shared_rth_calendar(calendar_service_url)
     if eff_step >= 86_400_000_000_000:
         if raw_open_ns % 86_400_000_000_000 == 0:
-            ny_d = datetime.fromtimestamp(raw_open_ns / 1e9, tz=timezone.utc).date()
+            ny_d = datetime.fromtimestamp(raw_open_ns / 1e9, tz=UTC).date()
         else:
-            ny_d = datetime.fromtimestamp(raw_open_ns / 1e9, tz=timezone.utc).astimezone(_NY_TZ).date()
-        close_hour = 13 if is_nyse_early_close_date(ny_d) else 16
-        close_dt = datetime(ny_d.year, ny_d.month, ny_d.day, close_hour, 0, tzinfo=_NY_TZ)
-        return int(close_dt.astimezone(timezone.utc).timestamp() * 1_000_000_000)
+            ny_d = datetime.fromtimestamp(raw_open_ns / 1e9, tz=UTC).astimezone(_NY_TZ).date()
+        _, close_dt = cal.session_bounds_utc(ny_d)
+        return int(close_dt.astimezone(UTC).timestamp() * 1_000_000_000)
 
-    ny_dt = datetime.fromtimestamp(raw_open_ns / 1e9, tz=timezone.utc).astimezone(_NY_TZ)
+    ny_dt = datetime.fromtimestamp(raw_open_ns / 1e9, tz=UTC).astimezone(_NY_TZ)
     ny_d = ny_dt.date()
-    close_hour = 13 if is_nyse_early_close_date(ny_d) else 16
-    rth_open_ns = int(
-        datetime(ny_d.year, ny_d.month, ny_d.day, 9, 30, tzinfo=_NY_TZ)
-        .astimezone(timezone.utc)
-        .timestamp()
-        * 1_000_000_000
-    )
-    rth_close_ns = int(
-        datetime(ny_d.year, ny_d.month, ny_d.day, close_hour, 0, tzinfo=_NY_TZ)
-        .astimezone(timezone.utc)
-        .timestamp()
-        * 1_000_000_000
-    )
+    open_dt, close_dt = cal.session_bounds_utc(ny_d)
+    rth_open_ns = int(open_dt.astimezone(UTC).timestamp() * 1_000_000_000)
+    rth_close_ns = int(close_dt.astimezone(UTC).timestamp() * 1_000_000_000)
     natural_close = raw_open_ns + eff_step
     if rth_open_ns <= raw_open_ns < rth_close_ns:
         return min(natural_close, rth_close_ns)
@@ -371,8 +451,8 @@ def _clone_bar_with_prices(
     high_px: float,
     low_px: float,
     close_px: float,
-    ts_event: Optional[int] = None,
-    ts_init: Optional[int] = None,
+    ts_event: int | None = None,
+    ts_init: int | None = None,
 ) -> Bar:
     precision = bar.close.precision
     hi = max(open_px, high_px, low_px, close_px)
@@ -396,9 +476,9 @@ def _clone_bar_with_prices(
 def _extract_dual_track_extremes(
     bars: Sequence[Bar],
     *,
-    raw_bars: Optional[Sequence[Bar]] = None,
-    raw_low_by_ts_ns: Optional[Mapping[Any, float]] = None,
-    raw_high_by_ts_ns: Optional[Mapping[Any, float]] = None,
+    raw_bars: Sequence[Bar] | None = None,
+    raw_low_by_ts_ns: Mapping[Any, float] | None = None,
+    raw_high_by_ts_ns: Mapping[Any, float] | None = None,
 ) -> Tuple[Dict[Any, Tuple[float, float]], Dict[Any, Tuple[float, float]], bool]:
     """Extracts `(cleaned_by_key, raw_by_key, has_divergence)` keyed by `(str(bar_type), ts_ns)`."""
     cleaned_by_key: Dict[Any, Tuple[float, float]] = {}
@@ -413,7 +493,7 @@ def _extract_dual_track_extremes(
             raw_bar_by_key[(str(rb.bar_type), rb_ts)] = rb_pair
             raw_bar_by_ts[rb_ts] = rb_pair
 
-    def _lookup_extreme(mapping: Optional[Mapping[Any, float]], key: Tuple[str, int], ts_ns: int) -> Optional[float]:
+    def _lookup_extreme(mapping: Mapping[Any, float] | None, key: Tuple[str, int], ts_ns: int) -> float | None:
         if not mapping:
             return None
         if key in mapping:
@@ -486,18 +566,18 @@ def _normalize_bars_for_parity(bars: Sequence[Bar]) -> List[Bar]:
 def _ny_date_from_ts_ns(ts_ns: int) -> date:
     if ts_ns > 100_000_000_000_000_000:
         if ts_ns % 86_400_000_000_000 == 0:
-            return datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).date()
+            return datetime.fromtimestamp(ts_ns / 1e9, tz=UTC).date()
         return (
-            datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc)
+            datetime.fromtimestamp(ts_ns / 1e9, tz=UTC)
             .astimezone(ZoneInfo("America/New_York"))
             .date()
         )
-    return datetime(1970, 1, 1, tzinfo=timezone.utc).date()
+    return datetime(1970, 1, 1, tzinfo=UTC).date()
 
 
 def _resolve_trading_date_from_bars(
     bars: Sequence[Bar],
-    fallback: Optional[date] = None,
+    fallback: date | None = None,
 ) -> date:
     if fallback is not None:
         return fallback
@@ -522,8 +602,8 @@ def _build_parity_plan_items(
         plan_id=ephemeral_plan_id,
         venue=plan_item.venue or venue_str,
         status="ARMED",
-        filled_qty=Decimal("0"),
-        reserved_notional_usd=Decimal("0"),
+        filled_qty=Decimal(0),
+        reserved_notional_usd=Decimal(0),
     )
     return [cloned_primary]
 
@@ -583,7 +663,7 @@ class IsomorphicBacktestMetrics:
     profit_factor: float
     plan_gate_admitted_orders: int
     plan_gate_denied_orders: int
-    walk_forward: Optional[WalkForwardSummary] = None
+    walk_forward: WalkForwardSummary | None = None
     pareto_non_dominated: bool = True
     effective_trials: int = 1
 
@@ -652,19 +732,19 @@ class IsomorphicBacktestRunner:
 
     def __init__(
         self,
-        dsn: Optional[str] = None,
-        datainfra_config: Optional[DataInfraConfig] = None,
+        dsn: str | None = None,
+        datainfra_config: DataInfraConfig | None = None,
         starting_capital_usd: Decimal | float | str = Decimal("100000.00"),
-        maker_fee_rate: Optional[Decimal | float | str] = None,
-        taker_fee_rate: Optional[Decimal | float | str] = None,
-        slippage_bps: Optional[Decimal | float | str] = None,
+        maker_fee_rate: Decimal | float | str | None = None,
+        taker_fee_rate: Decimal | float | str | None = None,
+        slippage_bps: Decimal | float | str | None = None,
         effective_trials: int = 1,
         venue_name: str = "ALPACA",
-        fee_schedule: Optional[IbkrProFeeSchedule] = None,
-        market_impact_spec: Optional[MarketImpactSpec] = None,
-        half_spread_bps: Optional[float] = None,
-        impact_coefficient_y: Optional[float] = None,
-        system_config: Optional[SystemConfig] = None,
+        fee_schedule: IbkrProFeeSchedule | None = None,
+        market_impact_spec: MarketImpactSpec | None = None,
+        half_spread_bps: float | None = None,
+        impact_coefficient_y: float | None = None,
+        system_config: SystemConfig | None = None,
     ) -> None:
         self._dsn = dsn
         self._datainfra_config = datainfra_config
@@ -676,8 +756,8 @@ class IsomorphicBacktestRunner:
             if half_spread_bps is not None
             else (float(slippage_bps) if slippage_bps is not None else None)
         )
-        self._explicit_half_spread_bps: Optional[float] = eff_half_bps
-        self._explicit_impact_y: Optional[float] = (
+        self._explicit_half_spread_bps: float | None = eff_half_bps
+        self._explicit_impact_y: float | None = (
             float(impact_coefficient_y) if impact_coefficient_y is not None else None
         )
         self._market_impact_spec_explicit: bool = market_impact_spec is not None
@@ -690,11 +770,11 @@ class IsomorphicBacktestRunner:
         self._system_config = system_config
         self._effective_trials = max(1, int(effective_trials))
         self._venue_name = str(venue_name or "ALPACA").strip().upper()
-        self._last_first_entry_fill: Optional[Tuple[int, float]] = None
-        self._last_plan_gate_backend: Optional[PostgresPlanGateBackend] = None
-        self._last_oco_monitor: Optional[ProtectiveOcoMonitor] = None
-        self._last_telemetry_actor: Optional[PostgresTelemetryActor] = None
-        self._last_strategy: Optional[Any] = None
+        self._last_first_entry_fill: Tuple[int, float] | None = None
+        self._last_plan_gate_backend: PostgresPlanGateBackend | None = None
+        self._last_oco_monitor: ProtectiveOcoMonitor | None = None
+        self._last_telemetry_actor: PostgresTelemetryActor | None = None
+        self._last_strategy: Any | None = None
         self._last_orders: List[Any] = []
         self._last_period_returns: List[float] = []
         self._last_trade_cycles: List[Dict[str, Any]] = []
@@ -707,8 +787,8 @@ class IsomorphicBacktestRunner:
         symbol: str,
         venue: str,
         timeframes: Sequence[str],
-        start_ts_ns: Optional[int],
-        end_ts_ns: Optional[int],
+        start_ts_ns: int | None,
+        end_ts_ns: int | None,
     ) -> Tuple[Dict[Tuple[str, int], float], Dict[Tuple[str, int], float]]:
         raw_hi: Dict[Tuple[str, int], float] = {}
         raw_lo: Dict[Tuple[str, int], float] = {}
@@ -739,7 +819,11 @@ class IsomorphicBacktestRunner:
         )
         base_sep = "&" if "?" in ch_url else "?"
         url = f"{ch_url.rstrip('/')}{base_sep}query={quote(sql)}"
+        cal_url = str(getattr(self._datainfra_config, "calendar_service_url", "") or "").strip() or None
+        cal = _get_shared_rth_calendar(cal_url)
         try:
+            parsed_rows: List[Tuple[str, int, int, float, float]] = []
+            row_dates: List[date] = []
             with urlopen(url, timeout=2.0) as resp:
                 for raw_line in resp.read().decode("utf-8", errors="ignore").splitlines():
                     line = raw_line.strip()
@@ -753,23 +837,28 @@ class IsomorphicBacktestRunner:
                     open_ns = int(row.get("ts_ns") or 0)
                     if open_ns <= 0:
                         continue
-                    close_ns = compute_rth_bar_close_ns(open_ns, step_ns)
-                    bt_key = str(format_datainfra_bar_type(f"{sym_clean}.{venue}", tf_val))
                     rh_val = float(row.get("raw_h") or 0.0)
                     rl_val = float(row.get("raw_l") or 0.0)
-                    if math.isfinite(rh_val) and rh_val > 0.0:
-                        raw_hi[(bt_key, close_ns)] = rh_val
-                    if math.isfinite(rl_val) and rl_val > 0.0:
-                        raw_lo[(bt_key, close_ns)] = rl_val
-        except (URLError, OSError, ValueError, TypeError):
+                    parsed_rows.append((tf_val, step_ns, open_ns, rh_val, rl_val))
+                    row_dates.append(_ny_date_from_ts_ns(open_ns))
+            if row_dates:
+                cal.prefetch_window(min(row_dates), max(row_dates))
+            for tf_val, step_ns, open_ns, rh_val, rl_val in parsed_rows:
+                close_ns = compute_rth_bar_close_ns(open_ns, step_ns, calendar=cal)
+                bt_key = str(format_datainfra_bar_type(f"{sym_clean}.{venue}", tf_val))
+                if math.isfinite(rh_val) and rh_val > 0.0:
+                    raw_hi[(bt_key, close_ns)] = rh_val
+                if math.isfinite(rl_val) and rl_val > 0.0:
+                    raw_lo[(bt_key, close_ns)] = rl_val
+        except (URLError, OSError, ValueError, TypeError, CalendarServiceUnavailableError):
             return {}, {}
         return raw_hi, raw_lo
 
     def load_historical_data(
         self,
         plan_item: PlanItemContract,
-        start_ns: Optional[int] = None,
-        end_ns: Optional[int] = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
         include_quotes: bool = False,
         include_statuses: bool = False,
     ) -> Tuple[List[Equity], List[Bar], List[QuoteTick], List[InstrumentStatus]]:
@@ -778,7 +867,7 @@ class IsomorphicBacktestRunner:
             raise ValueError(
                 "DataInfraConfig is required to load historical data from DataInfraCatalog"
             )
-        catalog: Optional[DataInfraCatalog] = DataInfraCatalog(self._datainfra_config)
+        catalog: DataInfraCatalog | None = DataInfraCatalog(self._datainfra_config)
         try:
             symbols = [plan_item.symbol]
             venue = plan_item.venue or self._venue_name
@@ -853,25 +942,25 @@ class IsomorphicBacktestRunner:
         self,
         plan_item: PlanItemContract,
         *,
-        bars: Optional[Sequence[Bar]] = None,
-        warmup_bars: Optional[Sequence[Bar]] = None,
-        raw_bars: Optional[Sequence[Bar]] = None,
-        raw_low_by_ts_ns: Optional[Mapping[int, float]] = None,
-        raw_high_by_ts_ns: Optional[Mapping[int, float]] = None,
-        quotes: Optional[Sequence[QuoteTick]] = None,
-        statuses: Optional[Sequence[InstrumentStatus]] = None,
-        equities: Optional[Sequence[Equity]] = None,
-        start_ns: Optional[int] = None,
-        end_ns: Optional[int] = None,
+        bars: Sequence[Bar] | None = None,
+        warmup_bars: Sequence[Bar] | None = None,
+        raw_bars: Sequence[Bar] | None = None,
+        raw_low_by_ts_ns: Mapping[int, float] | None = None,
+        raw_high_by_ts_ns: Mapping[int, float] | None = None,
+        quotes: Sequence[QuoteTick] | None = None,
+        statuses: Sequence[InstrumentStatus] | None = None,
+        equities: Sequence[Equity] | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = True,
         execution_delay_bars: int = 0,
         fee_multiplier: float = 1.0,
         slippage_multiplier: float = 1.0,
-        fill_model: Optional[FillModel] = None,
-        trading_date: Optional[date] = None,
-        walk_forward: Optional[WalkForwardSummary] = None,
-        effective_trials: Optional[int] = None,
+        fill_model: FillModel | None = None,
+        trading_date: date | None = None,
+        walk_forward: WalkForwardSummary | None = None,
+        effective_trials: int | None = None,
     ) -> IsomorphicBacktestMetrics:
         """Executes a 5-axis isomorphic backtest in `BacktestEngine` with Rust `PreTradeRiskGate`, `CollaredTwapExecAlgorithm`, and `ProtectiveOcoMonitor`."""
         venue_str = (
@@ -980,16 +1069,16 @@ class IsomorphicBacktestRunner:
                 risk_engine=risk_engine_cfg,
             )
         )
-        snapshot_backend: Optional[PostgresPlanGateBackend] = None
-        collared_twap: Optional[CollaredTwapExecAlgorithm] = None
-        telemetry_actor: Optional[PostgresTelemetryActor] = None
-        strategy: Optional[Any] = None
-        effective_fill_model: Optional[FillModel] = None
-        effective_fee_model: Optional[IbkrProFixedUsEquityFeeModel] = None
-        effective_latency_model: Optional[StaticLatencyModel] = None
+        snapshot_backend: PostgresPlanGateBackend | None = None
+        collared_twap: CollaredTwapExecAlgorithm | None = None
+        telemetry_actor: PostgresTelemetryActor | None = None
+        strategy: Any | None = None
+        effective_fill_model: FillModel | None = None
+        effective_fee_model: IbkrProFixedUsEquityFeeModel | None = None
+        effective_latency_model: StaticLatencyModel | None = None
         self._last_orders.clear()
         try:
-            effective_fill_model = fill_model or BestPriceFillModel(
+            effective_fill_model = fill_model or DefaultFillModel(
                 prob_fill_on_limit=1.0,
                 prob_slippage=0.0,
             )
@@ -1164,12 +1253,12 @@ class IsomorphicBacktestRunner:
         self,
         plan_item: PlanItemContract,
         *,
-        bars: Optional[Sequence[Bar]] = None,
-        equities: Optional[Sequence[Equity]] = None,
+        bars: Sequence[Bar] | None = None,
+        equities: Sequence[Equity] | None = None,
         in_sample_ratio: float = 0.65,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = True,
-        effective_trials: Optional[int] = None,
+        effective_trials: int | None = None,
     ) -> IsomorphicBacktestMetrics:
         """Runs Walk-Forward In-Sample (IS) and Out-of-Sample (OOS) validation plus full-window backtest."""
         if not (0.20 <= in_sample_ratio <= 0.90):
@@ -1263,10 +1352,10 @@ class IsomorphicBacktestRunner:
         plan_item: PlanItemContract,
         bars: Sequence[Bar],
         quotes: Sequence[QuoteTick] = (),
-        backend: Optional[PostgresPlanGateBackend],
+        backend: PostgresPlanGateBackend | None,
         slippage_multiplier: float,
-        walk_forward: Optional[WalkForwardSummary],
-        effective_trials: Optional[int] = None,
+        walk_forward: WalkForwardSummary | None,
+        effective_trials: int | None = None,
         engine_slippage_active: bool = False,
     ) -> IsomorphicBacktestMetrics:
         start_cap = float(self._starting_capital_usd)
@@ -1308,8 +1397,8 @@ class IsomorphicBacktestRunner:
         for b in bars:
             last_close_by_inst[str(b.bar_type.instrument_id)] = float(b.close)
 
-        filled_fills: List[Tuple[float, float]] = []
-        first_entry_fill: Optional[Tuple[int, float]] = None
+        filled_fills: List[Tuple[int, float, float]] = []
+        first_entry_fill: Tuple[int, float] | None = None
         for o in sorted(
             orders,
             key=lambda ord_obj: int(
@@ -1318,6 +1407,9 @@ class IsomorphicBacktestRunner:
         ):
             raw_fqty = _parse_money_float(getattr(o, "filled_qty", 0))
             if o.status == OrderStatus.FILLED or raw_fqty > 0.0:
+                fill_ts = int(
+                    getattr(o, "ts_last", 0) or getattr(o, "ts_init", 0) or 0
+                )
                 qty_f = (
                     raw_fqty
                     if raw_fqty > 0.0
@@ -1330,15 +1422,12 @@ class IsomorphicBacktestRunner:
                     px_f = last_close_by_inst.get(str(o.instrument_id), 0.0)
                 traded_notional += abs(qty_f * px_f)
                 if qty_f > 0.0 and px_f > 0.0:
-                    filled_fills.append((px_f, qty_f))
+                    filled_fills.append((fill_ts, px_f, qty_f))
                 if (
                     first_entry_fill is None
                     and not bool(getattr(o, "is_reduce_only", False))
                     and str(getattr(o, "instrument_id", "")) == primary_inst
                 ):
-                    fill_ts = int(
-                        getattr(o, "ts_last", 0) or getattr(o, "ts_init", 0)
-                    )
                     first_entry_fill = (fill_ts, px_f)
         self._last_first_entry_fill = first_entry_fill
 
@@ -1384,7 +1473,7 @@ class IsomorphicBacktestRunner:
                     unrealized = 0.0
             pos_comms = sum(
                 _parse_money_float(c)
-                for c in (getattr(pos, "commissions", lambda: [])() or [])
+                for c in (getattr(pos, "commissions", list)() or [])
             )
             total_commissions += abs(pos_comms)
             pos_total_pnl = realized + unrealized
@@ -1444,21 +1533,39 @@ class IsomorphicBacktestRunner:
             daily_sigma = 0.0
 
         adv_raw = sizing_trace.get("adv_20_shares")
-        if adv_raw is not None and float(adv_raw) > 0.0:
-            adv_20_shares = float(adv_raw)
-        elif primary_bars:
+        explicit_adv_20 = (
+            float(adv_raw)
+            if adv_raw is not None and float(adv_raw) > 0.0
+            else None
+        )
+        ordered_day_vols: List[Tuple[date, float]] = []
+        if explicit_adv_20 is None and primary_bars:
             vols_by_day: Dict[date, float] = {}
             for pb in primary_bars:
                 pb_dt = _ny_date_from_ts_ns(int(pb.ts_init))
                 vols_by_day[pb_dt] = vols_by_day.get(pb_dt, 0.0) + float(pb.volume)
-            day_vols = [v for v in vols_by_day.values() if v > 0.0]
-            adv_20_shares = (
-                statistics.fmean(day_vols[-20:])
-                if day_vols
-                else max(1.0, sum(q for _, q in filled_fills))
+            ordered_day_vols = sorted(
+                ((d, v) for d, v in vols_by_day.items() if v > 0.0),
+                key=lambda pair: pair[0],
             )
-        else:
-            adv_20_shares = max(1.0, sum(q for _, q in filled_fills))
+
+        def _causal_adv_20_for_fill(fill_ts_ns: int, fill_qty: float) -> float:
+            if explicit_adv_20 is not None:
+                return explicit_adv_20
+            if ordered_day_vols and fill_ts_ns > 0:
+                fill_date = _ny_date_from_ts_ns(fill_ts_ns)
+                prior_vols = [v for d, v in ordered_day_vols if d < fill_date]
+                if prior_vols:
+                    return float(statistics.fmean(prior_vols[-20:]))
+            if primary_bars and fill_ts_ns > 0:
+                prior_bar_vol = sum(
+                    float(pb.volume)
+                    for pb in primary_bars
+                    if int(pb.ts_init) < fill_ts_ns and float(pb.volume) > 0.0
+                )
+                if prior_bar_vol > 0.0:
+                    return max(prior_bar_vol, float(fill_qty), 1.0)
+            return max(1.0, float(fill_qty))
 
         eff_half_bps = self._explicit_half_spread_bps
         if eff_half_bps is None and quotes:
@@ -1477,7 +1584,7 @@ class IsomorphicBacktestRunner:
         if eff_impact_y is None and sizing_trace.get("impact_coefficient_y") is not None:
             eff_impact_y = max(0.0, float(sizing_trace["impact_coefficient_y"]))
 
-        causal_impact_spec: Optional[Dict[str, float]] = None
+        causal_impact_spec: Dict[str, float] | None = None
         if (
             not self._market_impact_spec_explicit
             and (eff_half_bps is None or eff_impact_y is None)
@@ -1548,22 +1655,31 @@ class IsomorphicBacktestRunner:
             min_adv_shares=self._market_impact_spec.min_adv_shares,
         )
         slip_scale = max(0.0, float(slippage_multiplier))
-        est_slippage_cost = (
+        modeled_slippage_cost = (
             sum(
                 compute_half_spread_and_sqrt_impact(
                     price=px_f,
                     quantity=qty_f,
                     daily_sigma=daily_sigma,
-                    adv_20_shares=adv_20_shares,
+                    adv_20_shares=_causal_adv_20_for_fill(fill_ts_ns, qty_f),
                     spec=impact_spec,
                 ).total_slippage_usd
-                for px_f, qty_f in filled_fills
+                for fill_ts_ns, px_f, qty_f in filled_fills
             )
             * slip_scale
         )
-        deducted_slippage_cost = (
-            0.0 if engine_slippage_active else est_slippage_cost
+        engine_applied_slippage_usd = (
+            sum(
+                float(rule_612_tick_size(Decimal(str(px_f)))) * qty_f
+                for _, px_f, qty_f in filled_fills
+            )
+            if engine_slippage_active
+            else 0.0
         )
+        deducted_slippage_cost = max(
+            0.0, modeled_slippage_cost - engine_applied_slippage_usd
+        )
+        est_slippage_cost = max(modeled_slippage_cost, engine_applied_slippage_usd)
         if deducted_slippage_cost > 0.0:
             net_pnl -= deducted_slippage_cost
             if trade_pnls:
@@ -1685,7 +1801,7 @@ class IsomorphicBacktestRunner:
         orders: Sequence[Any],
         start_cap: float,
         net_pnl_final: float = 0.0,
-        all_bars: Optional[Sequence[Bar]] = None,
+        all_bars: Sequence[Bar] | None = None,
         total_commissions: float = 0.0,
         est_slippage_cost: float = 0.0,
     ) -> Tuple[List[float], float]:
@@ -1767,11 +1883,9 @@ class IsomorphicBacktestRunner:
             curr_eq = equity_series[i]
             ret = (curr_eq - prev_eq) / prev_eq if prev_eq > 0.0 else 0.0
             returns.append(ret)
-            if curr_eq > peak:
-                peak = curr_eq
+            peak = max(peak, curr_eq)
             dd = (peak - curr_eq) / peak if peak > 0.0 else 0.0
-            if dd > max_dd:
-                max_dd = dd
+            max_dd = max(max_dd, dd)
 
         return returns, max_dd
 
@@ -1812,7 +1926,7 @@ class StressFalsificationReport:
     double_friction_result: StressExperimentResult
     signal_delay_result: StressExperimentResult
     tail_gap_shock_result: StressExperimentResult
-    limit_collar_missed_fill_result: Optional[StressExperimentResult] = None
+    limit_collar_missed_fill_result: StressExperimentResult | None = None
     failure_reasons: Tuple[str, ...] = field(default_factory=tuple)
     conditional_event_r_multiples: Tuple[float, ...] = field(default_factory=tuple)
     conditional_event_count: int = 0
@@ -1842,8 +1956,8 @@ class StressFalsificationReport:
 
 def _normalize_event_ts_ns(raw_ts: Any) -> int:
     if isinstance(raw_ts, datetime):
-        dt = raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
-        return int(round(dt.astimezone(timezone.utc).timestamp() * 1_000_000_000))
+        dt = raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=UTC)
+        return int(round(dt.astimezone(UTC).timestamp() * 1_000_000_000))
     val = int(raw_ts)
     if val <= 0:
         return val
@@ -1877,19 +1991,19 @@ class StressFalsifier:
         self,
         plan_item: PlanItemContract,
         *,
-        bars: Optional[Sequence[Bar]] = None,
-        raw_bars: Optional[Sequence[Bar]] = None,
-        raw_low_by_ts_ns: Optional[Mapping[int, float]] = None,
-        raw_high_by_ts_ns: Optional[Mapping[int, float]] = None,
-        equities: Optional[Sequence[Equity]] = None,
+        bars: Sequence[Bar] | None = None,
+        raw_bars: Sequence[Bar] | None = None,
+        raw_low_by_ts_ns: Mapping[int, float] | None = None,
+        raw_high_by_ts_ns: Mapping[int, float] | None = None,
+        equities: Sequence[Equity] | None = None,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = True,
-        effective_trials: Optional[int] = None,
-        conditional_event_windows: Optional[Sequence[Tuple[Any, ...]]] = None,
-        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
-        daily_atr_14: Optional[Decimal | float | str] = None,
-        impact_spec: Optional[MarketImpactSpec] = None,
-        verified_alpha_expectancy_pct: Optional[float] = None,
+        effective_trials: int | None = None,
+        conditional_event_windows: Sequence[Tuple[Any, ...]] | None = None,
+        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
+        daily_atr_14: Decimal | float | str | None = None,
+        impact_spec: MarketImpactSpec | None = None,
+        verified_alpha_expectancy_pct: float | None = None,
     ) -> StressFalsificationReport:
         """Runs baseline + 4 counterfactual stress experiments in `BacktestEngine`."""
         if conditional_event_windows is not None:
@@ -2238,8 +2352,8 @@ class StressFalsifier:
     @staticmethod
     def _resolve_verified_alpha_expectancy_pct(
         plan_item: PlanItemContract,
-        explicit_value: Optional[float],
-    ) -> Optional[float]:
+        explicit_value: float | None,
+    ) -> float | None:
         candidates: List[Any] = [explicit_value]
         trace = getattr(plan_item, "sizing_trace", None)
         if isinstance(trace, Mapping):
@@ -2311,7 +2425,8 @@ class StressFalsifier:
         primary_inst: str,
         side: PlanSide,
     ) -> Tuple[float, float, int]:
-        """Computes strict same-session matched `+1 bar` adverse entry slippage drag and delayed miss rate.
+        """
+        Computes strict same-session matched `+1 bar` adverse entry slippage drag and delayed miss rate.
 
         Fails closed `(inf, 1.0, 0)` when there are zero matched sessions (never comparing unrelated dates).
         """
@@ -2353,7 +2468,8 @@ class StressFalsifier:
         baseline_metrics: IsomorphicBacktestMetrics,
         orders: Sequence[Any],
     ) -> StressExperimentResult:
-        """Evaluates multi-trial opening entry fill reliability under `MarketableLimitCollar` for `ALPHA_SWING_EXECUTION`.
+        """
+        Evaluates multi-trial opening entry fill reliability under `MarketableLimitCollar` for `ALPHA_SWING_EXECUTION`.
 
         Includes `DENIED` / `REJECTED` primary entry attempts as missed fills, accounts for
         partial `COLLARED_TWAP` slice completion by quantity ratio, and strictly filters
@@ -2757,25 +2873,25 @@ class StressFalsifier:
         self,
         symbol: str | PlanItemContract = "",
         *,
-        plan_item: Optional[PlanItemContract] = None,
-        strategy_config: Optional[ArchetypeStrategyConfig] = None,
-        risk_envelope: Optional[PlanRiskEnvelope] = None,
-        bars_by_symbol: Optional[Mapping[str, Sequence[Bar]]] = None,
-        bars: Optional[Sequence[Bar]] = None,
+        plan_item: PlanItemContract | None = None,
+        strategy_config: ArchetypeStrategyConfig | None = None,
+        risk_envelope: PlanRiskEnvelope | None = None,
+        bars_by_symbol: Mapping[str, Sequence[Bar]] | None = None,
+        bars: Sequence[Bar] | None = None,
         conditional_event_windows: Sequence[Tuple[Any, ...]] = (),
-        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
-        daily_atr_14: Optional[Decimal | float | str] = None,
-        impact_spec: Optional[MarketImpactSpec] = None,
-        plan_items_by_symbol: Optional[Mapping[str, PlanItemContract]] = None,
-        plan_items_by_window: Optional[Sequence[PlanItemContract]] = None,
-        raw_bars: Optional[Sequence[Bar]] = None,
-        raw_low_by_ts_ns: Optional[Mapping[int, float]] = None,
-        raw_high_by_ts_ns: Optional[Mapping[int, float]] = None,
-        raw_low_by_symbol_ts_ns: Optional[Mapping[str, Mapping[int, float]]] = None,
-        equities: Optional[Sequence[Equity]] = None,
+        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
+        daily_atr_14: Decimal | float | str | None = None,
+        impact_spec: MarketImpactSpec | None = None,
+        plan_items_by_symbol: Mapping[str, PlanItemContract] | None = None,
+        plan_items_by_window: Sequence[PlanItemContract] | None = None,
+        raw_bars: Sequence[Bar] | None = None,
+        raw_low_by_ts_ns: Mapping[int, float] | None = None,
+        raw_high_by_ts_ns: Mapping[int, float] | None = None,
+        raw_low_by_symbol_ts_ns: Mapping[str, Mapping[int, float]] | None = None,
+        equities: Sequence[Equity] | None = None,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = True,
-        effective_trials: Optional[int] = None,
+        effective_trials: int | None = None,
     ) -> StressFalsificationReport:
         """Evaluates 4 mandatory stress experiments strictly across conditional Top-K swing event windows `[tau, tau + h]` with `0R` missed-trade accounting."""
         if isinstance(symbol, PlanItemContract):
@@ -2846,7 +2962,7 @@ class StressFalsifier:
                 norm_exec = src_item.execution_spec or eff_env.execution_spec
 
             if daily_atr_14 is not None and str(daily_atr_14).strip() != "":
-                norm_atr: Optional[Decimal] = Decimal(str(daily_atr_14))
+                norm_atr: Decimal | None = Decimal(str(daily_atr_14))
             else:
                 norm_atr = src_item.daily_atr_14 or eff_env.daily_atr_14
 
@@ -2978,17 +3094,16 @@ class StressFalsifier:
             dsr_val = compute_per_period_deflated_sharpe_ratio(
                 rets,
                 effective_trials=eff_trials,
+                horizon_periods=max(1, int(round(empirical_mean_horizon_sessions))),
             )
             eq_curve = start_cap
             peak_eq = start_cap
             max_dd = 0.0
             for p in event_pnls:
                 eq_curve = max(1.0, eq_curve + p)
-                if eq_curve > peak_eq:
-                    peak_eq = eq_curve
+                peak_eq = max(peak_eq, eq_curve)
                 dd = (peak_eq - eq_curve) / peak_eq if peak_eq > 0.0 else 0.0
-                if dd > max_dd:
-                    max_dd = dd
+                max_dd = max(max_dd, dd)
             total_closed = event_wins + event_losses
             wr = (float(event_wins) / float(total_closed)) if total_closed > 0 else 0.0
             if event_gross_loss_sum > 1e-9:
@@ -3174,7 +3289,7 @@ class StressFalsifier:
                 )
                 if env_valid_ns < win_start_ns:
                     win_valid_dt = datetime.fromtimestamp(
-                        win_end_ns / 1_000_000_000.0, tz=timezone.utc
+                        win_end_ns / 1_000_000_000.0, tz=UTC
                     ) + timedelta(days=1)
                     win_item = replace(
                         base_item,
@@ -3621,8 +3736,8 @@ class StressFalsifier:
         bars: Sequence[Bar],
         *,
         plan_item: PlanItemContract,
-        baseline_first_entry: Optional[Tuple[int, float]] = None,
-        empirical_range_bars: Optional[Sequence[Bar]] = None,
+        baseline_first_entry: Tuple[int, float] | None = None,
+        empirical_range_bars: Sequence[Bar] | None = None,
     ) -> List[Bar]:
         primary_bars = _sort_bars_deterministic(_filter_primary_bars(bars, plan_item))
         primary_ids = {id(b) for b in primary_bars}
@@ -3654,7 +3769,7 @@ class StressFalsifier:
         shock_distance = empirical_tail_range * self._tail_shock_multiplier
 
         baseline_entry_px = 0.0
-        shock_idx: Optional[int] = None
+        shock_idx: int | None = None
         if baseline_first_entry is not None:
             entry_fill_ts_ns, baseline_entry_px = baseline_first_entry
             for idx, b in enumerate(primary_bars):

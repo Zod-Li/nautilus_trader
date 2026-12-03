@@ -1,4 +1,5 @@
-"""Standalone production daemon entrypoint for the `nautilus-mcp` container (`:8015`).
+"""
+Standalone production daemon entrypoint for the `nautilus-mcp` container (`:8015`).
 
 Runs `NautilusMcpServer` HTTP JSON-RPC 2.0 (`POST /mcp`, `GET /healthz`) in its
 own physically isolated process/container (DQ8 / I2.1), completely decoupled from
@@ -16,12 +17,15 @@ import os
 import signal
 import sys
 import threading
-from typing import Any, Optional, Sequence
+from typing import Any
+from typing import Sequence
 
 from evolution_engine.db.dsn import resolve_database_dsn
 from evolution_engine.db_migrate import apply_migrations
+
 from nautilus_trader.quant.mcp.server import create_production_mcp_server
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
+
 
 logger = logging.getLogger("nautilus.mcp_server")
 
@@ -59,7 +63,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -67,6 +71,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+
+    auth_token = str(os.environ.get("NAUTILUS_MCP_AUTH_TOKEN") or "").strip()
+    if not auth_token:
+        logger.critical(
+            "NAUTILUS_MCP_AUTH_TOKEN is missing or empty; refusing to start unauthenticated nautilus-mcp (fail-closed)"
+        )
+        return 2
 
     trading_mode = resolve_trading_mode()
     dsn = resolve_database_dsn()
@@ -81,6 +92,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     http_server = mcp_server.create_http_server(
         host=args.host,
         port=args.port,
+        auth_token=auth_token,
     )
     bound_host, bound_port = http_server.server_address[:2]
 

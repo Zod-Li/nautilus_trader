@@ -2,27 +2,35 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
-import json
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
-from uuid import UUID, uuid4
+from typing import Any
+from typing import Dict
+from typing import Iterable
+from typing import List
+from typing import Mapping
+from typing import Sequence
+from typing import Tuple
+from uuid import UUID
+from uuid import uuid4
 
 import psycopg2
-from psycopg2.extras import RealDictCursor, register_uuid
-
-from evolution_engine.config_center.envelope import Envelope, load_envelope
+from evolution_engine.config_center.envelope import Envelope
+from evolution_engine.config_center.envelope import load_envelope
 from evolution_engine.db.dsn import resolve_database_dsn
-from nautilus_trader.quant.contracts.models import (
-    VALID_ITEM_STATUSES,
-    ExecutionSpec,
-    PlanContractValidationError,
-    PlanItemContract,
-    PlanSide,
-    _to_decimal,
-    assert_paper_mode_for_manual_item,
-)
+from psycopg2.extras import RealDictCursor
+from psycopg2.extras import register_uuid
+
+from nautilus_trader.quant.contracts.models import VALID_ITEM_STATUSES
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import PlanContractValidationError
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import _to_decimal
+from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_item
+
 
 register_uuid()
 
@@ -32,8 +40,8 @@ class PlanContractRepository:
 
     def __init__(
         self,
-        dsn: Optional[str] = None,
-        safety_envelope: Optional[Envelope] = None,
+        dsn: str | None = None,
+        safety_envelope: Envelope | None = None,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn)
         self._safety_envelope = safety_envelope or load_envelope()
@@ -49,18 +57,19 @@ class PlanContractRepository:
         total_equity_usd: Decimal,
         market: str = "US_EQUITY",
         config_version_id: int = 1,
-        capital_snapshot_id: Optional[UUID] = None,
+        capital_snapshot_id: UUID | None = None,
         summary: str = "",
-        plan_id: Optional[UUID] = None,
+        plan_id: UUID | None = None,
         actor: str = "system:epistemic-committee",
-        carry_over_decisions: Optional[Sequence[Mapping[str, Any]]] = None,
-        zero_item_reason_code: Optional[str] = None,
+        carry_over_decisions: Sequence[Mapping[str, Any]] | None = None,
+        zero_item_reason_code: str | None = None,
     ) -> UUID:
-        """Validate all candidate `PlanItemContract` items against `config/risk_envelope.json` and
+        """
+        Validate all candidate `PlanItemContract` items against `config/risk_envelope.json` and
         atomically persist + lock the daily `TradingPlan` in a single PostgreSQL transaction.
         """
         eq_dec = _to_decimal(total_equity_usd, "total_equity_usd")
-        if eq_dec <= Decimal("0"):
+        if eq_dec <= Decimal(0):
             raise PlanContractValidationError(f"total_equity_usd must be > 0, got {eq_dec}")
 
         max_new_pos_bounds = self._safety_envelope.numeric.get(
@@ -72,7 +81,7 @@ class PlanContractRepository:
                 f"Candidate count ({len(items)}) exceeds admission.max_new_positions_per_day ({max_new_positions})"
             )
 
-        total_new_risk_usd = Decimal("0")
+        total_new_risk_usd = Decimal(0)
         for item in items:
             item.validate(
                 safety_envelope=self._safety_envelope,
@@ -84,7 +93,7 @@ class PlanContractRepository:
             "risk.max_daily_new_risk_pct", {"min": 0.0, "max": 4.0}
         )
         max_daily_risk_usd = eq_dec * (
-            Decimal(str(max_daily_risk_bounds["max"])) / Decimal("100")
+            Decimal(str(max_daily_risk_bounds["max"])) / Decimal(100)
         )
         if total_new_risk_usd > max_daily_risk_usd:
             raise PlanContractValidationError(
@@ -344,7 +353,8 @@ class PlanContractRepository:
         trading_date: date | str,
         market: str = "US_EQUITY",
     ) -> bool:
-        """Return True if a `LOCKED` trading plan exists in `trading_plans` for `(trading_date, market)`
+        """
+        Return True if a `LOCKED` trading plan exists in `trading_plans` for `(trading_date, market)`
         (including 0-item `LOCKED_NO_TRADE` plans).
         """
         td = (
@@ -383,7 +393,7 @@ class PlanContractRepository:
         self,
         trading_date: date | str,
         market: str = "US_EQUITY",
-    ) -> Optional[Tuple[str, Optional[str]]]:
+    ) -> Tuple[str, str | None] | None:
         """Return `(plan_id, locked_at_str)` for the active `LOCKED` plan on `(trading_date, market)`."""
         td = (
             date.fromisoformat(str(trading_date)[:10])
@@ -538,16 +548,29 @@ class PlanContractRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT DISTINCT ON (i.symbol) i.*
-                    FROM trading_plan_items i
-                    JOIN trading_plans p ON p.plan_id = i.plan_id
-                    WHERE p.trading_date = %s
-                      AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
-                      AND p.status = 'LOCKED'
-                    ORDER BY i.symbol ASC,
-                             CASE WHEN i.status IN ('CANCELLED', 'EXPIRED', 'CLOSED') THEN 1 ELSE 0 END ASC,
-                             i.updated_at DESC,
-                             i.item_id DESC
+                    WITH per_strategy AS (
+                        SELECT DISTINCT ON (i.symbol, i.strategy_id) i.*
+                        FROM trading_plan_items i
+                        JOIN trading_plans p ON p.plan_id = i.plan_id
+                        WHERE p.trading_date = %s
+                          AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
+                          AND p.status = 'LOCKED'
+                        ORDER BY i.symbol ASC,
+                                 i.strategy_id ASC,
+                                 CASE WHEN i.status IN ('CANCELLED', 'EXPIRED', 'CLOSED') THEN 1 ELSE 0 END ASC,
+                                 i.updated_at DESC,
+                                 i.item_id DESC
+                    )
+                    SELECT ps.*
+                    FROM per_strategy ps
+                    WHERE ps.status NOT IN ('CANCELLED', 'EXPIRED')
+                       OR NOT EXISTS (
+                           SELECT 1
+                           FROM per_strategy act
+                           WHERE act.symbol = ps.symbol
+                             AND act.status NOT IN ('CANCELLED', 'EXPIRED', 'CLOSED')
+                       )
+                    ORDER BY ps.symbol ASC, ps.strategy_id ASC, ps.item_id ASC
                     """,
                     (td, mkt, mkt),
                 )
@@ -572,11 +595,12 @@ class PlanContractRepository:
         self,
         trading_date: date | str,
         market: str = "US_EQUITY",
-        excluded_symbols: Optional[Iterable[str]] = None,
-        broker: Optional[str] = None,
-        environment: Optional[str] = None,
+        excluded_symbols: Iterable[str] | None = None,
+        broker: str | None = None,
+        environment: str | None = None,
     ) -> List[PlanItemContract]:
-        """Hydrate exit-only `PlanItemContract` instances for open overnight positions in `trading_positions`
+        """
+        Hydrate exit-only `PlanItemContract` instances for open overnight positions in `trading_positions`
         whose symbols are not already present in today's locked `trading_plan_items`.
         """
         td = (
@@ -625,7 +649,7 @@ class PlanContractRepository:
 
                 vetoed_symbols: set[str] = set()
                 decisions_by_symbol: Dict[str, str] = {}
-                today_plan_id: Optional[UUID] = None
+                today_plan_id: UUID | None = None
 
                 def _ingest_decisions(raw_decisions: Any) -> None:
                     if isinstance(raw_decisions, str):
@@ -760,7 +784,7 @@ class PlanContractRepository:
                         pos_qty = abs_qty
                     else:
                         pos_side = (
-                            PlanSide.LONG if raw_pos_qty > Decimal("0") else PlanSide.SHORT
+                            PlanSide.LONG if raw_pos_qty > Decimal(0) else PlanSide.SHORT
                         )
                         pos_qty = raw_pos_qty
 
@@ -847,7 +871,7 @@ class PlanContractRepository:
                     ):
                         if raw_stop is not None and str(raw_stop).strip() != "":
                             dec_s = _to_decimal(raw_stop, "stop_price")
-                            if dec_s > Decimal("0"):
+                            if dec_s > Decimal(0):
                                 stop_candidates.append(dec_s)
 
                     row_dict = dict(hist_row)
@@ -861,7 +885,7 @@ class PlanContractRepository:
                             if row_side == PlanSide.LONG
                             else min(stop_candidates)
                         )
-                    row_dict["approved_qty_cap"] = Decimal("0")
+                    row_dict["approved_qty_cap"] = Decimal(0)
                     row_dict["status"] = "EXPIRED"
                     row_dict["filled_qty"] = abs_qty
                     row_dict["carry_over_status"] = carry_over_status
@@ -910,56 +934,55 @@ class PlanContractRepository:
     ) -> PlanItemContract:
         """Monotonically reduce `approved_qty_cap` on an existing locked plan item."""
         cap_dec = _to_decimal(new_cap, "new_cap")
-        if cap_dec < Decimal("0"):
+        if cap_dec < Decimal(0):
             raise PlanContractValidationError(f"new_cap cannot be negative: {cap_dec}")
 
         conn = psycopg2.connect(self._dsn, cursor_factory=RealDictCursor)
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT * FROM trading_plan_items WHERE item_id = %s FOR UPDATE",
-                        (item_id,),
-                    )
-                    row = cur.fetchone()
-                    if row is None:
-                        raise PlanContractValidationError(f"PlanItem {item_id} not found")
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM trading_plan_items WHERE item_id = %s FOR UPDATE",
+                    (item_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise PlanContractValidationError(f"PlanItem {item_id} not found")
 
-                    current_contract = PlanItemContract.from_db_row(row)
-                    updated_contract = current_contract.with_reduced_qty_cap(cap_dec)
+                current_contract = PlanItemContract.from_db_row(row)
+                updated_contract = current_contract.with_reduced_qty_cap(cap_dec)
 
-                    cur.execute(
-                        """
+                cur.execute(
+                    """
                         UPDATE trading_plan_items
                         SET approved_qty_cap = %s,
                             updated_at = NOW()
                         WHERE item_id = %s
                         """,
-                        (updated_contract.risk_envelope.approved_qty_cap, item_id),
-                    )
+                    (updated_contract.risk_envelope.approved_qty_cap, item_id),
+                )
 
-                    cur.execute(
-                        """
+                cur.execute(
+                    """
                         INSERT INTO trading_plan_events (
                             plan_id, item_id, event_type, actor, reason, payload
                         ) VALUES (
                             %s, %s, 'QTY_CAP_REDUCED', %s, %s, %s::jsonb
                         )
                         """,
-                        (
-                            updated_contract.plan_id,
-                            item_id,
-                            actor,
-                            reason,
-                            json.dumps(
-                                {
-                                    "old_cap": str(current_contract.risk_envelope.approved_qty_cap),
-                                    "new_cap": str(updated_contract.risk_envelope.approved_qty_cap),
-                                }
-                            ),
+                    (
+                        updated_contract.plan_id,
+                        item_id,
+                        actor,
+                        reason,
+                        json.dumps(
+                            {
+                                "old_cap": str(current_contract.risk_envelope.approved_qty_cap),
+                                "new_cap": str(updated_contract.risk_envelope.approved_qty_cap),
+                            }
                         ),
-                    )
-                    return updated_contract
+                    ),
+                )
+                return updated_contract
         finally:
             conn.close()
 
@@ -971,9 +994,10 @@ class PlanContractRepository:
         *,
         actor: str = "system:telemetry_actor",
         reason: str = "",
-        extra_payload: Optional[Mapping[str, Any]] = None,
-    ) -> Optional[PlanItemContract]:
-        """Atomically transition a `trading_plan_items.status` inside an active transaction.
+        extra_payload: Mapping[str, Any] | None = None,
+    ) -> PlanItemContract | None:
+        """
+        Atomically transition a `trading_plan_items.status` inside an active transaction.
 
         Idempotently preserves terminal states (`EXPIRED`, `CANCELLED`, `CLOSED`), records a
         `trading_plan_events` audit entry, and notifies `nautilus_plan_gate_sync`.
@@ -1045,19 +1069,18 @@ class PlanContractRepository:
         *,
         actor: str = "system:telemetry_actor",
         reason: str = "",
-    ) -> Optional[PlanItemContract]:
+    ) -> PlanItemContract | None:
         """Atomically update `trading_plan_items.status` with row-level lock and `pg_notify`."""
         conn = psycopg2.connect(self._dsn, cursor_factory=RealDictCursor)
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    return self.update_item_status_in_tx(
-                        cur,
-                        item_id,
-                        new_status,
-                        actor=actor,
-                        reason=reason,
-                    )
+            with conn, conn.cursor() as cur:
+                return self.update_item_status_in_tx(
+                    cur,
+                    item_id,
+                    new_status,
+                    actor=actor,
+                    reason=reason,
+                )
         finally:
             conn.close()
 
@@ -1075,45 +1098,44 @@ class PlanContractRepository:
         conn = psycopg2.connect(self._dsn, cursor_factory=RealDictCursor)
         upserted = 0
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    if not self._table_exists(cur, "instrument_metadata_cache"):
-                        return 0
-                    for rec in items:
-                        sym = str(rec.get("symbol") or "").split(".", 1)[0].strip().upper()
-                        if not sym:
-                            raise PlanContractValidationError(
-                                "instrument_metadata_cache record missing symbol"
-                            )
-                        price_increment = _to_decimal(
-                            rec.get("price_increment", "0.01"), "price_increment"
+            with conn, conn.cursor() as cur:
+                if not self._table_exists(cur, "instrument_metadata_cache"):
+                    return 0
+                for rec in items:
+                    sym = str(rec.get("symbol") or "").split(".", 1)[0].strip().upper()
+                    if not sym:
+                        raise PlanContractValidationError(
+                            "instrument_metadata_cache record missing symbol"
                         )
-                        if price_increment <= Decimal("0"):
-                            raise PlanContractValidationError(
-                                f"price_increment must be > 0 for {sym}, got {price_increment}"
-                            )
-                        price_precision = int(rec.get("price_precision", 2))
-                        if not (1 <= price_precision <= 9):
-                            raise PlanContractValidationError(
-                                f"price_precision must be in [1, 9] for {sym}, got {price_precision}"
-                            )
-                        min_order_size = _to_decimal(
-                            rec.get("min_order_size", "1"), "min_order_size"
+                    price_increment = _to_decimal(
+                        rec.get("price_increment", "0.01"), "price_increment"
+                    )
+                    if price_increment <= Decimal(0):
+                        raise PlanContractValidationError(
+                            f"price_increment must be > 0 for {sym}, got {price_increment}"
                         )
-                        if min_order_size <= Decimal("0"):
-                            raise PlanContractValidationError(
-                                f"min_order_size must be > 0 for {sym}, got {min_order_size}"
-                            )
-                        lot_size = _to_decimal(rec.get("lot_size", "1"), "lot_size")
-                        if lot_size <= Decimal("0"):
-                            raise PlanContractValidationError(
-                                f"lot_size must be > 0 for {sym}, got {lot_size}"
-                            )
-                        raw_payload = rec.get("raw_payload")
-                        if raw_payload is None:
-                            raw_payload = dict(rec)
-                        cur.execute(
-                            """
+                    price_precision = int(rec.get("price_precision", 2))
+                    if not (1 <= price_precision <= 9):
+                        raise PlanContractValidationError(
+                            f"price_precision must be in [1, 9] for {sym}, got {price_precision}"
+                        )
+                    min_order_size = _to_decimal(
+                        rec.get("min_order_size", "1"), "min_order_size"
+                    )
+                    if min_order_size <= Decimal(0):
+                        raise PlanContractValidationError(
+                            f"min_order_size must be > 0 for {sym}, got {min_order_size}"
+                        )
+                    lot_size = _to_decimal(rec.get("lot_size", "1"), "lot_size")
+                    if lot_size <= Decimal(0):
+                        raise PlanContractValidationError(
+                            f"lot_size must be > 0 for {sym}, got {lot_size}"
+                        )
+                    raw_payload = rec.get("raw_payload")
+                    if raw_payload is None:
+                        raw_payload = dict(rec)
+                    cur.execute(
+                        """
                             INSERT INTO instrument_metadata_cache (
                                 symbol, asset_id, exchange, asset_class, name,
                                 status, tradable, marginable, shortable,
@@ -1146,36 +1168,36 @@ class PlanContractRepository:
                                 fetched_at = NOW(),
                                 updated_at = NOW()
                             """,
-                            (
-                                sym,
-                                str(rec.get("asset_id") or ""),
-                                str(rec.get("exchange") or ""),
-                                str(rec.get("asset_class") or "us_equity"),
-                                str(rec.get("name") or ""),
-                                str(rec.get("status") or "active"),
-                                bool(rec.get("tradable", True)),
-                                bool(rec.get("marginable", False)),
-                                bool(rec.get("shortable", False)),
-                                bool(rec.get("easy_to_borrow", False)),
-                                bool(rec.get("fractionable", False)),
-                                min_order_size,
-                                price_increment,
-                                price_precision,
-                                lot_size,
-                                json.dumps(raw_payload, default=str),
-                            ),
-                        )
-                        upserted += 1
+                        (
+                            sym,
+                            str(rec.get("asset_id") or ""),
+                            str(rec.get("exchange") or ""),
+                            str(rec.get("asset_class") or "us_equity"),
+                            str(rec.get("name") or ""),
+                            str(rec.get("status") or "active"),
+                            bool(rec.get("tradable", True)),
+                            bool(rec.get("marginable", False)),
+                            bool(rec.get("shortable", False)),
+                            bool(rec.get("easy_to_borrow", False)),
+                            bool(rec.get("fractionable", False)),
+                            min_order_size,
+                            price_increment,
+                            price_precision,
+                            lot_size,
+                            json.dumps(raw_payload, default=str),
+                        ),
+                    )
+                    upserted += 1
         finally:
             conn.close()
         return upserted
 
     def load_instrument_metadata_cache(
         self,
-        symbols: Optional[Sequence[str]] = None,
+        symbols: Sequence[str] | None = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Load cached Alpaca instrument metadata from `instrument_metadata_cache` keyed by uppercase symbol."""
-        norm_symbols: Optional[List[str]] = None
+        norm_symbols: List[str] | None = None
         if symbols is not None:
             norm_symbols = [
                 str(s).split(".", 1)[0].strip().upper()

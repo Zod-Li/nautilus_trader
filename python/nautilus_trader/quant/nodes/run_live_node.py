@@ -1,4 +1,5 @@
-"""Production daemon entrypoint for the isolated `nautilus-live` execution container.
+"""
+Production daemon entrypoint for the isolated `nautilus-live` execution container.
 
 Loads or awaits today's `LOCKED` `TradingPlanContract` from PostgreSQL via
 `LISTEN nautilus_plan_locked`, assembles `LiveNode` (`TRADER-LIVE-001`) with
@@ -23,25 +24,31 @@ import logging
 import os
 import sys
 import threading
-from datetime import date, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from datetime import date
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer
+from typing import Any
+from typing import Callable
+from typing import Dict
+from typing import Mapping
+from typing import Sequence
 from zoneinfo import ZoneInfo
 
 from evolution_engine.db.dsn import resolve_database_dsn
 from evolution_engine.db_migrate import apply_migrations
+
 from nautilus_trader.common import Environment
 from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env
-from nautilus_trader.quant.nodes.live_node import (
-    TRADING_MODE_ENV_VARS,
-    DailyPlanReconciler,
-    DailyPlanRolloverListener,
-    NautilusLiveNodeAssembler,
-    build_alpaca_config_from_env,
-    build_intraday_catalyst_defense_for_bundle,
-    resolve_trading_mode,
-    validate_paper_live_isolation,
-)
+from nautilus_trader.quant.nodes.live_node import TRADING_MODE_ENV_VARS
+from nautilus_trader.quant.nodes.live_node import DailyPlanReconciler
+from nautilus_trader.quant.nodes.live_node import DailyPlanRolloverListener
+from nautilus_trader.quant.nodes.live_node import NautilusLiveNodeAssembler
+from nautilus_trader.quant.nodes.live_node import build_alpaca_config_from_env
+from nautilus_trader.quant.nodes.live_node import build_intraday_catalyst_defense_for_bundle
+from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
+from nautilus_trader.quant.nodes.live_node import validate_paper_live_isolation
+
 
 logger = logging.getLogger("nautilus.live_node")
 NY_TZ = ZoneInfo("America/New_York")
@@ -80,9 +87,9 @@ class LiveHealthState:
     def __init__(
         self,
         *,
-        git_sha: Optional[str] = None,
+        git_sha: str | None = None,
         trading_mode: str = "PAPER",
-        trading_date: Optional[date] = None,
+        trading_date: date | None = None,
     ) -> None:
         self._lock = threading.Lock()
         resolved_sha = (
@@ -90,16 +97,14 @@ class LiveHealthState:
         )
         self._git_sha = str(resolved_sha or "unknown").strip() or "unknown"
         self._trading_mode = str(trading_mode or "PAPER").strip().upper()
-        self._trading_date: Optional[date] = trading_date
-        self._intraday_defense_provider: Optional[
-            Callable[[], Mapping[str, Any]]
-        ] = None
+        self._trading_date: date | None = trading_date
+        self._intraday_defense_provider: Callable[[], Mapping[str, Any]] | None = None
 
     def bind_cycle(
         self,
         *,
         trading_date: date,
-        intraday_defense_provider: Optional[Callable[[], Mapping[str, Any]]],
+        intraday_defense_provider: Callable[[], Mapping[str, Any]] | None,
     ) -> None:
         with self._lock:
             self._trading_date = trading_date
@@ -176,12 +181,7 @@ def create_live_healthz_http_server(
     return _LiveHealthzHttpServer((host, port), _LiveHealthzHandler)
 
 
-def _embedded_mcp_enabled_by_env() -> bool:
-    raw = str(os.environ.get("NAUTILUS_EMBEDDED_MCP", "") or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
-
-
-def resolve_trading_date(explicit_date: Optional[str] = None) -> date:
+def resolve_trading_date(explicit_date: str | None = None) -> date:
     if explicit_date:
         return date.fromisoformat(explicit_date.strip()[:10])
     env_date = os.environ.get("TRADING_DATE", "").strip()
@@ -217,23 +217,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Bind port for read-only local HTTP health endpoint",
     )
     parser.add_argument(
-        "--mcp-host",
-        default=os.environ.get("NAUTILUS_MCP_HOST", "127.0.0.1"),
-        help="Legacy bind host when NAUTILUS_EMBEDDED_MCP=1 is explicitly enabled",
-    )
-    parser.add_argument(
-        "--mcp-port",
-        type=int,
-        default=int(os.environ.get("NAUTILUS_MCP_PORT", "8015")),
-        help="Legacy bind port when NAUTILUS_EMBEDDED_MCP=1 is explicitly enabled",
-    )
-    parser.add_argument(
-        "--no-mcp",
-        action="store_true",
-        default=not _embedded_mcp_enabled_by_env(),
-        help="Disable starting the embedded MCP HTTP proxy (default unless NAUTILUS_EMBEDDED_MCP=1)",
-    )
-    parser.add_argument(
         "--dry-run-build",
         action="store_true",
         help="Build and verify LiveNode wiring from LOCKED plan, then dispose and exit 0",
@@ -248,8 +231,8 @@ def _run_live_node_cycle(
     active_trading_date: date,
     listen_timeout_secs: float,
     dry_run_build: bool,
-    health_state: Optional[LiveHealthState] = None,
-) -> tuple[bool, Optional[date]]:
+    health_state: LiveHealthState | None = None,
+) -> tuple[bool, date | None]:
     bundle = assembler.build_live_node(
         trading_date=active_trading_date,
         listen_timeout_secs=listen_timeout_secs,
@@ -332,7 +315,7 @@ def _run_live_node_cycle(
         bundle.node.dispose()
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -353,9 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         trading_mode=trading_mode,
         trading_date=trading_date,
     )
-    healthz_http_server: Optional[ThreadingHTTPServer] = None
-    mcp_http_server: Optional[ThreadingHTTPServer] = None
-    live_healthz_url: Optional[str] = None
+    healthz_http_server: ThreadingHTTPServer | None = None
     try:
         if not args.dry_run_build:
             healthz_http_server = create_live_healthz_http_server(
@@ -372,31 +353,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             healthz_thread.start()
             logger.info("nautilus-live healthz listening on %s", live_healthz_url)
-
-        if not args.no_mcp and not args.dry_run_build:
-            from nautilus_trader.quant.mcp.server import create_production_mcp_server
-
-            mcp_server = create_production_mcp_server(
-                dsn=dsn,
-                environment=trading_mode,
-                live_healthz_url=live_healthz_url,
-            )
-            mcp_http_server = mcp_server.create_http_server(
-                host=args.mcp_host,
-                port=args.mcp_port,
-            )
-            mcp_thread = threading.Thread(
-                target=mcp_http_server.serve_forever,
-                name="nautilus-mcp-http",
-                daemon=True,
-            )
-            mcp_thread.start()
-            logger.info(
-                "nautilus-live legacy embedded MCP proxy listening on http://%s:%d (tools=%s)",
-                args.mcp_host,
-                args.mcp_port,
-                mcp_server.allowed_tools,
-            )
 
         assembler = NautilusLiveNodeAssembler(
             dsn=dsn,
@@ -429,9 +385,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 continue
             break
     finally:
-        if mcp_http_server is not None:
-            mcp_http_server.shutdown()
-            mcp_http_server.server_close()
         if healthz_http_server is not None:
             healthz_http_server.shutdown()
             healthz_http_server.server_close()

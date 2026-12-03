@@ -2,65 +2,65 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import date, datetime, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 import logging
 import math
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import replace
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from decimal import ROUND_CEILING
+from decimal import ROUND_FLOOR
+from decimal import Decimal
+from typing import Any
+from typing import Callable
+from typing import Dict
+from typing import List
+from typing import Mapping
+from typing import Sequence
+from typing import Tuple
 from zoneinfo import ZoneInfo
 
 from nautilus_trader.common import OrderFactory
-from nautilus_trader.quant.contracts.models import (
-    ArchetypeStrategyConfig,
-    ExecAlgorithm,
-    ExecutionSpec,
-    PlanItemContract,
-    PlanRiskEnvelope,
-    PlanSide,
-    StrategyArchetypeId,
-    TriggerPolicy,
-    default_limit_collar_for_archetype,
-    quantize_price_rule_612,
-    rule_612_tick_size,
-)
-from nautilus_trader.quant.execution_algorithms.collared_twap import (
-    COLLARED_TWAP_EXEC_ALGORITHM_ID,
-)
-from nautilus_trader.quant.strategies.empirical import (
-    empirical_rank_quantile,
-    rolling_atr,
-)
-from nautilus_trader.model import (
-    AggregationSource,
-    Bar,
-    BarType,
-    ClientOrderId,
-    ExecAlgorithmId,
-    InstrumentId,
-    OrderSide,
-    Price,
-    PriceType,
-    Quantity,
-    StrategyId,
-    TimeInForce,
-)
-from nautilus_trader.quant.governance.bounded_collections import (
-    MAX_TRACKED_ORDER_HISTORY,
-    _BoundedFifoDict,
-    _BoundedFifoList,
-    _BoundedFifoSet,
-)
-from nautilus_trader.quant.governance.tca_context import (
-    ArrivalTcaContext,
-    DecisionTcaContext,
-    OrderTcaContextRegistry,
-    build_arrival_context_from_cache,
-    capture_top_of_book,
-)
-from nautilus_trader.trading import Strategy, StrategyConfig
+from nautilus_trader.model import AggregationSource
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
+from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import ExecAlgorithmId
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
+from nautilus_trader.model import PriceType
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import StrategyId
+from nautilus_trader.model import TimeInForce
+from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
+from nautilus_trader.quant.contracts.models import ExecAlgorithm
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.contracts.models import TriggerPolicy
+from nautilus_trader.quant.contracts.models import default_limit_collar_for_archetype
+from nautilus_trader.quant.contracts.models import quantize_price_rule_612
+from nautilus_trader.quant.contracts.models import rule_612_tick_size
+from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
+from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
+from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
+from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoList
+from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
+from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
+from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
+from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
+from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
+from nautilus_trader.quant.governance.tca_context import capture_top_of_book
+from nautilus_trader.quant.strategies.empirical import empirical_rank_quantile
+from nautilus_trader.quant.strategies.empirical import rolling_atr
+from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import StrategyConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
     @classmethod
     def _resolve_strategy_id(
         cls,
-        strategy_id: Optional[str | StrategyId],
+        strategy_id: str | StrategyId | None,
         default_tag: str,
     ) -> StrategyId:
         if isinstance(strategy_id, StrategyId):
@@ -140,24 +140,22 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         entry_quantile_threshold: Decimal | float | str = Decimal("0.80"),
         exit_quantile_threshold: Decimal | float | str = Decimal("0.35"),
         atr_stop_multiplier: Decimal | float | str = Decimal("2.0"),
-        trade_qty: Decimal | float | int | str = Decimal("100"),
+        trade_qty: Decimal | float | str = Decimal(100),
         plan_side: str | PlanSide = PlanSide.LONG,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = False,
         execution_delay_bars: int = 0,
-        entry_ttl_bars: Optional[int] = None,
-        exec_algorithm_id: Optional[str | ExecAlgorithmId] = COLLARED_TWAP_EXEC_ALGORITHM_ID,
-        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
-        daily_atr_14: Optional[Decimal | float | str] = None,
-        strategy_id: Optional[str | StrategyId] = None,
-        order_id_tag: Optional[str] = None,
+        exec_algorithm_id: str | ExecAlgorithmId | None = COLLARED_TWAP_EXEC_ALGORITHM_ID,
+        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
+        daily_atr_14: Decimal | float | str | None = None,
+        strategy_id: str | StrategyId | None = None,
+        order_id_tag: str | None = None,
         manage_contingent_orders: bool = False,
         log_events: bool = True,
         log_commands: bool = True,
     ):
         _ = (
             execution_delay_bars,
-            entry_ttl_bars,
             exec_algorithm_id,
             execution_spec,
             daily_atr_14,
@@ -185,17 +183,16 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         entry_quantile_threshold: Decimal | float | str = Decimal("0.80"),
         exit_quantile_threshold: Decimal | float | str = Decimal("0.35"),
         atr_stop_multiplier: Decimal | float | str = Decimal("2.0"),
-        trade_qty: Decimal | float | int | str = Decimal("100"),
+        trade_qty: Decimal | float | str = Decimal(100),
         plan_side: str | PlanSide = PlanSide.LONG,
         use_limit_orders: bool = True,
         submit_protective_stop: bool = False,
         execution_delay_bars: int = 0,
-        entry_ttl_bars: Optional[int] = None,
-        exec_algorithm_id: Optional[str | ExecAlgorithmId] = COLLARED_TWAP_EXEC_ALGORITHM_ID,
-        execution_spec: Optional[ExecutionSpec | Mapping[str, Any]] = None,
-        daily_atr_14: Optional[Decimal | float | str] = None,
-        strategy_id: Optional[str | StrategyId] = None,
-        order_id_tag: Optional[str] = None,
+        exec_algorithm_id: str | ExecAlgorithmId | None = COLLARED_TWAP_EXEC_ALGORITHM_ID,
+        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
+        daily_atr_14: Decimal | float | str | None = None,
+        strategy_id: str | StrategyId | None = None,
+        order_id_tag: str | None = None,
         manage_contingent_orders: bool = False,
         log_events: bool = True,
         log_commands: bool = True,
@@ -226,7 +223,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         self.exit_quantile_threshold = self.archetype_contract.exit_quantile_threshold
         self.atr_stop_multiplier = self.archetype_contract.atr_stop_multiplier
         self.trade_qty = _to_decimal(trade_qty, "100")
-        if self.trade_qty <= Decimal("0"):
+        if self.trade_qty <= Decimal(0):
             raise ValueError(f"trade_qty must be > 0, got {self.trade_qty}")
         self.plan_side = (
             plan_side
@@ -236,9 +233,6 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         self.use_limit_orders = bool(use_limit_orders)
         self.submit_protective_stop = bool(submit_protective_stop)
         self.execution_delay_bars = max(0, int(execution_delay_bars))
-        self.entry_ttl_bars: Optional[int] = (
-            max(1, int(entry_ttl_bars)) if entry_ttl_bars is not None else None
-        )
         if execution_spec is None:
             resolved_spec = ExecutionSpec(bar_timeframe=self.bar_timeframe)
         elif isinstance(execution_spec, ExecutionSpec):
@@ -250,7 +244,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         self._execution_spec: ExecutionSpec = resolved_spec
 
         if exec_algorithm_id is None:
-            self.exec_algorithm_id: Optional[ExecAlgorithmId] = None
+            self.exec_algorithm_id: ExecAlgorithmId | None = None
         elif isinstance(exec_algorithm_id, ExecAlgorithmId):
             self.exec_algorithm_id = exec_algorithm_id
         else:
@@ -264,11 +258,11 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             strategy_id,
             default_tag,
         )
-        self._plan_risk_envelope: Optional[PlanRiskEnvelope] = None
-        self._plan_initial_stop_price: Optional[Decimal] = None
-        self._plan_max_risk_budget_usd: Optional[Decimal] = None
-        self._plan_item_id: Optional[str] = None
-        self._plan_id: Optional[str] = None
+        self._plan_risk_envelope: PlanRiskEnvelope | None = None
+        self._plan_initial_stop_price: Decimal | None = None
+        self._plan_max_risk_budget_usd: Decimal | None = None
+        self._plan_item_id: str | None = None
+        self._plan_id: str | None = None
         if daily_atr_14 is not None and str(daily_atr_14).strip() != "":
             try:
                 d_atr_f = float(daily_atr_14)
@@ -276,8 +270,8 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
                 d_atr_f = 0.0
             if math.isfinite(d_atr_f) and d_atr_f > 0.0:
                 d_atr = _to_decimal(daily_atr_14, "0")
-                self._plan_daily_atr_14: Optional[Decimal] = (
-                    d_atr if d_atr > Decimal("0") else None
+                self._plan_daily_atr_14: Decimal | None = (
+                    d_atr if d_atr > Decimal(0) else None
                 )
             else:
                 self._plan_daily_atr_14 = None
@@ -295,14 +289,14 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         use_limit_orders: bool = True,
         submit_protective_stop: bool = True,
         execution_delay_bars: int = 0,
-    ) -> "BaseArchetypeStrategyConfig":
+    ) -> BaseArchetypeStrategyConfig:
         cfg = plan_item.strategy_config
         exec_spec = (
             plan_item.execution_spec
             or plan_item.risk_envelope.execution_spec
             or ExecutionSpec(bar_timeframe=cfg.bar_timeframe)
         )
-        exec_algo_id: Optional[ExecAlgorithmId] = (
+        exec_algo_id: ExecAlgorithmId | None = (
             COLLARED_TWAP_EXEC_ALGORITHM_ID
             if exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
             else None
@@ -341,14 +335,14 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
 class BaseArchetypeStrategy(Strategy):
     """Base pre-audited Nautilus `Strategy` routing entries through `CollaredTwap` / `PreTradeRiskGate`."""
 
-    def __new__(cls, config: BaseArchetypeStrategyConfig) -> "BaseArchetypeStrategy":
+    def __new__(cls, config: BaseArchetypeStrategyConfig) -> BaseArchetypeStrategy:
         return super().__new__(cls, config)
 
     def __init__(self, config: BaseArchetypeStrategyConfig) -> None:
         super().__init__(config)
         self._owner_thread_id: int = threading.get_ident()
         self._archetype_config = config
-        self._risk_envelope: Optional[PlanRiskEnvelope] = getattr(
+        self._risk_envelope: PlanRiskEnvelope | None = getattr(
             config, "_plan_risk_envelope", None
         )
         self._highs: List[float] = []
@@ -360,7 +354,7 @@ class BaseArchetypeStrategy(Strategy):
         self._closes: List[float] = []
         self._volumes: List[float] = []
         self._bar_ts_ns_window: List[int] = []
-        self._trailing_stop_price: Optional[float] = None
+        self._trailing_stop_price: float | None = None
         self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._protective_stop_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._pending_protective_stops: Dict[str, Dict[str, Any]] = {}
@@ -372,31 +366,31 @@ class BaseArchetypeStrategy(Strategy):
         self._active_exit_orders_by_inst: Dict[str, str] = {}
         self._exit_retry_count_by_inst: Dict[str, int] = {}
         self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
-        self._telemetry_actor_ref: Optional[Any] = None
+        self._telemetry_actor_ref: Any | None = None
         self._last_bar_ts_ns: int = 0
         self._last_exec_bar_ts_ns: int = 0
         self._last_exec_close: float = 0.0
         self._last_exec_high: float = 0.0
         self._last_exec_low: float = 0.0
-        self._peak_favorable_price: Optional[float] = None
-        self._armed_entry_signal: Optional[Dict[str, Any]] = None
-        self._avwap_session_date: Optional[date] = None
+        self._peak_favorable_price: float | None = None
+        self._armed_entry_signal: Dict[str, Any] | None = None
+        self._avwap_session_date: date | None = None
         self._avwap_cum_pv: float = 0.0
         self._avwap_cum_vol: float = 0.0
-        self._rth_cum_vol_date: Optional[date] = None
+        self._rth_cum_vol_date: date | None = None
         self._rth_cum_vol_today: float = 0.0
         self._rth_cum_vol_history_by_tod: Dict[int, List[float]] = {}
-        self._daily_ohlc_date: Optional[date] = None
+        self._daily_ohlc_date: date | None = None
         self._daily_cur_high: float = 0.0
         self._daily_cur_low: float = 0.0
         self._daily_cur_close: float = 0.0
         self._completed_daily_highs: List[float] = []
         self._completed_daily_lows: List[float] = []
         self._completed_daily_closes: List[float] = []
-        self._last_tod_volume_quantile: Optional[float] = None
+        self._last_tod_volume_quantile: float | None = None
         self._in_warmup: bool = False
         self._warmup_bar_count: int = 0
-        self._warmup_loader: Optional[Callable[[], Sequence[Bar]]] = None
+        self._warmup_loader: Callable[[], Sequence[Bar]] | None = None
         self._exit_only_mode: bool = False
         self._thesis_invalidated: bool = False
         self._pending_thesis_exit: bool = False
@@ -421,25 +415,25 @@ class BaseArchetypeStrategy(Strategy):
         self._post_warmup_bar_seq: int = 0
         self._delayed_order_queue: List[Dict[str, Any]] = []
         self._flushing_delayed_orders: bool = False
-        self._standalone_clock: Optional[Any] = None
-        self._cached_order_factory: Optional[OrderFactory] = None
-        self._cached_clock: Optional[Any] = None
+        self._standalone_clock: Any | None = None
+        self._cached_order_factory: OrderFactory | None = None
+        self._cached_clock: Any | None = None
         self._cached_trader_registered: bool = False
         self._standalone_order_seq: int = 0
         self._denied_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._rejected_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._protective_stop_order_id: Optional[str] = None
+        self._protective_stop_order_id: str | None = None
         self._protective_stop_qty: float = 0.0
-        self._stop_price: Optional[float] = (
+        self._stop_price: float | None = (
             float(self._risk_envelope.initial_stop_price)
             if self._risk_envelope is not None
-            and self._risk_envelope.initial_stop_price > Decimal("0")
+            and self._risk_envelope.initial_stop_price > Decimal(0)
             else None
         )
         self._entry_filled_qty: float = 0.0
-        self._pending_protective_stop_sync: Optional[Tuple[float, float]] = None
-        self._deferred_protective_stop_submission: Optional[Tuple[float, float]] = None
+        self._pending_protective_stop_sync: Tuple[float, float] | None = None
+        self._deferred_protective_stop_submission: Tuple[float, float] | None = None
         self._deferred_protective_stop_by_cid: Dict[str, Dict[str, Any]] = {}
         self._deferred_protective_stop_groups: Dict[str, Dict[str, Any]] = {}
         self._replaced_protective_stop_cids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
@@ -491,7 +485,7 @@ class BaseArchetypeStrategy(Strategy):
         return self._archetype_config
 
     @property
-    def risk_envelope(self) -> Optional[PlanRiskEnvelope]:
+    def risk_envelope(self) -> PlanRiskEnvelope | None:
         return self._risk_envelope
 
     @property
@@ -515,7 +509,8 @@ class BaseArchetypeStrategy(Strategy):
         self._warmup_loader = loader
 
     def warmup_historical_bars(self, bars: Sequence[Bar]) -> int:
-        """Feeds historical bars chronologically into rolling indicator windows under `_in_warmup=True`
+        """
+        Feeds historical bars chronologically into rolling indicator windows under `_in_warmup=True`
         without emitting any entry or exit orders.
         """
         if not bars:
@@ -580,10 +575,11 @@ class BaseArchetypeStrategy(Strategy):
     def bind_dual_track_bar_extremes(
         self,
         *,
-        cleaned_by_ts_ns: Optional[Mapping[Any, Tuple[float, float]]] = None,
-        raw_by_ts_ns: Optional[Mapping[Any, Tuple[float, float]]] = None,
+        cleaned_by_ts_ns: Mapping[Any, Tuple[float, float]] | None = None,
+        raw_by_ts_ns: Mapping[Any, Tuple[float, float]] | None = None,
     ) -> None:
-        """Binds dual-track bar extremes keyed by `(bar_type_str, ts_ns)` or `ts_ns`.
+        """
+        Binds dual-track bar extremes keyed by `(bar_type_str, ts_ns)` or `ts_ns`.
 
         Rolling indicators (`rolling_atr`, `vwap_anchor`) consume cleaned `(high, low)`,
         while stop-loss triggers inspect un-smoothed `(raw_high, raw_low)` to preserve
@@ -607,11 +603,11 @@ class BaseArchetypeStrategy(Strategy):
 
     def _current_bar_raw_low(
         self,
-        fallback: Optional[float] = None,
+        fallback: float | None = None,
         *,
         is_primary: bool = True,
-        bar_ts_ns: Optional[int] = None,
-        bar_type: Optional[Any] = None,
+        bar_ts_ns: int | None = None,
+        bar_type: Any | None = None,
     ) -> float:
         if not is_primary:
             if bar_ts_ns is not None and int(bar_ts_ns) > 0:
@@ -635,11 +631,11 @@ class BaseArchetypeStrategy(Strategy):
 
     def _current_bar_raw_high(
         self,
-        fallback: Optional[float] = None,
+        fallback: float | None = None,
         *,
         is_primary: bool = True,
-        bar_ts_ns: Optional[int] = None,
-        bar_type: Optional[Any] = None,
+        bar_ts_ns: int | None = None,
+        bar_type: Any | None = None,
     ) -> float:
         if not is_primary:
             if bar_ts_ns is not None and int(bar_ts_ns) > 0:
@@ -663,14 +659,14 @@ class BaseArchetypeStrategy(Strategy):
 
     def set_tracked_position_signed_qty(
         self,
-        signed_qty: Decimal | float | int | str,
-        instrument_id: Optional[InstrumentId] = None,
+        signed_qty: Decimal | float | str,
+        instrument_id: InstrumentId | None = None,
     ) -> None:
         """Sets the fallback tracked signed position quantity for `instrument_id`."""
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
         qty_dec = _to_decimal(signed_qty, "0")
-        if qty_dec == Decimal("0"):
+        if qty_dec == Decimal(0):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
         else:
             self._tracked_signed_qty_by_inst[inst_key] = qty_dec
@@ -678,7 +674,7 @@ class BaseArchetypeStrategy(Strategy):
             self._entry_filled_qty = float(abs(qty_dec))
 
     @property
-    def trailing_stop_price(self) -> Optional[float]:
+    def trailing_stop_price(self) -> float | None:
         return self._trailing_stop_price
 
     @property
@@ -824,10 +820,10 @@ class BaseArchetypeStrategy(Strategy):
         """Optionally binds a `PostgresTelemetryActor` reference for direct safe-exit / resize coordination."""
         self._telemetry_actor_ref = telemetry_actor
 
-    def _resolve_telemetry_actor(self) -> Optional[Any]:
+    def _resolve_telemetry_actor(self) -> Any | None:
         return self._telemetry_actor_ref
 
-    def _resolve_tca_registry(self) -> Optional[OrderTcaContextRegistry]:
+    def _resolve_tca_registry(self) -> OrderTcaContextRegistry | None:
         actor = self._resolve_telemetry_actor()
         reg = getattr(actor, "tca_registry", None) if actor is not None else None
         return reg if isinstance(reg, OrderTcaContextRegistry) else None
@@ -853,7 +849,7 @@ class BaseArchetypeStrategy(Strategy):
             return cfg_spec
         return ExecutionSpec(bar_timeframe=self._archetype_config.bar_timeframe)
 
-    def _resolve_daily_atr_14(self, reference_price: Optional[float] = None) -> float:
+    def _resolve_daily_atr_14(self, reference_price: float | None = None) -> float:
         """Resolves `daily_atr_14` from the locked plan contract, falling back causally only when bars are daily/weekly."""
         _ = reference_price
         env = self._risk_envelope or getattr(
@@ -933,7 +929,7 @@ class BaseArchetypeStrategy(Strategy):
                 return bar_range * scale
         return 0.0
 
-    def _is_entry_past_valid_until(self, now_ts_ns: Optional[int] = None) -> bool:
+    def _is_entry_past_valid_until(self, now_ts_ns: int | None = None) -> bool:
         env = self._risk_envelope or getattr(
             self._archetype_config, "_plan_risk_envelope", None
         )
@@ -941,7 +937,7 @@ class BaseArchetypeStrategy(Strategy):
         if vu is None:
             return False
         if isinstance(vu, datetime):
-            vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=timezone.utc)
+            vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=UTC)
             valid_until_ns = int(vu_utc.timestamp() * 1_000_000_000)
         elif isinstance(vu, (int, float)):
             valid_until_ns = int(vu)
@@ -963,7 +959,7 @@ class BaseArchetypeStrategy(Strategy):
         return eff_now_ns > valid_until_ns
 
     def _cancel_open_entry_orders_for_symbol(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> None:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
@@ -1005,13 +1001,13 @@ class BaseArchetypeStrategy(Strategy):
                 logger.debug("cancel_symbol_entries_callback failed for %s: %s", sym, exc)
 
     def _symbol_from_instrument_id(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> str:
         target_inst = instrument_id or self._archetype_config.instrument_id
         return str(target_inst).strip().upper().split(".", 1)[0]
 
     def _resolve_tick_size(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> Decimal:
         target_inst = instrument_id or self._archetype_config.instrument_id
         if self._is_owner_thread():
@@ -1025,13 +1021,13 @@ class BaseArchetypeStrategy(Strategy):
                             if hasattr(px_inc, "as_decimal")
                             else _to_decimal(px_inc, "0.01")
                         )
-                        if inc_dec > Decimal("0"):
+                        if inc_dec > Decimal(0):
                             return inc_dec
             except Exception:
                 pass
         ref_px = (
             self._risk_envelope.reference_price
-            if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal("0")
+            if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal(0)
             else (Decimal(f"{self._closes[-1]:.6f}") if self._closes else Decimal("1.00"))
         )
         return rule_612_tick_size(ref_px)
@@ -1040,8 +1036,8 @@ class BaseArchetypeStrategy(Strategy):
         self,
         reference_price: float,
         raw_stop_price: float,
-        quantity: Optional[Decimal] = None,
-        instrument_id: Optional[InstrumentId] = None,
+        quantity: Decimal | None = None,
+        instrument_id: InstrumentId | None = None,
     ) -> float:
         """Formats the strategy's ATR-derived stop-loss price without clamping, delegating floor/budget enforcement to `PlanGate`."""
         _ = (reference_price, quantity, instrument_id)
@@ -1052,14 +1048,14 @@ class BaseArchetypeStrategy(Strategy):
 
     def _resolve_protective_stop_price(
         self,
-        reference_price: Optional[float] = None,
-        raw_stop_price: Optional[float] = None,
+        reference_price: float | None = None,
+        raw_stop_price: float | None = None,
         *,
-        side: Optional[OrderSide] = None,
-        entry_price: Optional[float] = None,
-        raw_stop_distance: Optional[float] = None,
-        quantity: Optional[Decimal] = None,
-        instrument_id: Optional[InstrumentId] = None,
+        side: OrderSide | None = None,
+        entry_price: float | None = None,
+        raw_stop_distance: float | None = None,
+        quantity: Decimal | None = None,
+        instrument_id: InstrumentId | None = None,
     ) -> float:
         """Resolves protective stop-loss price bounded by the locked `PlanRiskEnvelope`."""
         eff_ref = float(
@@ -1077,13 +1073,13 @@ class BaseArchetypeStrategy(Strategy):
         )
         plan_stop = 0.0
         plan_ref = 0.0
-        if env is not None and env.initial_stop_price > Decimal("0"):
+        if env is not None and env.initial_stop_price > Decimal(0):
             plan_stop = float(env.initial_stop_price)
-            if env.target_qty > Decimal("0") and env.target_notional_usd > Decimal("0"):
+            if env.target_qty > Decimal(0) and env.target_notional_usd > Decimal(0):
                 plan_ref = float(env.target_notional_usd / env.target_qty)
         elif (
             getattr(self._archetype_config, "_plan_initial_stop_price", None) is not None
-            and self._archetype_config._plan_initial_stop_price > Decimal("0")
+            and self._archetype_config._plan_initial_stop_price > Decimal(0)
         ):
             plan_stop = float(self._archetype_config._plan_initial_stop_price)
 
@@ -1133,18 +1129,17 @@ class BaseArchetypeStrategy(Strategy):
                         eff_floor = max(0.01, eff_ref - (plan_ref - plan_stop))
                         if eff_floor < eff_ref:
                             eff_raw_stop = max(eff_raw_stop, eff_floor)
+            elif eff_ref <= 0.0 or eff_ref < plan_stop:
+                eff_raw_stop = min(eff_raw_stop, plan_stop)
             else:
-                if eff_ref <= 0.0 or eff_ref < plan_stop:
-                    eff_raw_stop = min(eff_raw_stop, plan_stop)
-                else:
-                    if eff_raw_stop <= eff_ref:
-                        dist = _fallback_dist()
-                        if dist > 0.0:
-                            eff_raw_stop = eff_ref + dist
-                    if 0.0 < plan_ref < plan_stop:
-                        eff_ceil = eff_ref + (plan_stop - plan_ref)
-                        if eff_ceil > eff_ref:
-                            eff_raw_stop = min(eff_raw_stop, eff_ceil)
+                if eff_raw_stop <= eff_ref:
+                    dist = _fallback_dist()
+                    if dist > 0.0:
+                        eff_raw_stop = eff_ref + dist
+                if 0.0 < plan_ref < plan_stop:
+                    eff_ceil = eff_ref + (plan_stop - plan_ref)
+                    if eff_ceil > eff_ref:
+                        eff_raw_stop = min(eff_raw_stop, eff_ceil)
 
         return self._resolve_entry_stop_price(
             eff_ref,
@@ -1189,9 +1184,9 @@ class BaseArchetypeStrategy(Strategy):
 
     def _infer_entry_side_for_position(self, signed_pos: Decimal) -> OrderSide:
         """Infers the original entry OrderSide from signed position quantity, falling back to plan_side when flat."""
-        if signed_pos > Decimal("0"):
+        if signed_pos > Decimal(0):
             return OrderSide.BUY
-        if signed_pos < Decimal("0"):
+        if signed_pos < Decimal(0):
             return OrderSide.SELL
         return (
             OrderSide.BUY
@@ -1203,9 +1198,9 @@ class BaseArchetypeStrategy(Strategy):
     def _clear_crossed_take_profit(
         side: PlanSide,
         stop_price: Decimal,
-        take_profit_price: Optional[Decimal],
-    ) -> Optional[Decimal]:
-        if take_profit_price is None or stop_price <= Decimal("0"):
+        take_profit_price: Decimal | None,
+    ) -> Decimal | None:
+        if take_profit_price is None or stop_price <= Decimal(0):
             return take_profit_price
         if (side == PlanSide.LONG and stop_price >= take_profit_price) or (
             side == PlanSide.SHORT and stop_price <= take_profit_price
@@ -1213,8 +1208,8 @@ class BaseArchetypeStrategy(Strategy):
             return None
         return take_profit_price
 
-    def _resolve_timer_clock(self) -> Optional[Any]:
-        clock_obj: Optional[Any] = None
+    def _resolve_timer_clock(self) -> Any | None:
+        clock_obj: Any | None = None
         try:
             clock_obj = getattr(self, "clock", None)
         except Exception:
@@ -1291,19 +1286,19 @@ class BaseArchetypeStrategy(Strategy):
             current_abs_pos = abs(self._open_position_signed_qty(target_inst))
             had_cache_pos = bool(spec.get("had_open_position_in_cache", False))
             requested_qty = _to_decimal(spec.get("quantity"), "0")
-            if current_abs_pos > Decimal("0"):
+            if current_abs_pos > Decimal(0):
                 remaining_qty = current_abs_pos
             elif not had_cache_pos:
                 remaining_qty = requested_qty
             else:
-                remaining_qty = Decimal("0")
+                remaining_qty = Decimal(0)
             exit_qty = (
                 min(requested_qty, remaining_qty)
-                if requested_qty > Decimal("0") and remaining_qty > Decimal("0")
+                if requested_qty > Decimal(0) and remaining_qty > Decimal(0)
                 else remaining_qty
             )
             self._notify_safe_exit_end(sym)
-            if exit_qty > Decimal("0"):
+            if exit_qty > Decimal(0):
                 exit_cid = self._execute_exit_order_submission(
                     instrument_id=target_inst,
                     exit_side=spec["exit_side"],
@@ -1343,7 +1338,7 @@ class BaseArchetypeStrategy(Strategy):
         new_cid: str,
         new_covered_qty: Any = None,
         stop_price: Any = None,
-        status: Optional[str] = None,
+        status: str | None = None,
     ) -> None:
         old_cid_str = str(old_cid or "").strip()
         new_cid_str = str(new_cid or "").strip()
@@ -1381,8 +1376,8 @@ class BaseArchetypeStrategy(Strategy):
         if (
             oco_mon is not None
             and hasattr(oco_mon, "on_stop_leg_replaced")
-            and qty_dec > Decimal("0")
-            and px_dec > Decimal("0")
+            and qty_dec > Decimal(0)
+            and px_dec > Decimal(0)
         ):
             try:
                 oco_mon.on_stop_leg_replaced(
@@ -1439,7 +1434,7 @@ class BaseArchetypeStrategy(Strategy):
                 pass
         if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
             try:
-                if qty_dec > Decimal("0") and px_dec > Decimal("0"):
+                if qty_dec > Decimal(0) and px_dec > Decimal(0):
                     oco_mon.register_protective_order(
                         symbol=symbol,
                         covered_qty=qty_dec,
@@ -1537,7 +1532,7 @@ class BaseArchetypeStrategy(Strategy):
                 else:
                     self._schedule_rth_open_thesis_exit_timer()
 
-    def _is_rth_open_ts(self, ts_ns: Optional[int] = None) -> bool:
+    def _is_rth_open_ts(self, ts_ns: int | None = None) -> bool:
         resolved_ns = int(ts_ns or 0)
         if resolved_ns <= 0 and self._is_owner_thread():
             try:
@@ -1549,9 +1544,9 @@ class BaseArchetypeStrategy(Strategy):
         if resolved_ns <= 0:
             resolved_ns = int(self._last_bar_ts_ns or 0)
         if resolved_ns > 100_000_000_000_000_000:
-            dt_utc = datetime.fromtimestamp(resolved_ns / 1_000_000_000.0, tz=timezone.utc)
+            dt_utc = datetime.fromtimestamp(resolved_ns / 1_000_000_000.0, tz=UTC)
         else:
-            dt_utc = datetime.now(timezone.utc)
+            dt_utc = datetime.now(UTC)
         ny_dt = dt_utc.astimezone(ZoneInfo("America/New_York"))
         if ny_dt.weekday() >= 5:
             return False
@@ -1567,15 +1562,15 @@ class BaseArchetypeStrategy(Strategy):
                 return
             now_ns = int(clock_obj.timestamp_ns() or 0) if hasattr(clock_obj, "timestamp_ns") else 0
             if now_ns > 100_000_000_000_000_000:
-                now_utc = datetime.fromtimestamp(now_ns / 1_000_000_000.0, tz=timezone.utc)
+                now_utc = datetime.fromtimestamp(now_ns / 1_000_000_000.0, tz=UTC)
             else:
-                now_utc = datetime.now(timezone.utc)
+                now_utc = datetime.now(UTC)
             ny_tz = ZoneInfo("America/New_York")
             ny_now = now_utc.astimezone(ny_tz)
             rth_open_ny = ny_now.replace(hour=9, minute=30, second=0, microsecond=0)
             if ny_now >= rth_open_ny:
                 return
-            alert_ns = int(rth_open_ny.astimezone(timezone.utc).timestamp() * 1_000_000_000)
+            alert_ns = int(rth_open_ny.astimezone(UTC).timestamp() * 1_000_000_000)
             alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
             try:
                 clock_obj.cancel_timer(alert_name)
@@ -1593,10 +1588,10 @@ class BaseArchetypeStrategy(Strategy):
         if self._thesis_invalidated and self._pending_thesis_exit:
             self._check_and_execute_pending_thesis_exit_at_price(0.0)
 
-    def ensure_carry_over_protective_stop(self) -> Optional[str]:
+    def ensure_carry_over_protective_stop(self) -> str | None:
         return self._ensure_protective_stop_coverage_on_start()
 
-    def _ensure_protective_stop_coverage_on_start(self) -> Optional[str]:
+    def _ensure_protective_stop_coverage_on_start(self) -> str | None:
         if (
             not self._is_owner_thread()
             or self._thesis_invalidated
@@ -1605,7 +1600,7 @@ class BaseArchetypeStrategy(Strategy):
             return None
         target_inst = self._archetype_config.instrument_id
         signed_pos = self._open_position_signed_qty(target_inst)
-        if signed_pos == Decimal("0"):
+        if signed_pos == Decimal(0):
             return None
         abs_pos = abs(signed_pos)
         sym = self._symbol_from_instrument_id(target_inst)
@@ -1639,12 +1634,12 @@ class BaseArchetypeStrategy(Strategy):
         if not self._should_submit_protective_stop() or not self._is_trader_registered():
             return None
         eff_stop = self._current_tightest_stop_price()
-        if (eff_stop is None or eff_stop <= Decimal("0")) and self._risk_envelope is not None:
+        if (eff_stop is None or eff_stop <= Decimal(0)) and self._risk_envelope is not None:
             eff_stop = self._risk_envelope.initial_stop_price
-        if eff_stop is None or eff_stop <= Decimal("0"):
+        if eff_stop is None or eff_stop <= Decimal(0):
             return None
-        entry_side = OrderSide.BUY if signed_pos > Decimal("0") else OrderSide.SELL
-        is_long_pos = signed_pos > Decimal("0")
+        entry_side = OrderSide.BUY if signed_pos > Decimal(0) else OrderSide.SELL
+        is_long_pos = signed_pos > Decimal(0)
         breached, eff_market_px = self._check_protective_stop_already_breached(
             target_inst,
             float(eff_stop),
@@ -1681,7 +1676,7 @@ class BaseArchetypeStrategy(Strategy):
                     )
                 except Exception:
                     pass
-        elif pos_qty_fallback := (abs_pos if abs_pos > Decimal("0") else None):
+        elif pos_qty_fallback := (abs_pos if abs_pos > Decimal(0) else None):
             self._fail_closed_unprotected_position(
                 target_inst=target_inst,
                 cid=None,
@@ -1763,7 +1758,7 @@ class BaseArchetypeStrategy(Strategy):
             alert_name = (
                 f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
             )
-            clock_obj: Optional[Any] = None
+            clock_obj: Any | None = None
             try:
                 clock_obj = getattr(self, "clock", None)
             except Exception:
@@ -1827,7 +1822,7 @@ class BaseArchetypeStrategy(Strategy):
             return 0.0
 
     def _is_instrument_halted(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> bool:
         if (
             instrument_id is None
@@ -1859,7 +1854,7 @@ class BaseArchetypeStrategy(Strategy):
             raw_action = self._event_get(data, "status", None)
 
         action_name = ""
-        action_int: Optional[int] = None
+        action_int: int | None = None
         if raw_action is not None:
             if isinstance(raw_action, int) and not isinstance(raw_action, bool):
                 action_int = int(raw_action)
@@ -1879,7 +1874,7 @@ class BaseArchetypeStrategy(Strategy):
 
         is_trading_flag = self._event_get(data, "is_trading", None)
 
-        halted: Optional[bool] = None
+        halted: bool | None = None
         if action_name in (
             "HALT",
             "HALTED",
@@ -1930,7 +1925,7 @@ class BaseArchetypeStrategy(Strategy):
         bar: Bar,
         *,
         include_stop_check: bool = False,
-        stop_reason_tag: Optional[str] = None,
+        stop_reason_tag: str | None = None,
     ) -> bool:
         if self._in_warmup:
             return False
@@ -1940,10 +1935,10 @@ class BaseArchetypeStrategy(Strategy):
             else self._archetype_config.instrument_id
         )
         signed_pos = self._open_position_signed_qty(target_inst)
-        pos_qty = float(abs(signed_pos)) if signed_pos != Decimal("0") else self._current_position_qty(target_inst)
+        pos_qty = float(abs(signed_pos)) if signed_pos != Decimal(0) else self._current_position_qty(target_inst)
         if pos_qty <= 0.0:
             return False
-        is_long = signed_pos > Decimal("0") if signed_pos != Decimal("0") else (self._archetype_config.plan_side == PlanSide.LONG)
+        is_long = signed_pos > Decimal(0) if signed_pos != Decimal(0) else (self._archetype_config.plan_side == PlanSide.LONG)
         is_primary_bar = (
             not hasattr(bar, "bar_type")
             or bar.bar_type == self._archetype_config.bar_type
@@ -2069,7 +2064,7 @@ class BaseArchetypeStrategy(Strategy):
 
         env = self._risk_envelope or getattr(self._archetype_config, "_plan_risk_envelope", None)
         tp_dec = getattr(env, "take_profit_price", None) if env is not None else None
-        if tp_dec is not None and Decimal(str(tp_dec)) > Decimal("0"):
+        if tp_dec is not None and Decimal(str(tp_dec)) > Decimal(0):
             tp_px = float(tp_dec)
             tp_hit = (raw_high_px >= tp_px) if is_long else (raw_low_px <= tp_px)
             if tp_hit:
@@ -2094,7 +2089,7 @@ class BaseArchetypeStrategy(Strategy):
     ) -> None:
         if bar_ts_ns > 100_000_000_000_000_000:
             ny_dt = datetime.fromtimestamp(
-                bar_ts_ns / 1_000_000_000.0, tz=timezone.utc
+                bar_ts_ns / 1_000_000_000.0, tz=UTC
             ).astimezone(ZoneInfo("America/New_York"))
             sess_date = ny_dt.date()
             if self._avwap_session_date != sess_date:
@@ -2112,12 +2107,12 @@ class BaseArchetypeStrategy(Strategy):
             return self._avwap_cum_pv / self._avwap_cum_vol
         return 0.0
 
-    def _update_rth_tod_volume(self, bar_ts_ns: int, vol_px: float) -> Optional[float]:
+    def _update_rth_tod_volume(self, bar_ts_ns: int, vol_px: float) -> float | None:
         """Tracks rolling 20-day RTH cumulative volume at the same NY time-of-day and returns empirical quantile."""
         if bar_ts_ns <= 100_000_000_000_000_000:
             return None
         ny_dt = datetime.fromtimestamp(
-            bar_ts_ns / 1_000_000_000.0, tz=timezone.utc
+            bar_ts_ns / 1_000_000_000.0, tz=UTC
         ).astimezone(ZoneInfo("America/New_York"))
         sess_date = ny_dt.date()
         tod_min = ny_dt.hour * 60 + ny_dt.minute
@@ -2126,7 +2121,7 @@ class BaseArchetypeStrategy(Strategy):
             self._rth_cum_vol_today = 0.0
         self._rth_cum_vol_today += max(0.0, float(vol_px))
         hist = self._rth_cum_vol_history_by_tod.setdefault(tod_min, [])
-        q_val: Optional[float] = None
+        q_val: float | None = None
         if len(hist) >= 2:
             q_val = empirical_rank_quantile(hist[-20:], self._rth_cum_vol_today)
         hist.append(self._rth_cum_vol_today)
@@ -2147,7 +2142,7 @@ class BaseArchetypeStrategy(Strategy):
         if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
             return
         signed_pos = self._open_position_signed_qty(target_inst)
-        if signed_pos == Decimal("0"):
+        if signed_pos == Decimal(0):
             return
 
         close_px = float(bar.close.as_double())
@@ -2180,7 +2175,7 @@ class BaseArchetypeStrategy(Strategy):
         pos_open_stop_prices = [p for p in open_stop_prices if p > 0.0]
         latest_px = self._resolve_latest_market_price(target_inst)
 
-        if signed_pos > Decimal("0"):
+        if signed_pos > Decimal(0):
             active_venue_stop = max(pos_open_stop_prices) if pos_open_stop_prices else 0.0
             active_stop = float(
                 self._trailing_stop_price
@@ -2201,7 +2196,7 @@ class BaseArchetypeStrategy(Strategy):
             )
             plan_floor = (
                 float(env.initial_stop_price)
-                if env is not None and env.initial_stop_price > Decimal("0")
+                if env is not None and env.initial_stop_price > Decimal(0)
                 else 0.0
             )
             floor_stop = (
@@ -2264,7 +2259,7 @@ class BaseArchetypeStrategy(Strategy):
             )
             plan_ceil = (
                 float(env.initial_stop_price)
-                if env is not None and env.initial_stop_price > Decimal("0")
+                if env is not None and env.initial_stop_price > Decimal(0)
                 else 0.0
             )
             ceil_stop = (
@@ -2314,8 +2309,8 @@ class BaseArchetypeStrategy(Strategy):
         bar: Bar,
         reference_price: float,
         stop_loss_price: float,
-        tags: Optional[List[str]] = None,
-        tod_volume_quantile: Optional[float] = None,
+        tags: List[str] | None = None,
+        tod_volume_quantile: float | None = None,
     ) -> str:
         """Dispatches or arms an entry signal according to `ExecutionSpec.trigger_policy`."""
         bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
@@ -2383,7 +2378,7 @@ class BaseArchetypeStrategy(Strategy):
             self._exit_only_mode
             or self._thesis_invalidated
             or self._has_inflight_or_open_entry_order()
-            or self._open_position_signed_qty() != Decimal("0")
+            or self._open_position_signed_qty() != Decimal(0)
         ):
             self._armed_entry_signal = None
             return
@@ -2494,7 +2489,7 @@ class BaseArchetypeStrategy(Strategy):
             )
             if (
                 self._is_instrument_halted(target_inst)
-                and self._open_position_signed_qty(target_inst) == Decimal("0")
+                and self._open_position_signed_qty(target_inst) == Decimal(0)
                 and self._current_position_qty(target_inst) <= 0.0
             ):
                 return
@@ -2556,7 +2551,7 @@ class BaseArchetypeStrategy(Strategy):
             )
             if (
                 self._is_instrument_halted(target_inst)
-                and self._open_position_signed_qty(target_inst) == Decimal("0")
+                and self._open_position_signed_qty(target_inst) == Decimal(0)
                 and self._current_position_qty(target_inst) <= 0.0
             ):
                 return
@@ -2581,8 +2576,8 @@ class BaseArchetypeStrategy(Strategy):
         order_side: OrderSide,
         reference_price: float,
         atr: float,
-        limit_price: Optional[float] = None,
-        instrument_id: Optional[InstrumentId] = None,
+        limit_price: float | None = None,
+        instrument_id: InstrumentId | None = None,
     ) -> float:
         """Resolves the marketable limit entry price bounded by `MarketableLimitCollar` (Rule 612)."""
         if reference_price <= 0.0:
@@ -2602,8 +2597,8 @@ class BaseArchetypeStrategy(Strategy):
         )
         if use_atr_collar:
             eff_atr = float(atr) if float(atr) > 0.0 else self._resolve_daily_atr_14(reference_price)
-            atr_dec: Optional[Decimal] = Decimal(f"{max(0.0, eff_atr):.6f}")
-            daily_atr_arg: Optional[Decimal] = env.daily_atr_14 if env is not None else None
+            atr_dec: Decimal | None = Decimal(f"{max(0.0, eff_atr):.6f}")
+            daily_atr_arg: Decimal | None = env.daily_atr_14 if env is not None else None
         else:
             atr_dec = None
             daily_atr_arg = None
@@ -2802,7 +2797,7 @@ class BaseArchetypeStrategy(Strategy):
         if bar_ts > 0:
             self._last_bar_ts_ns = bar_ts
             bar_ny_date = (
-                datetime.fromtimestamp(bar_ts / 1_000_000_000.0, tz=timezone.utc)
+                datetime.fromtimestamp(bar_ts / 1_000_000_000.0, tz=UTC)
                 .astimezone(ZoneInfo("America/New_York"))
                 .date()
             )
@@ -2858,24 +2853,21 @@ class BaseArchetypeStrategy(Strategy):
         return True
 
     def _expire_stale_unfilled_entry_orders(
-        self, now_ts_ns: Optional[int] = None
+        self, now_ts_ns: int | None = None
     ) -> None:
         if not self._active_entry_orders_by_inst:
             return
-        valid_until_ns: Optional[int] = None
+        valid_until_ns: int | None = None
         if (
             self._risk_envelope is not None
             and getattr(self._risk_envelope, "valid_until", None) is not None
         ):
             vu = self._risk_envelope.valid_until
             if isinstance(vu, datetime):
-                vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=timezone.utc)
+                vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=UTC)
                 valid_until_ns = int(vu_utc.timestamp() * 1_000_000_000)
             elif isinstance(vu, (int, float)):
                 valid_until_ns = int(vu)
-        cfg_ttl = getattr(self._archetype_config, "entry_ttl_bars", None)
-        if cfg_ttl is None:
-            cfg_ttl = getattr(self, "_entry_ttl_bars", None)
         eff_now_ns = (
             int(now_ts_ns)
             if now_ts_ns is not None and int(now_ts_ns) > 0
@@ -2885,7 +2877,6 @@ class BaseArchetypeStrategy(Strategy):
         for inst_key, entry_spec in list(self._active_entry_orders_by_inst.items()):
             if entry_spec.get("canceling"):
                 continue
-            submitted_seq = int(entry_spec.get("submitted_bar_seq", 0))
             order_obj = entry_spec.get("order")
             cid = str(entry_spec.get("cid", "") or "")
             if self._is_trader_registered() and cid:
@@ -2915,45 +2906,38 @@ class BaseArchetypeStrategy(Strategy):
                     else raw_leaves,
                     "0",
                 )
-            elif total_qty_dec > Decimal("0"):
-                leaves_qty_dec = max(Decimal("0"), total_qty_dec - filled_qty_dec)
+            elif total_qty_dec > Decimal(0):
+                leaves_qty_dec = max(Decimal(0), total_qty_dec - filled_qty_dec)
             else:
-                leaves_qty_dec = Decimal("0")
+                leaves_qty_dec = Decimal(0)
 
-            if leaves_qty_dec <= Decimal("0") and (
+            if leaves_qty_dec <= Decimal(0) and (
                 raw_leaves is not None
-                or total_qty_dec > Decimal("0")
-                or filled_qty_dec > Decimal("0")
+                or total_qty_dec > Decimal(0)
+                or filled_qty_dec > Decimal(0)
             ):
                 self._active_entry_orders_by_inst.pop(inst_key, None)
                 continue
 
-            spec_ttl = entry_spec.get("entry_ttl_bars", cfg_ttl)
-            expired_by_ttl = (
-                self._post_warmup_bar_seq > submitted_seq
-                and spec_ttl is not None
-                and int(spec_ttl) > 0
-                and self._post_warmup_bar_seq >= (submitted_seq + int(spec_ttl))
-            )
             expired_by_valid_until = (
                 valid_until_ns is not None
                 and valid_until_ns > 0
                 and eff_now_ns > valid_until_ns
             )
-            if not (expired_by_ttl or expired_by_valid_until):
+            if not expired_by_valid_until:
                 continue
 
             target_inst = entry_spec.get("instrument_id") or self._archetype_config.instrument_id
             self._cancel_open_entry_orders_for_symbol(target_inst)
 
     def _open_position_signed_qty(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> Decimal:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
         if not self._is_owner_thread():
-            return self._tracked_signed_qty_by_inst.get(inst_key, Decimal("0"))
-        total = Decimal("0")
+            return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
+        total = Decimal(0)
         try:
             positions = list(self.cache.positions_open(instrument_id=target_inst) or [])
         except Exception:
@@ -2966,7 +2950,7 @@ class BaseArchetypeStrategy(Strategy):
                     total -= qty
                 elif "LONG" in side_str:
                     total += qty
-            if total == Decimal("0"):
+            if total == Decimal(0):
                 self._tracked_signed_qty_by_inst.pop(inst_key, None)
             else:
                 self._tracked_signed_qty_by_inst[inst_key] = total
@@ -2977,11 +2961,11 @@ class BaseArchetypeStrategy(Strategy):
             all_positions = []
         if all_positions:
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
-            return Decimal("0")
-        return self._tracked_signed_qty_by_inst.get(inst_key, Decimal("0"))
+            return Decimal(0)
+        return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
 
     def _has_inflight_or_open_entry_order(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> bool:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
@@ -3021,7 +3005,7 @@ class BaseArchetypeStrategy(Strategy):
         return False
 
     def _format_quantity(
-        self, raw_qty: Decimal | float, instrument_id: Optional[InstrumentId] = None
+        self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None
     ) -> Quantity:
         target_inst = instrument_id or self._archetype_config.instrument_id
         dec_qty = _to_decimal(raw_qty, "1")
@@ -3040,17 +3024,17 @@ class BaseArchetypeStrategy(Strategy):
         return Quantity.from_str(str(dec_qty))
 
     def _format_order_qty(
-        self, raw_qty: Decimal | float, instrument_id: Optional[InstrumentId] = None
+        self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None
     ) -> str:
         qty_obj = self._format_quantity(raw_qty, instrument_id)
         return str(qty_obj)
 
     def _current_position_qty(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> float:
         target_inst = instrument_id or self._archetype_config.instrument_id
         signed_qty = abs(self._open_position_signed_qty(target_inst))
-        if signed_qty > Decimal("0"):
+        if signed_qty > Decimal(0):
             return float(signed_qty)
         if (
             instrument_id is None
@@ -3062,8 +3046,8 @@ class BaseArchetypeStrategy(Strategy):
     def _sync_plan_gate_stop_price(
         self,
         stop_price: float,
-        instrument_id: Optional[InstrumentId] = None,
-        covered_qty: Optional[Decimal | float] = None,
+        instrument_id: InstrumentId | None = None,
+        covered_qty: Decimal | float | None = None,
     ) -> None:
         if stop_price <= 0.0:
             return
@@ -3083,7 +3067,7 @@ class BaseArchetypeStrategy(Strategy):
                         if covered_qty is not None
                         else Decimal(f"{max(0.0, float(self._protective_stop_qty)):.6f}")
                     )
-                    if cid_str and qty_dec > Decimal("0"):
+                    if cid_str and qty_dec > Decimal(0):
                         actor.oco_monitor.on_stop_leg_replaced(
                             symbol=sym,
                             old_broker_order_id=cid_str,
@@ -3095,7 +3079,7 @@ class BaseArchetypeStrategy(Strategy):
                 logger.debug("OCO stop price sync failed for %s: %s", sym, exc)
 
     def _format_price(
-        self, raw_price: Decimal | float, instrument_id: Optional[InstrumentId] = None
+        self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None
     ) -> Price:
         target_inst = instrument_id or self._archetype_config.instrument_id
         val = float(raw_price)
@@ -3111,7 +3095,7 @@ class BaseArchetypeStrategy(Strategy):
                         if px_inc is not None and hasattr(px_inc, "as_decimal")
                         else (_to_decimal(px_inc, "0") if px_inc is not None else None)
                     )
-                    if tick_dec is not None and tick_dec > Decimal("0"):
+                    if tick_dec is not None and tick_dec > Decimal(0):
                         q_dec = quantize_price_rule_612(val_dec, tick_size=tick_dec)
                         return Price.from_str(f"{q_dec:.{prec}f}")
                     return Price(round(val, prec), prec)
@@ -3128,7 +3112,7 @@ class BaseArchetypeStrategy(Strategy):
             status_str = status_str.rsplit(".", 1)[-1]
         return status_str
 
-    def _lookup_order_in_cache(self, cid_or_order: Any) -> Optional[Any]:
+    def _lookup_order_in_cache(self, cid_or_order: Any) -> Any | None:
         if cid_or_order is None or not self._is_trader_registered():
             return None
         cid_str = str(getattr(cid_or_order, "client_order_id", cid_or_order) or "")
@@ -3181,11 +3165,11 @@ class BaseArchetypeStrategy(Strategy):
     def modify_order(
         self,
         order_or_client_order_id: Any,
-        quantity: Optional[Quantity] = None,
-        price: Optional[Price] = None,
-        trigger_price: Optional[Price] = None,
-        client_id: Optional[Any] = None,
-        params: Optional[Dict[str, Any]] = None,
+        quantity: Quantity | None = None,
+        price: Price | None = None,
+        trigger_price: Price | None = None,
+        client_id: Any | None = None,
+        params: Dict[str, Any] | None = None,
     ) -> bool:
         cid_str = str(
             getattr(
@@ -3248,7 +3232,7 @@ class BaseArchetypeStrategy(Strategy):
         *,
         target_qty: Decimal | float,
         target_stop_px: float,
-        instrument_id: Optional[InstrumentId] = None,
+        instrument_id: InstrumentId | None = None,
     ) -> str:
         target_inst = instrument_id or self._archetype_config.instrument_id
         existing_cid = str(
@@ -3275,7 +3259,7 @@ class BaseArchetypeStrategy(Strategy):
             existing_cid
             and existing_cid in self._stop_price_by_cid
             and abs(rounded_stop_px - float(self._stop_price_by_cid[existing_cid])) < (tick_f * 0.5)
-            and abs(float(qty_dec) - float(self._stop_qty_by_cid.get(existing_cid, Decimal("0")))) <= 1e-6
+            and abs(float(qty_dec) - float(self._stop_qty_by_cid.get(existing_cid, Decimal(0)))) <= 1e-6
         ):
             self._protective_stop_qty = float(target_qty)
             self._stop_price = rounded_stop_px
@@ -3342,7 +3326,7 @@ class BaseArchetypeStrategy(Strategy):
         return existing_cid
 
     def _is_protective_stop_order(
-        self, order: Any, active_set: Optional[set[str]] = None
+        self, order: Any, active_set: set[str] | None = None
     ) -> bool:
         cid = str(getattr(order, "client_order_id", "") or "")
         if active_set and cid in active_set:
@@ -3373,9 +3357,9 @@ class BaseArchetypeStrategy(Strategy):
                 or self._archetype_config.instrument_id
             )
             pos_signed = self._open_position_signed_qty(order_inst)
-            if pos_signed > Decimal("0") and "SELL" in order_side_str:
+            if pos_signed > Decimal(0) and "SELL" in order_side_str:
                 return True
-            if pos_signed < Decimal("0") and "BUY" in order_side_str:
+            if pos_signed < Decimal(0) and "BUY" in order_side_str:
                 return True
             plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
             if plan_side == PlanSide.LONG and "SELL" in order_side_str:
@@ -3385,7 +3369,7 @@ class BaseArchetypeStrategy(Strategy):
         return False
 
     def _get_open_protective_stop_orders(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> List[Any]:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
@@ -3445,10 +3429,7 @@ class BaseArchetypeStrategy(Strategy):
                         self._stop_price = trig_px
                     plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
                     if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
-                        if plan_side == PlanSide.LONG and trig_px > self._trailing_stop_price:
-                            self._trailing_stop_price = trig_px
-                            self._stop_price = trig_px
-                        elif plan_side == PlanSide.SHORT and trig_px < self._trailing_stop_price:
+                        if (plan_side == PlanSide.LONG and trig_px > self._trailing_stop_price) or (plan_side == PlanSide.SHORT and trig_px < self._trailing_stop_price):
                             self._trailing_stop_price = trig_px
                             self._stop_price = trig_px
                     else:
@@ -3461,7 +3442,7 @@ class BaseArchetypeStrategy(Strategy):
                         else raw_leaves,
                         "0",
                     )
-                    if qty_dec > Decimal("0"):
+                    if qty_dec > Decimal(0):
                         self._stop_qty_by_cid[cid] = qty_dec
                         if self._protective_stop_qty <= 0.0:
                             self._protective_stop_qty = float(qty_dec)
@@ -3586,7 +3567,7 @@ class BaseArchetypeStrategy(Strategy):
     _dispatch_cancel_order = _cancel_single_order_safely
 
     def _remove_tracked_stop_cid(
-        self, cid: str, instrument_id: Optional[InstrumentId] = None
+        self, cid: str, instrument_id: InstrumentId | None = None
     ) -> None:
         self._stop_orders_by_cid.pop(cid, None)
         self._stop_qty_by_cid.pop(cid, None)
@@ -3617,7 +3598,7 @@ class BaseArchetypeStrategy(Strategy):
         if (
             affected_primary
             and not self._active_protective_stops_by_inst.get(primary_key)
-            and self._open_position_signed_qty(primary_inst) == Decimal("0")
+            and self._open_position_signed_qty(primary_inst) == Decimal(0)
         ):
             self._stop_price = None
             self._trailing_stop_price = None
@@ -3630,7 +3611,7 @@ class BaseArchetypeStrategy(Strategy):
         quantity: Quantity,
         stop_loss_price: float,
         parent_entry_cid: str,
-    ) -> Optional[Any]:
+    ) -> Any | None:
         if stop_loss_price <= 0.0:
             return None
         stop_side = OrderSide.SELL if entry_side == OrderSide.BUY else OrderSide.BUY
@@ -3643,8 +3624,8 @@ class BaseArchetypeStrategy(Strategy):
             "parent_entry_order_id": parent_entry_cid,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
-        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
-        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        active_item_id: str | None = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: str | None = getattr(self._archetype_config, "_plan_id", None)
         actor = self._resolve_telemetry_actor()
         backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
         if backend is not None and hasattr(backend, "get_plan_item"):
@@ -3675,7 +3656,7 @@ class BaseArchetypeStrategy(Strategy):
         stop_order: Any,
         instrument_id: InstrumentId,
         quantity: Quantity,
-        stop_loss_price: Optional[float] = None,
+        stop_loss_price: float | None = None,
     ) -> str:
         stop_cid = str(stop_order.client_order_id)
         stop_side = stop_order.side
@@ -3718,12 +3699,12 @@ class BaseArchetypeStrategy(Strategy):
                 now_ns = self._capture_clock_ns()
                 stop_dec = Decimal(f"{resolved_stop_px:.6f}") if resolved_stop_px > 0.0 else None
                 stop_exec_params = getattr(stop_order, "exec_algorithm_params", None)
-                stop_plan_id: Optional[str] = (
+                stop_plan_id: str | None = (
                     str(stop_exec_params.get("plan_id") or "").strip() or None
                     if isinstance(stop_exec_params, Mapping)
                     else None
                 )
-                stop_item_id: Optional[str] = (
+                stop_item_id: str | None = (
                     str(
                         stop_exec_params.get("plan_item_id")
                         or stop_exec_params.get("item_id")
@@ -3816,7 +3797,7 @@ class BaseArchetypeStrategy(Strategy):
         quantity: Quantity,
         stop_loss_price: float,
         parent_entry_cid: str,
-    ) -> Optional[str]:
+    ) -> str | None:
         stop_order = self._build_protective_stop_order(
             instrument_id=instrument_id,
             entry_side=entry_side,
@@ -3917,9 +3898,9 @@ class BaseArchetypeStrategy(Strategy):
         self,
         *,
         cid: str,
-        deferred_meta: Optional[Dict[str, Any]],
-        deferred_tuple: Optional[Tuple[float, float]],
-    ) -> Optional[Tuple[InstrumentId, float, float, str]]:
+        deferred_meta: Dict[str, Any] | None,
+        deferred_tuple: Tuple[float, float] | None,
+    ) -> Tuple[InstrumentId, float, float, str] | None:
         if deferred_meta is not None and isinstance(deferred_meta.get("pending_cids"), set):
             pending_cids: set[str] = deferred_meta["pending_cids"]
             if cid:
@@ -3959,8 +3940,8 @@ class BaseArchetypeStrategy(Strategy):
         stop_px: float,
         *,
         is_long: bool,
-        fill_price: Optional[float] = None,
-        fill_ts_ns: Optional[int] = None,
+        fill_price: float | None = None,
+        fill_ts_ns: int | None = None,
     ) -> Tuple[bool, float]:
         """Return `(already_breached, effective_market_px)` without mixing stale quotes/bars into fresh fills."""
         if stop_px <= 0.0 or not math.isfinite(float(stop_px)):
@@ -4059,7 +4040,7 @@ class BaseArchetypeStrategy(Strategy):
         quantity: Decimal | float,
         reference_price: float,
         reason_tag: str,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Fail-closed immediate exit when protective stop is already in-market; cancels open entries first."""
         sym = self._symbol_from_instrument_id(inst_id)
         inst_key = str(inst_id)
@@ -4108,8 +4089,8 @@ class BaseArchetypeStrategy(Strategy):
         target_stop_px: float,
         parent_entry_cid: str,
         fail_reason_prefix: str,
-        fill_price: Optional[float] = None,
-        fill_ts_ns: Optional[int] = None,
+        fill_price: float | None = None,
+        fill_ts_ns: int | None = None,
     ) -> None:
         pos_qty = self._current_position_qty(target_inst)
         if pos_qty <= 0.0 or target_stop_px <= 0.0:
@@ -4135,7 +4116,7 @@ class BaseArchetypeStrategy(Strategy):
             )
             return
         sym = self._symbol_from_instrument_id(target_inst)
-        new_stop_cid: Optional[str] = None
+        new_stop_cid: str | None = None
         try:
             stop_qty_obj = self._format_quantity(eff_qty, target_inst)
             replacement_stop = self._build_protective_stop_order(
@@ -4184,21 +4165,21 @@ class BaseArchetypeStrategy(Strategy):
         *,
         spec: Dict[str, Any],
         new_covered_dec: Decimal,
-        fill_price: Optional[float] = None,
-        fill_ts_ns: Optional[int] = None,
-    ) -> Optional[str]:
+        fill_price: float | None = None,
+        fill_ts_ns: int | None = None,
+    ) -> str | None:
         """Synchronizes protective `STOP_MARKET` (`GTC`, `reduce_only=True`) to full open position."""
         inst_id: InstrumentId = spec["instrument_id"]
         inst_key = str(inst_id)
         sym = self._symbol_from_instrument_id(inst_id)
         initial_pos_qty_dec = _to_decimal(spec.get("initial_pos_qty_dec"), "0")
         abs_net_pos_qty = abs(self._open_position_signed_qty(inst_id))
-        expected_from_order = initial_pos_qty_dec + max(Decimal("0"), new_covered_dec)
+        expected_from_order = initial_pos_qty_dec + max(Decimal(0), new_covered_dec)
         if abs_net_pos_qty <= initial_pos_qty_dec:
             desired_stop_qty = max(abs_net_pos_qty, expected_from_order)
         else:
             desired_stop_qty = max(abs_net_pos_qty, new_covered_dec)
-        if desired_stop_qty <= Decimal("0"):
+        if desired_stop_qty <= Decimal(0):
             return None
 
         target_stop_px = float(spec.get("stop_loss_price") or self._stop_price or 0.0)
@@ -4293,7 +4274,7 @@ class BaseArchetypeStrategy(Strategy):
                 instrument_id=inst_id,
             )
 
-        new_stop_cid: Optional[str] = None
+        new_stop_cid: str | None = None
         try:
             stop_qty_obj = self._format_quantity(desired_stop_qty, inst_id)
             replacement_stop = self._build_protective_stop_order(
@@ -4378,7 +4359,7 @@ class BaseArchetypeStrategy(Strategy):
 
         if not new_stop_cid:
             self._active_protective_stops_by_inst[inst_key] = []
-            if desired_stop_qty > Decimal("0"):
+            if desired_stop_qty > Decimal(0):
                 self._fail_closed_unprotected_position(
                     target_inst=inst_id,
                     cid=None,
@@ -4392,7 +4373,7 @@ class BaseArchetypeStrategy(Strategy):
         return new_stop_cid
 
     def _cancel_protective_stops_for(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> None:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
@@ -4415,7 +4396,7 @@ class BaseArchetypeStrategy(Strategy):
         cid: str,
         *,
         stop_filled: bool = False,
-        stop_fill_qty_dec: Decimal = Decimal("0"),
+        stop_fill_qty_dec: Decimal = Decimal(0),
     ) -> None:
         for inst_key, spec in list(self._pending_safe_exits.items()):
             pending_cids: set[str] = spec.get("pending_stop_cids", set())
@@ -4426,7 +4407,7 @@ class BaseArchetypeStrategy(Strategy):
             if stop_filled:
                 effective_fill = (
                     stop_fill_qty_dec
-                    if stop_fill_qty_dec > Decimal("0")
+                    if stop_fill_qty_dec > Decimal(0)
                     else self._stop_qty_by_cid.get(
                         cid, _to_decimal(spec.get("quantity"), "0")
                     )
@@ -4446,7 +4427,7 @@ class BaseArchetypeStrategy(Strategy):
                     else ""
                 )
                 if (
-                    stop_total_qty <= Decimal("0")
+                    stop_total_qty <= Decimal(0)
                     or spec["stop_filled_qty_dec"] >= stop_total_qty
                     or status_str in ("FILLED", "CANCELED", "EXPIRED", "REJECTED")
                 ):
@@ -4467,31 +4448,30 @@ class BaseArchetypeStrategy(Strategy):
             had_cache_pos = bool(spec.get("had_open_position_in_cache", False))
             requested_qty = _to_decimal(spec.get("quantity"), "0")
 
-            if total_stop_filled > Decimal("0"):
-                if current_abs_pos > Decimal("0") and current_abs_pos < initial_abs_pos:
+            if total_stop_filled > Decimal(0):
+                if current_abs_pos > Decimal(0) and current_abs_pos < initial_abs_pos:
                     remaining_qty = current_abs_pos
-                elif current_abs_pos == initial_abs_pos and initial_abs_pos > Decimal("0"):
-                    remaining_qty = max(Decimal("0"), initial_abs_pos - total_stop_filled)
+                elif current_abs_pos == initial_abs_pos and initial_abs_pos > Decimal(0):
+                    remaining_qty = max(Decimal(0), initial_abs_pos - total_stop_filled)
                 elif not had_cache_pos:
-                    remaining_qty = max(Decimal("0"), requested_qty - total_stop_filled)
+                    remaining_qty = max(Decimal(0), requested_qty - total_stop_filled)
                 else:
-                    remaining_qty = Decimal("0")
+                    remaining_qty = Decimal(0)
+            elif current_abs_pos > Decimal(0):
+                remaining_qty = current_abs_pos
+            elif not had_cache_pos:
+                remaining_qty = requested_qty
             else:
-                if current_abs_pos > Decimal("0"):
-                    remaining_qty = current_abs_pos
-                elif not had_cache_pos:
-                    remaining_qty = requested_qty
-                else:
-                    remaining_qty = Decimal("0")
+                remaining_qty = Decimal(0)
 
-            if remaining_qty <= Decimal("0"):
+            if remaining_qty <= Decimal(0):
                 self._trailing_stop_price = None
                 self._notify_safe_exit_end(sym)
                 return
 
             exit_qty = (
                 min(requested_qty, remaining_qty)
-                if requested_qty > Decimal("0")
+                if requested_qty > Decimal(0)
                 else remaining_qty
             )
             exit_cid = self._execute_exit_order_submission(
@@ -4515,7 +4495,7 @@ class BaseArchetypeStrategy(Strategy):
             self._notify_safe_exit_end(sym)
             signed_qty = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
-            if signed_qty != Decimal("0") and not open_stops:
+            if signed_qty != Decimal(0) and not open_stops:
                 actor = self._resolve_telemetry_actor()
                 if actor is not None and hasattr(actor, "oco_monitor"):
                     try:
@@ -4549,7 +4529,7 @@ class BaseArchetypeStrategy(Strategy):
             tracked_stop = self._stop_orders_by_cid.get(cid)
             if tracked_stop is not None and getattr(tracked_stop, "venue_order_id", None) is None:
                 try:
-                    setattr(tracked_stop, "venue_order_id", venue_id)
+                    tracked_stop.venue_order_id = venue_id
                 except Exception:
                     pass
 
@@ -4646,7 +4626,7 @@ class BaseArchetypeStrategy(Strategy):
             tracked_stop = self._stop_orders_by_cid.get(cid)
             if tracked_stop is not None and getattr(tracked_stop, "venue_order_id", None) is None:
                 try:
-                    setattr(tracked_stop, "venue_order_id", venue_id)
+                    tracked_stop.venue_order_id = venue_id
                 except Exception:
                     pass
 
@@ -4678,7 +4658,7 @@ class BaseArchetypeStrategy(Strategy):
                 if hasattr(qty_ev, "as_decimal")
                 else _to_decimal(qty_ev, "0")
             )
-            if qty_dec > Decimal("0"):
+            if qty_dec > Decimal(0):
                 self._stop_qty_by_cid[cid] = qty_dec
                 self._protective_stop_qty = float(qty_dec)
         trig_ev = self._event_get(event, "trigger_price", None)
@@ -4689,7 +4669,7 @@ class BaseArchetypeStrategy(Strategy):
                 else _to_decimal(trig_ev, "0")
             )
             trig_val = float(trig_dec)
-            if trig_dec > Decimal("0"):
+            if trig_dec > Decimal(0):
                 self._stop_price_by_cid[cid] = trig_val
                 self._stop_price = trig_val
                 tca_reg = self._resolve_tca_registry()
@@ -4715,7 +4695,7 @@ class BaseArchetypeStrategy(Strategy):
             if t_meta is not None
             else self._archetype_config.instrument_id
         )
-        confirmed_qty = self._stop_qty_by_cid.get(cid, Decimal("0"))
+        confirmed_qty = self._stop_qty_by_cid.get(cid, Decimal(0))
         confirmed_px = float(self._stop_price_by_cid.get(cid, self._stop_price or 0.0) or 0.0)
 
         order_obj = (
@@ -4728,7 +4708,7 @@ class BaseArchetypeStrategy(Strategy):
             return
 
         if order_obj is not None and self._is_stop_order_unconfirmed_submitted(order_obj):
-            if confirmed_px > 0.0 and confirmed_qty > Decimal("0"):
+            if confirmed_px > 0.0 and confirmed_qty > Decimal(0):
                 self._sync_plan_gate_stop_price(
                     confirmed_px,
                     instrument_id=target_inst,
@@ -4769,7 +4749,7 @@ class BaseArchetypeStrategy(Strategy):
                 and abs(desired_px - stop_px) >= (tick_f * 0.5)
             )
             if not qty_differs and not px_differs:
-                if confirmed_px > 0.0 and confirmed_qty > Decimal("0"):
+                if confirmed_px > 0.0 and confirmed_qty > Decimal(0):
                     sym = self._symbol_from_instrument_id(target_inst)
                     self._notify_stop_leg_replaced(
                         sym,
@@ -4787,7 +4767,7 @@ class BaseArchetypeStrategy(Strategy):
             target_qty = pos_qty if pos_qty > 0.0 else stop_qty
             target_stop_px = desired_px if desired_px > 0.0 else stop_px
 
-        current_stop_qty = float(self._stop_qty_by_cid.get(cid, Decimal("0")))
+        current_stop_qty = float(self._stop_qty_by_cid.get(cid, Decimal(0)))
         current_stop_px = float(self._stop_price_by_cid.get(cid, 0.0) or 0.0)
         tick_f = float(self._resolve_tick_size(target_inst))
         if (
@@ -4805,7 +4785,7 @@ class BaseArchetypeStrategy(Strategy):
                 target_stop_px=target_stop_px,
                 instrument_id=target_inst,
             )
-        elif confirmed_px > 0.0 and confirmed_qty > Decimal("0"):
+        elif confirmed_px > 0.0 and confirmed_qty > Decimal(0):
             sym = self._symbol_from_instrument_id(target_inst)
             self._notify_stop_leg_replaced(
                 sym,
@@ -4821,7 +4801,7 @@ class BaseArchetypeStrategy(Strategy):
             )
 
     def _resolve_latest_market_price(
-        self, instrument_id: Optional[InstrumentId] = None
+        self, instrument_id: InstrumentId | None = None
     ) -> float:
         target_inst = instrument_id or self._archetype_config.instrument_id
         is_primary_inst = str(target_inst) == str(self._archetype_config.instrument_id)
@@ -5098,8 +5078,8 @@ class BaseArchetypeStrategy(Strategy):
         reason_str = str(self._event_get(event, "reason", "") or "").lower()
         signed_pos = self._open_position_signed_qty(target_inst)
         is_long_pos = (
-            signed_pos > Decimal("0")
-            if signed_pos != Decimal("0")
+            signed_pos > Decimal(0)
+            if signed_pos != Decimal(0)
             else self._archetype_config.plan_side == PlanSide.LONG
         )
         price_breached = (
@@ -5112,7 +5092,7 @@ class BaseArchetypeStrategy(Strategy):
             or "below market" in reason_str
             or "above market" in reason_str
         )
-        if price_breached and (pos_qty > 0.0 or signed_pos != Decimal("0")):
+        if price_breached and (pos_qty > 0.0 or signed_pos != Decimal(0)):
             sym = self._symbol_from_instrument_id(target_inst)
             logger.warning(
                 "Protective stop modify rejected for %s (%s) with stop_px=%.4f breached by market_px=%.4f (reason=%s); "
@@ -5187,7 +5167,7 @@ class BaseArchetypeStrategy(Strategy):
             else ""
         )
         if trade_id_str:
-            fill_key: Optional[str] = f"trade:{cid}:{trade_id_str}"
+            fill_key: str | None = f"trade:{cid}:{trade_id_str}"
         elif event_id_str:
             fill_key = f"id:{event_id_str}"
         else:
@@ -5220,7 +5200,7 @@ class BaseArchetypeStrategy(Strategy):
             == "PARTIALLY_FILLED"
         )
         if leaves_dec is not None:
-            is_fully_filled = leaves_dec <= Decimal("0")
+            is_fully_filled = leaves_dec <= Decimal(0)
         elif cached_order_for_fill is not None:
             co_qty = _to_decimal(getattr(cached_order_for_fill, "quantity", None), "0")
             co_filled = _to_decimal(getattr(cached_order_for_fill, "filled_qty", None), "0")
@@ -5233,10 +5213,10 @@ class BaseArchetypeStrategy(Strategy):
                     "1",
                 )
                 if co_leaves_raw is not None
-                else max(Decimal("0"), co_qty - co_filled)
+                else max(Decimal(0), co_qty - co_filled)
             )
             is_fully_filled = bool(getattr(cached_order_for_fill, "is_closed", False)) or (
-                co_qty > Decimal("0") and (co_leaves <= Decimal("0") or co_filled >= co_qty)
+                co_qty > Decimal(0) and (co_leaves <= Decimal(0) or co_filled >= co_qty)
             )
         elif is_explicit_partial:
             is_fully_filled = False
@@ -5250,14 +5230,14 @@ class BaseArchetypeStrategy(Strategy):
             last_qty = self._event_get(event, "fill_qty", None) or self._event_get(
                 event, "quantity", None
             )
-        fill_qty_dec = Decimal("0")
+        fill_qty_dec = Decimal(0)
         if last_qty is not None:
             try:
                 fill_qty_dec = Decimal(str(last_qty.as_decimal()))
             except Exception:
                 fill_qty_dec = _to_decimal(last_qty, "0")
 
-        if fill_qty_dec > Decimal("0"):
+        if fill_qty_dec > Decimal(0):
             tracked_meta = self._order_side_by_cid.get(cid)
             if tracked_meta is None and "-E" in cid:
                 tracked_meta = self._order_side_by_cid.get(cid.rsplit("-E", 1)[0])
@@ -5277,13 +5257,13 @@ class BaseArchetypeStrategy(Strategy):
                     )
                 )
             if t_side is not None:
-                prev_signed = self._tracked_signed_qty_by_inst.get(t_inst_key, Decimal("0"))
+                prev_signed = self._tracked_signed_qty_by_inst.get(t_inst_key, Decimal(0))
                 next_signed = (
                     prev_signed + fill_qty_dec
                     if t_side == OrderSide.BUY
                     else prev_signed - fill_qty_dec
                 )
-                if next_signed == Decimal("0"):
+                if next_signed == Decimal(0):
                     self._tracked_signed_qty_by_inst.pop(t_inst_key, None)
                     if t_inst_key == str(self._archetype_config.instrument_id):
                         self._entry_filled_qty = 0.0
@@ -5307,18 +5287,18 @@ class BaseArchetypeStrategy(Strategy):
             if cid in stop_cids:
                 ev_ts = int(getattr(event, "ts_event", 0) or getattr(event, "ts_init", 0) or 0)
                 self._last_stop_exit_ts_ns = max(self._last_stop_exit_ts_ns, ev_ts, self._last_bar_ts_ns)
-                stop_total = self._stop_qty_by_cid.get(cid, Decimal("0"))
-                if stop_total <= Decimal("0") and cached_order_for_fill is not None:
+                stop_total = self._stop_qty_by_cid.get(cid, Decimal(0))
+                if stop_total <= Decimal(0) and cached_order_for_fill is not None:
                     stop_total = _to_decimal(getattr(cached_order_for_fill, "quantity", None), "0")
                 stop_is_terminal = (
                     is_fully_filled
-                    and (leaves_dec is None or leaves_dec <= Decimal("0"))
-                    and (stop_total <= Decimal("0") or fill_qty_dec >= stop_total)
+                    and (leaves_dec is None or leaves_dec <= Decimal(0))
+                    and (stop_total <= Decimal(0) or fill_qty_dec >= stop_total)
                 )
                 if stop_is_terminal:
                     target_stop_inst = InstrumentId.from_str(inst_key)
                     self._remove_tracked_stop_cid(cid, target_stop_inst)
-                    if abs(self._open_position_signed_qty(target_stop_inst)) <= Decimal("0"):
+                    if abs(self._open_position_signed_qty(target_stop_inst)) <= Decimal(0):
                         self._trailing_stop_price = None
                         self._stop_price = None
                         self._peak_favorable_price = None
@@ -5329,13 +5309,12 @@ class BaseArchetypeStrategy(Strategy):
                             self._anchor_target = None
                         if hasattr(self, "_entry_reference_price"):
                             self._entry_reference_price = None
-                else:
-                    if leaves_dec is not None and leaves_dec > Decimal("0"):
-                        self._stop_qty_by_cid[cid] = leaves_dec
-                    elif stop_total > Decimal("0"):
-                        self._stop_qty_by_cid[cid] = max(
-                            Decimal("0"), stop_total - fill_qty_dec
-                        )
+                elif leaves_dec is not None and leaves_dec > Decimal(0):
+                    self._stop_qty_by_cid[cid] = leaves_dec
+                elif stop_total > Decimal(0):
+                    self._stop_qty_by_cid[cid] = max(
+                        Decimal(0), stop_total - fill_qty_dec
+                    )
 
         if cid and cid in self._deferred_protective_stop_by_cid:
             def_fill_meta = self._deferred_protective_stop_by_cid.pop(cid, None)
@@ -5400,15 +5379,15 @@ class BaseArchetypeStrategy(Strategy):
                         ex_fill_raw.as_decimal() if hasattr(ex_fill_raw, "as_decimal") else ex_fill_raw,
                         "0",
                     )
-                    cached_leaves = max(Decimal("0"), ex_qty_dec - ex_fill_dec)
+                    cached_leaves = max(Decimal(0), ex_qty_dec - ex_fill_dec)
                 else:
                     cached_leaves = None
                 exit_order_closed = (
-                    (leaves_dec is not None and leaves_dec <= Decimal("0"))
+                    (leaves_dec is not None and leaves_dec <= Decimal(0))
                     or cached_closed
-                    or (cached_leaves is not None and cached_leaves <= Decimal("0"))
+                    or (cached_leaves is not None and cached_leaves <= Decimal(0))
                 )
-                if rem_signed == Decimal("0"):
+                if rem_signed == Decimal(0):
                     self._active_exit_orders_by_inst.pop(inst_key, None)
                     self._exit_retry_count_by_inst.pop(inst_key, None)
                     self._notify_safe_exit_end(sym)
@@ -5431,16 +5410,16 @@ class BaseArchetypeStrategy(Strategy):
                         )
                         covered_dec = sum(
                             (
-                                self._stop_qty_by_cid.get(sc, Decimal("0"))
+                                self._stop_qty_by_cid.get(sc, Decimal(0))
                                 for sc in active_stop_cids
                             ),
-                            Decimal("0"),
+                            Decimal(0),
                         )
                         if covered_dec < rem_abs:
                             tightest = self._current_tightest_stop_price(target_inst)
-                            stop_px = float(tightest) if tightest is not None and tightest > Decimal("0") else float(self._stop_price or 0.0)
+                            stop_px = float(tightest) if tightest is not None and tightest > Decimal(0) else float(self._stop_price or 0.0)
                             if self._trailing_stop_price is not None and float(self._trailing_stop_price) > 0.0:
-                                if rem_signed > Decimal("0"):
+                                if rem_signed > Decimal(0):
                                     stop_px = max(stop_px, float(self._trailing_stop_price))
                                 elif stop_px <= 0.0:
                                     stop_px = float(self._trailing_stop_price)
@@ -5499,52 +5478,52 @@ class BaseArchetypeStrategy(Strategy):
         target_qty_dec = (
             _to_decimal(spec.get("target_qty_dec"), "0")
             if spec is not None
-            else Decimal("0")
+            else Decimal(0)
         )
         prev_covered_dec = (
             _to_decimal(spec.get("covered_qty_dec"), "0")
             if spec is not None
-            else Decimal("0")
+            else Decimal(0)
         )
-        projected_covered_dec = prev_covered_dec + max(Decimal("0"), fill_qty_dec)
-        if spec is not None and target_qty_dec > Decimal("0"):
+        projected_covered_dec = prev_covered_dec + max(Decimal(0), fill_qty_dec)
+        if spec is not None and target_qty_dec > Decimal(0):
             projected_covered_dec = min(target_qty_dec, projected_covered_dec)
 
         for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
             if e_spec.get("cid") not in (cid, lookup_cid):
                 continue
             prev_e_filled = _to_decimal(e_spec.get("filled_qty_dec"), "0")
-            new_e_filled = prev_e_filled + max(Decimal("0"), fill_qty_dec)
+            new_e_filled = prev_e_filled + max(Decimal(0), fill_qty_dec)
             e_spec["filled_qty_dec"] = new_e_filled
             e_target_dec = _to_decimal(e_spec.get("target_qty_dec"), "0")
-            eff_target_dec = target_qty_dec if target_qty_dec > Decimal("0") else e_target_dec
+            eff_target_dec = target_qty_dec if target_qty_dec > Decimal(0) else e_target_dec
             eff_covered_dec = projected_covered_dec if spec is not None else new_e_filled
-            if eff_target_dec > Decimal("0"):
+            if eff_target_dec > Decimal(0):
                 entry_complete = eff_covered_dec >= eff_target_dec
             elif cid == lookup_cid:
-                entry_complete = leaves_dec is not None and leaves_dec <= Decimal("0")
+                entry_complete = leaves_dec is not None and leaves_dec <= Decimal(0)
             else:
                 parent_order = self._lookup_order_in_cache(lookup_cid)
                 parent_leaves = (
                     _to_decimal(getattr(parent_order, "leaves_qty", None), "0")
                     if parent_order is not None
-                    else Decimal("0")
+                    else Decimal(0)
                 )
-                entry_complete = parent_order is not None and parent_leaves <= Decimal("0")
+                entry_complete = parent_order is not None and parent_leaves <= Decimal(0)
             if entry_complete:
                 self._active_entry_orders_by_inst.pop(e_inst_key, None)
         if spec is not None and self._should_submit_protective_stop():
             target_qty_dec = _to_decimal(spec.get("target_qty_dec"), "0")
             prev_covered_dec = _to_decimal(spec.get("covered_qty_dec"), "0")
-            if fill_qty_dec <= Decimal("0"):
+            if fill_qty_dec <= Decimal(0):
                 fill_qty_dec = max(target_qty_dec - prev_covered_dec, target_qty_dec)
-            new_covered_dec = prev_covered_dec + max(Decimal("0"), fill_qty_dec)
-            if target_qty_dec > Decimal("0"):
+            new_covered_dec = prev_covered_dec + max(Decimal(0), fill_qty_dec)
+            if target_qty_dec > Decimal(0):
                 new_covered_dec = min(target_qty_dec, new_covered_dec)
-            delta_qty_dec = max(Decimal("0"), new_covered_dec - prev_covered_dec)
-            if delta_qty_dec > Decimal("0") or target_qty_dec <= Decimal("0"):
+            delta_qty_dec = max(Decimal(0), new_covered_dec - prev_covered_dec)
+            if delta_qty_dec > Decimal(0) or target_qty_dec <= Decimal(0):
                 self._entry_filled_qty = float(
-                    new_covered_dec if new_covered_dec > Decimal("0") else target_qty_dec
+                    new_covered_dec if new_covered_dec > Decimal(0) else target_qty_dec
                 )
                 ev_fill_px = self._extract_price_float(self._event_get(event, "last_px", None))
                 ev_entry_ts_ns = int(
@@ -5555,16 +5534,16 @@ class BaseArchetypeStrategy(Strategy):
                 synced_stop_cid = self._sync_protective_stop_for_entry_fill(
                     spec=spec,
                     new_covered_dec=new_covered_dec
-                    if new_covered_dec > Decimal("0")
+                    if new_covered_dec > Decimal(0)
                     else target_qty_dec,
                     fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
                     fill_ts_ns=ev_entry_ts_ns if ev_entry_ts_ns > 0 else None,
                 )
                 if synced_stop_cid is not None:
                     spec["covered_qty_dec"] = new_covered_dec
-                    if target_qty_dec <= Decimal("0") or new_covered_dec >= target_qty_dec:
+                    if target_qty_dec <= Decimal(0) or new_covered_dec >= target_qty_dec:
                         self._pending_protective_stops.pop(lookup_cid, None)
-            elif target_qty_dec > Decimal("0") and new_covered_dec >= target_qty_dec:
+            elif target_qty_dec > Decimal(0) and new_covered_dec >= target_qty_dec:
                 if self._active_protective_stops_by_inst.get(str(spec["instrument_id"])):
                     self._pending_protective_stops.pop(lookup_cid, None)
 
@@ -5637,7 +5616,7 @@ class BaseArchetypeStrategy(Strategy):
                 getattr(parent_order, "is_closed", False)
             ):
                 p_leaves = _to_decimal(getattr(parent_order, "leaves_qty", None), "0")
-                parent_still_open = p_leaves > Decimal("0")
+                parent_still_open = p_leaves > Decimal(0)
             if not parent_still_open and self._is_trader_registered():
                 try:
                     cache_obj = self.cache
@@ -5655,7 +5634,7 @@ class BaseArchetypeStrategy(Strategy):
                             sib_cid != cid
                             and sib_cid.startswith(sibling_prefix)
                             and not bool(getattr(sib, "is_closed", False))
-                            and _to_decimal(getattr(sib, "leaves_qty", None), "0") > Decimal("0")
+                            and _to_decimal(getattr(sib, "leaves_qty", None), "0") > Decimal(0)
                         ):
                             parent_still_open = True
                             break
@@ -5703,7 +5682,7 @@ class BaseArchetypeStrategy(Strategy):
             term_inst_key = str(term_inst)
             if (
                 term_inst_key not in self._active_entry_orders_by_inst
-                and abs(self._open_position_signed_qty(term_inst)) <= Decimal("0")
+                and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
                 and self._current_position_qty(term_inst) <= 0.0
                 and not self._pending_protective_stops
             ):
@@ -5717,19 +5696,21 @@ class BaseArchetypeStrategy(Strategy):
     def _fail_closed_unprotected_position(
         self,
         *,
-        target_inst: Optional[InstrumentId] = None,
-        cid: Optional[str] = None,
+        target_inst: InstrumentId | None = None,
+        cid: str | None = None,
         reason: str,
-        pos_qty: Optional[Decimal] = None,
-        reference_price: Optional[float] = None,
-    ) -> Optional[str]:
-        """Transitions an unprotected live position fail-closed: invalidates OCO coverage,
-        blocks new entries (`_exit_only_mode=True`), cancels open entries, and triggers Safe Exit."""
+        pos_qty: Decimal | None = None,
+        reference_price: float | None = None,
+    ) -> str | None:
+        """
+        Transitions an unprotected live position fail-closed: invalidates OCO coverage,
+        blocks new entries (`_exit_only_mode=True`), cancels open entries, and triggers Safe Exit.
+        """
         inst = target_inst or self._archetype_config.instrument_id
         sym = self._symbol_from_instrument_id(inst)
         eff_qty = (
             float(pos_qty)
-            if pos_qty is not None and pos_qty > Decimal("0")
+            if pos_qty is not None and pos_qty > Decimal(0)
             else max(self._current_position_qty(inst), self._entry_filled_qty)
         )
         if eff_qty <= 0.0:
@@ -5873,7 +5854,7 @@ class BaseArchetypeStrategy(Strategy):
                 else self._archetype_config.instrument_id
             )
             pos_flat = (
-                abs(self._open_position_signed_qty(cancel_inst)) <= Decimal("0")
+                abs(self._open_position_signed_qty(cancel_inst)) <= Decimal(0)
                 and self._entry_filled_qty <= 0.0
             )
             has_live_replacement = any(
@@ -5949,7 +5930,7 @@ class BaseArchetypeStrategy(Strategy):
                 fill_qty_dec = (
                     _to_decimal(getattr(existing_stop, "filled_qty", 0), "0")
                     if existing_stop is not None
-                    else Decimal("0")
+                    else Decimal(0)
                 )
                 self._advance_pending_safe_exit_for_stop_event(
                     cid,
@@ -6042,7 +6023,7 @@ class BaseArchetypeStrategy(Strategy):
                     )
                 if existing_px <= 0.0:
                     existing_px = float(target_stop_px or self._stop_price or 0.0)
-                if existing_qty > Decimal("0") and existing_px > 0.0:
+                if existing_qty > Decimal(0) and existing_px > 0.0:
                     self._notify_stop_leg_replaced(
                         sym,
                         cid,
@@ -6095,16 +6076,16 @@ class BaseArchetypeStrategy(Strategy):
         inst_key = str(target_inst)
         if self._is_owner_thread():
             signed_qty = self._open_position_signed_qty(target_inst)
-            if signed_qty != Decimal("0"):
+            if signed_qty != Decimal(0):
                 return
         signed_raw = self._event_get(event, "signed_qty", None)
         if signed_raw is not None:
             qty_dec = _to_decimal(signed_raw, "0")
-            if qty_dec != Decimal("0"):
+            if qty_dec != Decimal(0):
                 self._tracked_signed_qty_by_inst[inst_key] = qty_dec
                 return
         qty = _to_decimal(self._event_get(event, "quantity", 0), "0")
-        if qty > Decimal("0"):
+        if qty > Decimal(0):
             side_str = str(
                 self._event_get(event, "side", self._event_get(event, "entry", "LONG"))
             ).upper()
@@ -6144,11 +6125,11 @@ class BaseArchetypeStrategy(Strategy):
             backend is not None
             and not bool(getattr(backend, "_allow_multi_cycle_reentry", True))
             and (inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id))
-            and self._open_position_signed_qty(target_inst) == Decimal("0")
+            and self._open_position_signed_qty(target_inst) == Decimal(0)
         ):
             self._exit_only_mode = True
         if inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id):
-            if self._open_position_signed_qty(target_inst) == Decimal("0"):
+            if self._open_position_signed_qty(target_inst) == Decimal(0):
                 self._stop_price = None
                 inst_cids = list(self._active_protective_stops_by_inst.pop(str(target_inst), ()))
                 for old_scid in inst_cids:
@@ -6171,18 +6152,18 @@ class BaseArchetypeStrategy(Strategy):
             self._attempted_stop_price_by_cid.clear()
 
     def _current_tightest_stop_price(
-        self, instrument_id: Optional[InstrumentId] = None
-    ) -> Optional[Decimal]:
+        self, instrument_id: InstrumentId | None = None
+    ) -> Decimal | None:
         target_inst = instrument_id or self._archetype_config.instrument_id
         candidates: List[Decimal] = []
         if (
             self._risk_envelope is not None
-            and self._risk_envelope.initial_stop_price > Decimal("0")
+            and self._risk_envelope.initial_stop_price > Decimal(0)
         ):
             candidates.append(self._risk_envelope.initial_stop_price)
         elif (
             getattr(self._archetype_config, "_plan_initial_stop_price", None) is not None
-            and self._archetype_config._plan_initial_stop_price > Decimal("0")
+            and self._archetype_config._plan_initial_stop_price > Decimal(0)
         ):
             candidates.append(self._archetype_config._plan_initial_stop_price)
         if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
@@ -6201,7 +6182,7 @@ class BaseArchetypeStrategy(Strategy):
                     if hasattr(trig_px, "as_decimal")
                     else _to_decimal(trig_px, "0")
                 )
-                if trig_dec > Decimal("0"):
+                if trig_dec > Decimal(0):
                     candidates.append(trig_dec)
         if not candidates:
             return None
@@ -6212,8 +6193,8 @@ class BaseArchetypeStrategy(Strategy):
     def _replace_protective_stop_price(
         self,
         new_stop_price: float,
-        instrument_id: Optional[InstrumentId] = None,
-    ) -> Optional[str]:
+        instrument_id: InstrumentId | None = None,
+    ) -> str | None:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
         if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
@@ -6223,7 +6204,7 @@ class BaseArchetypeStrategy(Strategy):
         signed_pos = self._open_position_signed_qty(target_inst)
         abs_pos = abs(signed_pos)
         if (
-            abs_pos <= Decimal("0")
+            abs_pos <= Decimal(0)
             and (
                 instrument_id is None
                 or str(instrument_id) == str(self._archetype_config.instrument_id)
@@ -6231,19 +6212,19 @@ class BaseArchetypeStrategy(Strategy):
             and self._entry_filled_qty > 0.0
         ):
             abs_pos = Decimal(f"{self._entry_filled_qty:.6f}")
-        if not open_stops and (abs_pos <= Decimal("0") or not self._should_submit_protective_stop()):
+        if not open_stops and (abs_pos <= Decimal(0) or not self._should_submit_protective_stop()):
             return None
 
         desired_qty = abs_pos
-        if desired_qty <= Decimal("0") and open_stops:
+        if desired_qty <= Decimal(0) and open_stops:
             first_cid = str(getattr(open_stops[0], "client_order_id", "") or "")
             desired_qty = self._stop_qty_by_cid.get(
                 first_cid,
                 _to_decimal(getattr(open_stops[0], "quantity", 0), "0"),
             )
-        if desired_qty <= Decimal("0") and self._protective_stop_qty > 0.0:
+        if desired_qty <= Decimal(0) and self._protective_stop_qty > 0.0:
             desired_qty = Decimal(f"{self._protective_stop_qty:.6f}")
-        if desired_qty <= Decimal("0"):
+        if desired_qty <= Decimal(0):
             return None
 
         # Keep trailing stop ratchets strictly outside the current market to avoid in-the-market modify rejections.
@@ -6257,8 +6238,8 @@ class BaseArchetypeStrategy(Strategy):
         tick = float(self._resolve_tick_size(target_inst))
         fmt_new_stop = float(self._format_price(new_stop_price, target_inst).as_double())
         is_long_pos = (
-            signed_pos > Decimal("0")
-            if signed_pos != Decimal("0")
+            signed_pos > Decimal(0)
+            if signed_pos != Decimal(0)
             else self._archetype_config.plan_side == PlanSide.LONG
         )
         if latest_px > 0.0 and bar_close_px > 0.0:
@@ -6348,7 +6329,7 @@ class BaseArchetypeStrategy(Strategy):
                 )
                 return None
             self._active_protective_stops_by_inst[inst_key] = []
-            if desired_qty > Decimal("0"):
+            if desired_qty > Decimal(0):
                 self._fail_closed_unprotected_position(
                     target_inst=target_inst,
                     cid=None,
@@ -6396,7 +6377,7 @@ class BaseArchetypeStrategy(Strategy):
                 parent_entry_cid=f"rollover-{sym}",
             )
 
-        new_stop_cid: Optional[str] = None
+        new_stop_cid: str | None = None
         try:
             new_stop_cid = self._register_and_submit_protective_stop_order(
                 replacement_stop,
@@ -6414,7 +6395,7 @@ class BaseArchetypeStrategy(Strategy):
 
         if not new_stop_cid:
             self._active_protective_stops_by_inst[inst_key] = []
-            if desired_qty > Decimal("0"):
+            if desired_qty > Decimal(0):
                 self._fail_closed_unprotected_position(
                     target_inst=target_inst,
                     cid=old_cids_for_replace[-1] if old_cids_for_replace else None,
@@ -6442,7 +6423,8 @@ class BaseArchetypeStrategy(Strategy):
         *,
         enforce_monotonic_stop: bool = True,
     ) -> PlanRiskEnvelope:
-        """Applies a `RENEWED_ACTIVE` `PlanItemContract` in-place while enforcing monotonic
+        """
+        Applies a `RENEWED_ACTIVE` `PlanItemContract` in-place while enforcing monotonic
         stop-loss tightening when holding open exposure or preserving prior active stops
         (`new_stop >= current_stop` for LONG, `new_stop <= current_stop` for SHORT),
         and resets stale stops when flat (`enforce_monotonic_stop=False`).
@@ -6458,7 +6440,7 @@ class BaseArchetypeStrategy(Strategy):
             )
 
         has_open_exposure = (
-            self._open_position_signed_qty(cfg.instrument_id) != Decimal("0")
+            self._open_position_signed_qty(cfg.instrument_id) != Decimal(0)
         ) or bool(self._get_open_protective_stop_orders(cfg.instrument_id))
         if has_open_exposure and cfg.plan_side != new_env.side:
             raise ValueError(
@@ -6468,7 +6450,7 @@ class BaseArchetypeStrategy(Strategy):
         proposed_stop_dec = new_env.initial_stop_price
         if enforce_monotonic_stop or has_open_exposure:
             current_stop_dec = self._current_tightest_stop_price(cfg.instrument_id)
-            if current_stop_dec is not None and current_stop_dec > Decimal("0"):
+            if current_stop_dec is not None and current_stop_dec > Decimal(0):
                 if new_env.side == PlanSide.LONG:
                     tightened_stop_dec = max(current_stop_dec, proposed_stop_dec)
                 else:
@@ -6539,7 +6521,7 @@ class BaseArchetypeStrategy(Strategy):
                 self._trailing_stop_price = max(self._trailing_stop_price, tightened_float)
             else:
                 self._trailing_stop_price = min(self._trailing_stop_price, tightened_float)
-        elif self._open_position_signed_qty(cfg.instrument_id) != Decimal("0"):
+        elif self._open_position_signed_qty(cfg.instrument_id) != Decimal(0):
             self._trailing_stop_price = tightened_float
 
         if (
@@ -6553,7 +6535,8 @@ class BaseArchetypeStrategy(Strategy):
         return renewed_env
 
     def enter_carry_over_exit_only_mode(self) -> None:
-        """Transitions the strategy into `CARRY_OVER_EXIT_ONLY` mode: blocks new entries
+        """
+        Transitions the strategy into `CARRY_OVER_EXIT_ONLY` mode: blocks new entries
         while keeping protective stops, trailing stop ratchets, and exit signals active.
         """
         self._exit_only_mode = True
@@ -6562,12 +6545,13 @@ class BaseArchetypeStrategy(Strategy):
 
     def trigger_thesis_invalidated_exit(
         self,
-        reference_price: Optional[float] = None,
+        reference_price: float | None = None,
         *,
         execute_immediately: bool = True,
         reason_tag: str = "THESIS_INVALIDATED_EXIT",
-    ) -> Optional[str]:
-        """Transitions the strategy into `THESIS_INVALIDATED_EXIT` mode and triggers
+    ) -> str | None:
+        """
+        Transitions the strategy into `THESIS_INVALIDATED_EXIT` mode and triggers
         Two-Phase Safe Exit (`begin_safe_exit` -> cancel old stop leg -> submit `reduce_only=True` exit).
         """
         self._exit_only_mode = True
@@ -6597,7 +6581,7 @@ class BaseArchetypeStrategy(Strategy):
 
         signed_pos = self._open_position_signed_qty(target_inst)
         open_stops = self._get_open_protective_stop_orders(target_inst)
-        if signed_pos == Decimal("0") and not open_stops:
+        if signed_pos == Decimal(0) and not open_stops:
             return None
 
         self._notify_safe_exit_begin(sym)
@@ -6609,9 +6593,9 @@ class BaseArchetypeStrategy(Strategy):
         )
         if eff_ref <= 0.0 and self._risk_envelope is not None:
             env_ref = _to_decimal(getattr(self._risk_envelope, "reference_price", None), "0")
-            if env_ref > Decimal("0"):
+            if env_ref > Decimal(0):
                 eff_ref = float(env_ref)
-            elif self._risk_envelope.target_qty > Decimal("0"):
+            elif self._risk_envelope.target_qty > Decimal(0):
                 eff_ref = float(
                     self._risk_envelope.target_notional_usd / self._risk_envelope.target_qty
                 )
@@ -6642,7 +6626,7 @@ class BaseArchetypeStrategy(Strategy):
         ):
             signed_pos = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
-            if signed_pos != Decimal("0") or open_stops:
+            if signed_pos != Decimal(0) or open_stops:
                 self.trigger_thesis_invalidated_exit(
                     reference_price=reference_price if reference_price > 0.0 else None,
                     execute_immediately=True,
@@ -6660,11 +6644,11 @@ class BaseArchetypeStrategy(Strategy):
         order_side: OrderSide,
         reference_price: float,
         atr: float,
-        limit_price: Optional[float] = None,
-        quantity: Optional[Decimal | float] = None,
-        instrument_id: Optional[InstrumentId] = None,
-        stop_loss_price: Optional[float] = None,
-        tags: Optional[List[str]] = None,
+        limit_price: float | None = None,
+        quantity: Decimal | float | None = None,
+        instrument_id: InstrumentId | None = None,
+        stop_loss_price: float | None = None,
+        tags: List[str] | None = None,
     ) -> str:
         """Creates and submits a collared `LimitOrder` entry routed via `CollaredTwap` / `PreTradeRiskGate`."""
         target_inst = instrument_id or self._archetype_config.instrument_id
@@ -6739,7 +6723,7 @@ class BaseArchetypeStrategy(Strategy):
             stop_loss_price is None
             and self._should_submit_protective_stop()
             and self._risk_envelope is not None
-            and self._risk_envelope.initial_stop_price > Decimal("0")
+            and self._risk_envelope.initial_stop_price > Decimal(0)
         ):
             atr_mult = float(
                 _to_decimal(
@@ -6760,8 +6744,8 @@ class BaseArchetypeStrategy(Strategy):
             plan_ref_dec = (
                 self._risk_envelope.target_notional_usd
                 / self._risk_envelope.target_qty
-                if self._risk_envelope.target_qty > Decimal("0")
-                and self._risk_envelope.target_notional_usd > Decimal("0")
+                if self._risk_envelope.target_qty > Decimal(0)
+                and self._risk_envelope.target_notional_usd > Decimal(0)
                 else self._risk_envelope.reference_price
             )
             plan_ref_px = float(plan_ref_dec)
@@ -6808,7 +6792,7 @@ class BaseArchetypeStrategy(Strategy):
                 ref_dec = Decimal(f"{reference_price:.6f}")
                 plan_stop_dec = self._risk_envelope.initial_stop_price
                 if order_side == OrderSide.BUY:
-                    raw_floor_dec: Optional[Decimal] = None
+                    raw_floor_dec: Decimal | None = None
                     if ref_dec > plan_stop_dec:
                         raw_floor_dec = plan_stop_dec
                     elif plan_ref_dec > plan_stop_dec:
@@ -6829,10 +6813,10 @@ class BaseArchetypeStrategy(Strategy):
                             ):
                                 self._trailing_stop_price = float(stop_loss_price)
                 elif order_side == OrderSide.SELL:
-                    raw_ceil_dec: Optional[Decimal] = None
+                    raw_ceil_dec: Decimal | None = None
                     if ref_dec < plan_stop_dec:
                         raw_ceil_dec = plan_stop_dec
-                    elif Decimal("0") < plan_ref_dec < plan_stop_dec:
+                    elif Decimal(0) < plan_ref_dec < plan_stop_dec:
                         raw_ceil_dec = ref_dec + (plan_stop_dec - plan_ref_dec)
                     if raw_ceil_dec is not None:
                         eff_ceil_dec = raw_ceil_dec.quantize(
@@ -6859,7 +6843,7 @@ class BaseArchetypeStrategy(Strategy):
             if (
                 is_coherent_plan_env
                 and plan_ref_px > 0.0
-                and raw_qty_dec > Decimal("0")
+                and raw_qty_dec > Decimal(0)
                 and raw_qty_dec <= self._risk_envelope.approved_qty_cap
                 and abs(reference_price - plan_ref_px) > 1e-6
             ):
@@ -6924,6 +6908,8 @@ class BaseArchetypeStrategy(Strategy):
             except Exception:
                 signal_ts_ns = 0
 
+        twap_horizon = getattr(exec_spec, "twap_horizon_secs", 900) or 900.0
+        twap_interval = getattr(exec_spec, "twap_interval_secs", 60) or 60.0
         exec_params: Dict[str, str] = {
             "intent": "ENTRY",
             "reference_price": f"{reference_price:.6f}",
@@ -6933,6 +6919,8 @@ class BaseArchetypeStrategy(Strategy):
             "exec_algorithm": exec_spec.exec_algorithm.value,
             "trigger_policy": exec_spec.trigger_policy.value,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
+            "horizon_secs": str(float(twap_horizon)),
+            "interval_secs": str(float(twap_interval)),
         }
         if use_atr_collar:
             exec_params["daily_atr_14"] = f"{eff_daily_atr:.6f}"
@@ -6941,12 +6929,12 @@ class BaseArchetypeStrategy(Strategy):
             exec_params["signal_ts_ns"] = str(signal_ts_ns)
         if signal_ts_ns > 100_000_000_000_000_000:
             exec_params["evaluation_ts"] = datetime.fromtimestamp(
-                signal_ts_ns / 1e9, tz=timezone.utc
+                signal_ts_ns / 1e9, tz=UTC
             ).isoformat()
         if stop_loss_price is not None:
             exec_params["stop_loss_price"] = f"{float(stop_loss_price):.6f}"
-        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
-        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        active_item_id: str | None = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: str | None = getattr(self._archetype_config, "_plan_id", None)
         actor = self._resolve_telemetry_actor()
         backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
         if backend is not None and hasattr(backend, "get_plan_item"):
@@ -7012,7 +7000,7 @@ class BaseArchetypeStrategy(Strategy):
                 "entry_side": order_side,
                 "quantity": qty_obj,
                 "target_qty_dec": target_qty_dec,
-                "covered_qty_dec": Decimal("0"),
+                "covered_qty_dec": Decimal(0),
                 "initial_pos_qty_dec": initial_pos_qty_dec,
                 "stop_loss_price": float(stop_loss_price),
                 "parent_entry_cid": cid,
@@ -7025,7 +7013,7 @@ class BaseArchetypeStrategy(Strategy):
             "instrument_id": target_inst,
             "submitted_bar_seq": self._post_warmup_bar_seq,
             "target_qty_dec": target_qty_dec,
-            "filled_qty_dec": Decimal("0"),
+            "filled_qty_dec": Decimal(0),
         }
         self._submitted_order_ids.append(cid)
         tca_reg = self._resolve_tca_registry()
@@ -7123,27 +7111,27 @@ class BaseArchetypeStrategy(Strategy):
                 covered_qty_dec = (
                     _to_decimal(spec.get("covered_qty_dec"), "0")
                     if spec is not None
-                    else Decimal("0")
+                    else Decimal(0)
                 )
                 order_filled_qty = _to_decimal(
                     getattr(live_order, "filled_qty", 0), "0"
                 )
                 current_pos_qty_dec = abs(self._open_position_signed_qty(target_inst))
                 pos_delta_dec = max(
-                    Decimal("0"), current_pos_qty_dec - initial_pos_qty_dec
+                    Decimal(0), current_pos_qty_dec - initial_pos_qty_dec
                 )
-                if spec is not None and covered_qty_dec == Decimal("0") and (
+                if spec is not None and covered_qty_dec == Decimal(0) and (
                     status_str == "FILLED"
-                    or order_filled_qty > Decimal("0")
-                    or pos_delta_dec > Decimal("0")
+                    or order_filled_qty > Decimal(0)
+                    or pos_delta_dec > Decimal(0)
                 ):
                     target_qty_dec = _to_decimal(spec.get("target_qty_dec"), "0")
                     effective_fill_dec = (
                         order_filled_qty
-                        if order_filled_qty > Decimal("0")
+                        if order_filled_qty > Decimal(0)
                         else (
                             pos_delta_dec
-                            if pos_delta_dec > Decimal("0")
+                            if pos_delta_dec > Decimal(0)
                             else target_qty_dec
                         )
                     )
@@ -7165,7 +7153,7 @@ class BaseArchetypeStrategy(Strategy):
                         spec["covered_qty_dec"] = effective_fill_dec
                         if (
                             status_str == "FILLED"
-                            or target_qty_dec <= Decimal("0")
+                            or target_qty_dec <= Decimal(0)
                             or effective_fill_dec >= target_qty_dec
                         ):
                             self._pending_protective_stops.pop(cid, None)
@@ -7174,14 +7162,14 @@ class BaseArchetypeStrategy(Strategy):
 
     def _submit_entry(
         self,
-        order_side: Optional[OrderSide] = None,
-        reference_price: Optional[float] = None,
-        atr: Optional[float] = None,
-        limit_price: Optional[float] = None,
-        quantity: Optional[Decimal | float] = None,
-        instrument_id: Optional[InstrumentId] = None,
-        stop_loss_price: Optional[float] = None,
-        tags: Optional[List[str]] = None,
+        order_side: OrderSide | None = None,
+        reference_price: float | None = None,
+        atr: float | None = None,
+        limit_price: float | None = None,
+        quantity: Decimal | float | None = None,
+        instrument_id: InstrumentId | None = None,
+        stop_loss_price: float | None = None,
+        tags: List[str] | None = None,
         **kwargs: Any,
     ) -> str:
         target_inst = instrument_id or self._archetype_config.instrument_id
@@ -7209,12 +7197,12 @@ class BaseArchetypeStrategy(Strategy):
             env_ref = _to_decimal(
                 getattr(self._risk_envelope, "reference_price", None), "0"
             )
-            if env_ref > Decimal("0"):
+            if env_ref > Decimal(0):
                 raw_ref = float(env_ref)
             elif (
-                getattr(self._risk_envelope, "target_qty", Decimal("0")) > Decimal("0")
-                and getattr(self._risk_envelope, "target_notional_usd", Decimal("0"))
-                > Decimal("0")
+                getattr(self._risk_envelope, "target_qty", Decimal(0)) > Decimal(0)
+                and getattr(self._risk_envelope, "target_notional_usd", Decimal(0))
+                > Decimal(0)
             ):
                 raw_ref = float(
                     self._risk_envelope.target_notional_usd
@@ -7254,7 +7242,7 @@ class BaseArchetypeStrategy(Strategy):
                 else (
                     float(self._risk_envelope.initial_stop_price)
                     if self._risk_envelope is not None
-                    and self._risk_envelope.initial_stop_price > Decimal("0")
+                    and self._risk_envelope.initial_stop_price > Decimal(0)
                     else 0.0
                 )
             )
@@ -7296,7 +7284,7 @@ class BaseArchetypeStrategy(Strategy):
                 resolved_stop = float(self._stop_price)
             elif (
                 self._risk_envelope is not None
-                and self._risk_envelope.initial_stop_price > Decimal("0")
+                and self._risk_envelope.initial_stop_price > Decimal(0)
                 and (
                     (resolved_side == OrderSide.BUY and float(self._risk_envelope.initial_stop_price) < resolved_ref)
                     or (resolved_side == OrderSide.SELL and float(self._risk_envelope.initial_stop_price) > resolved_ref)
@@ -7319,9 +7307,9 @@ class BaseArchetypeStrategy(Strategy):
             if (
                 resolved_stop is not None
                 and self._risk_envelope is not None
-                and self._risk_envelope.target_qty > Decimal("0")
-                and self._risk_envelope.target_notional_usd > Decimal("0")
-                and self._risk_envelope.initial_stop_price > Decimal("0")
+                and self._risk_envelope.target_qty > Decimal(0)
+                and self._risk_envelope.target_notional_usd > Decimal(0)
+                and self._risk_envelope.initial_stop_price > Decimal(0)
             ):
                 plan_ref_px = float(
                     self._risk_envelope.target_notional_usd
@@ -7371,7 +7359,7 @@ class BaseArchetypeStrategy(Strategy):
         quantity: Decimal | float,
         reference_price: float,
         reason_tag: str,
-        signal_tags: Optional[List[str]] = None,
+        signal_tags: List[str] | None = None,
     ) -> str:
         qty_obj = self._format_quantity(abs(float(quantity)), instrument_id)
         exec_params = {
@@ -7381,8 +7369,8 @@ class BaseArchetypeStrategy(Strategy):
             "exit_reason": reason_tag,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
-        active_item_id: Optional[str] = getattr(self._archetype_config, "_plan_item_id", None)
-        active_plan_id: Optional[str] = getattr(self._archetype_config, "_plan_id", None)
+        active_item_id: str | None = getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id: str | None = getattr(self._archetype_config, "_plan_id", None)
         actor = self._resolve_telemetry_actor()
         backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
         if backend is not None and hasattr(backend, "get_plan_item"):
@@ -7468,15 +7456,15 @@ class BaseArchetypeStrategy(Strategy):
 
     def _submit_plan_gated_exit(
         self,
-        exit_side: Optional[OrderSide] = None,
-        quantity: Optional[Decimal | float] = None,
+        exit_side: OrderSide | None = None,
+        quantity: Decimal | float | None = None,
         reference_price: float = 0.0,
         reason_tag: str = "SIGNAL_EXIT",
-        instrument_id: Optional[InstrumentId] = None,
+        instrument_id: InstrumentId | None = None,
         *,
-        reason: Optional[str] = None,
-        signal_tags: Optional[List[str]] = None,
-    ) -> Optional[str]:
+        reason: str | None = None,
+        signal_tags: List[str] | None = None,
+    ) -> str | None:
         """Executes Two-Phase Safe Exit (or direct exit when no stop is open) via `PLAN_GATE`."""
         resolved_reason = str(reason or reason_tag or "SIGNAL_EXIT")
         is_emergency_exit = (
@@ -7514,11 +7502,11 @@ class BaseArchetypeStrategy(Strategy):
         sym = self._symbol_from_instrument_id(target_inst)
 
         signed_pos = self._open_position_signed_qty(target_inst)
-        had_open_position_in_cache = signed_pos != Decimal("0")
+        had_open_position_in_cache = signed_pos != Decimal(0)
         if exit_side is None:
-            if signed_pos < Decimal("0"):
+            if signed_pos < Decimal(0):
                 resolved_exit_side = OrderSide.BUY
-            elif signed_pos > Decimal("0"):
+            elif signed_pos > Decimal(0):
                 resolved_exit_side = OrderSide.SELL
             else:
                 resolved_exit_side = (
@@ -7531,7 +7519,7 @@ class BaseArchetypeStrategy(Strategy):
 
         if quantity is not None:
             resolved_qty_dec = abs(_to_decimal(quantity, "0"))
-        elif signed_pos != Decimal("0"):
+        elif signed_pos != Decimal(0):
             resolved_qty_dec = abs(signed_pos)
         elif (
             instrument_id is None
@@ -7580,7 +7568,7 @@ class BaseArchetypeStrategy(Strategy):
             "quantity": resolved_qty_dec,
             "initial_abs_pos_qty": abs(signed_pos),
             "had_open_position_in_cache": had_open_position_in_cache,
-            "stop_filled_qty_dec": Decimal("0"),
+            "stop_filled_qty_dec": Decimal(0),
             "reference_price": float(reference_price),
             "reason_tag": resolved_reason,
             "signal_tags": list(signal_tags or []),
@@ -7600,12 +7588,12 @@ class BaseArchetypeStrategy(Strategy):
     def _submit_exit(
         self,
         reason: str = "SIGNAL_EXIT",
-        exit_side: Optional[OrderSide] = None,
-        quantity: Optional[Decimal | float] = None,
+        exit_side: OrderSide | None = None,
+        quantity: Decimal | float | None = None,
         reference_price: float = 0.0,
-        instrument_id: Optional[InstrumentId] = None,
-        signal_tags: Optional[List[str]] = None,
-    ) -> Optional[str]:
+        instrument_id: InstrumentId | None = None,
+        signal_tags: List[str] | None = None,
+    ) -> str | None:
         return self._submit_plan_gated_exit(
             exit_side=exit_side,
             quantity=quantity,
