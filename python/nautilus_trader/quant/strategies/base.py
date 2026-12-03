@@ -1506,12 +1506,18 @@ class BaseArchetypeStrategy(Strategy):
                         exec_bar_type,
                         exc,
                     )
-            if hasattr(self, "subscribe_quote_ticks"):
-                try:
-                    self.subscribe_quote_ticks(self.instrument_id)
-                except Exception as exc:
+            try:
+                self.subscribe_quotes(self.instrument_id)
+            except Exception as exc:
+                if self._is_trader_registered():
+                    logger.warning(
+                        "Failed to subscribe_quotes on_start for %s: %s",
+                        self.instrument_id,
+                        exc,
+                    )
+                else:
                     logger.debug(
-                        "Skipping subscribe_quote_ticks on_start for %s (unattached harness): %s",
+                        "Skipping subscribe_quotes on_start for %s (unattached harness): %s",
                         self.instrument_id,
                         exc,
                     )
@@ -1705,15 +1711,14 @@ class BaseArchetypeStrategy(Strategy):
                             exec_bar_type,
                             exc,
                         )
-            if hasattr(self, "unsubscribe_quote_ticks"):
-                try:
-                    self.unsubscribe_quote_ticks(self.instrument_id)
-                except Exception as exc:
-                    logger.debug(
-                        "Skipping unsubscribe_quote_ticks on_stop for %s: %s",
-                        self.instrument_id,
-                        exc,
-                    )
+            try:
+                self.unsubscribe_quotes(self.instrument_id)
+            except Exception as exc:
+                logger.debug(
+                    "Skipping unsubscribe_quotes on_stop for %s: %s",
+                    self.instrument_id,
+                    exc,
+                )
             if hasattr(self, "unsubscribe_instrument_status"):
                 try:
                     self.unsubscribe_instrument_status(self.instrument_id)
@@ -1791,7 +1796,7 @@ class BaseArchetypeStrategy(Strategy):
             self._telemetry_actor_ref = None
             self._warmup_loader = None
 
-    def on_quote_tick(self, tick: Any) -> None:
+    def on_quote(self, tick: Any) -> None:
         if tick is None or self._in_warmup:
             return
         if self._thesis_invalidated and self._pending_thesis_exit:
