@@ -76,6 +76,65 @@ from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.contracts.models import TriggerPolicy
 from nautilus_trader.quant.contracts.models import default_limit_collar_atr_for_archetype
 from nautilus_trader.quant.contracts.models import rule_612_tick_size
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    ALPHA_SWING_CALIBRATION_LOOKBACK_BARS_15M as ALPHA_SWING_CALIBRATION_LOOKBACK_BARS_15M,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    ALPHA_SWING_CALIBRATION_LOOKBACK_SESSIONS as ALPHA_SWING_CALIBRATION_LOOKBACK_SESSIONS,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    AlphaSwingDailyEvent as AlphaSwingDailyEvent,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    AlphaSwingEventPlan as AlphaSwingEventPlan,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    AlphaSwingPlanRequest as AlphaSwingPlanRequest,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    materialize_15m_swing_events as materialize_15m_swing_events,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    normalize_equity_symbol as normalize_equity_symbol,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import (
+    plan_causal_alpha_swing_events as plan_causal_alpha_swing_events,
+)
+from nautilus_trader.quant.nodes.alpha_swing_events import resolve_event_window_plan_item
+from nautilus_trader.quant.nodes.alpha_swing_gates import (
+    MAX_VERIFIED_ALPHA_EXPECTANCY_PCT as MAX_VERIFIED_ALPHA_EXPECTANCY_PCT,
+)
+from nautilus_trader.quant.nodes.alpha_swing_gates import (
+    AlphaSwingRunOptions as AlphaSwingRunOptions,
+)
+from nautilus_trader.quant.nodes.alpha_swing_gates import (
+    AlphaSwingStressMetrics as AlphaSwingStressMetrics,
+)
+from nautilus_trader.quant.nodes.alpha_swing_gates import build_alpha_swing_audit_payload
+from nautilus_trader.quant.nodes.alpha_swing_gates import compute_session_clustered_benchmark_hurdle
+from nautilus_trader.quant.nodes.alpha_swing_gates import evaluate_h0_conditional_viability
+from nautilus_trader.quant.nodes.alpha_swing_panel import AlphaSwingPanelHooks
+from nautilus_trader.quant.nodes.alpha_swing_panel import BucketTaskInput
+from nautilus_trader.quant.nodes.alpha_swing_panel import assemble_quarterly_summary
+from nautilus_trader.quant.nodes.alpha_swing_panel import build_alpha_swing_candidate_grid
+from nautilus_trader.quant.nodes.alpha_swing_panel import build_alpha_swing_task_dict
+from nautilus_trader.quant.nodes.alpha_swing_panel import build_conditional_candidate_failures
+from nautilus_trader.quant.nodes.alpha_swing_panel import build_empty_cell_audit
+from nautilus_trader.quant.nodes.alpha_swing_panel import execute_corrupt_inactive_purge
+from nautilus_trader.quant.nodes.alpha_swing_panel import (
+    log_cell_calibration_outcome as _log_cell_calibration_outcome,
+)
+from nautilus_trader.quant.nodes.alpha_swing_panel import (
+    persist_failed_cell_audit as _persist_failed_cell_audit,
+)
+from nautilus_trader.quant.nodes.alpha_swing_panel import (
+    query_authoritative_1d_holdout_edge_pg as query_authoritative_1d_holdout_edge_pg,
+)
+from nautilus_trader.quant.nodes.alpha_swing_panel import resolve_panel_context_overrides
+from nautilus_trader.quant.nodes.alpha_swing_panel import run_alpha_swing_panel_calibration
+from nautilus_trader.quant.nodes.alpha_swing_panel import (
+    summarize_cell_calibration_outcome as _summarize_cell_calibration_outcome,
+)
 from nautilus_trader.quant.nodes.backtest_runner import MAX_LIMIT_COLLAR_MISSED_FILL_RATE
 from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
 from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
@@ -1372,6 +1431,20 @@ class FrozenRegimeParamTable:
         finally:
             conn.close()
 
+    def purge_corrupt_inactive_cells(self) -> int:
+        """Idempotently delete pre-0038 corrupt legacy `is_active = FALSE` rows."""
+        if not self._dsn or not str(self._dsn).strip().startswith(("postgresql://", "postgres://")):
+            return 0
+        conn = self._connect()
+        try:
+            with conn, conn.cursor() as cur:
+                deleted = execute_corrupt_inactive_purge(cur)
+        finally:
+            conn.close()
+        if deleted > 0:
+            logger.info("[FrozenRegimeParamTable] Purged %d pre-0038 corrupt inactive rows", deleted)
+        return deleted
+
     def upsert_failed_cell_audit(
         self,
         vol_bucket: VolBucket | str,
@@ -2539,6 +2612,7 @@ class ConditionalSwingEvent:
     end_ns: int
     horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS
     score: float = 0.0
+    benchmark_return_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -2549,12 +2623,40 @@ class _PanelCalibrationContext:
     bars_1m_by_symbol: Mapping[str, Sequence[Bar]] | None = None
     bars_1d_by_symbol: Mapping[str, Sequence[Bar]] | None = None
     alpha_scores_by_symbol: Mapping[str, Sequence[Tuple[int, float]]] | None = None
+    conditional_events: Tuple[ConditionalSwingEvent, ...] | None = None
+    verified_alpha_expectancy_pct: float | None = None
+    bucket_universe_symbol_count: int | None = None
     total_family_trials: int | None = None
     holding_horizon_sessions: int = DEFAULT_SWING_HORIZON_SESSIONS
     panel_staging_deferred: bool = False
     quarter_label: str | None = None
     as_of_date: date | None = None
     system_config: SystemConfig | None = None
+
+    @classmethod
+    def from_task(
+        cls,
+        task: Mapping[str, Any],
+        *,
+        panel_staging_deferred: bool = False,
+        quarter_label: str | None = None,
+        as_of_date: date | None = None,
+    ) -> _PanelCalibrationContext:
+        return cls(
+            execution_spec_grid=task["execution_spec_grid"],
+            bars_1m_by_symbol=task.get("bars_1m_by_symbol"),
+            bars_1d_by_symbol=task.get("bars_1d_by_symbol"),
+            alpha_scores_by_symbol=task.get("alpha_scores_by_symbol"),
+            conditional_events=task.get("conditional_events"),
+            verified_alpha_expectancy_pct=task.get("verified_alpha_expectancy_pct"),
+            bucket_universe_symbol_count=task.get("bucket_universe_symbol_count"),
+            total_family_trials=task.get("total_family_trials"),
+            holding_horizon_sessions=task.get("holding_horizon_sessions", DEFAULT_SWING_HORIZON_SESSIONS),
+            panel_staging_deferred=panel_staging_deferred,
+            quarter_label=quarter_label,
+            as_of_date=as_of_date,
+            system_config=task.get("system_config"),
+        )
 
 
 class CausalMarketMicrostructureEstimator:
@@ -2854,7 +2956,7 @@ class ConditionalSwingEventExtractor:
         alpha_lookup: Dict[str, List[Tuple[int, float]]] = {}
         if alpha_scores_by_symbol:
             for sym, seq in alpha_scores_by_symbol.items():
-                norm_s = str(sym).strip().upper().split(".", 1)[0]
+                norm_s = normalize_equity_symbol(sym)
                 alpha_lookup[norm_s] = sorted(
                     [(int(ts), float(sc)) for ts, sc in seq if math.isfinite(float(sc))],
                     key=lambda item: item[0],
@@ -2966,150 +3068,6 @@ class ConditionalSwingEventExtractor:
         return extracted
 
 
-def _summarize_cell_calibration_outcome(
-    res: RegimeCellCalibrationResult,
-    *,
-    bar_timeframe: str = "15m",
-) -> Dict[str, Any]:
-    """Build a compact, pickle-safe audit summary for logging and `is_active = FALSE` persistence."""
-    evals = list(res.evaluated_candidates or ())
-    if not evals:
-        return {
-            "bar_timeframe": bar_timeframe,
-            "failure_reasons": ["NO_CANDIDATES_EVALUATED"],
-            "pooled_sample_trades": 0,
-            "pooled_expectancy_r": 0.0,
-            "pooled_sharpe": 0.0,
-            "pooled_dsr": 0.0,
-            "stress_missed_fill_rate": 1.0,
-            "oos_event_count": 0,
-            "representative_params": {},
-            "evaluated_candidates_summary": [],
-        }
-
-    # Prefer the H0 / highest-trade-count candidate as representative audit baseline
-    rep = max(
-        evals,
-        key=lambda ev: (
-            1 if ev.execution_spec.trigger_policy == TriggerPolicy.FIRST_WINDOW_IMMEDIATE else 0,
-            int(ev.pooled_sample_trades),
-            float(ev.pooled_expectancy_r),
-            float(ev.pooled_sharpe),
-        ),
-    )
-    all_reasons: List[str] = []
-    seen_reasons: set[str] = set()
-    for ev in evals:
-        for r in ev.failure_reasons:
-            rs = str(r or "").strip()
-            if rs and rs not in seen_reasons:
-                seen_reasons.add(rs)
-                all_reasons.append(rs)
-    if not all_reasons and res.selected_record is None:
-        all_reasons.append("CALIBRATION_GATE_FAILED")
-
-    ev_summaries = [
-        {
-            "execution_spec": ev.execution_spec.to_dict(),
-            "passed": bool(ev.passed),
-            "pooled_sample_trades": int(ev.pooled_sample_trades),
-            "pooled_expectancy_r": round(float(ev.pooled_expectancy_r), 6),
-            "pooled_sharpe": round(float(ev.pooled_sharpe), 6),
-            "pooled_dsr": round(float(ev.pooled_dsr), 6),
-            "stress_missed_fill_rate": round(float(ev.stress_missed_fill_rate), 6),
-            "oos_event_count": int(ev.oos_event_count),
-            "failure_reasons": list(ev.failure_reasons),
-        }
-        for ev in evals
-    ]
-    eff_tf = str(rep.params.get("bar_timeframe") or bar_timeframe or "15m")
-    return {
-        "bar_timeframe": eff_tf,
-        "failure_reasons": all_reasons,
-        "pooled_sample_trades": int(rep.pooled_sample_trades),
-        "pooled_expectancy_r": float(rep.pooled_expectancy_r),
-        "pooled_sharpe": float(rep.pooled_sharpe),
-        "pooled_dsr": float(rep.pooled_dsr),
-        "stress_missed_fill_rate": float(rep.stress_missed_fill_rate),
-        "oos_event_count": int(rep.oos_event_count),
-        "independent_trading_days": int(res.independent_trading_days),
-        "retained_h0": bool(res.retained_h0),
-        "h0_retention_reason": str(res.h0_retention_reason or ""),
-        "representative_params": dict(rep.params or {}),
-        "evaluated_candidates_summary": ev_summaries,
-    }
-
-
-def _persist_failed_cell_audit(
-    param_table: Any,
-    *,
-    vol_bucket: VolBucket,
-    liq_bucket: LiqBucket,
-    dominant_style: str,
-    audit_summary: Mapping[str, Any],
-) -> None:
-    """Persist `is_active = FALSE` audit row if supported, falling back to `deactivate_cell`."""
-    if param_table is None:
-        return
-    if hasattr(param_table, "upsert_failed_cell_audit"):
-        param_table.upsert_failed_cell_audit(
-            vol_bucket,
-            liq_bucket,
-            dominant_style,
-            bar_timeframe=str(audit_summary.get("bar_timeframe") or "15m"),
-            failure_reasons=audit_summary.get("failure_reasons") or (),
-            pooled_sample_trades=int(audit_summary.get("pooled_sample_trades", 0)),
-            pooled_expectancy_r=float(audit_summary.get("pooled_expectancy_r", 0.0)),
-            pooled_sharpe=float(audit_summary.get("pooled_sharpe", 0.0)),
-            pooled_dsr=float(audit_summary.get("pooled_dsr", 0.0)),
-            stress_missed_fill_rate=float(audit_summary.get("stress_missed_fill_rate", 1.0)),
-            representative_params=audit_summary.get("representative_params"),
-            audit_payload={
-                "oos_event_count": int(audit_summary.get("oos_event_count", 0)),
-                "evaluated_candidates_summary": list(
-                    audit_summary.get("evaluated_candidates_summary") or ()
-                ),
-            },
-        )
-    elif hasattr(param_table, "deactivate_cell"):
-        param_table.deactivate_cell(vol_bucket, liq_bucket, dominant_style)
-
-
-def _log_cell_calibration_outcome(
-    *,
-    vol_bucket: VolBucket,
-    liq_bucket: LiqBucket,
-    dominant_style: str,
-    selected_record: FrozenRegimeParamRecord | None,
-    audit_summary: Mapping[str, Any],
-) -> None:
-    if selected_record is not None:
-        logger.info(
-            "[RegimeCalibrator] PASSED (%s, %s, %s): trades=%d E[R]=%.4f sharpe=%.4f dsr=%.4f missed=%.4f",
-            vol_bucket.value,
-            liq_bucket.value,
-            dominant_style,
-            int(selected_record.pooled_sample_trades),
-            float(selected_record.pooled_expectancy_r),
-            float(selected_record.pooled_sharpe),
-            float(selected_record.pooled_dsr),
-            float(selected_record.stress_missed_fill_rate),
-        )
-    else:
-        reasons = list(audit_summary.get("failure_reasons") or ("CALIBRATION_GATE_FAILED",))
-        logger.warning(
-            "[RegimeCalibrator] FAILED (%s, %s, %s) -> is_active=FALSE: trades=%d E[R]=%.4f sharpe=%.4f missed=%.4f reasons=%s",
-            vol_bucket.value,
-            liq_bucket.value,
-            dominant_style,
-            int(audit_summary.get("pooled_sample_trades", 0)),
-            float(audit_summary.get("pooled_expectancy_r", 0.0)),
-            float(audit_summary.get("pooled_sharpe", 0.0)),
-            float(audit_summary.get("stress_missed_fill_rate", 1.0)),
-            "; ".join(str(r) for r in reasons),
-        )
-
-
 def _run_panel_cell_calibration_task(
     task: Mapping[str, Any],
 ) -> Tuple[VolBucket, LiqBucket, str, StrategyArchetypeId, FrozenRegimeParamRecord | None, Dict[str, Any]]:
@@ -3141,21 +3099,16 @@ def _run_panel_cell_calibration_task(
         system_config=task.get("system_config"),
         min_independent_trading_days=task.get("min_independent_trading_days"),
     )
-    res = worker_calibrator.calibrate_regime_cell(
-        vol_bucket=task["vol_bucket"],
-        liq_bucket=task["liq_bucket"],
-        dominant_style=task["arch_id"],
-        symbol_bars=task["symbol_bars"],
-        candidate_param_grid=task["candidate_param_grid"],
-        raw_low_by_symbol_ts_ns=task["raw_low_by_symbol_ts_ns"],
-        persist=False,
-        execution_spec_grid=task["execution_spec_grid"],
-        bars_1m_by_symbol=task["bars_1m_by_symbol"],
-        bars_1d_by_symbol=task["bars_1d_by_symbol"],
-        alpha_scores_by_symbol=task["alpha_scores_by_symbol"],
-        total_family_trials=task["total_family_trials"],
-        holding_horizon_sessions=task["holding_horizon_sessions"],
-    )
+    worker_calibrator._pending_panel_context = _PanelCalibrationContext.from_task(task)
+    try:
+        res = worker_calibrator.calibrate_regime_cell(
+            vol_bucket=task["vol_bucket"], liq_bucket=task["liq_bucket"],
+            dominant_style=task["arch_id"], symbol_bars=task["symbol_bars"],
+            candidate_param_grid=task["candidate_param_grid"],
+            raw_low_by_symbol_ts_ns=task["raw_low_by_symbol_ts_ns"], persist=False,
+        )
+    finally:
+        worker_calibrator._pending_panel_context = None
     bar_tf_hint = str(
         task["candidate_param_grid"][0].get("bar_timeframe", "15m")
         if task.get("candidate_param_grid")
@@ -3256,7 +3209,7 @@ class OfflineRegimePanelCalibrator:
         execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
         cutoff_ts_ns: int | None = None,
     ) -> Tuple[PlanItemContract, Decimal]:
-        sym = str(symbol).strip().upper().split(".", 1)[0]
+        sym = normalize_equity_symbol(symbol)
         inst_id = str(params.get("instrument_id") or f"{sym}.{self._venue_name}").strip()
         bar_tf = str(params.get("bar_timeframe", "15m"))
         lookback_window = int(params.get("lookback_window", 20))
@@ -3521,14 +3474,14 @@ class OfflineRegimePanelCalibrator:
 
         if isinstance(symbol_bars, Mapping):
             bars_by_symbol: Dict[str, List[Bar]] = {
-                str(sym).strip().upper().split(".", 1)[0]: list(b_seq)
+                normalize_equity_symbol(sym): list(b_seq)
                 for sym, b_seq in symbol_bars.items()
                 if b_seq
             }
         else:
             bar_list = list(symbol_bars)
             inferred_sym = (
-                str(bar_list[0].bar_type.instrument_id).split(".", 1)[0].strip().upper()
+                normalize_equity_symbol(bar_list[0].bar_type.instrument_id)
                 if bar_list
                 else "SPY"
             )
@@ -3553,40 +3506,22 @@ class OfflineRegimePanelCalibrator:
             )
 
         pending_ctx = self._pending_panel_context
-        eff_exec_grid = execution_spec_grid or (
-            pending_ctx.execution_spec_grid if pending_ctx is not None else None
+        resolved = resolve_panel_context_overrides(
+            pending_ctx,
+            {
+                "execution_spec_grid": execution_spec_grid, "bars_1m_by_symbol": bars_1m_by_symbol,
+                "bars_1d_by_symbol": bars_1d_by_symbol, "alpha_scores_by_symbol": alpha_scores_by_symbol,
+                "conditional_events": conditional_events, "total_family_trials": total_family_trials,
+                "holding_horizon_sessions": holding_horizon_sessions, "quarter_label": quarter_label,
+                "as_of_date": as_of_date, "system_config": system_config,
+            },
+            (DEFAULT_SWING_HORIZON_SESSIONS, self._system_config),
         )
-        eff_bars_1m = bars_1m_by_symbol or (
-            pending_ctx.bars_1m_by_symbol if pending_ctx is not None else None
-        )
-        eff_bars_1d = bars_1d_by_symbol or (
-            pending_ctx.bars_1d_by_symbol if pending_ctx is not None else None
-        )
-        eff_alpha = alpha_scores_by_symbol or (
-            pending_ctx.alpha_scores_by_symbol if pending_ctx is not None else None
-        )
-        eff_family_trials = total_family_trials if total_family_trials is not None else (
-            pending_ctx.total_family_trials if pending_ctx is not None else None
-        )
-        eff_horizon_sess = (
-            pending_ctx.holding_horizon_sessions
-            if pending_ctx is not None and holding_horizon_sessions == DEFAULT_SWING_HORIZON_SESSIONS
-            else holding_horizon_sessions
-        )
-        eff_quarter_label = quarter_label or (
-            pending_ctx.quarter_label if pending_ctx is not None else None
-        )
-        eff_as_of_date = as_of_date or (
-            pending_ctx.as_of_date if pending_ctx is not None else None
-        )
-        eff_sys_cfg = (
-            system_config
-            or (pending_ctx.system_config if pending_ctx is not None else None)
-            or self._system_config
-        )
-        panel_staging_deferred = (
-            bool(pending_ctx.panel_staging_deferred) if pending_ctx is not None else False
-        )
+        eff_exec_grid, eff_bars_1m, eff_bars_1d = resolved["execution_spec_grid"], resolved["bars_1m_by_symbol"], resolved["bars_1d_by_symbol"]
+        eff_alpha, eff_cond_events = resolved["alpha_scores_by_symbol"], resolved["conditional_events"]
+        eff_family_trials, eff_horizon_sess = resolved["total_family_trials"], resolved["holding_horizon_sessions"]
+        eff_quarter_label, eff_as_of_date = resolved["quarter_label"], resolved["as_of_date"]
+        eff_sys_cfg, panel_staging_deferred = resolved["system_config"], resolved["panel_staging_deferred"]
 
         has_custom_exec_in_grid = any("execution_spec" in cand for cand in grid)
         use_legacy_direct_grid = (
@@ -3594,7 +3529,7 @@ class OfflineRegimePanelCalibrator:
             or (
                 candidate_param_grid is not None
                 and eff_exec_grid is None
-                and conditional_events is None
+                and eff_cond_events is None
                 and eff_bars_1m is None
                 and eff_bars_1d is None
                 and eff_alpha is None
@@ -3616,7 +3551,7 @@ class OfflineRegimePanelCalibrator:
                 bars_1m_by_symbol=eff_bars_1m,
                 bars_1d_by_symbol=eff_bars_1d,
                 alpha_scores_by_symbol=eff_alpha,
-                conditional_events=conditional_events,
+                conditional_events=eff_cond_events,
                 total_family_trials=eff_family_trials,
                 holding_horizon_sessions=eff_horizon_sess,
                 quarter_label=eff_quarter_label,
@@ -3838,6 +3773,9 @@ class OfflineRegimePanelCalibrator:
         - Empirical Breiman 1-SE `H0` hysteresis (`mean_delta_r > by_fdr_hurdle_delta_r + effective_se`).
         - L2 human approval staging (`PENDING_APPROVAL`): never silently overwrites live active table.
         """
+        p_ctx = self._pending_panel_context
+        ctx_verified_edge = p_ctx.verified_alpha_expectancy_pct if p_ctx is not None else None
+        ctx_univ_cnt = p_ctx.bucket_universe_symbol_count if p_ctx is not None else None
         eff_sys_cfg = system_config if system_config is not None else self._system_config
         sig_alpha = resolve_significance_alpha(eff_sys_cfg)
         min_indep_days = (
@@ -3854,7 +3792,7 @@ class OfflineRegimePanelCalibrator:
         daily_bars_map: Dict[str, List[Bar]] = {}
 
         for sym, seq in bars_by_symbol.items():
-            norm_sym = str(sym).strip().upper().split(".", 1)[0]
+            norm_sym = normalize_equity_symbol(sym)
             all_b: List[Bar] = list(seq)
             if bars_1m_by_symbol and norm_sym in bars_1m_by_symbol:
                 all_b.extend(bars_1m_by_symbol[norm_sym])
@@ -3898,12 +3836,12 @@ class OfflineRegimePanelCalibrator:
         if conditional_events is not None:
             for item_ev in conditional_events:
                 if isinstance(item_ev, ConditionalSwingEvent):
-                    ev_sym = item_ev.symbol.strip().upper().split(".", 1)[0]
+                    ev_sym = normalize_equity_symbol(item_ev.symbol)
                     if ev_sym in dual_bars_map and item_ev.end_ns >= item_ev.start_ns:
                         events.append(replace(item_ev, symbol=ev_sym))
                 elif isinstance(item_ev, (tuple, list)):
                     if len(item_ev) == 3:
-                        ev_sym = str(item_ev[0]).strip().upper().split(".", 1)[0]
+                        ev_sym = normalize_equity_symbol(item_ev[0])
                         s_ns = _to_epoch_ns(item_ev[1], 0)
                         e_ns = _to_epoch_ns(item_ev[2], 0)
                         if ev_sym in dual_bars_map and e_ns >= s_ns > 0:
@@ -4071,12 +4009,8 @@ class OfflineRegimePanelCalibrator:
                 execution_spec=es,
                 cutoff_ts_ns=max(0, int(ev.start_ns) - 1),
             )
-            win_valid_dt = datetime.fromtimestamp(
-                ev.end_ns / 1_000_000_000.0, tz=UTC
-            ) + timedelta(days=1)
-            win_item = replace(
-                base_item,
-                risk_envelope=replace(base_item.risk_envelope, valid_until=win_valid_dt),
+            win_item = resolve_event_window_plan_item(
+                base_item, ev, arch_id, primary_step_ns, verified_edge=ctx_verified_edge,
             )
             max_warmup_prim = max(int(win_item.strategy_config.lookback_window) * 3, 120)
             pre_prim = [b for b in sym_prim if int(b.ts_init) < ev.start_ns]
@@ -4355,6 +4289,14 @@ class OfflineRegimePanelCalibrator:
                     effective_trials=eff_family_trials,
                 )
 
+            hurdle_info = (
+                compute_session_clustered_benchmark_hurdle(
+                    oos_events_all, oos_items_by_spec[h0_key], oos_filled_by_spec[h0_key], ev_dates,
+                )
+                if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
+                else (0.0, 0.0, False)
+            )
+            eff_hurdle_r = hurdle_info[0]
             # Identify statistically significant non-H0 timing candidates clearing >=60 days, BY-FDR & H0 hysteresis
             qualifying_non_h0: List[Dict[str, Any]] = []
             any_by_passed_blocked_by_hysteresis = False
@@ -4367,7 +4309,7 @@ class OfflineRegimePanelCalibrator:
                 base_eligible = (
                     independent_trading_days >= min_indep_days
                     and st["filled_count"] >= self._min_pooled_sample_trades
-                    and st["mean_r"] > 0.0
+                    and st["mean_r"] > eff_hurdle_r
                     and st["mean_delta_r"] > 0.0
                     and st["t_nw"] >= r_stats.t_alpha_crit
                     and st["by_passed"]
@@ -4421,16 +4363,11 @@ class OfflineRegimePanelCalibrator:
                 h0_st = stats_by_spec_key[h0_key]
                 h0_rep = _run_conditional_stress_for_spec(h0_spec)
                 stress_reports_by_key[h0_key] = h0_rep
-                h0_rep_missed = (
-                    float(h0_rep.limit_collar_missed_fill_result.observed_value)
-                    if h0_rep.limit_collar_missed_fill_result is not None
-                    else h0_st["missed_rate"]
-                )
-                if (
-                    h0_rep.passed
-                    and h0_st["filled_count"] >= self._min_pooled_sample_trades
-                    and h0_st["mean_r"] > 0.0
-                    and h0_rep_missed <= self._max_missed_fill_rate + 1e-9
+                if evaluate_h0_conditional_viability(
+                    h0_st,
+                    h0_rep,
+                    hurdle_info,
+                    (self._min_pooled_sample_trades, self._max_missed_fill_rate, independent_trading_days, min_indep_days),
                 ):
                     chosen_stat = h0_st
                     chosen_stress_report = h0_rep
@@ -4443,44 +4380,14 @@ class OfflineRegimePanelCalibrator:
                 r_stats = st["delta_stats"]
                 rep = stress_reports_by_key.get(s_key)
                 is_chosen = chosen_stat is not None and _spec_key(chosen_stat["spec"]) == s_key
-                eff_missed = (
-                    float(rep.limit_collar_missed_fill_result.observed_value)
-                    if rep is not None and rep.limit_collar_missed_fill_result is not None
-                    else float(st["missed_rate"])
-                )
                 filled_trades = int(st["filled_count"])
-                fail_list: List[str] = []
-                if filled_trades < self._min_pooled_sample_trades:
-                    fail_list.append(
-                        f"Insufficient filled OOS trades={filled_trades} < {self._min_pooled_sample_trades}"
-                    )
-                if st["mean_r"] <= 0.0:
-                    fail_list.append(f"Non-positive OOS mean_r={st['mean_r']:.4f}")
-                if s_key != h0_key:
-                    if independent_trading_days < min_indep_days:
-                        fail_list.append(
-                            f"INSUFFICIENT_INDEPENDENT_TRADING_DAYS: {independent_trading_days} < {min_indep_days}"
-                        )
-                    if st["mean_delta_r"] <= 0.0:
-                        fail_list.append(f"delta_vs_H0={st['mean_delta_r']:.4f} <= 0.0")
-                    if st["t_nw"] < r_stats.t_alpha_crit:
-                        fail_list.append(
-                            f"t_clustered={st['t_nw']:.3f} < t_crit({sig_alpha:.2f})={r_stats.t_alpha_crit:.3f}"
-                        )
-                    if not st["by_passed"]:
-                        fail_list.append(f"BY-FDR q={st['by_q']:.4f} > {sig_alpha:.2f}")
-                    if not st["cleared_h0_hysteresis"]:
-                        hurdle_total = r_stats.by_fdr_hurdle_delta_r + r_stats.h0_hysteresis_margin_r
-                        fail_list.append(
-                            f"H0_HYSTERESIS_NOT_CLEARED: delta={st['mean_delta_r']:.4f} <= "
-                            f"hurdle+1SE={hurdle_total:.4f}"
-                        )
-                if eff_missed > self._max_missed_fill_rate + 1e-9:
-                    fail_list.append(
-                        f"missed_fill_rate={eff_missed:.4f} > {self._max_missed_fill_rate:.2f}"
-                    )
-                if rep is not None and not rep.passed:
-                    fail_list.extend(rep.failure_reasons)
+                fail_list, eff_missed = build_conditional_candidate_failures(
+                    (s_key, h0_key),
+                    st,
+                    rep,
+                    hurdle_info,
+                    (self._min_pooled_sample_trades, self._max_missed_fill_rate, independent_trading_days, min_indep_days, sig_alpha),
+                )
 
                 eff_se_out = float(r_stats.effective_se) if math.isfinite(float(r_stats.effective_se)) else 0.0
                 hurdle_out = (
@@ -4543,6 +4450,15 @@ class OfflineRegimePanelCalibrator:
                             "effective_trials": int(eff_family_trials),
                             "spec_grid_size": len(raw_exec_list),
                             "reports": [chosen_stress_report.to_dict()],
+                            **(
+                                {
+                                    "alpha_swing_audit": build_alpha_swing_audit_payload(
+                                        hurdle_info, float(st["mean_r"]), ctx_verified_edge, ctx_univ_cnt,
+                                    ),
+                                }
+                                if arch_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION
+                                else {}
+                            ),
                         },
                         calibrated_at=datetime.now(tz=UTC),
                         execution_spec=es,
@@ -4919,7 +4835,7 @@ class OfflineRegimePanelCalibrator:
 
         sym_to_col: Dict[str, int] = {}
         for idx, s in enumerate(symbols[:n_sym]):
-            norm_s = str(s).strip().upper().split(".", 1)[0]
+            norm_s = normalize_equity_symbol(s)
             if norm_s and norm_s not in sym_to_col:
                 sym_to_col[norm_s] = idx
 
@@ -4928,7 +4844,7 @@ class OfflineRegimePanelCalibrator:
         raw_low_out: Dict[str, Dict[int, float]] = {}
 
         for sym in target_symbols:
-            norm_s = str(sym).strip().upper().split(".", 1)[0]
+            norm_s = normalize_equity_symbol(sym)
             j = sym_to_col.get(norm_s)
             if j is None:
                 continue
@@ -5247,18 +5163,7 @@ class OfflineRegimePanelCalibrator:
         )
         if partitioned is None:
             return 0
-        (
-            candidates_by_cell,
-            bar_slice,
-            bar_spec_str,
-            step_ns,
-            closes,
-            opens,
-            highs,
-            lows,
-            volumes,
-            raw_lows,
-        ) = partitioned
+        candidates_by_cell, bar_slice, _, step_ns = partitioned[:4]
         eff_horizon_sessions = max(1, int(holding_horizon_sessions))
         allowed_cells: set[Tuple[VolBucket, LiqBucket, StrategyArchetypeId]] | None = None
         allowed_buckets: set[Tuple[VolBucket, LiqBucket]] | None = None
@@ -5306,51 +5211,37 @@ class OfflineRegimePanelCalibrator:
             return 0
 
         ts_ns_arr = _build_monotonic_ts_ns(list(timestamps)[-bar_slice:], step_ns=step_ns)
-        bucket_bars: Dict[Tuple[VolBucket, LiqBucket], Dict[str, List[Bar]]] = {}
-        raw_low_by_sym: Dict[str, Dict[int, float]] = {}
-        selected_syms_set: set[str] = set()
-
+        chosen_by_bucket: Dict[Tuple[VolBucket, LiqBucket], List[str]] = {}
+        all_chosen_syms: set[str] = set()
         for (vb, lb), cell_cands in candidates_by_cell.items():
             if allowed_buckets is not None and (vb, lb) not in allowed_buckets:
                 continue
-            chosen = _select_sector_stratified_candidates(cell_cands, max(1, int(max_symbols_per_bucket)))
+            syms_b = [
+                sym for _j, sym in _select_sector_stratified_candidates(
+                    cell_cands, max(1, int(max_symbols_per_bucket)),
+                )
+            ]
+            chosen_by_bucket[(vb, lb)] = syms_b
+            all_chosen_syms.update(syms_b)
+        built_bars, built_raw = self._build_symbol_bars_from_matrices(
+            panel_matrices=panel_matrices,
+            symbols=symbols,
+            timestamps=timestamps,
+            target_symbols=sorted(all_chosen_syms),
+            bar_timeframe=tf_norm,
+            max_bars=bar_slice,
+        )
+        bucket_bars: Dict[Tuple[VolBucket, LiqBucket], Dict[str, List[Bar]]] = {}
+        raw_low_by_sym: Dict[str, Dict[int, float]] = {}
+        selected_syms_set: set[str] = set()
+        for (vb, lb), syms_b in chosen_by_bucket.items():
             cell_map = bucket_bars.setdefault((vb, lb), {})
-            for j, sym in chosen:
-                bt = BarType.from_str(f"{sym}.{self._venue_name}-{bar_spec_str}")
-                sym_bar_list: List[Bar] = []
-                sym_raw_low_map: Dict[int, float] = {}
-                for t_idx in range(bar_slice):
-                    c_px = float(closes[t_idx, j])
-                    if not np.isfinite(c_px) or c_px <= 0.0:
-                        continue
-                    px_tick = float(rule_612_tick_size(Decimal(f"{c_px:.6f}")))
-                    px_prec = 4 if px_tick < float(PENNY_TICK_RULE_612) else 2
-                    o_raw = float(opens[t_idx, j])
-                    o_px = o_raw if (np.isfinite(o_raw) and o_raw > 0.0) else c_px
-                    h_raw = float(highs[t_idx, j])
-                    h_px = max(o_px, c_px, h_raw if (np.isfinite(h_raw) and h_raw > 0.0) else c_px)
-                    l_raw = float(lows[t_idx, j])
-                    l_px = max(px_tick, min(o_px, c_px, l_raw if (np.isfinite(l_raw) and l_raw > 0.0) else c_px))
-                    v_qty = max(1, int(round(float(volumes[t_idx, j])))) if np.isfinite(volumes[t_idx, j]) else 100
-                    ts_ns = ts_ns_arr[t_idx]
-                    sym_bar_list.append(
-                        Bar(
-                            bar_type=bt,
-                            open=Price(o_px, px_prec),
-                            high=Price(h_px, px_prec),
-                            low=Price(l_px, px_prec),
-                            close=Price(c_px, px_prec),
-                            volume=Quantity.from_int(v_qty),
-                            ts_event=ts_ns,
-                            ts_init=ts_ns,
-                        )
-                    )
-                    r_lo = float(raw_lows[t_idx, j]) if np.isfinite(raw_lows[t_idx, j]) else l_px
-                    sym_raw_low_map[(str(bt), ts_ns)] = min(l_px, max(px_tick, r_lo))
-                if len(sym_bar_list) >= 30:
-                    cell_map[sym] = sym_bar_list
-                    raw_low_by_sym[sym] = sym_raw_low_map
-                    selected_syms_set.add(sym)
+            for sym in syms_b:
+                norm_s = normalize_equity_symbol(sym)
+                if len(built_bars.get(norm_s, ())) >= 30:
+                    cell_map[norm_s] = built_bars[norm_s]
+                    raw_low_by_sym[norm_s] = built_raw[norm_s]
+                    selected_syms_set.add(norm_s)
 
         selected_syms_list = sorted(selected_syms_set)
         bars_1m_by_sym: Dict[str, List[Bar]] | None = None
@@ -5386,7 +5277,7 @@ class OfflineRegimePanelCalibrator:
             if isinstance(raw_alpha, Mapping):
                 alpha_scores_by_sym = {}
                 for sym, seq in raw_alpha.items():
-                    norm_s = str(sym).strip().upper().split(".", 1)[0]
+                    norm_s = normalize_equity_symbol(sym)
                     if norm_s in selected_syms_set and seq:
                         alpha_scores_by_sym[norm_s] = [
                             (_to_epoch_ns(ts_v, ts_ns_arr[0]), float(sc_v))
@@ -5403,7 +5294,7 @@ class OfflineRegimePanelCalibrator:
                     a_ts_ns = _build_monotonic_ts_ns(a_ts_raw[-a_t:], step_ns=a_step)
                     alpha_mat = alpha_arr[-a_t:]
                     sym_col_a = {
-                        str(s).strip().upper().split(".", 1)[0]: idx
+                        normalize_equity_symbol(s): idx
                         for idx, s in enumerate(a_syms[: alpha_mat.shape[1]])
                     }
                     alpha_scores_by_sym = {}
@@ -5420,15 +5311,7 @@ class OfflineRegimePanelCalibrator:
                             alpha_scores_by_sym[norm_s] = pts
 
         persisted_count = 0
-        runner_config = {
-            "starting_capital_usd": getattr(self._runner, "_starting_capital_usd", Decimal("100000.00")),
-            "effective_trials": getattr(self._runner, "_effective_trials", 1),
-            "fee_schedule": getattr(self._runner, "_fee_schedule", None),
-            "market_impact_spec": getattr(self._runner, "_market_impact_spec", None),
-            "explicit_half_spread_bps": getattr(self._runner, "_explicit_half_spread_bps", None),
-            "explicit_impact_y": getattr(self._runner, "_explicit_impact_y", None),
-            "system_config": getattr(self._runner, "_system_config", None),
-        }
+        runner_config = self._snapshot_runner_config()
         cell_tasks: List[Dict[str, Any]] = []
 
         for vb in all_vol_buckets:
@@ -5439,40 +5322,16 @@ class OfflineRegimePanelCalibrator:
                 if not sym_map:
                     for arch_id in target_panel_archetypes:
                         if allowed_cells is None or (vb, lb, arch_id) in allowed_cells:
-                            empty_audit = {
-                                "bar_timeframe": tf_norm,
-                                "failure_reasons": [
-                                    f"EMPTY_REGIME_BUCKET: 0 symbols classified into ({vb.value}, {lb.value})"
-                                ],
-                                "pooled_sample_trades": 0,
-                                "pooled_expectancy_r": 0.0,
-                                "pooled_sharpe": 0.0,
-                                "pooled_dsr": 0.0,
-                                "stress_missed_fill_rate": 1.0,
-                                "oos_event_count": 0,
-                                "representative_params": {},
-                                "evaluated_candidates_summary": [],
-                            }
-                            if persist and self._param_table is not None:
-                                existing_active = (
-                                    self._param_table.get_frozen_params(vb, lb, arch_id.value)
-                                    if hasattr(self._param_table, "get_frozen_params")
-                                    else None
-                                )
-                                if existing_active is None:
-                                    _persist_failed_cell_audit(
-                                        self._param_table,
-                                        vol_bucket=vb,
-                                        liq_bucket=lb,
-                                        dominant_style=arch_id.value,
-                                        audit_summary=empty_audit,
-                                    )
+                            empty_audit = build_empty_cell_audit(
+                                tf_norm,
+                                f"EMPTY_REGIME_BUCKET: 0 symbols classified into ({vb.value}, {lb.value})",
+                            )
+                            self._apply_panel_cell_persistence(
+                                (vb, lb, arch_id.value), None, empty_audit, persist=persist,
+                            )
                             _log_cell_calibration_outcome(
-                                vol_bucket=vb,
-                                liq_bucket=lb,
-                                dominant_style=arch_id.value,
-                                selected_record=None,
-                                audit_summary=empty_audit,
+                                vol_bucket=vb, liq_bucket=lb, dominant_style=arch_id.value,
+                                selected_record=None, audit_summary=empty_audit,
                             )
                     continue
 
@@ -5571,17 +5430,7 @@ class OfflineRegimePanelCalibrator:
             is OfflineRegimePanelCalibrator.calibrate_regime_cell
         )
         max_workers = min(3, os.cpu_count() or 1)
-        can_parallelize_in_workers = (
-            type(self._runner) is IsomorphicBacktestRunner
-            and type(self._falsifier) is StressFalsifier
-            and is_default_cell_calibrator
-            and getattr(self._runner.run_backtest, "__func__", None)
-            is IsomorphicBacktestRunner.run_backtest
-            and getattr(self._falsifier.run_falsification, "__func__", None)
-            is StressFalsifier.run_falsification
-            and getattr(self._falsifier.run_conditional_swing_falsification, "__func__", None)
-            is StressFalsifier.run_conditional_swing_falsification
-        )
+        can_parallelize_in_workers = self._can_parallelize_workers(is_default_cell_calibrator)
 
         collected_results: List[RegimeCellCalibrationResult] = []
         departing_records: List[FrozenRegimeParamRecord] = []
@@ -5599,41 +5448,17 @@ class OfflineRegimePanelCalibrator:
                 try:
                     for fut in concurrent.futures.as_completed(futures):
                         vb, lb, style_key, arch_id, selected_record, audit_summary = fut.result()
-                        if persist and self._param_table is not None:
-                            existing_active = (
-                                self._param_table.get_frozen_params(vb, lb, style_key)
-                                if hasattr(self._param_table, "get_frozen_params")
-                                else None
-                            )
-                            if selected_record is not None:
-                                if records_differ_from_active(selected_record, existing_active):
-                                    departing_records.append(selected_record)
-                            elif existing_active is None:
-                                _persist_failed_cell_audit(
-                                    self._param_table,
-                                    vol_bucket=vb,
-                                    liq_bucket=lb,
-                                    dominant_style=style_key,
-                                    audit_summary=audit_summary,
-                                )
-                        _log_cell_calibration_outcome(
-                            vol_bucket=vb,
-                            liq_bucket=lb,
-                            dominant_style=style_key,
-                            selected_record=selected_record,
-                            audit_summary=audit_summary,
+                        dep = self._apply_panel_cell_persistence(
+                            (vb, lb, style_key), selected_record, audit_summary, persist=persist,
                         )
-                        cell_res = RegimeCellCalibrationResult(
-                            vol_bucket=vb,
-                            liq_bucket=lb,
-                            dominant_style=style_key,
-                            archetype_id=arch_id,
-                            selected_record=selected_record,
-                            evaluated_candidates=(),
-                            persisted=False,
-                            independent_trading_days=int(audit_summary.get("independent_trading_days", 0)),
-                            retained_h0=bool(audit_summary.get("retained_h0", True)),
-                            h0_retention_reason=str(audit_summary.get("h0_retention_reason", "")),
+                        if dep is not None:
+                            departing_records.append(dep)
+                        _log_cell_calibration_outcome(
+                            vol_bucket=vb, liq_bucket=lb, dominant_style=style_key,
+                            selected_record=selected_record, audit_summary=audit_summary,
+                        )
+                        cell_res = self._build_worker_cell_result(
+                            (vb, lb, style_key, arch_id, selected_record, audit_summary),
                         )
                         collected_results.append(cell_res)
                         if on_cell_complete is not None:
@@ -5670,68 +5495,39 @@ class OfflineRegimePanelCalibrator:
                     self._pending_panel_context = None
 
                 if is_default_cell_calibrator:
-                    if persist and self._param_table is not None:
-                        existing_active = (
-                            self._param_table.get_frozen_params(
-                                res.vol_bucket, res.liq_bucket, res.dominant_style
-                            )
-                            if hasattr(self._param_table, "get_frozen_params")
-                            else None
-                        )
-                        if res.selected_record is not None:
-                            if records_differ_from_active(res.selected_record, existing_active):
-                                departing_records.append(res.selected_record)
-                        elif existing_active is None:
-                            audit_summary = _summarize_cell_calibration_outcome(res, bar_timeframe=tf_norm)
-                            _persist_failed_cell_audit(
-                                self._param_table,
-                                vol_bucket=res.vol_bucket,
-                                liq_bucket=res.liq_bucket,
-                                dominant_style=res.dominant_style,
-                                audit_summary=audit_summary,
-                            )
+                    audit_summary = (
+                        _summarize_cell_calibration_outcome(res, bar_timeframe=tf_norm)
+                        if res.selected_record is None
+                        else {}
+                    )
+                    dep = self._apply_panel_cell_persistence(
+                        (res.vol_bucket, res.liq_bucket, res.dominant_style),
+                        res.selected_record,
+                        audit_summary,
+                        persist=persist,
+                    )
+                    if dep is not None:
+                        departing_records.append(dep)
                 elif res.persisted:
                     persisted_count += 1
                 collected_results.append(res)
                 if on_cell_complete is not None:
                     on_cell_complete(res)
 
-        if (
-            is_default_cell_calibrator
-            and persist
-            and self._param_table is not None
-            and departing_records
-        ):
-            staged_prop = self._param_table.stage_quarterly_proposal(
-                departing_records,
-                quarter_label=eff_quarter,
-                as_of_date=eff_as_of,
-                metadata={
-                    "source": "calibrate_from_panel_matrices",
-                    "bar_timeframe": tf_norm,
-                    "cells_evaluated": len(collected_results),
-                    "cells_departing_active": len(departing_records),
-                    "significance_alpha": float(resolve_significance_alpha(eff_sys_cfg)),
-                    "min_independent_trading_days": int(eff_min_days),
-                },
-            )
-            self._last_staged_proposal = staged_prop
-            persisted_count = len(departing_records)
-            departing_keys = {
-                (r.vol_bucket, r.liq_bucket, r.archetype_id) for r in departing_records
+        if is_default_cell_calibrator and persist and departing_records:
+            staged_meta = {
+                "source": "calibrate_from_panel_matrices",
+                "bar_timeframe": tf_norm,
+                "cells_evaluated": len(collected_results),
+                "cells_departing_active": len(departing_records),
+                "significance_alpha": float(resolve_significance_alpha(eff_sys_cfg)),
+                "min_independent_trading_days": int(eff_min_days),
             }
-            collected_results = [
-                (
-                    replace(
-                        r,
-                        staged_proposal_id=staged_prop.proposal_id,
-                        staged_proposal=staged_prop,
-                    )
-                    if (r.vol_bucket, r.liq_bucket, r.archetype_id) in departing_keys
-                    else r
-                )
-                for r in collected_results
-            ]
+            staged_prop, collected_results = self._stage_panel_departures(
+                departing_records, collected_results, (eff_quarter, eff_as_of), staged_meta,
+            )
+            if staged_prop is not None:
+                persisted_count = len(departing_records)
 
         self._last_panel_cell_results = tuple(collected_results)
         return persisted_count
@@ -5806,6 +5602,196 @@ class OfflineRegimePanelCalibrator:
             staged_proposal=self._last_staged_proposal,
             cell_results=results,
         )
+
+    def _snapshot_runner_config(self) -> Dict[str, Any]:
+        return {
+            "starting_capital_usd": getattr(self._runner, "_starting_capital_usd", Decimal("100000.00")),
+            "effective_trials": getattr(self._runner, "_effective_trials", 1),
+            "fee_schedule": getattr(self._runner, "_fee_schedule", None),
+            "market_impact_spec": getattr(self._runner, "_market_impact_spec", None),
+            "explicit_half_spread_bps": getattr(self._runner, "_explicit_half_spread_bps", None),
+            "explicit_impact_y": getattr(self._runner, "_explicit_impact_y", None),
+            "system_config": getattr(self._runner, "_system_config", None),
+        }
+
+    def _can_parallelize_workers(self, is_default: bool) -> bool:
+        return (
+            type(self._runner) is IsomorphicBacktestRunner
+            and type(self._falsifier) is StressFalsifier
+            and is_default
+            and getattr(self._runner.run_backtest, "__func__", None) is IsomorphicBacktestRunner.run_backtest
+            and getattr(self._falsifier.run_falsification, "__func__", None) is StressFalsifier.run_falsification
+            and getattr(self._falsifier.run_conditional_swing_falsification, "__func__", None)
+            is StressFalsifier.run_conditional_swing_falsification
+        )
+
+    @staticmethod
+    def _build_worker_cell_result(raw: Tuple[Any, ...]) -> RegimeCellCalibrationResult:
+        vb, lb, style_key, arch_id, selected_record, audit_summary = raw
+        return RegimeCellCalibrationResult(
+            vol_bucket=vb,
+            liq_bucket=lb,
+            dominant_style=style_key,
+            archetype_id=arch_id,
+            selected_record=selected_record,
+            evaluated_candidates=(),
+            persisted=False,
+            independent_trading_days=int(audit_summary.get("independent_trading_days", 0)),
+            retained_h0=bool(audit_summary.get("retained_h0", True)),
+            h0_retention_reason=str(audit_summary.get("h0_retention_reason", "")),
+        )
+
+    def _apply_panel_cell_persistence(
+        self,
+        cell_key: Tuple[VolBucket, LiqBucket, str],
+        selected_record: FrozenRegimeParamRecord | None,
+        audit_summary: Mapping[str, Any],
+        *,
+        persist: bool,
+    ) -> FrozenRegimeParamRecord | None:
+        if not persist or self._param_table is None:
+            return None
+        vb, lb, style_key = cell_key
+        existing_active = (
+            self._param_table.get_frozen_params(vb, lb, style_key)
+            if hasattr(self._param_table, "get_frozen_params")
+            else None
+        )
+        if selected_record is not None:
+            return selected_record if records_differ_from_active(selected_record, existing_active) else None
+        if existing_active is None:
+            _persist_failed_cell_audit(
+                self._param_table, vol_bucket=vb, liq_bucket=lb, dominant_style=style_key,
+                audit_summary=audit_summary,
+            )
+        return None
+
+    def _stage_panel_departures(
+        self,
+        departing_records: Sequence[FrozenRegimeParamRecord],
+        collected_results: Sequence[RegimeCellCalibrationResult],
+        quarter_as_of: Tuple[str, date],
+        metadata: Mapping[str, Any],
+    ) -> Tuple[QuarterlyRegimeCalibrationProposal | None, List[RegimeCellCalibrationResult]]:
+        if self._param_table is None or not departing_records:
+            return None, list(collected_results)
+        eff_quarter, eff_as_of = quarter_as_of
+        staged_prop = self._param_table.stage_quarterly_proposal(
+            list(departing_records), quarter_label=eff_quarter, as_of_date=eff_as_of,
+            metadata=dict(metadata),
+        )
+        self._last_staged_proposal = staged_prop
+        dep_keys = {(r.vol_bucket, r.liq_bucket, r.archetype_id) for r in departing_records}
+        tagged = [
+            (
+                replace(r, staged_proposal_id=staged_prop.proposal_id, staged_proposal=staged_prop)
+                if (r.vol_bucket, r.liq_bucket, r.archetype_id) in dep_keys
+                else r
+            )
+            for r in collected_results
+        ]
+        return staged_prop, tagged
+
+    def _build_alpha_swing_task(
+        self, bucket_in: BucketTaskInput, options: AlphaSwingRunOptions, eff_cfg_days: Tuple[SystemConfig, int],
+    ) -> Dict[str, Any]:
+        eff_sys_cfg, eff_min_days = eff_cfg_days
+        arch_id = StrategyArchetypeId.ALPHA_SWING_EXECUTION
+        exec_grid = normalize_quarterly_spec_grid((H0_EXECUTION_SPEC,), bar_timeframe="15m", max_specs=MAX_QUARTERLY_CALIBRATOR_SPECS)
+        cand_grid = build_alpha_swing_candidate_grid(DEFAULT_REGIME_CANDIDATE_GRIDS[arch_id], options.holding_horizon_sessions)
+        cal_meta = {
+            "min_pooled_sample_trades": self._min_pooled_sample_trades, "max_missed_fill_rate": self._max_missed_fill_rate,
+            "venue_name": self._venue_name, "runner_config": self._snapshot_runner_config(),
+            "system_config": eff_sys_cfg, "min_independent_trading_days": eff_min_days,
+        }
+        return build_alpha_swing_task_dict(bucket_in, (VolBucket, LiqBucket), cal_meta, (cand_grid, exec_grid), options)
+
+    def _run_alpha_swing_task_serial(
+        self, task: Dict[str, Any], quarter_as_of_cfg: Tuple[str, date, SystemConfig], options: AlphaSwingRunOptions,
+    ) -> Tuple[RegimeCellCalibrationResult, Dict[str, Any]]:
+        eff_quarter, eff_as_of, _ = quarter_as_of_cfg
+        self._pending_panel_context = _PanelCalibrationContext.from_task(
+            task, panel_staging_deferred=True, quarter_label=eff_quarter, as_of_date=eff_as_of,
+        )
+        try:
+            res = self.calibrate_regime_cell(
+                vol_bucket=task["vol_bucket"], liq_bucket=task["liq_bucket"], dominant_style=task["arch_id"],
+                symbol_bars=task["symbol_bars"], candidate_param_grid=task["candidate_param_grid"],
+                raw_low_by_symbol_ts_ns=task["raw_low_by_symbol_ts_ns"], persist=options.persist_proposals,
+            )
+        finally:
+            self._pending_panel_context = None
+        return res, _summarize_cell_calibration_outcome(res, bar_timeframe="15m")
+
+    def _finalize_alpha_swing_panel(
+        self,
+        res_pair: Tuple[List[Any], List[Any]],
+        plan: AlphaSwingEventPlan,
+        meta_bundle: Tuple[str, date, SystemConfig, int],
+        options: AlphaSwingRunOptions,
+    ) -> QuarterlyPanelCalibrationSummary:
+        collected, departing = res_pair
+        eff_quarter, eff_as_of, eff_sys_cfg, eff_min_days = meta_bundle
+        meta = {
+            "source": "calibrate_alpha_swing_from_1d_and_15m_panels", "bar_timeframe": "15m",
+            "cells_evaluated": len(collected), "cells_departing_active": len(departing),
+            "hit_symbol_count": len(plan.hit_symbols), "verified_alpha_expectancy_pct": options.verified_alpha_expectancy_pct,
+            "significance_alpha": float(resolve_significance_alpha(eff_sys_cfg)), "min_independent_trading_days": int(eff_min_days),
+        }
+        staged_prop, final_res = (
+            self._stage_panel_departures(departing, collected, (eff_quarter, eff_as_of), meta)
+            if options.persist_proposals else (None, list(collected))
+        )
+        self._last_panel_cell_results = tuple(final_res)
+        return assemble_quarterly_summary(
+            QuarterlyPanelCalibrationSummary, (eff_quarter, eff_as_of), final_res, len(departing), staged_prop,
+        )
+
+    def calibrate_alpha_swing_from_1d_and_15m_panels(
+        self,
+        event_plan: AlphaSwingEventPlan,
+        panel_15m: Tuple[Mapping[str, Any], Sequence[str], Sequence[Any]],
+        panel_1d: Tuple[Mapping[str, Any], Sequence[str], Sequence[Any]] | None,
+        options: AlphaSwingRunOptions,
+    ) -> QuarterlyPanelCalibrationSummary:
+        """Calibrate `ALPHA_SWING_EXECUTION` from causal full-bucket `1d` events + targeted `15m` bars."""
+        self._last_staged_proposal = None
+        self._last_panel_cell_results = ()
+        eff_sys_cfg = options.system_config if options.system_config is not None else self._system_config
+        eff_min_days = self._min_independent_trading_days if options.system_config is None else resolve_min_independent_trading_days(eff_sys_cfg)
+        eff_as_of = options.as_of_date if options.as_of_date is not None else datetime.now(tz=ET_TZ).date()
+        eff_quarter = str(options.quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
+        is_default = getattr(self.calibrate_regime_cell, "__func__", None) is OfflineRegimePanelCalibrator.calibrate_regime_cell
+        meta_bundle = (eff_quarter, eff_as_of, eff_sys_cfg, eff_min_days)
+        hooks = AlphaSwingPanelHooks(
+            build_bars=lambda p, syms, tf, mb: self._build_symbol_bars_from_matrices(
+                panel_matrices=p[0], symbols=p[1], timestamps=p[2], target_symbols=syms, bar_timeframe=tf, max_bars=mb,
+            ),
+            build_task=lambda bi, opts: self._build_alpha_swing_task(bi, opts, (eff_sys_cfg, eff_min_days)),
+            run_serial=lambda t, opts: self._run_alpha_swing_task_serial(t, (eff_quarter, eff_as_of, eff_sys_cfg), opts),
+            worker_fn=_run_panel_cell_calibration_task,
+            make_empty_result=lambda vb_s, lb_s, _a: RegimeCellCalibrationResult(
+                vol_bucket=VolBucket(vb_s), liq_bucket=LiqBucket(lb_s),
+                dominant_style=StrategyArchetypeId.ALPHA_SWING_EXECUTION.value,
+                archetype_id=StrategyArchetypeId.ALPHA_SWING_EXECUTION,
+                selected_record=None, evaluated_candidates=(), persisted=False,
+                independent_trading_days=0, retained_h0=True, h0_retention_reason="EMPTY_ALPHA_SWING_EVENTS",
+            ),
+            make_worker_result=self._build_worker_cell_result,
+            record_outcome=lambda cr, asum, opts: (
+                _log_cell_calibration_outcome(
+                    vol_bucket=cr.vol_bucket, liq_bucket=cr.liq_bucket, dominant_style=cr.dominant_style,
+                    selected_record=cr.selected_record, audit_summary=asum,
+                ) or self._apply_panel_cell_persistence(
+                    (cr.vol_bucket, cr.liq_bucket, cr.dominant_style), cr.selected_record, asum, persist=opts.persist_proposals,
+                )
+            ),
+            finalize_summary=lambda col, dep, pl, opts: self._finalize_alpha_swing_panel((col, dep), pl, meta_bundle, opts),
+            event_cls=ConditionalSwingEvent,
+            all_bucket_keys=tuple((vb.value, lb.value) for vb in VolBucket for lb in LiqBucket),
+            can_parallelize=self._can_parallelize_workers(is_default),
+        )
+        return run_alpha_swing_panel_calibration(hooks, event_plan, panel_15m, panel_1d, options)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

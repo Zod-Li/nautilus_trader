@@ -90,6 +90,13 @@ from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
 from nautilus_trader.quant.governance.telemetry_actor import ProtectiveOcoMonitor
+from nautilus_trader.quant.nodes.alpha_swing_events import attach_verified_edge_override
+from nautilus_trader.quant.nodes.alpha_swing_events import is_single_entry_window
+from nautilus_trader.quant.nodes.alpha_swing_events import normalize_equity_symbol
+from nautilus_trader.quant.nodes.alpha_swing_gates import AlphaSwingStressAccumulator
+from nautilus_trader.quant.nodes.alpha_swing_gates import (
+    build_conditional_friction_and_delay_results,
+)
 from nautilus_trader.quant.strategies.base import format_datainfra_bar_type
 from nautilus_trader.quant.strategies.empirical import rolling_atr
 from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
@@ -964,7 +971,7 @@ class IsomorphicBacktestRunner:
     ) -> IsomorphicBacktestMetrics:
         """Executes a 5-axis isomorphic backtest in `BacktestEngine` with Rust `PreTradeRiskGate`, `CollaredTwapExecAlgorithm`, and `ProtectiveOcoMonitor`."""
         venue_str = (
-            plan_item.strategy_config.instrument_id.split(".", 1)[1].strip().upper()
+            plan_item.strategy_config.instrument_id.rsplit(".", 1)[1].strip().upper()
             if "." in plan_item.strategy_config.instrument_id
             else self._venue_name
         )
@@ -1116,7 +1123,7 @@ class IsomorphicBacktestRunner:
                 entry_freeze=False,
                 trading_date=effective_date,
                 persist_to_db=False,
-                allow_multi_cycle_reentry=True,
+                allow_multi_cycle_reentry=not is_single_entry_window(cloned_primary),
             )
             oco_monitor = ProtectiveOcoMonitor(
                 dsn=None,
@@ -2008,7 +2015,7 @@ class StressFalsifier:
         """Runs baseline + 4 counterfactual stress experiments in `BacktestEngine`."""
         if conditional_event_windows is not None:
             return self.run_conditional_swing_falsification(
-                plan_item,
+                attach_verified_edge_override(plan_item, verified_alpha_expectancy_pct),
                 bars=bars,
                 conditional_event_windows=conditional_event_windows,
                 execution_spec=execution_spec,
@@ -2896,17 +2903,17 @@ class StressFalsifier:
         """Evaluates 4 mandatory stress experiments strictly across conditional Top-K swing event windows `[tau, tau + h]` with `0R` missed-trade accounting."""
         if isinstance(symbol, PlanItemContract):
             base_plan_item = symbol
-            target_sym = base_plan_item.symbol.strip().upper().split(".", 1)[0]
+            target_sym = normalize_equity_symbol(base_plan_item.symbol)
         else:
             base_plan_item = plan_item
-            target_sym = str(symbol or "").strip().upper().split(".", 1)[0]
+            target_sym = normalize_equity_symbol(symbol)
 
         if not target_sym and base_plan_item is not None:
-            target_sym = base_plan_item.symbol.strip().upper().split(".", 1)[0]
+            target_sym = normalize_equity_symbol(base_plan_item.symbol)
         if not target_sym and plan_items_by_symbol:
-            target_sym = next(iter(plan_items_by_symbol.keys())).strip().upper().split(".", 1)[0]
+            target_sym = normalize_equity_symbol(next(iter(plan_items_by_symbol.keys())))
         if not target_sym and bars_by_symbol:
-            target_sym = next(iter(bars_by_symbol.keys())).strip().upper().split(".", 1)[0]
+            target_sym = normalize_equity_symbol(next(iter(bars_by_symbol.keys())))
 
         def _resolve_item_for_sym(sym_key: str) -> PlanItemContract:
             if plan_items_by_symbol and sym_key in plan_items_by_symbol:
@@ -2921,7 +2928,7 @@ class StressFalsifier:
                         "run_conditional_swing_falsification requires either plan_item or (strategy_config, risk_envelope)"
                     )
                 venue_part = (
-                    strategy_config.instrument_id.split(".", 1)[1].strip().upper()
+                    strategy_config.instrument_id.rsplit(".", 1)[1].strip().upper()
                     if "." in strategy_config.instrument_id
                     else self._runner._venue_name
                 )
@@ -2991,12 +2998,12 @@ class StressFalsifier:
         if bars_by_symbol is not None:
             for k, seq in bars_by_symbol.items():
                 if seq:
-                    norm_k = str(k).strip().upper().split(".", 1)[0]
+                    norm_k = normalize_equity_symbol(k)
                     bars_map[norm_k] = _sort_bars_deterministic(seq)
         elif bars is not None:
             sym_groups: Dict[str, List[Bar]] = {}
             for b in bars:
-                b_sym = str(b.bar_type.instrument_id).split(".", 1)[0].strip().upper()
+                b_sym = normalize_equity_symbol(b.bar_type.instrument_id)
                 sym_groups.setdefault(b_sym or seed_item.symbol, []).append(b)
             for k, seq in sym_groups.items():
                 bars_map[k] = _sort_bars_deterministic(seq)
@@ -3007,14 +3014,14 @@ class StressFalsifier:
 
         if equities is not None:
             for eq in equities:
-                eq_sym = str(eq.id).split(".", 1)[0].strip().upper()
+                eq_sym = normalize_equity_symbol(eq.id)
                 equities_map.setdefault(eq_sym, []).append(eq)
 
         normalized_windows: List[Tuple[str, int, int]] = []
         for win in conditional_event_windows or ():
             if len(win) == 3:
                 w_sym_raw, w_s, w_e = win
-                w_sym = str(w_sym_raw).strip().upper().split(".", 1)[0]
+                w_sym = normalize_equity_symbol(w_sym_raw)
                 s_ns = _normalize_event_ts_ns(w_s)
                 e_ns = _normalize_event_ts_ns(w_e)
                 if w_sym in bars_map and e_ns >= s_ns:
@@ -3254,6 +3261,11 @@ class StressFalsifier:
 
             total_budget = 0.0
             max_single_budget = 0.0
+            alpha_swing_acc = AlphaSwingStressAccumulator.from_seed_item(
+                seed_item,
+                self._resolve_verified_alpha_expectancy_pct(seed_item, None),
+                self._max_missed_fill_rate,
+            )
 
             for win_idx, (win_sym, win_start_ns, win_end_ns) in enumerate(normalized_windows):
                 if plan_items_by_window is not None and win_idx < len(plan_items_by_window):
@@ -3329,6 +3341,10 @@ class StressFalsifier:
                         gap_slips,
                     ):
                         lst.append(0.0)
+                    AlphaSwingStressAccumulator.maybe_record(
+                        alpha_swing_acc, _ny_date_from_ts_ns(win_start_ns), win_item,
+                        (0.0, 0.0), (None, None),
+                    )
                     continue
 
                 win_date = _resolve_trading_date_from_bars(window_slice)
@@ -3456,6 +3472,7 @@ class StressFalsifier:
                     trading_date=win_date,
                     effective_trials=eff_trials,
                 )
+                d_first_entry = getattr(self._runner, "_last_first_entry_fill", None)
                 d_cycles = list(getattr(self._runner, "_last_trade_cycles", []) or [])
                 if d_m.filled_orders > 0:
                     delay_filled_events += 1
@@ -3484,6 +3501,10 @@ class StressFalsifier:
                 delay_pos += int(d_m.total_positions)
                 delay_admitted += int(d_m.plan_gate_admitted_orders)
                 delay_gate_denied += int(d_m.plan_gate_denied_orders)
+                AlphaSwingStressAccumulator.maybe_record(
+                    alpha_swing_acc, _ny_date_from_ts_ns(win_start_ns), win_item,
+                    (base_pnls[-1], fric_pnls[-1]), (b_first_entry, d_first_entry),
+                )
 
                 # 3. Empirical Tail Adverse Opening Gap Shock
                 shocked_win = self._inject_tail_adverse_gap_shock(
@@ -3622,40 +3643,12 @@ class StressFalsifier:
 
             eff_total_budget = max(1.0, total_budget)
             eff_single_budget = max(1.0, max_single_budget)
-            friction_passed = (
-                baseline_agg.net_pnl_usd > 0.0
-                and fric_filled_events > 0
-                and fric_agg.net_pnl_usd > 0.0
-            )
-            double_friction_result = StressExperimentResult(
-                experiment_name="double_friction_stress",
-                passed=friction_passed,
-                metrics=fric_agg,
-                threshold_description="conditional pooled net_pnl_usd > 0.0 under 2x fees + 2x slippage",
-                observed_value=fric_agg.net_pnl_usd,
-                reason=(
-                    f"Conditional 2x friction net_pnl_usd={fric_agg.net_pnl_usd:.2f} passed across {len(normalized_windows)} events"
-                    if friction_passed
-                    else f"FAILED conditional 2x friction stress: net_pnl_usd={fric_agg.net_pnl_usd:.2f} (filled_events={fric_filled_events})"
-                ),
-            )
-
-            delay_passed = (
-                delay_filled_events > 0
-                and delay_agg.net_pnl_usd >= -eff_total_budget
-                and abs(min(0.0, delay_agg.max_single_trade_loss_usd)) <= eff_single_budget
-            )
-            signal_delay_result = StressExperimentResult(
-                experiment_name="plus_one_bar_delay_stress",
-                passed=delay_passed,
-                metrics=delay_agg,
-                threshold_description=f"filled_events > 0 and net_pnl_usd >= {-eff_total_budget:.2f}",
-                observed_value=delay_agg.net_pnl_usd,
-                reason=(
-                    f"Conditional +1 bar delay net_pnl_usd={delay_agg.net_pnl_usd:.2f} within budget"
-                    if delay_passed
-                    else f"FAILED conditional +1 bar delay stress: net_pnl_usd={delay_agg.net_pnl_usd:.2f} (filled_events={delay_filled_events})"
-                ),
+            double_friction_result, signal_delay_result = build_conditional_friction_and_delay_results(
+                alpha_swing_acc,
+                baseline_agg,
+                (fric_agg, delay_agg),
+                (len(normalized_windows), fric_filled_events, delay_filled_events, eff_total_budget, eff_single_budget),
+                StressExperimentResult,
             )
 
             observed_gap_loss = abs(min(0.0, gap_worst_loss))

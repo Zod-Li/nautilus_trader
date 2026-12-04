@@ -76,6 +76,9 @@ from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
 from nautilus_trader.quant.mcp.schemas import McpSecurityViolationError
 from nautilus_trader.quant.mcp.schemas import assert_no_code_injection
 from nautilus_trader.quant.mcp.schemas import get_mcp_tool_input_schemas
+from nautilus_trader.quant.nodes.alpha_swing_events import attach_verified_edge_override
+from nautilus_trader.quant.nodes.alpha_swing_gates import MAX_VERIFIED_ALPHA_EXPECTANCY_PCT
+from nautilus_trader.quant.nodes.alpha_swing_panel import query_authoritative_1d_holdout_edge_pg
 from nautilus_trader.quant.nodes.backtest_runner import BARS_PER_TRADING_YEAR
 from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics
 from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
@@ -1963,7 +1966,7 @@ class NautilusMcpServer:
     # Internal Helpers
     # =========================================================================
 
-    _MAX_VERIFIED_ALPHA_EXPECTANCY_PCT: float = 0.50
+    _MAX_VERIFIED_ALPHA_EXPECTANCY_PCT: float = MAX_VERIFIED_ALPHA_EXPECTANCY_PCT
 
     def _query_authoritative_pg_alpha_expectancy_pct(self) -> float | None:
         """
@@ -1973,61 +1976,14 @@ class NautilusMcpServer:
         """
         if not self._dsn:
             return None
-        import psycopg2
         from evolution_engine.alpha.shadow_ledger import CUSUM_QUARANTINE_R_H
         from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
 
-        conn = psycopg2.connect(self._dsn, connect_timeout=5)
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT ensemble_weight, holdout_expectancy_top5
-                    FROM alpha_factors
-                    WHERE lifecycle_state = 'ACTIVE'
-                      AND COALESCE(status, 'ACTIVE') = 'ACTIVE'
-                      AND passed_is = TRUE
-                      AND COALESCE(holdout_contaminated, FALSE) = FALSE
-                      AND COALESCE(cusum_neg_drift, 0.0) < %s
-                      AND timeframe = '1d'
-                      AND COALESCE(horizon_bars, 0) >= %s
-                      AND data_source IN ('ALPACA_SIP', 'ALPACA_IEX')
-                    """,
-                    (float(CUSUM_QUARANTINE_R_H), int(MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS)),
-                )
-                rows = cur.fetchall() or []
-        finally:
-            conn.close()
-
-        parsed_rows: List[Tuple[float, float]] = []
-        for raw_w, raw_exp in rows:
-            if raw_exp is None:
-                continue
-            try:
-                exp_f = float(raw_exp)
-                w_f = abs(float(raw_w)) if raw_w is not None else 0.0
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(exp_f) or not math.isfinite(w_f):
-                continue
-            parsed_rows.append((w_f, exp_f))
-        if not parsed_rows:
-            return None
-
-        positive_weight_rows = [(w_f, exp_f) for w_f, exp_f in parsed_rows if w_f > 0.0]
-        if positive_weight_rows:
-            total_w = sum(w_f for w_f, _ in positive_weight_rows)
-            weighted_exp = sum(w_f * exp_f for w_f, exp_f in positive_weight_rows)
-        else:
-            # Uniform fallback ONLY when all qualifying ACTIVE rows carry zero/null `ensemble_weight`.
-            total_w = float(len(parsed_rows))
-            weighted_exp = sum(exp_f for _, exp_f in parsed_rows)
-        if total_w <= 0.0:
-            return None
-        avg_exp = weighted_exp / total_w
-        if not math.isfinite(avg_exp) or not (0.0 < avg_exp <= self._MAX_VERIFIED_ALPHA_EXPECTANCY_PCT):
-            return None
-        return avg_exp
+        return query_authoritative_1d_holdout_edge_pg(
+            self._dsn,
+            cusum_quarantine_r_h=float(CUSUM_QUARANTINE_R_H),
+            min_horizon_bars=int(MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS),
+        )
 
     def _resolve_verified_alpha_expectancy_pct(
         self,
@@ -2122,11 +2078,12 @@ class NautilusMcpServer:
                 else:
                     norm_windows.append(w)
 
+            eff_cond_plan = attach_verified_edge_override(plan_item, verified_alpha_expectancy_pct)
             return falsifier.run_conditional_swing_falsification(
                 symbol=symbol,
                 strategy_config=strategy_config,
                 risk_envelope=risk_envelope,
-                plan_item=plan_item,
+                plan_item=eff_cond_plan,
                 bars_by_symbol={symbol: list(bars)},
                 bars=list(bars),
                 equities=list(equities) if equities is not None else None,
