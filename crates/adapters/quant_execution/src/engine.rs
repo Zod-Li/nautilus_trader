@@ -16,7 +16,13 @@ use parking_lot::RwLock;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::json;
 
-use crate::models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope};
+use crate::{
+    guards::{
+        EntryRiskBudgetInput, PdtAccountGuardState, SecurityBorrowEligibility,
+        check_entry_risk_budget, check_optional_entry_guards,
+    },
+    models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope},
+};
 
 const ADMISSIBLE_STATUSES: [&str; 3] = ["ARMED", "TRIGGERED", "PARTIALLY_FILLED"];
 
@@ -31,6 +37,8 @@ struct PlanGateMemoryState {
     reserved_notional_by_symbol: AHashMap<String, Decimal>,
     admitted_entry_reservations: AHashMap<String, (String, Decimal)>,
     admitted_exit_cids: AHashSet<String>,
+    borrow_eligibility_by_symbol: AHashMap<String, SecurityBorrowEligibility>,
+    pdt_account_state: Option<PdtAccountGuardState>,
     pending_mutations: VecDeque<String>,
 }
 
@@ -105,6 +113,16 @@ impl RustPlanGateEngine {
     #[must_use]
     pub fn backend_unavailable(&self) -> bool {
         self.state.read().backend_unavailable
+    }
+
+    /// Configures optional broker shortable/ETB state for `symbol` in $O(1)$ memory.
+    pub fn set_symbol_borrow_eligibility(&self, symbol: &str, eligibility: SecurityBorrowEligibility) {
+        self.state.write().borrow_eligibility_by_symbol.insert(symbol.to_string(), eligibility);
+    }
+
+    /// Configures optional FINRA PDT day-trade guard state in $O(1)$ memory.
+    pub fn set_pdt_account_state(&self, pdt_state: PdtAccountGuardState) {
+        self.state.write().pdt_account_state = Some(pdt_state);
     }
 
     /// Upserts a locked `RustPlanItemEnvelope` into the in-memory $O(1)$ lookup table.
@@ -752,6 +770,9 @@ impl RustPlanGateEngine {
             return Err((reason, "WARN", item_id_opt, plan_id_opt));
         }
 
+        check_optional_entry_guards(&request.symbol, &plan_item.side, &guard.borrow_eligibility_by_symbol, guard.pdt_account_state)
+            .map_err(|reason| (reason, "WARN", item_id_opt.clone(), plan_id_opt.clone()))?;
+
         if request.quantity <= Decimal::ZERO {
             let reason = format!(
                 "INVALID_QUANTITY: order quantity must be > 0, got {}",
@@ -857,36 +878,12 @@ impl RustPlanGateEngine {
             .map_err(|reason| (reason, "WARN", item_id_opt.clone(), plan_id_opt.clone()))?;
         }
 
-        let effective_stop_px = request.stop_loss_price.or_else(|| {
-            if plan_item.initial_stop_price > Decimal::ZERO {
-                Some(plan_item.initial_stop_price)
-            } else {
-                None
-            }
-        });
-        let collar_allowance = (worst_limit_px - ref_price).abs() + Decimal::new(1, 2);
-        let budget_ref_price = if implied_plan_ref_price > Decimal::ZERO
-            && entry_ref_price > Decimal::ZERO
-            && (implied_plan_ref_price - entry_ref_price).abs() <= collar_allowance
-        {
-            implied_plan_ref_price
-        } else if entry_ref_price > Decimal::ZERO {
-            entry_ref_price
-        } else {
-            implied_plan_ref_price
-        };
-        if let Some(stop_px) = effective_stop_px
-            && plan_item.max_risk_budget_usd > Decimal::ZERO
-        {
-            let trade_risk_usd = (budget_ref_price - stop_px).abs() * projected_total_qty;
-            if trade_risk_usd > plan_item.max_risk_budget_usd {
-                let reason = format!(
-                    "RISK_BUDGET_EXCEEDED: single-trade risk (|{budget_ref_price} - {stop_px}| * {} = {trade_risk_usd}) exceeds max_risk_budget_usd ({})",
-                    projected_total_qty, plan_item.max_risk_budget_usd
-                );
-                return Err((reason, "WARN", item_id_opt, plan_id_opt));
-            }
-        }
+        check_entry_risk_budget(EntryRiskBudgetInput {
+            request_stop_px: request.stop_loss_price, initial_stop_price: plan_item.initial_stop_price,
+            max_risk_budget_usd: plan_item.max_risk_budget_usd, entry_ref_price, implied_plan_ref_price,
+            worst_limit_px, ref_price, projected_total_qty,
+        })
+        .map_err(|reason| (reason, "WARN", item_id_opt, plan_id_opt))?;
 
         Ok(ValidatedEntryAdmission {
             item_id: plan_item.item_id.clone(),

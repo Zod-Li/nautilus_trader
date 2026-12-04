@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
-import hmac
 import json
 import logging
 import math
@@ -50,7 +49,8 @@ from evolution_engine.capital.sizing import SizingDecision
 from evolution_engine.capital.sizing import SizingRequest
 from evolution_engine.capital.sizing import size_position
 from evolution_engine.config_center.envelope import load_envelope
-from evolution_engine.config_center.schema import SystemConfig
+from evolution_engine.contracts.config_center import ConfigCenterPort
+from evolution_engine.contracts.config_center import SystemConfig
 from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
 
@@ -58,6 +58,10 @@ from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
 from nautilus_trader.model import Bar
 from nautilus_trader.model import Equity
+from nautilus_trader.quant.contracts.execution_seams import CapitalSnapshotProvider
+from nautilus_trader.quant.contracts.execution_seams import CapitalSnapshotQuery
+from nautilus_trader.quant.contracts.execution_seams import McpServerSecurityConfig
+from nautilus_trader.quant.contracts.execution_seams import TrialCountQuery
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import MarketableLimitCollar
@@ -71,11 +75,22 @@ from nautilus_trader.quant.contracts.models import default_limit_collar_atr_for_
 from nautilus_trader.quant.contracts.models import quantize_price_rule_612
 from nautilus_trader.quant.contracts.models import rule_612_tick_size
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
+from nautilus_trader.quant.mcp._security_and_capital import CapitalSnapshotValidator
+from nautilus_trader.quant.mcp._security_and_capital import McpBadContentLengthError
+from nautilus_trader.quant.mcp._security_and_capital import McpPayloadTooLargeError
+from nautilus_trader.quant.mcp._security_and_capital import McpRequestAuthenticator
+from nautilus_trader.quant.mcp._security_and_capital import TrialCountLedger
+from nautilus_trader.quant.mcp._security_and_capital import fetch_and_parse_control_plane_snapshot
 from nautilus_trader.quant.mcp.schemas import ALLOWED_MCP_TOOL_NAMES
 from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
 from nautilus_trader.quant.mcp.schemas import McpSecurityViolationError
 from nautilus_trader.quant.mcp.schemas import assert_no_code_injection
 from nautilus_trader.quant.mcp.schemas import get_mcp_tool_input_schemas
+from nautilus_trader.quant.nodes._config_center_wiring import create_mcp_config_port
+from nautilus_trader.quant.nodes._config_center_wiring import mcp_active_config_scope
+from nautilus_trader.quant.nodes._config_center_wiring import resolve_mcp_active_config
+from nautilus_trader.quant.nodes._config_center_wiring import resolve_mcp_compile_config
+from nautilus_trader.quant.nodes._config_center_wiring import validate_mcp_falsification_config
 from nautilus_trader.quant.nodes.alpha_swing_events import attach_verified_edge_override
 from nautilus_trader.quant.nodes.alpha_swing_gates import MAX_VERIFIED_ALPHA_EXPECTANCY_PCT
 from nautilus_trader.quant.nodes.alpha_swing_panel import query_authoritative_1d_holdout_edge_pg
@@ -236,6 +251,40 @@ def _parse_date_to_ns(date_str: str | None, end_of_day: bool = False) -> int | N
     return int(dt.timestamp() * 1_000_000_000)
 
 
+def _coerce_optional_decimal(raw: Decimal | float | str | None) -> Decimal | None:
+    return Decimal(str(raw)) if raw is not None else None
+
+
+class HttpControlPlaneCapitalProvider(CapitalSnapshotProvider):
+    """Production `CapitalSnapshotProvider` querying `:8090/api/v1/capital/snapshot`."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        api_token: str | None = None,
+        dsn: str | None = None,
+        timeout_secs: float = 5.0,
+    ) -> None:
+        self._base_url = str((base_url if base_url is not None else os.environ.get("CONTROL_PLANE_URL", "")) or "").strip().rstrip("/")
+        self._api_token = str((api_token if api_token is not None else os.environ.get("CONTROL_PLANE_API_TOKEN", "")) or "").strip()
+        self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
+        self._timeout_secs = max(0.5, float(timeout_secs))
+
+    def fetch_authoritative_snapshot(self, query: CapitalSnapshotQuery) -> PortfolioState:
+        """Query `:8090/api/v1/capital/snapshot` and return `PortfolioState` fail-closed."""
+        parsed = fetch_and_parse_control_plane_snapshot(
+            self._base_url, self._api_token, query.trading_date.isoformat(),
+            query.market, (self._dsn, self._timeout_secs),
+        )
+        return PortfolioState(
+            complete=parsed["complete"], equity_usd=parsed["equity_usd"],
+            venue_equity_usd=parsed["venue_equity_usd"], venue_cash_usd=parsed["venue_cash_usd"],
+            venue_open_buy_usd=parsed["venue_open_buy_usd"], gross_exposure_usd=parsed["gross_exposure_usd"],
+            symbol_exposure_usd=parsed["symbol_exposure_usd"], sector_exposure_usd=parsed["sector_exposure_usd"],
+            committed_usd_by_symbol={}, committed_usd_by_sector={}, committed_usd_by_venue={}, new_risk_used_today_usd=0.0,
+        )
+
+
 class NautilusMcpServer:
     """Session-attested MCP Server exposing strictly 5 controlled Nautilus tools."""
 
@@ -246,7 +295,7 @@ class NautilusMcpServer:
         backtest_runner: IsomorphicBacktestRunner | None = None,
         stress_falsifier: StressFalsifier | None = None,
         system_config: SystemConfig | None = None,
-        capital_basis_usd: Decimal | float | str = Decimal("100000.00"),
+        capital_basis_usd: Decimal | float | str | None = None,
         venue_name: str = "ALPACA",
         bar_provider: Callable[[str, str, int], Sequence[Bar]] | None = None,
         equity_provider: Callable[[str], Equity] | None = None,
@@ -267,8 +316,10 @@ class NautilusMcpServer:
             if environment is not None and str(environment).strip()
             else None
         )
-        self._capital_basis_usd = Decimal(str(capital_basis_usd))
+        self._capital_basis_usd: Decimal | None = _coerce_optional_decimal(capital_basis_usd)
+        self._capital_snapshot_validator = CapitalSnapshotValidator()
         self._system_config = system_config or SystemConfig()
+        self._config_port, self._config_port_ownership = create_mcp_config_port(self._dsn)
         self._custom_runner_injected = backtest_runner is not None
         self._custom_falsifier_injected = stress_falsifier is not None
         self._runner = backtest_runner or self._create_isolated_runner()
@@ -296,6 +347,12 @@ class NautilusMcpServer:
         self._verified_falsifications: Dict[str, Tuple[str, StressFalsificationReport]] = {}
         self._verified_falsification_envelopes: Dict[str, PlanRiskEnvelope] = {}
 
+    def bind_config_port(self, config_port: ConfigCenterPort) -> ConfigCenterPort:
+        """Bind an explicit `ConfigCenterPort` without changing `__init__` arity."""
+        self._config_port = config_port
+        self._config_port_ownership = "bound"
+        return config_port
+
     @staticmethod
     def _clear_runner_last_refs(runner: Any | None) -> None:
         if runner is None:
@@ -310,13 +367,8 @@ class NautilusMcpServer:
                 setattr(runner, attr, None)
 
     def _create_isolated_runner(self) -> IsomorphicBacktestRunner:
-        return IsomorphicBacktestRunner(
-            dsn=None,
-            datainfra_config=self._datainfra_config,
-            starting_capital_usd=self._capital_basis_usd,
-            effective_trials=2,
-            venue_name=self._venue_name,
-        )
+        extra_kwargs: Dict[str, Any] = {"starting_capital_usd": self._capital_basis_usd} if self._capital_basis_usd is not None else {}
+        return IsomorphicBacktestRunner(dsn=None, datainfra_config=self._datainfra_config, effective_trials=2, venue_name=self._venue_name, **extra_kwargs)
 
     def _prune_verified_caches_locked(self) -> None:
         max_entries = max(1, int(self._max_verified_cache_entries))
@@ -857,26 +909,13 @@ class NautilusMcpServer:
         verified_alpha_expectancy_pct: float | str | None = None,
     ) -> Dict[str, Any]:
         """Executes `StressFalsifier` (`2x` friction, `+1 bar` delay, tail gap shock) on candidate."""
+        validate_mcp_falsification_config(self._config_port, self._config_port_ownership)
         sym = str(symbol).strip().upper()
         strat_cfg = self._build_strategy_config(sym, archetype_id, params)
-        resolved_exec_spec = self._resolve_execution_spec(
-            execution_spec=execution_spec,
-            params=params,
-            raw_envelope=risk_envelope,
-            bar_timeframe=strat_cfg.bar_timeframe,
-        )
-        bars, equities = self._resolve_bars_and_equities_for_contract(
-            strat_cfg,
-            lookback_days=int(lookback_days),
-            execution_spec=resolved_exec_spec,
-        )
+        resolved_exec_spec = self._resolve_execution_spec(execution_spec=execution_spec, params=params, raw_envelope=risk_envelope, bar_timeframe=strat_cfg.bar_timeframe)
+        bars, equities = self._resolve_bars_and_equities_for_contract(strat_cfg, lookback_days=int(lookback_days), execution_spec=resolved_exec_spec)
         pit_end_ns = max(int(b.ts_init) for b in bars) if bars else None
-        resolved_daily_atr = self._resolve_daily_atr_14(
-            sym,
-            raw_envelope=risk_envelope,
-            lookback_days=max(60, int(lookback_days)),
-            end_ns=pit_end_ns,
-        )
+        resolved_daily_atr = self._resolve_daily_atr_14(sym, raw_envelope=risk_envelope, lookback_days=max(60, int(lookback_days)), end_ns=pit_end_ns)
         env = self._build_risk_envelope(
             sym,
             risk_envelope,
@@ -1061,25 +1100,14 @@ class NautilusMcpServer:
             if isinstance(plan_id, UUID)
             else (UUID(str(plan_id)) if plan_id is not None else uuid.uuid4())
         )
-        cap_float = float(self._capital_basis_usd)
         existing_exposure = self._load_current_portfolio_exposure(
             trading_date=resolved_date,
             market=market,
         )
-        raw_eq_val = existing_exposure.get("equity_usd")
-        equity_usd = (
-            float(raw_eq_val)
-            if (raw_eq_val is not None and float(raw_eq_val) > 0.0)
-            else cap_float
-        )
+        equity_usd = float(existing_exposure["equity_usd"])
         open_buy_usd = float(existing_exposure.get("open_buy_usd") or 0.0)
         gross_exposure_usd = float(existing_exposure.get("gross_exposure_usd") or 0.0)
-        raw_cash_val = existing_exposure.get("cash_usd")
-        cash_usd = (
-            max(0.0, float(raw_cash_val))
-            if raw_cash_val is not None
-            else max(0.0, equity_usd - gross_exposure_usd)
-        )
+        cash_usd = max(0.0, float(existing_exposure["cash_usd"]))
         symbol_exposure_usd: Dict[str, float] = dict(
             existing_exposure.get("symbol_exposure_usd") or {}
         )
@@ -1096,6 +1124,9 @@ class NautilusMcpServer:
             for d in (committee_attestation.get("carry_over_decisions") or [])
             if isinstance(d, Mapping) and str(d.get("symbol", "")).strip()
         }
+        active_sys_cfg = resolve_mcp_compile_config(
+            self._config_port, self._config_port_ownership, validated_items, co_dec_map, self._system_config
+        )
 
         locked_items: List[PlanItemContract] = []
         sizing_decisions: Dict[str, Dict[str, Any]] = {}
@@ -1133,16 +1164,17 @@ class NautilusMcpServer:
                 raw_envelope=raw_env,
                 raw_item=raw_item,
             )
-            req_env = self._build_risk_envelope(
-                sym,
-                raw_env,
-                trading_date=resolved_date,
-                bar_timeframe=strat_cfg.bar_timeframe,
-                archetype_id=strat_cfg.archetype_id,
-                atr_stop_multiplier=float(strat_cfg.atr_stop_multiplier),
-                daily_atr_14=resolved_daily_atr,
-                execution_spec=resolved_exec_spec,
-            )
+            with mcp_active_config_scope(active_sys_cfg):
+                req_env = self._build_risk_envelope(
+                    sym,
+                    raw_env,
+                    trading_date=resolved_date,
+                    bar_timeframe=strat_cfg.bar_timeframe,
+                    archetype_id=strat_cfg.archetype_id,
+                    atr_stop_multiplier=float(strat_cfg.atr_stop_multiplier),
+                    daily_atr_14=resolved_daily_atr,
+                    execution_spec=resolved_exec_spec,
+                )
             fp = compute_strategy_fingerprint(sym, strat_cfg, risk_envelope=req_env)
             base_fp = compute_strategy_fingerprint(sym, strat_cfg)
 
@@ -1233,7 +1265,7 @@ class NautilusMcpServer:
                 side=req_env.side,
             )
             portfolio_state = PortfolioState(
-                complete=True,
+                complete=bool(existing_exposure.get("complete", False)),
                 equity_usd=equity_usd,
                 venue_equity_usd={"alpaca": equity_usd},
                 venue_cash_usd={"alpaca": cash_usd},
@@ -1246,6 +1278,7 @@ class NautilusMcpServer:
                 committed_usd_by_venue=dict(committed_by_venue),
                 new_risk_used_today_usd=new_risk_used_today,
             )
+            self._capital_snapshot_validator.validate_and_extract(portfolio_state)
             sizing_req = SizingRequest(
                 symbol=sym,
                 broker="alpaca",
@@ -1272,25 +1305,29 @@ class NautilusMcpServer:
                 if raw_co_stop is not None and str(raw_co_stop).strip() != "":
                     try:
                         co_stop_dec = Decimal(str(raw_co_stop))
-                        if co_stop_dec > Decimal(0):
-                            if req_env.side == PlanSide.LONG:
-                                effective_stop_px = max(effective_stop_px, co_stop_dec)
-                            else:
-                                effective_stop_px = min(effective_stop_px, co_stop_dec)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        raise McpPlanLockRejectedError(
+                            f"Unparseable carry-over current_stop_price for {sym}: {raw_co_stop!r}"
+                        ) from exc
+                    if co_stop_dec <= Decimal(0):
+                        raise McpPlanLockRejectedError(
+                            f"Carry-over current_stop_price for {sym} must be > 0, got {co_stop_dec}"
+                        )
+                    effective_stop_px = (
+                        max(effective_stop_px, co_stop_dec)
+                        if req_env.side == PlanSide.LONG
+                        else min(effective_stop_px, co_stop_dec)
+                    )
                 raw_co_qty = matched_co.get("qty")
                 if raw_co_qty is not None and str(raw_co_qty).strip() != "":
                     try:
                         co_filled_qty = abs(Decimal(str(raw_co_qty)))
-                    except Exception:
-                        co_filled_qty = Decimal(0)
+                    except Exception as exc:
+                        raise McpPlanLockRejectedError(
+                            f"Unparseable carry-over qty for {sym}: {raw_co_qty!r}"
+                        ) from exc
 
-            decision: SizingDecision = size_position(
-                sizing_req,
-                portfolio_state,
-                self._system_config,
-            )
+            decision: SizingDecision = size_position(sizing_req, portfolio_state, active_sys_cfg)
             zero_incremental_carry_over = False
             if not decision.approved or decision.qty <= 0:
                 reject_reason_upper = str(decision.reject_reason or "").strip().upper()
@@ -1408,23 +1445,9 @@ class NautilusMcpServer:
                 str(safety_env.numeric["risk.max_order_notional_usd"]["min"])
             )
             env_max_notional = float(safety_env.numeric["risk.max_order_notional_usd"]["max"])
-            sys_max_notional = float(
-                getattr(
-                    self._system_config.risk,
-                    "max_order_notional_usd",
-                    env_max_notional,
-                )
-                or env_max_notional
-            )
+            sys_max_notional = float(active_sys_cfg.risk.max_order_notional_usd or env_max_notional)
             env_single_name_pct = float(safety_env.numeric["risk.max_single_name_pct"]["max"])
-            sys_single_name_pct = float(
-                getattr(
-                    self._system_config.risk,
-                    "max_single_name_pct",
-                    env_single_name_pct,
-                )
-                or env_single_name_pct
-            )
+            sys_single_name_pct = float(active_sys_cfg.risk.max_single_name_pct or env_single_name_pct)
             hard_notional_ceiling = max(
                 float(min_order_notional),
                 min(
@@ -1499,17 +1522,22 @@ class NautilusMcpServer:
                     else None
                 )
             )
+            resolved_macro_regime = str(
+                raw_item.get("macro_regime")
+                or committee_attestation.get("macro_regime")
+                or ""
+            ).strip()
+            if not resolved_macro_regime:
+                raise McpPlanLockRejectedError(
+                    f"Missing required macro_regime for {sym} in item or committee_attestation"
+                )
             enriched_trace: Dict[str, Any] = dict(decision.trace or {})
             enriched_trace.update(
                 {
                     "sector": sector,
                     "conviction": round(conviction, 4),
                     "m_regime": round(eff_m_regime, 4),
-                    "macro_regime": str(
-                        raw_item.get("macro_regime")
-                        or committee_attestation.get("macro_regime")
-                        or "RISK_ON_EXPANSION"
-                    ),
+                    "macro_regime": resolved_macro_regime,
                     "entry_reference_price": round(entry_ref, 4),
                     "falsification_token": expected_token,
                     "falsification_report": falsification_report.to_dict(),
@@ -1602,6 +1630,17 @@ class NautilusMcpServer:
             or None
         )
 
+        active_sub_symbols = [
+            *(item.symbol for item in locked_items),
+            *(
+                str(d.get("symbol", "")).strip().upper()
+                for d in carry_over_decisions
+                if isinstance(d, dict) and str(d.get("symbol", "")).strip()
+            ),
+            *(sym for sym, mv in symbol_exposure_usd.items() if float(mv or 0.0) > 0.0),
+        ]
+        sip_feeder_subscriptions = self._sync_plan_sip_feeder_or_abort(resolved_plan_uuid, active_sub_symbols)
+
         if self._dsn is not None:
             repo = PlanContractRepository(dsn=self._dsn)
             resolved_plan_uuid = repo.create_and_lock_trading_plan(
@@ -1615,39 +1654,6 @@ class NautilusMcpServer:
                 carry_over_decisions=carry_over_decisions,
                 zero_item_reason_code=zero_item_reason_code,
             )
-
-        plan_symbols = [item.symbol for item in locked_items]
-        carry_over_symbols = [
-            str(d.get("symbol", "")).strip().upper()
-            for d in carry_over_decisions
-            if isinstance(d, dict) and str(d.get("symbol", "")).strip()
-        ]
-        open_pos_symbols = [
-            sym
-            for sym, mv in symbol_exposure_usd.items()
-            if float(mv or 0.0) > 0.0
-        ]
-        active_sub_symbols = [
-            *plan_symbols,
-            *carry_over_symbols,
-            *open_pos_symbols,
-        ]
-        try:
-            sip_feeder_subscriptions = self._sip_feeder_client.sync_plan_subscriptions(
-                active_symbols=active_sub_symbols,
-            )
-        except Exception as exc:
-            logger.error(
-                "Failed to synchronize pre-market sip-feeder subscriptions for plan %s: %s",
-                resolved_plan_uuid,
-                exc,
-            )
-            sip_feeder_subscriptions = {
-                "status": "ERROR",
-                "error": str(exc),
-                "added": SipFeederSubscriptionClient.normalize_symbols(active_sub_symbols),
-                "removed": [],
-            }
 
         return {
             "status": "LOCKED",
@@ -1785,10 +1791,16 @@ class NautilusMcpServer:
         host: str = "127.0.0.1",
         port: int = 0,
         auth_token: str | None = None,
+        max_body_bytes: int = 1_048_576,
     ) -> ThreadingHTTPServer:
         """Creates a `ThreadingHTTPServer` serving JSON-RPC MCP over HTTP POST `/mcp` and GET `/healthz`."""
         mcp_server = self
-        explicit_auth_token = auth_token
+        authenticator = McpRequestAuthenticator(
+            McpServerSecurityConfig(
+                auth_token=self._resolve_auth_token(auth_token),
+                max_body_bytes=max_body_bytes,
+            )
+        )
 
         class _AffinityWorker:
             """Single persistent daemon worker thread keeping PyO3 backtest objects thread-affine."""
@@ -1869,86 +1881,54 @@ class NautilusMcpServer:
                 self.send_response(404)
                 self.end_headers()
 
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(length) if length > 0 else b"{}"
-                expected_token = mcp_server._resolve_auth_token(explicit_auth_token)
-                if expected_token:
-                    auth_hdr = str(self.headers.get("Authorization", "") or "").strip()
-                    alt_hdr = str(self.headers.get("X-MCP-Auth-Token", "") or "").strip()
-                    if not auth_hdr and not alt_hdr:
-                        err_payload = json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": None,
-                                "error": {
-                                    "code": -32001,
-                                    "message": "Unauthorized: missing MCP authentication token",
-                                    "data": {"exception_type": "McpSecurityViolationError"},
-                                },
-                            }
-                        ).encode("utf-8")
-                        self.send_response(401)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("WWW-Authenticate", "Bearer")
-                        self.send_header("Content-Length", str(len(err_payload)))
-                        self.end_headers()
-                        self.wfile.write(err_payload)
-                        return
-
-                    if auth_hdr.lower().startswith("bearer "):
-                        candidate_token = auth_hdr[7:].strip()
-                    elif alt_hdr:
-                        candidate_token = alt_hdr
-                    else:
-                        candidate_token = ""
-
-                    if not candidate_token or not hmac.compare_digest(
-                        candidate_token.encode("utf-8"),
-                        expected_token.encode("utf-8"),
-                    ):
-                        err_payload = json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": None,
-                                "error": {
-                                    "code": -32001,
-                                    "message": "Forbidden: invalid MCP authentication token",
-                                    "data": {"exception_type": "McpSecurityViolationError"},
-                                },
-                            }
-                        ).encode("utf-8")
-                        self.send_response(403)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(err_payload)))
-                        self.end_headers()
-                        self.wfile.write(err_payload)
-                        return
-
-                try:
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    resp_obj = affinity_worker.submit(
-                        lambda: mcp_server.handle_jsonrpc_request(req_obj)
-                    )
-                    status_code = 200
-                except Exception as exc:
-                    resp_obj = {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": str(exc)},
-                    }
-                    status_code = 400
-                finally:
-                    # Do not invoke gc.collect() across HTTP worker threads when PyO3 unsendable
-                    # objects may exist on other threads; per-request BacktestEngine instances
-                    # already dispose and collect synchronously on the affinity worker thread.
-                    pass
-                payload = json.dumps(resp_obj).encode("utf-8")
+            def _write_json(self, status_code: int, obj: Mapping[str, Any], extra_headers: Mapping[str, str] | None = None) -> None:
+                payload = json.dumps(obj).encode("utf-8")
                 self.send_response(status_code)
                 self.send_header("Content-Type", "application/json")
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                auth_decision = authenticator.authenticate_headers(
+                    authorization_header=self.headers.get("Authorization"),
+                    mcp_token_header=self.headers.get("X-MCP-Auth-Token"),
+                )
+                if not auth_decision.authenticated:
+                    headers = {"WWW-Authenticate": "Bearer"} if auth_decision.http_status == 401 else None
+                    self._write_json(
+                        auth_decision.http_status,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32001,
+                                "message": auth_decision.error_message or "Unauthorized",
+                                "data": {"exception_type": "McpSecurityViolationError"},
+                            },
+                        },
+                        extra_headers=headers,
+                    )
+                    return
+                try:
+                    length = authenticator.validate_content_length(self.headers.get("Content-Length"))
+                except McpPayloadTooLargeError as exc:
+                    self._write_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": str(exc)}})
+                    return
+                except McpBadContentLengthError as exc:
+                    self._write_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": str(exc)}})
+                    return
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req_obj = json.loads(raw_body.decode("utf-8"))
+                    resp_obj = affinity_worker.submit(lambda: mcp_server.handle_jsonrpc_request(req_obj))
+                    status_code = 200
+                except Exception as exc:
+                    resp_obj = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+                    status_code = 400
+                self._write_json(status_code, resp_obj)
 
         class _AffinityMcpHttpServer(ThreadingHTTPServer):
             allow_reuse_address = True
@@ -2178,25 +2158,17 @@ class NautilusMcpServer:
         daily_atr_14: Decimal | None = None,
         execution_spec: ExecutionSpec | None = None,
     ) -> PlanRiskEnvelope:
-        risk_cfg = self._system_config.risk
-        exec_cfg = self._system_config.execution
+        active_cfg = resolve_mcp_active_config(self._config_port, self._config_port_ownership, self._system_config)
+        risk_cfg, exec_cfg = active_cfg.risk, active_cfg.execution
         default_collar_pct = Decimal(str(exec_cfg.limit_collar_pct))
-        default_collar_atr = (
-            default_limit_collar_atr_for_archetype(archetype_id)
-            if archetype_id is not None
-            else Decimal(str(exec_cfg.limit_collar_atr))
-        )
+        default_collar_atr = default_limit_collar_atr_for_archetype(archetype_id) if archetype_id is not None else Decimal(str(exec_cfg.limit_collar_atr))
         risk_per_trade_frac = Decimal(str(risk_cfg.risk_per_trade_pct)) / Decimal(100)
         max_single_name_frac = Decimal(str(risk_cfg.max_single_name_pct)) / Decimal(100)
         ttl_bars = max(1, int(exec_cfg.entry_ttl_bars))
         ny_tz = ZoneInfo("America/New_York")
 
         if trading_date is not None:
-            default_valid_until = compute_intraday_entry_valid_until(
-                trading_date=trading_date,
-                bar_timeframe=bar_timeframe,
-                entry_ttl_bars=ttl_bars,
-            )
+            default_valid_until = compute_intraday_entry_valid_until(trading_date=trading_date, bar_timeframe=bar_timeframe, entry_ttl_bars=ttl_bars)
         elif bars:
             max_ts_ns = max(int(b.ts_init) for b in bars)
             last_bar_dt = datetime.fromtimestamp(max_ts_ns / 1_000_000_000.0, tz=UTC)
@@ -2476,6 +2448,50 @@ class NautilusMcpServer:
             f"Cannot resolve entry reference price for {symbol}: missing reference_price and target_notional_usd"
         )
 
+    def _sync_plan_sip_feeder_or_abort(
+        self, plan_uuid: UUID, active_sub_symbols: Sequence[str]
+    ) -> Any:
+        try:
+            res = self._sip_feeder_client.sync_plan_subscriptions(active_symbols=list(active_sub_symbols))
+            if isinstance(res, Mapping) and str(res.get("status", "")).upper() == "ERROR":
+                raise RuntimeError(str(res.get("error") or "sip-feeder sync error"))
+            return res
+        except Exception as exc:
+            logger.critical("Aborted plan lock for %s: sip-feeder sync failed: %s", plan_uuid, exc)
+            self._emit_critical_alert(
+                event_type="SIP_FEEDER_PLAN_SYNC_FAILED",
+                title="Aborted plan lock: sip-feeder subscription sync failed",
+                body=str(exc),
+                payload={"plan_id": str(plan_uuid), "symbols": list(active_sub_symbols), "error": str(exc)},
+            )
+            raise McpPlanLockRejectedError(f"sip-feeder subscription sync failed (plan lock aborted): {exc}") from exc
+
+    def _emit_critical_alert(
+        self,
+        *,
+        event_type: str,
+        title: str,
+        body: str,
+        payload: Mapping[str, Any],
+    ) -> None:
+        if not self._dsn:
+            return
+        try:
+            import psycopg2
+
+            with closing(psycopg2.connect(self._dsn)) as conn, conn, conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.alert_outbox')")
+                row = cur.fetchone()
+                if not row or row[0] is None:
+                    return
+                cur.execute(
+                    "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
+                    "VALUES (%s, 'CRITICAL', 'nautilus:mcp', %s, %s, %s::jsonb, %s, 'PENDING')",
+                    (event_type, title, body, json.dumps(dict(payload)), f"{event_type}:{uuid.uuid4().hex[:12]}"),
+                )
+        except Exception as exc:
+            logger.error("Failed inserting CRITICAL alert %s: %s", event_type, exc)
+
     def _resolve_effective_trials(
         self,
         *,
@@ -2485,70 +2501,79 @@ class NautilusMcpServer:
         with self._lock:
             self._cumulative_trials += max(1, int(increment))
             session_trials = self._cumulative_trials
-
-        if explicit_trials is not None:
-            resolved = max(2, int(explicit_trials))
-            self._runner._effective_trials = resolved
-            return resolved
-
-        db_trials = self._query_db_trial_count()
         runner_base = int(getattr(self._runner, "_effective_trials", 2) or 2)
-        resolved = max(2, session_trials + db_trials, runner_base)
+        if self._dsn:
+            resolved = TrialCountLedger(self._dsn).resolve_effective_trials(
+                TrialCountQuery(
+                    session_trials=session_trials,
+                    explicit_trials=explicit_trials,
+                    runner_base_trials=runner_base,
+                )
+            )
+        else:
+            resolved = max(2, int(explicit_trials or 0), session_trials, runner_base)
         self._runner._effective_trials = resolved
         return resolved
 
     def _query_db_trial_count(self) -> int:
         if not self._dsn:
             return 0
-        try:
-            import psycopg2
-            from psycopg2.extras import RealDictCursor
+        return TrialCountLedger(self._dsn)._query_db_trial_floor(TrialCountQuery())
 
-            with closing(psycopg2.connect(self._dsn)) as conn:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    cur.execute(
-                        """
-                        SELECT
-                            to_regclass('public.factor_zoo_registry') AS zoo_reg,
-                            to_regclass('public.alpha_factors') AS af_reg,
-                            to_regclass('public.alpha_mining_runs') AS amr_reg
-                        """
-                    )
-                    reg_row = cur.fetchone() or {}
-                    zoo_trials = 0
-                    af_trials = 0
-                    mining_trials = 0
+    def _exposure_from_snapshot(self, snapshot: PortfolioState) -> Dict[str, Any]:
+        validated = self._capital_snapshot_validator.validate_and_extract(snapshot)
+        return {
+            "complete": True,
+            "equity_usd": validated.equity_usd,
+            "cash_usd": validated.cash_usd,
+            "open_buy_usd": validated.open_buy_usd,
+            "gross_exposure_usd": validated.gross_exposure_usd,
+            "symbol_exposure_usd": dict(validated.symbol_exposure_usd),
+            "sector_exposure_usd": dict(validated.sector_exposure_usd),
+        }
 
-                    if reg_row.get("zoo_reg") is not None:
-                        cur.execute("SELECT COUNT(*) AS total FROM factor_zoo_registry")
-                        zoo_trials = int((cur.fetchone() or {}).get("total") or 0)
+    def _exposure_from_mapping(self, provided: Mapping[str, Any]) -> Dict[str, Any]:
+        eq = float(provided.get("equity_usd") or 0.0)
+        gross = float(provided.get("gross_exposure_usd") or 0.0)
+        cash = float(provided["cash_usd"]) if provided.get("cash_usd") is not None else max(0.0, eq - gross)
+        snap = PortfolioState(
+            complete=bool(provided.get("complete", False)), equity_usd=eq,
+            venue_equity_usd={"alpaca": eq}, venue_cash_usd={"alpaca": max(0.0, cash)},
+            venue_open_buy_usd={"alpaca": float(provided.get("open_buy_usd") or 0.0)},
+            gross_exposure_usd=gross, symbol_exposure_usd=dict(provided.get("symbol_exposure_usd") or {}),
+            sector_exposure_usd=dict(provided.get("sector_exposure_usd") or {}),
+            committed_usd_by_symbol={}, committed_usd_by_sector={}, committed_usd_by_venue={}, new_risk_used_today_usd=0.0,
+        )
+        return self._exposure_from_snapshot(snap)
 
-                    if reg_row.get("af_reg") is not None:
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(GREATEST(COALESCE(eval_count, 1), 1)), 0) AS total
-                            FROM alpha_factors
-                            """
-                        )
-                        af_trials = int((cur.fetchone() or {}).get("total") or 0)
-
-                    if reg_row.get("amr_reg") is not None:
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(GREATEST(COALESCE(candidates_generated, 1), 1)), 0) AS total
-                            FROM alpha_mining_runs
-                            """
-                        )
-                        mining_trials = int((cur.fetchone() or {}).get("total") or 0)
-
-                    return max(zoo_trials, af_trials, mining_trials, zoo_trials + af_trials)
-        except Exception as exc:
-            logger.error(
-                "Failed to query cumulative trial count from PostgreSQL for DSR deflation: %s",
-                exc,
-                exc_info=True,
+    def _call_portfolio_state_provider(self, trading_date: date | None, market: str) -> Any:
+        if isinstance(self._portfolio_state_provider, CapitalSnapshotProvider):
+            return self._portfolio_state_provider.fetch_authoritative_snapshot(
+                CapitalSnapshotQuery(trading_date=trading_date or date.today(), market=market)
             )
-            raise
+        try:
+            return self._portfolio_state_provider(trading_date=trading_date, market=market)
+        except TypeError:
+            return self._portfolio_state_provider()
+
+    def _load_provider_or_remote_exposure(self, *, trading_date: date | None, market: str) -> Dict[str, Any] | None:
+        if self._portfolio_state_provider is not None:
+            provided = self._call_portfolio_state_provider(trading_date, market)
+            if isinstance(provided, PortfolioState):
+                return self._exposure_from_snapshot(provided)
+            if isinstance(provided, Mapping):
+                return self._exposure_from_mapping(provided)
+        if os.environ.get("CONTROL_PLANE_URL", "").strip():
+            snap = HttpControlPlaneCapitalProvider(dsn=self._dsn).fetch_authoritative_snapshot(
+                CapitalSnapshotQuery(trading_date=trading_date or date.today(), market=market)
+            )
+            return self._exposure_from_snapshot(snap)
+        if not self._dsn:
+            if self._capital_basis_usd is None or self._capital_basis_usd <= 0:
+                raise McpPlanLockRejectedError("Missing authoritative capital snapshot provider and capital_basis_usd")
+            cap_f = float(self._capital_basis_usd)
+            return {"complete": True, "equity_usd": cap_f, "cash_usd": cap_f, "open_buy_usd": 0.0, "gross_exposure_usd": 0.0, "symbol_exposure_usd": {}, "sector_exposure_usd": {}}
+        return None
 
     def _load_current_portfolio_exposure(
         self,
@@ -2556,57 +2581,9 @@ class NautilusMcpServer:
         trading_date: date | None = None,
         market: str = "US_EQUITY",
     ) -> Dict[str, Any]:
-        cap_float = float(self._capital_basis_usd)
-        exposure: Dict[str, Any] = {
-            "equity_usd": cap_float,
-            "cash_usd": cap_float,
-            "open_buy_usd": 0.0,
-            "gross_exposure_usd": 0.0,
-            "symbol_exposure_usd": {},
-            "sector_exposure_usd": {},
-        }
-
-        if self._portfolio_state_provider is not None:
-            try:
-                provided = self._portfolio_state_provider(
-                    trading_date=trading_date,
-                    market=market,
-                )
-            except TypeError:
-                provided = self._portfolio_state_provider()
-
-            if isinstance(provided, PortfolioState):
-                raw_eq = (
-                    float(provided.equity_usd)
-                    if (provided.equity_usd is not None and float(provided.equity_usd) > 0.0)
-                    else cap_float
-                )
-                gross_exp = float(provided.gross_exposure_usd)
-                raw_venue_cash = provided.venue_cash_usd.get("alpaca")
-                return {
-                    "equity_usd": raw_eq,
-                    "cash_usd": (
-                        max(0.0, float(raw_venue_cash))
-                        if raw_venue_cash is not None
-                        else max(0.0, raw_eq - gross_exp)
-                    ),
-                    "open_buy_usd": float(provided.venue_open_buy_usd.get("alpaca", 0.0)),
-                    "gross_exposure_usd": gross_exp,
-                    "symbol_exposure_usd": dict(provided.symbol_exposure_usd),
-                    "sector_exposure_usd": dict(provided.sector_exposure_usd),
-                }
-            if isinstance(provided, dict):
-                exposure.update(provided)
-                if provided.get("cash_usd") is not None:
-                    exposure["cash_usd"] = max(0.0, float(provided["cash_usd"]))
-                else:
-                    eff_eq = float(exposure.get("equity_usd") or cap_float)
-                    eff_gross = float(exposure.get("gross_exposure_usd") or 0.0)
-                    exposure["cash_usd"] = max(0.0, eff_eq - eff_gross)
-                return exposure
-
-        if not self._dsn:
-            return exposure
+        preloaded = self._load_provider_or_remote_exposure(trading_date=trading_date, market=market)
+        if preloaded is not None:
+            return preloaded
 
         try:
             import psycopg2
@@ -2617,8 +2594,9 @@ class NautilusMcpServer:
             unresolved_symbols: List[str] = []
             explicit_sector_by_symbol: Dict[str, str] = {}
             open_buy_usd = 0.0
-            equity_usd = cap_float
-            cash_usd = cap_float
+            has_authoritative_equity = self._capital_basis_usd is not None and self._capital_basis_usd > 0
+            equity_usd = float(self._capital_basis_usd) if has_authoritative_equity else 0.0
+            cash_usd = equity_usd
             has_explicit_cash = False
 
             with closing(psycopg2.connect(self._dsn)) as conn:
@@ -2672,10 +2650,11 @@ class NautilusMcpServer:
                             )
                             if eq_val is not None and float(eq_val) > 0.0:
                                 equity_usd = float(eq_val)
+                                has_authoritative_equity = True
                             if cash_val is not None:
                                 cash_usd = max(0.0, float(cash_val))
                                 has_explicit_cash = True
-                            else:
+                            elif has_authoritative_equity:
                                 cash_usd = equity_usd
 
                     position_rows: List[Dict[str, Any]] = []
@@ -2883,20 +2862,22 @@ class NautilusMcpServer:
                 sector_exposure[sec] = sector_exposure.get(sec, 0.0) + sym_mv
 
             gross_exposure_usd = sum(symbol_exposure.values())
+            if not has_authoritative_equity or equity_usd <= 0.0:
+                raise McpPlanLockRejectedError(
+                    "Authoritative trading_accounts equity missing or <= 0 (fail-closed)"
+                )
             if not has_explicit_cash:
                 cash_usd = max(0.0, equity_usd - gross_exposure_usd)
             elif gross_exposure_usd > 0.0 and (cash_usd + gross_exposure_usd) > (equity_usd + 1.0):
                 cash_usd = max(0.0, min(cash_usd, equity_usd - gross_exposure_usd))
-            exposure.update(
-                {
-                    "equity_usd": equity_usd,
-                    "cash_usd": cash_usd,
-                    "open_buy_usd": open_buy_usd,
-                    "gross_exposure_usd": gross_exposure_usd,
-                    "symbol_exposure_usd": symbol_exposure,
-                    "sector_exposure_usd": sector_exposure,
-                }
+            snap = PortfolioState(
+                complete=True, equity_usd=equity_usd,
+                venue_equity_usd={"alpaca": equity_usd}, venue_cash_usd={"alpaca": cash_usd},
+                venue_open_buy_usd={"alpaca": open_buy_usd}, gross_exposure_usd=gross_exposure_usd,
+                symbol_exposure_usd=symbol_exposure, sector_exposure_usd=sector_exposure,
+                committed_usd_by_symbol={}, committed_usd_by_sector={}, committed_usd_by_venue={}, new_risk_used_today_usd=0.0,
             )
+            return self._exposure_from_snapshot(snap)
         except Exception as exc:
             logger.error(
                 "Failed to load current portfolio exposure from PostgreSQL (trading_date=%s, market=%s): %s",
@@ -2906,8 +2887,6 @@ class NautilusMcpServer:
                 exc_info=True,
             )
             raise
-
-        return exposure
 
     def _load_bars_for_symbol(
         self,
@@ -3094,7 +3073,8 @@ def create_production_mcp_server(
     """Instantiates `NautilusMcpServer` backed by PostgreSQL and `DataInfraConfig`."""
     resolved_dsn = resolve_database_dsn(dsn)
     datainfra_cfg = build_datainfra_config_from_env()
-    capital_basis = Decimal(os.environ.get("CAPITAL_BASIS_USD", "100000.00"))
+    raw_cap = os.environ.get("CAPITAL_BASIS_USD", "").strip()
+    capital_basis = Decimal(raw_cap) if raw_cap else None
     resolved_env = str(environment or resolve_trading_mode()).strip().upper()
     return NautilusMcpServer(
         dsn=resolved_dsn,

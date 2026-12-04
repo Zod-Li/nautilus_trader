@@ -9,7 +9,7 @@
 
 //! Domain models for the `nautilus-quant-execution` in-memory `PlanGate` engine.
 
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 /// In-memory representation of a locked `PlanItemContract` risk envelope.
@@ -62,29 +62,13 @@ impl RustPlanItemEnvelope {
             _ => pct_offset,
         };
 
-        let raw = if self.side.eq_ignore_ascii_case("LONG") {
+        let is_long = self.side.eq_ignore_ascii_case("LONG");
+        let raw = if is_long {
             reference_price + allowed_offset
         } else {
             reference_price - allowed_offset
         };
-
-        let sub_penny_tick = Decimal::new(1, 4);
-        let penny_tick = Decimal::new(1, 2);
-
-        if raw < Decimal::ONE {
-            let rounded = raw
-                .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
-                .max(sub_penny_tick);
-            if rounded >= Decimal::ONE {
-                raw.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
-                    .max(penny_tick)
-            } else {
-                rounded
-            }
-        } else {
-            raw.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
-                .max(penny_tick)
-        }
+        crate::guards::round_directional_price(raw, is_long)
     }
 }
 

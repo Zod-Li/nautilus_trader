@@ -40,11 +40,12 @@ from typing import Sequence
 from typing import Tuple
 from urllib.error import URLError
 from urllib.parse import quote
+from urllib.parse import urlencode
 from urllib.parse import urlparse
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
-from evolution_engine.config_center.schema import SystemConfig
+from evolution_engine.contracts.config_center import SystemConfig
 from market_data_service.calendar.nyse import AlpacaCalendar
 from market_data_service.calendar.nyse import CalendarServiceUnavailableError
 
@@ -71,6 +72,8 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import Venue
+from nautilus_trader.quant.contracts.execution_seams import HeldSessionHydrator
+from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
@@ -273,6 +276,21 @@ def _parse_money_float(val: Any) -> float:
         return float(token)
     except ValueError:
         return 0.0
+
+
+class BacktestHeldSessionHydrator(HeldSessionHydrator):
+    """Deterministic `HeldSessionHydrator` backed by the backtest session date set."""
+
+    def __init__(self, session_dates: Sequence[date]) -> None:
+        self._session_dates = frozenset(session_dates)
+
+    def count_held_sessions_since_entry(self, query: HeldSessionQuery) -> set[date]:
+        return {d for d in self._session_dates if query.entry_fill_date <= d <= query.current_trading_date}
+
+
+def _bind_held_session_hydrator_for_bars(strategy: Any, engine_bar_list: Sequence[Bar]) -> None:
+    if hasattr(strategy, "bind_held_session_hydrator"):
+        strategy.bind_held_session_hydrator(BacktestHeldSessionHydrator([_ny_date_from_ts_ns(int(b.ts_init)) for b in engine_bar_list]))
 
 
 def _bar_step_ns(bar: Bar) -> int:
@@ -802,32 +820,25 @@ class IsomorphicBacktestRunner:
         ch_url = str(getattr(self._datainfra_config, "clickhouse_url", "") or "").strip()
         if not ch_url.startswith(("http://", "https://")) or not timeframes:
             return raw_hi, raw_lo
-        sym_clean = str(symbol).strip().upper().replace("'", "")
-        tf_list = ",".join(f"'{str(t).strip().lower()}'" for t in timeframes if str(t).strip())
-        if not sym_clean or not tf_list:
+        sym_clean = str(symbol).strip().upper()
+        clean_tfs = [str(t).strip().lower() for t in timeframes if str(t).strip()]
+        if not sym_clean or not clean_tfs:
             return raw_hi, raw_lo
-        clauses = [
-            f"symbol = '{sym_clean}'",
-            f"timeframe IN ({tf_list})",
-            "market_session = 'REG'",
-        ]
+        clauses = ["symbol = {sym:String}", "has(splitByChar(',', {tfs_csv:String}), timeframe)", "market_session = 'REG'"]
+        ch_params: Dict[str, str] = {"param_sym": sym_clean, "param_tfs_csv": ",".join(clean_tfs)}
         if start_ts_ns is not None and int(start_ts_ns) > 0:
-            clauses.append(
-                f"bar_start_time >= fromUnixTimestamp64Nano(toInt64({int(start_ts_ns)}))"
-            )
+            clauses.append("bar_start_time >= fromUnixTimestamp64Nano(toInt64({start_ns:Int64}))")
+            ch_params["param_start_ns"] = str(int(start_ts_ns))
         if end_ts_ns is not None and int(end_ts_ns) > 0:
-            clauses.append(
-                f"bar_start_time <= fromUnixTimestamp64Nano(toInt64({int(end_ts_ns)}))"
-            )
+            clauses.append("bar_start_time <= fromUnixTimestamp64Nano(toInt64({end_ns:Int64}))")
+            ch_params["param_end_ns"] = str(int(end_ts_ns))
         sql = (
             "SELECT timeframe, toUnixTimestamp64Nano(toDateTime64(bar_start_time, 9, 'UTC')) AS ts_ns, "
             "toFloat64(adj_unclipped_high) AS raw_h, toFloat64(adj_unclipped_low) AS raw_l "
             f"FROM v_quant_bars WHERE {' AND '.join(clauses)} FORMAT JSONEachRow"
         )
-        base_sep = "&" if "?" in ch_url else "?"
-        url = f"{ch_url.rstrip('/')}{base_sep}query={quote(sql)}"
-        cal_url = str(getattr(self._datainfra_config, "calendar_service_url", "") or "").strip() or None
-        cal = _get_shared_rth_calendar(cal_url)
+        url = f"{ch_url.rstrip('/')}{'&' if '?' in ch_url else '?'}query={quote(sql)}&{urlencode(ch_params)}"
+        cal = _get_shared_rth_calendar(str(getattr(self._datainfra_config, "calendar_service_url", "") or "").strip() or None)
         try:
             parsed_rows: List[Tuple[str, int, int, float, float]] = []
             row_dates: List[date] = []
@@ -1175,44 +1186,30 @@ class IsomorphicBacktestRunner:
             engine.add_exec_algorithm(collared_twap)
 
             strategy = instantiate_strategy_from_contract(
-                cloned_primary,
-                use_limit_orders=use_limit_orders,
-                submit_protective_stop=submit_protective_stop,
-                execution_delay_bars=execution_delay_bars,
+                cloned_primary, use_limit_orders=use_limit_orders,
+                submit_protective_stop=submit_protective_stop, execution_delay_bars=execution_delay_bars,
             )
             strategy.bind_telemetry_actor(telemetry_actor)
+            _bind_held_session_hydrator_for_bars(strategy, engine_bar_list)
             if has_raw_divergence and hasattr(strategy, "bind_dual_track_bar_extremes"):
-                strategy.bind_dual_track_bar_extremes(
-                    cleaned_by_ts_ns=cleaned_by_ts_ns,
-                    raw_by_ts_ns=raw_by_ts_ns,
-                )
+                strategy.bind_dual_track_bar_extremes(cleaned_by_ts_ns=cleaned_by_ts_ns, raw_by_ts_ns=raw_by_ts_ns)
             if warmup_bars:
-                normalized_warmup = _normalize_bars_for_parity(list(warmup_bars))
-                strategy.warmup_historical_bars(normalized_warmup)
+                strategy.warmup_historical_bars(_normalize_bars_for_parity(list(warmup_bars)))
             engine.add_strategy(strategy)
-
             if status_list:
                 engine.add_data(sorted(status_list, key=lambda s: s.ts_init))
             if quote_list:
                 engine.add_data(sorted(quote_list, key=lambda q: q.ts_init))
             engine.add_data(engine_bar_list)
-
             engine.run()
             snapshot_backend.flush_rust_mutations(1024)
-
-            self._last_plan_gate_backend = snapshot_backend
-            self._last_oco_monitor = oco_monitor
-            self._last_telemetry_actor = telemetry_actor
-            self._last_strategy = strategy
+            self._last_plan_gate_backend, self._last_oco_monitor, self._last_telemetry_actor, self._last_strategy = (
+                snapshot_backend, oco_monitor, telemetry_actor, strategy
+            )
             return self._extract_metrics(
-                engine=engine,
-                plan_item=cloned_primary,
-                bars=bar_list,
-                quotes=quote_list,
-                backend=snapshot_backend,
-                slippage_multiplier=slippage_multiplier,
-                walk_forward=walk_forward,
-                effective_trials=effective_trials,
+                engine=engine, plan_item=cloned_primary, bars=bar_list, quotes=quote_list,
+                backend=snapshot_backend, slippage_multiplier=slippage_multiplier,
+                walk_forward=walk_forward, effective_trials=effective_trials,
                 engine_slippage_active=engine_slippage_active,
             )
         finally:

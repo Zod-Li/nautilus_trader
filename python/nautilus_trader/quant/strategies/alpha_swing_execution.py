@@ -1,4 +1,5 @@
-"""Pre-audited AlphaSwingExecutionStrategy and AlphaSwingExecutionConfig for Nautilus v2.
+"""
+Pre-audited AlphaSwingExecutionStrategy and AlphaSwingExecutionConfig for Nautilus v2.
 
 Medium-horizon (`1d / h >= 20`) cross-sectional alpha execution archetype (`ADR-0033`):
 - Trusts the upstream Gate-1-verified L1 cross-sectional alpha selection (zero intraday
@@ -15,24 +16,28 @@ Medium-horizon (`1d / h >= 20`) cross-sectional alpha execution archetype (`ADR-
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, timezone
+from datetime import UTC
+from datetime import date
+from datetime import datetime
 from decimal import Decimal
-from typing import Any, Optional, Set, Tuple
+from typing import Any
+from typing import Set
+from typing import Tuple
 from zoneinfo import ZoneInfo
 
-from nautilus_trader.model import Bar, OrderSide
-from nautilus_trader.quant.contracts.models import (
-    BAR_TIMEFRAME_DELTAS,
-    PlanItemContract,
-    PlanRiskEnvelope,
-    PlanSide,
-    StrategyArchetypeId,
-)
-from nautilus_trader.quant.strategies.base import (
-    BaseArchetypeStrategy,
-    BaseArchetypeStrategyConfig,
-)
+from nautilus_trader.model import Bar
+from nautilus_trader.model import OrderSide
+from nautilus_trader.quant.contracts.execution_seams import HeldSessionHydrator
+from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
+from nautilus_trader.quant.contracts.models import BAR_TIMEFRAME_DELTAS
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
 from nautilus_trader.quant.strategies.empirical import quantile_to_float
+
 
 _NY_TZ = ZoneInfo("America/New_York")
 _MIN_VALID_EPOCH_NS = 100_000_000_000_000_000
@@ -46,7 +51,8 @@ class AlphaSwingExecutionConfig(BaseArchetypeStrategyConfig):
 
 
 class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
-    """Isomorphic medium-horizon (`1d / h >= 20`) cross-sectional alpha execution strategy.
+    """
+    Isomorphic medium-horizon (`1d / h >= 20`) cross-sectional alpha execution strategy.
 
     Contract mapping (Zero Magic Numbers / Red Line R9 compliant):
     - `bar_timeframe = "15m"` (primary RTH execution cadence; `1m` execution bar for
@@ -65,9 +71,36 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
 
     def __init__(self, config: AlphaSwingExecutionConfig) -> None:
         super().__init__(config)
-        self._last_attempted_session_date: Optional[date] = None
-        self._entry_session_date: Optional[date] = None
+        self._last_attempted_session_date: date | None = None
+        self._entry_session_date: date | None = None
         self._distinct_held_sessions: Set[date] = set()
+        self._held_session_hydrator: HeldSessionHydrator | None = None
+
+    def bind_held_session_hydrator(self, hydrator: HeldSessionHydrator | None) -> None:
+        """Bind a `HeldSessionHydrator` for startup/carry-over `h=20` session hydration."""
+        self._held_session_hydrator = hydrator
+
+    def hydrate_held_sessions(
+        self,
+        *,
+        entry_fill_date: date,
+        current_trading_date: date,
+        market: str = "US_EQUITY",
+    ) -> Set[date]:
+        """Hydrate `_entry_session_date` and `_distinct_held_sessions` from PG/calendar history."""
+        if self._held_session_hydrator is not None:
+            sessions = self._held_session_hydrator.count_held_sessions_since_entry(
+                HeldSessionQuery(
+                    symbol=self._symbol_from_instrument_id(),
+                    entry_fill_date=entry_fill_date,
+                    current_trading_date=current_trading_date,
+                    market=market,
+                )
+            )
+            self._distinct_held_sessions.update(sessions)
+        self._distinct_held_sessions.add(entry_fill_date)
+        self._entry_session_date = min(self._distinct_held_sessions)
+        return set(self._distinct_held_sessions)
 
     @property
     def held_session_count(self) -> int:
@@ -109,8 +142,9 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
     def _bar_ny_session_date_and_slot(
         bar: Bar,
         bar_timeframe: str,
-    ) -> Tuple[Optional[date], Optional[int]]:
-        """Resolves `(ny_session_date, rth_bar_slot_1based)` from `bar` wall-clock timestamp.
+    ) -> Tuple[date | None, int | None]:
+        """
+        Resolves `(ny_session_date, rth_bar_slot_1based)` from `bar` wall-clock timestamp.
 
         Returns `(None, None)` when the bar lacks a valid UTC epoch timestamp (fail-closed).
         `rth_bar_slot_1based` is `1` for the first closed bar after `09:30 ET` (e.g. `09:45 ET`
@@ -120,7 +154,7 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
         if raw_ts <= _MIN_VALID_EPOCH_NS:
             return None, None
         ny_dt = datetime.fromtimestamp(
-            raw_ts / 1_000_000_000.0, tz=timezone.utc
+            raw_ts / 1_000_000_000.0, tz=UTC
         ).astimezone(_NY_TZ)
         sess_date = ny_dt.date()
         bar_delta = BAR_TIMEFRAME_DELTAS.get(str(bar_timeframe or "15m").strip().lower())
@@ -156,7 +190,7 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
         low_px = float(self._lows[-1]) if self._lows else float(bar.low.as_double())
         horizon_sessions = max(1, int(cfg.slow_window))
 
-        if signed_pos != Decimal("0"):
+        if signed_pos != Decimal(0):
             if self._entry_session_date is None:
                 self._entry_session_date = sess_date
             self._distinct_held_sessions.add(sess_date)
@@ -170,7 +204,7 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
                 and inst_key not in self._pending_safe_exits
                 and not has_pending_delayed_exit
             ):
-                exit_side = OrderSide.SELL if signed_pos > Decimal("0") else OrderSide.BUY
+                exit_side = OrderSide.SELL if signed_pos > Decimal(0) else OrderSide.BUY
                 # Prevent same-session wash re-entry right after a matured horizon exit
                 # (also keeps `+1 bar` delayed exit runs phase-locked to baseline sessions).
                 self._last_attempted_session_date = sess_date

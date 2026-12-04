@@ -22,6 +22,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     engine::RustPlanGateEngine,
+    guards::{PdtAccountGuardState, SecurityBorrowEligibility},
     models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope},
 };
 
@@ -280,6 +281,25 @@ impl RustPlanGateEngine {
     #[pyo3(name = "backend_unavailable")]
     fn py_backend_unavailable(&self) -> bool {
         self.backend_unavailable()
+    }
+
+    #[pyo3(name = "set_symbol_borrow_eligibility")]
+    fn py_set_symbol_borrow_eligibility(&self, symbol: &str, shortable: bool, easy_to_borrow: bool) {
+        self.set_symbol_borrow_eligibility(
+            symbol,
+            SecurityBorrowEligibility {
+                shortable,
+                easy_to_borrow,
+            },
+        );
+    }
+
+    #[pyo3(name = "set_pdt_account_state")]
+    fn py_set_pdt_account_state(&self, day_trade_count: u32, equity_above_pdt_floor: bool) {
+        self.set_pdt_account_state(PdtAccountGuardState {
+            day_trade_count,
+            equity_above_pdt_floor,
+        });
     }
 
     #[pyo3(name = "upsert_plan_item")]

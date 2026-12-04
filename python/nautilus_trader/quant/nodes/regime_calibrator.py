@@ -53,7 +53,8 @@ from evolution_engine.alpha.stats_gates import compute_newey_west_long_run_std
 from evolution_engine.common.rsi_kill_switches import FLAG_FREEZE_RSI_PROPOSALS
 from evolution_engine.common.rsi_kill_switches import is_pg_kill_switch_active
 from evolution_engine.config_center.envelope import load_envelope
-from evolution_engine.config_center.schema import SystemConfig
+from evolution_engine.contracts.config_center import ConfigCenterPort
+from evolution_engine.contracts.config_center import SystemConfig
 from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
 from market_data_service.store.clickhouse_store import _MIN_TRADABLE_RAW_PRICE
@@ -76,6 +77,8 @@ from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.contracts.models import TriggerPolicy
 from nautilus_trader.quant.contracts.models import default_limit_collar_atr_for_archetype
 from nautilus_trader.quant.contracts.models import rule_612_tick_size
+from nautilus_trader.quant.nodes._config_center_wiring import create_calibrator_config_port
+from nautilus_trader.quant.nodes._config_center_wiring import resolve_system_config_for_calibrator
 from nautilus_trader.quant.nodes.alpha_swing_events import (
     ALPHA_SWING_CALIBRATION_LOOKBACK_BARS_15M as ALPHA_SWING_CALIBRATION_LOOKBACK_BARS_15M,
 )
@@ -200,20 +203,26 @@ class QuarterlyProposalStateError(ValueError):
     """Raised fail-closed on invalid L2 approval, rejection, or rollback transitions."""
 
 
-def resolve_significance_alpha(system_config: SystemConfig | None = None) -> float:
+def resolve_significance_alpha(
+    system_config: SystemConfig | None = None,
+    *,
+    config_port: ConfigCenterPort | None = None,
+) -> float:
     """Resolve explicit `learning.significance_alpha` (never derived from `1 - min_dsr`; `DQ4`/`S5`)."""
-    cfg = system_config if system_config is not None else SystemConfig()
+    cfg = resolve_system_config_for_calibrator(config_port, system_config)
     alpha = float(cfg.learning.significance_alpha)
     if not math.isfinite(alpha) or alpha <= 0.0 or alpha > 0.05:
-        raise ValueError(
-            f"learning.significance_alpha must be finite in (0, 0.05], got {alpha!r}"
-        )
+        raise ValueError(f"learning.significance_alpha must be finite in (0, 0.05], got {alpha!r}")
     return alpha
 
 
-def resolve_min_independent_trading_days(system_config: SystemConfig | None = None) -> int:
+def resolve_min_independent_trading_days(
+    system_config: SystemConfig | None = None,
+    *,
+    config_port: ConfigCenterPort | None = None,
+) -> int:
     """Resolve minimum independent trading days per regime cell before departing from `H0` (`>= 60`)."""
-    cfg = system_config if system_config is not None else SystemConfig()
+    cfg = resolve_system_config_for_calibrator(config_port, system_config)
     return max(MIN_QUARTERLY_INDEPENDENT_TRADING_DAYS, int(cfg.validation.min_oos_sessions))
 
 
@@ -224,8 +233,13 @@ def resolve_calendar_quarter(as_of_date: date) -> Tuple[str, date]:
     return f"{as_of_date.year}Q{q_num}", date(as_of_date.year, q_start_month, 1)
 
 
-def _default_limit_collar_pct() -> Decimal:
-    return Decimal(str(SystemConfig().execution.limit_collar_pct)).quantize(Decimal("0.0001"))
+def _default_limit_collar_pct(
+    system_config: SystemConfig | None = None,
+    *,
+    config_port: ConfigCenterPort | None = None,
+) -> Decimal:
+    cfg = resolve_system_config_for_calibrator(config_port, system_config)
+    return Decimal(str(cfg.execution.limit_collar_pct)).quantize(Decimal("0.0001"))
 
 
 H0_EXECUTION_SPEC: ExecutionSpec = ExecutionSpec(
@@ -3150,16 +3164,15 @@ class OfflineRegimePanelCalibrator:
         min_independent_trading_days: int | None = None,
     ) -> None:
         self._dsn = resolve_database_dsn(dsn) if dsn is not None else None
-        self._system_config = system_config if system_config is not None else SystemConfig()
-        self._min_independent_trading_days = (
-            max(1, int(min_independent_trading_days))
-            if min_independent_trading_days is not None
-            else resolve_min_independent_trading_days(self._system_config)
-        )
+        self._config_port, self._config_port_ownership = create_calibrator_config_port(self._dsn, system_config)
+        self._explicit_system_config = system_config
+        self._system_config = system_config
+        self._explicit_min_independent_trading_days = max(1, int(min_independent_trading_days)) if min_independent_trading_days is not None else None
+        self._min_independent_trading_days = self._explicit_min_independent_trading_days if self._explicit_min_independent_trading_days is not None else (resolve_min_independent_trading_days(system_config) if system_config is not None else MIN_QUARTERLY_INDEPENDENT_TRADING_DAYS)
         self._runner = runner or IsomorphicBacktestRunner(
             dsn=self._dsn,
             venue_name=venue_name,
-            system_config=self._system_config,
+            system_config=system_config,
         )
         self._falsifier = falsifier or StressFalsifier(
             self._runner,
@@ -3181,6 +3194,23 @@ class OfflineRegimePanelCalibrator:
     @property
     def last_staged_proposal(self) -> QuarterlyRegimeCalibrationProposal | None:
         return self._last_staged_proposal
+
+    def bind_config_port(self, config_port: ConfigCenterPort) -> ConfigCenterPort:
+        """Bind a `ConfigCenterPort` for active parameter resolution (`DQ4`/`S5`)."""
+        self._config_port = config_port
+        self._config_port_ownership = "bound"
+        self._explicit_system_config = None
+        self._system_config = None
+        return config_port
+
+    def _resolve_active_system_config(self, system_config: SystemConfig | None = None) -> SystemConfig:
+        override = system_config if system_config is not None else self._explicit_system_config
+        return resolve_system_config_for_calibrator(self._config_port, override, self._config_port_ownership)
+
+    def _resolve_effective_min_days(self, eff_sys_cfg: SystemConfig, explicit_override: SystemConfig | None) -> int:
+        if explicit_override is None and self._explicit_min_independent_trading_days is not None:
+            return self._explicit_min_independent_trading_days
+        return resolve_min_independent_trading_days(eff_sys_cfg)
 
     def _clear_runner_last_refs(self) -> None:
         """Clears retained disposed PyO3/actor references on `_runner` after calibration."""
@@ -3218,18 +3248,10 @@ class OfflineRegimePanelCalibrator:
         entry_q = Decimal(str(params.get("entry_quantile_threshold", "0.80")))
         exit_q = Decimal(str(params.get("exit_quantile_threshold", "0.35")))
         atr_mult = Decimal(str(params.get("atr_stop_multiplier", "2.00")))
-        collar_atr = Decimal(
-            str(
-                params.get(
-                    "limit_collar_atr_mult",
-                    params.get(
-                        "limit_collar_atr",
-                        default_limit_collar_atr_for_archetype(archetype_id),
-                    ),
-                )
-            )
-        )
-        collar_pct = Decimal(str(params.get("limit_collar_pct", _default_limit_collar_pct())))
+        raw_collar_atr = params.get("limit_collar_atr_mult", params.get("limit_collar_atr", default_limit_collar_atr_for_archetype(archetype_id)))
+        collar_atr = Decimal(str(raw_collar_atr))
+        active_cfg = self._resolve_active_system_config()
+        collar_pct = Decimal(str(params.get("limit_collar_pct", _default_limit_collar_pct(active_cfg))))
 
         if execution_spec is not None:
             resolved_exec_spec = (
@@ -3312,7 +3334,7 @@ class OfflineRegimePanelCalibrator:
             daily_atr_14=daily_atr_14,
         )
 
-        sys_cfg = SystemConfig()
+        sys_cfg = active_cfg
         env_num = load_envelope().numeric
         notional_bounds = env_num["risk.max_order_notional_usd"]
         min_notional_usd = float(notional_bounds["min"])
@@ -3521,223 +3543,29 @@ class OfflineRegimePanelCalibrator:
         eff_alpha, eff_cond_events = resolved["alpha_scores_by_symbol"], resolved["conditional_events"]
         eff_family_trials, eff_horizon_sess = resolved["total_family_trials"], resolved["holding_horizon_sessions"]
         eff_quarter_label, eff_as_of_date = resolved["quarter_label"], resolved["as_of_date"]
-        eff_sys_cfg, panel_staging_deferred = resolved["system_config"], resolved["panel_staging_deferred"]
+        eff_sys_cfg = self._resolve_active_system_config(resolved["system_config"])
+        panel_staging_deferred = bool(resolved["panel_staging_deferred"])
 
-        has_custom_exec_in_grid = any("execution_spec" in cand for cand in grid)
-        use_legacy_direct_grid = (
-            not hasattr(self._falsifier, "run_conditional_swing_falsification")
-            or (
-                candidate_param_grid is not None
-                and eff_exec_grid is None
-                and eff_cond_events is None
-                and eff_bars_1m is None
-                and eff_bars_1d is None
-                and eff_alpha is None
-                and pending_ctx is None
-                and not has_custom_exec_in_grid
-            )
-        )
-        if not use_legacy_direct_grid:
-            return self._calibrate_cell_walk_forward_counterfactual(
-                vb=vb,
-                lb=lb,
-                style_key=style_key,
-                arch_id=arch_id,
-                bars_by_symbol=bars_by_symbol,
-                grid=grid,
-                raw_low_by_symbol_ts_ns=raw_low_by_symbol_ts_ns,
-                persist=persist,
-                execution_spec_grid=eff_exec_grid,
-                bars_1m_by_symbol=eff_bars_1m,
-                bars_1d_by_symbol=eff_bars_1d,
-                alpha_scores_by_symbol=eff_alpha,
-                conditional_events=eff_cond_events,
-                total_family_trials=eff_family_trials,
-                holding_horizon_sessions=eff_horizon_sess,
-                quarter_label=eff_quarter_label,
-                as_of_date=eff_as_of_date,
-                system_config=eff_sys_cfg,
-                panel_staging_deferred=panel_staging_deferred,
-            )
-
-        evaluations: List[RegimeCandidateEvaluation] = []
-        effective_trials = max(1, len(grid))
-
-        try:
-            for raw_params in grid:
-                params = dict(raw_params)
-                reports: List[StressFalsificationReport] = []
-                plan_items_by_sym: Dict[str, PlanItemContract] = {}
-                raw_filled_trades = 0
-                resolved_collar_atr = default_limit_collar_atr_for_archetype(arch_id)
-
-                for sym, sym_bars in bars_by_symbol.items():
-                    sym_1d = eff_bars_1d.get(sym) if eff_bars_1d is not None else None
-                    plan_item, resolved_collar_atr = self._build_calibration_plan_item(
-                        symbol=sym,
-                        archetype_id=arch_id,
-                        params=params,
-                        bars=sym_bars,
-                        bars_1d=sym_1d,
-                    )
-                    plan_items_by_sym[sym] = plan_item
-                    sym_raw_lows = (
-                        raw_low_by_symbol_ts_ns.get(sym)
-                        if raw_low_by_symbol_ts_ns is not None
-                        else None
-                    )
-                    report = self._falsifier.run_falsification(
-                        plan_item,
-                        bars=sym_bars,
-                        raw_low_by_ts_ns=sym_raw_lows,
-                        effective_trials=effective_trials,
-                    )
-                    reports.append(report)
-                    raw_filled_trades += max(
-                        int(report.baseline_metrics.total_positions),
-                        int(report.baseline_metrics.filled_orders) // 2,
-                        1 if report.baseline_metrics.filled_orders > 0 else 0,
-                    )
-
-                eff_pooled_trades = int(raw_filled_trades)
-                failures, sharpes, dsrs, missed_rates, expectancies_r = self._evaluate_cell_reports(
-                    sym_count=len(bars_by_symbol),
-                    reports=reports,
-                    plan_items_by_sym=plan_items_by_sym,
-                )
-
-                if eff_pooled_trades < self._min_pooled_sample_trades:
-                    failures.append(
-                        f"Insufficient pooled_sample_trades={eff_pooled_trades} < {self._min_pooled_sample_trades}"
-                    )
-
-                avg_missed_rate = (
-                    statistics.fmean(missed_rates) if missed_rates else 1.0
-                )
-                if avg_missed_rate > self._max_missed_fill_rate + 1e-9:
-                    failures.append(
-                        f"Pooled missed_fill_rate={avg_missed_rate:.4f} > {self._max_missed_fill_rate:.2f}"
-                    )
-
-                avg_sharpe = statistics.fmean(sharpes) if sharpes else 0.0
-                avg_dsr = statistics.fmean(dsrs) if dsrs else 0.0
-                avg_expectancy_r = (
-                    statistics.fmean(expectancies_r) if expectancies_r else 0.0
-                )
-                passed = len(failures) == 0
-
-                frozen_rec: FrozenRegimeParamRecord | None = None
-                if passed:
-                    bar_tf = str(params.get("bar_timeframe", "15m"))
-                    rec_exec_spec = ExecutionSpec(bar_timeframe=bar_tf)
-                    frozen_rec = FrozenRegimeParamRecord(
-                        vol_bucket=vb,
-                        liq_bucket=lb,
-                        dominant_style=style_key,
-                        archetype_id=arch_id,
-                        bar_timeframe=bar_tf,
-                        lookback_window=int(params.get("lookback_window", 20)),
-                        fast_window=int(params.get("fast_window", 5)),
-                        slow_window=int(params.get("slow_window", 15)),
-                        entry_quantile_threshold=Decimal(
-                            str(params.get("entry_quantile_threshold", "0.80"))
-                        ).quantize(Decimal("0.0001")),
-                        exit_quantile_threshold=Decimal(
-                            str(params.get("exit_quantile_threshold", "0.35"))
-                        ).quantize(Decimal("0.0001")),
-                        atr_stop_multiplier=Decimal(
-                            str(params.get("atr_stop_multiplier", "2.00"))
-                        ).quantize(Decimal("0.0001")),
-                        limit_collar_atr_mult=Decimal(str(resolved_collar_atr)).quantize(
-                            Decimal("0.0001")
-                        ),
-                        limit_collar_pct=Decimal(
-                            str(params.get("limit_collar_pct", _default_limit_collar_pct()))
-                        ).quantize(Decimal("0.0001")),
-                        pooled_sample_trades=int(eff_pooled_trades),
-                        pooled_expectancy_r=Decimal(f"{avg_expectancy_r:.4f}"),
-                        pooled_sharpe=Decimal(f"{avg_sharpe:.4f}"),
-                        pooled_dsr=Decimal(f"{avg_dsr:.6f}"),
-                        stress_passed=True,
-                        stress_missed_fill_rate=Decimal(f"{avg_missed_rate:.4f}"),
-                        stress_report_json={
-                            "symbol_count": len(bars_by_symbol),
-                            "active_symbol_count": sum(
-                                1 for r in reports if r.baseline_metrics.filled_orders > 0
-                            ),
-                            "bar_timeframe": bar_tf,
-                            "execution_spec": rec_exec_spec.to_dict(),
-                            "reports": [r.to_dict() for r in reports],
-                        },
-                        calibrated_at=datetime.now(tz=UTC),
-                        execution_spec=rec_exec_spec,
-                    )
-
-                evaluations.append(
-                    RegimeCandidateEvaluation(
-                        vol_bucket=vb,
-                        liq_bucket=lb,
-                        dominant_style=style_key,
-                        archetype_id=arch_id,
-                        params=params,
-                        passed=passed,
-                        pooled_sample_trades=eff_pooled_trades,
-                        pooled_sharpe=avg_sharpe,
-                        pooled_dsr=avg_dsr,
-                        stress_missed_fill_rate=avg_missed_rate,
-                        failure_reasons=tuple(failures),
-                        stress_reports=tuple(reports),
-                        frozen_record=frozen_rec,
-                    )
-                )
-        finally:
-            self._clear_runner_last_refs()
-
-        survivors = [ev for ev in evaluations if ev.passed and ev.frozen_record is not None]
-        survivors.sort(
-            key=lambda ev: (
-                ev.pooled_dsr,
-                ev.pooled_sharpe,
-                -ev.stress_missed_fill_rate,
-            ),
-            reverse=True,
-        )
-        selected = survivors[0].frozen_record if survivors else None
-        persisted = False
-        staged_proposal: QuarterlyRegimeCalibrationProposal | None = None
-        if persist and self._param_table is not None and not panel_staging_deferred:
-            if selected is not None:
-                existing_active = (
-                    self._param_table.get_frozen_params(vb, lb, style_key)
-                    if hasattr(self._param_table, "get_frozen_params")
-                    else None
-                )
-                if records_differ_from_active(selected, existing_active):
-                    staged_proposal = self._param_table.stage_quarterly_proposal(
-                        [selected],
-                        quarter_label=eff_quarter_label,
-                        as_of_date=eff_as_of_date,
-                        metadata={
-                            "source": "calibrate_regime_cell",
-                            "cell": f"{vb.value}:{lb.value}:{style_key}",
-                        },
-                    )
-                    self._last_staged_proposal = staged_proposal
-            elif hasattr(self._param_table, "deactivate_cell"):
-                self._param_table.deactivate_cell(vb, lb, style_key)
-
-        return RegimeCellCalibrationResult(
-            vol_bucket=vb,
-            liq_bucket=lb,
-            dominant_style=style_key,
-            archetype_id=arch_id,
-            selected_record=selected,
-            evaluated_candidates=tuple(evaluations),
-            persisted=persisted,
-            retained_h0=True,
-            h0_retention_reason="H0_ONLY_SPEC_GRID",
-            staged_proposal_id=(staged_proposal.proposal_id if staged_proposal is not None else None),
-            staged_proposal=staged_proposal,
+        return self._calibrate_cell_walk_forward_counterfactual(
+            vb=vb,
+            lb=lb,
+            style_key=style_key,
+            arch_id=arch_id,
+            bars_by_symbol=bars_by_symbol,
+            grid=grid,
+            raw_low_by_symbol_ts_ns=raw_low_by_symbol_ts_ns,
+            persist=persist,
+            execution_spec_grid=eff_exec_grid,
+            bars_1m_by_symbol=eff_bars_1m,
+            bars_1d_by_symbol=eff_bars_1d,
+            alpha_scores_by_symbol=eff_alpha,
+            conditional_events=eff_cond_events,
+            total_family_trials=eff_family_trials,
+            holding_horizon_sessions=eff_horizon_sess,
+            quarter_label=eff_quarter_label,
+            as_of_date=eff_as_of_date,
+            system_config=eff_sys_cfg,
+            panel_staging_deferred=panel_staging_deferred,
         )
 
     def _calibrate_cell_walk_forward_counterfactual(
@@ -3776,13 +3604,9 @@ class OfflineRegimePanelCalibrator:
         p_ctx = self._pending_panel_context
         ctx_verified_edge = p_ctx.verified_alpha_expectancy_pct if p_ctx is not None else None
         ctx_univ_cnt = p_ctx.bucket_universe_symbol_count if p_ctx is not None else None
-        eff_sys_cfg = system_config if system_config is not None else self._system_config
+        eff_sys_cfg = self._resolve_active_system_config(system_config)
         sig_alpha = resolve_significance_alpha(eff_sys_cfg)
-        min_indep_days = (
-            self._min_independent_trading_days
-            if system_config is None
-            else resolve_min_independent_trading_days(eff_sys_cfg)
-        )
+        min_indep_days = self._resolve_effective_min_days(eff_sys_cfg, system_config)
         bar_tf = str(grid[0].get("bar_timeframe", "15m")).strip() or "15m"
         primary_step_ns = _TF_BAR_SPECS.get(bar_tf.lower(), _TF_BAR_SPECS["15m"])[2]
 
@@ -4271,9 +4095,7 @@ class OfflineRegimePanelCalibrator:
                     )
                 )
             ).quantize(Decimal("0.0001"))
-            collar_pct_val = Decimal(
-                str(rep_params.get("limit_collar_pct", _default_limit_collar_pct()))
-            ).quantize(Decimal("0.0001"))
+            collar_pct_val = Decimal(str(rep_params.get("limit_collar_pct", _default_limit_collar_pct(eff_sys_cfg)))).quantize(Decimal("0.0001"))
 
             def _run_conditional_stress_for_spec(es: ExecutionSpec) -> StressFalsificationReport:
                 s_key = _spec_key(es)
@@ -4538,6 +4360,7 @@ class OfflineRegimePanelCalibrator:
                         },
                     )
                     self._last_staged_proposal = staged_proposal
+                    persisted = True
                     logger.info(
                         "[RegimeCalibrator] STAGED PENDING_APPROVAL proposal=%s (%s, %s, %s): "
                         "days=%d retained_h0=%s spec=%s (awaiting L2 human approval)",
@@ -5023,7 +4846,7 @@ class OfflineRegimePanelCalibrator:
         min_universe_for_micro = TOTAL_3X2_REGIME_CELLS * 2
         apply_micro_floor = int(eligible_indices.size) >= min_universe_for_micro
         liq_floor_quantile = 1.0 / float(len(all_vol_buckets) + len(all_liq_buckets))
-        sys_collar_bps_cap = float(SystemConfig().execution.limit_collar_pct) * 100.0
+        sys_collar_bps_cap = float(self._resolve_active_system_config().execution.limit_collar_pct) * 100.0
         elig_tick_bps: List[float] = []
         for j_np in eligible_indices:
             med_px = float(median_closes[int(j_np)])
@@ -5141,12 +4964,8 @@ class OfflineRegimePanelCalibrator:
 
         self._last_staged_proposal = None
         self._last_panel_cell_results: Tuple[RegimeCellCalibrationResult, ...] = ()
-        eff_sys_cfg = system_config if system_config is not None else self._system_config
-        eff_min_days = (
-            self._min_independent_trading_days
-            if system_config is None
-            else resolve_min_independent_trading_days(eff_sys_cfg)
-        )
+        eff_sys_cfg = self._resolve_active_system_config(system_config)
+        eff_min_days = self._resolve_effective_min_days(eff_sys_cfg, system_config)
         eff_as_of = as_of_date if as_of_date is not None else datetime.now(tz=ET_TZ).date()
         eff_quarter = str(quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
 
@@ -5684,7 +5503,7 @@ class OfflineRegimePanelCalibrator:
         dep_keys = {(r.vol_bucket, r.liq_bucket, r.archetype_id) for r in departing_records}
         tagged = [
             (
-                replace(r, staged_proposal_id=staged_prop.proposal_id, staged_proposal=staged_prop)
+                replace(r, persisted=True, staged_proposal_id=staged_prop.proposal_id, staged_proposal=staged_prop)
                 if (r.vol_bucket, r.liq_bucket, r.archetype_id) in dep_keys
                 else r
             )
@@ -5757,8 +5576,8 @@ class OfflineRegimePanelCalibrator:
         """Calibrate `ALPHA_SWING_EXECUTION` from causal full-bucket `1d` events + targeted `15m` bars."""
         self._last_staged_proposal = None
         self._last_panel_cell_results = ()
-        eff_sys_cfg = options.system_config if options.system_config is not None else self._system_config
-        eff_min_days = self._min_independent_trading_days if options.system_config is None else resolve_min_independent_trading_days(eff_sys_cfg)
+        eff_sys_cfg = self._resolve_active_system_config(options.system_config)
+        eff_min_days = self._resolve_effective_min_days(eff_sys_cfg, options.system_config)
         eff_as_of = options.as_of_date if options.as_of_date is not None else datetime.now(tz=ET_TZ).date()
         eff_quarter = str(options.quarter_label or "").strip() or resolve_calendar_quarter(eff_as_of)[0]
         is_default = getattr(self.calibrate_regime_cell, "__func__", None) is OfflineRegimePanelCalibrator.calibrate_regime_cell

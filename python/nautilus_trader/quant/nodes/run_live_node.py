@@ -35,6 +35,10 @@ from typing import Mapping
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
+from evolution_engine.contracts.config_center import ConfigCenterPort
+from evolution_engine.contracts.config_center import ConfigSnapshot
+from evolution_engine.contracts.config_center import ConfigState
+from evolution_engine.contracts.config_center import ConfigUnavailableError
 from evolution_engine.db.dsn import resolve_database_dsn
 from evolution_engine.db_migrate import apply_migrations
 
@@ -46,6 +50,8 @@ from nautilus_trader.quant.nodes.live_node import DailyPlanRolloverListener
 from nautilus_trader.quant.nodes.live_node import NautilusLiveNodeAssembler
 from nautilus_trader.quant.nodes.live_node import build_alpaca_config_from_env
 from nautilus_trader.quant.nodes.live_node import build_intraday_catalyst_defense_for_bundle
+from nautilus_trader.quant.nodes.live_node import build_live_node_from_config_port
+from nautilus_trader.quant.nodes.live_node import create_live_config_loader
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
 from nautilus_trader.quant.nodes.live_node import validate_paper_live_isolation
 
@@ -61,6 +67,8 @@ __all__ = [
     "LiveHealthState",
     "NautilusLiveNodeAssembler",
     "build_alpaca_config_from_env",
+    "build_live_node_from_config_port",
+    "create_live_config_loader",
     "create_live_healthz_http_server",
     "main",
     "resolve_trading_date",
@@ -315,14 +323,31 @@ def _run_live_node_cycle(
         bundle.node.dispose()
 
 
+def _start_live_config_port(dsn: str) -> tuple[ConfigCenterPort, ConfigSnapshot]:
+    """Create, fail-closed refresh, and start the live ConfigCenterPort."""
+    port = create_live_config_loader(dsn)
+    snap = port.refresh()
+    if snap.state is not ConfigState.OK or snap.config is None:
+        raise ConfigUnavailableError(snap.error or "nautilus-live startup aborted: config unavailable")
+    port.start()
+    return port, snap
+
+
+def _start_healthz_server(args: argparse.Namespace, health_state: LiveHealthState) -> ThreadingHTTPServer | None:
+    if args.dry_run_build:
+        return None
+    srv = create_live_healthz_http_server(health_state, host=args.healthz_host, port=args.healthz_port)
+    host, port = srv.server_address[:2]
+    threading.Thread(target=srv.serve_forever, name="nautilus-live-healthz", daemon=True).start()
+    logger.info("nautilus-live healthz listening on http://%s:%s/healthz", host, port)
+    return srv
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
     trading_mode = resolve_trading_mode()
     alpaca_config = build_alpaca_config_from_env(trading_mode)
     env_mode = Environment.LIVE if trading_mode == "LIVE" else Environment.SANDBOX
@@ -331,28 +356,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     apply_migrations(dsn)
     trading_date = resolve_trading_date(args.trading_date)
 
-    health_state = LiveHealthState(
-        git_sha=os.environ.get("GIT_SHA", "unknown"),
-        trading_mode=trading_mode,
-        trading_date=trading_date,
-    )
+    health_state = LiveHealthState(git_sha=os.environ.get("GIT_SHA", "unknown"), trading_mode=trading_mode, trading_date=trading_date)
     healthz_http_server: ThreadingHTTPServer | None = None
+    config_port: ConfigCenterPort | None = None
     try:
-        if not args.dry_run_build:
-            healthz_http_server = create_live_healthz_http_server(
-                health_state,
-                host=args.healthz_host,
-                port=args.healthz_port,
-            )
-            bound_hz_host, bound_hz_port = healthz_http_server.server_address[:2]
-            live_healthz_url = f"http://{bound_hz_host}:{bound_hz_port}/healthz"
-            healthz_thread = threading.Thread(
-                target=healthz_http_server.serve_forever,
-                name="nautilus-live-healthz",
-                daemon=True,
-            )
-            healthz_thread.start()
-            logger.info("nautilus-live healthz listening on %s", live_healthz_url)
+        config_port, initial_snap = _start_live_config_port(dsn)
+        healthz_http_server = _start_healthz_server(args, health_state)
 
         assembler = NautilusLiveNodeAssembler(
             dsn=dsn,
@@ -363,8 +372,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             warmup_on_build=not args.dry_run_build,
             sip_feeder_url=os.environ.get("SIP_FEEDER_URL", ""),
             require_sip_feeder_configured=trading_mode in ("LIVE", "PAPER"),
+            system_config=initial_snap.config,
             resolve_instruments_via_alpaca=True,
         )
+        assembler.bind_config_port(config_port)
         active_trading_date = trading_date
         while True:
             reload_required, next_trading_date = _run_live_node_cycle(
@@ -385,6 +396,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
             break
     finally:
+        if config_port is not None:
+            config_port.stop()
         if healthz_http_server is not None:
             healthz_http_server.shutdown()
             healthz_http_server.server_close()

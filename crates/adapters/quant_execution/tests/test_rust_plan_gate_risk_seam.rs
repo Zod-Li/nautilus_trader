@@ -1273,10 +1273,10 @@ fn test_compute_worst_limit_price_reg_nms_rule_612_boundary_crossovers() {
     assert_eq!(p2, dec!(1.00));
     assert_eq!(p2.scale(), 2);
 
-    // 3. LONG 0.9999 + 0.006% => crosses $1.00 => 1.00 (2 dp)
+    // 3. LONG 0.9999 + 0.006% => 0.999959994 < $1.00 => directional ToZero stays 0.9999 (4 dp)
     let p3 = make_collar_item("LONG", dec!(0.006)).compute_worst_limit_price(dec!(0.9999), None);
-    assert_eq!(p3, dec!(1.00));
-    assert_eq!(p3.scale(), 2);
+    assert_eq!(p3, dec!(0.9999));
+    assert_eq!(p3.scale(), 4);
 
     // 4. SHORT 1.0000 - 1.5% => 0.9850 < $1.00 => 0.9850 (4 dp)
     let p4 = make_collar_item("SHORT", dec!(1.5)).compute_worst_limit_price(dec!(1.0000), None);

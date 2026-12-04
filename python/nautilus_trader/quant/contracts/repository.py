@@ -23,6 +23,10 @@ from evolution_engine.db.dsn import resolve_database_dsn
 from psycopg2.extras import RealDictCursor
 from psycopg2.extras import register_uuid
 
+from nautilus_trader.quant.contracts.carry_over_policy import extract_symbol_token
+from nautilus_trader.quant.contracts.carry_over_policy import filter_effective_rollover_vetoes
+from nautilus_trader.quant.contracts.carry_over_policy import ingest_carry_over_decisions
+from nautilus_trader.quant.contracts.carry_over_policy import resolve_carry_over_status
 from nautilus_trader.quant.contracts.models import VALID_ITEM_STATUSES
 from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanContractValidationError
@@ -33,6 +37,21 @@ from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_
 
 
 register_uuid()
+
+
+def _validate_single_active_strategy_per_symbol(items: Sequence[PlanItemContract]) -> None:
+    """Enforce Decision A2: at most one active strategy per `(trading_date, symbol)`."""
+    active_by_symbol: Dict[str, str] = {}
+    for item in items:
+        if str(item.status or "").strip().upper() in ("CANCELLED", "EXPIRED", "CLOSED"):
+            continue
+        sym = item.symbol.strip().upper()
+        prev_strategy = active_by_symbol.get(sym)
+        if prev_strategy is not None and prev_strategy != item.strategy_id:
+            raise PlanContractValidationError(
+                f"Multiple active strategies for symbol {sym}: {prev_strategy!r} vs {item.strategy_id!r}"
+            )
+        active_by_symbol[sym] = item.strategy_id
 
 
 class PlanContractRepository:
@@ -80,6 +99,7 @@ class PlanContractRepository:
             raise PlanContractValidationError(
                 f"Candidate count ({len(items)}) exceeds admission.max_new_positions_per_day ({max_new_positions})"
             )
+        _validate_single_active_strategy_per_symbol(items)
 
         total_new_risk_usd = Decimal(0)
         for item in items:
@@ -210,63 +230,27 @@ class PlanContractRepository:
                             else ExecutionSpec(bar_timeframe=item.strategy_config.bar_timeframe)
                         )
                         cur.execute(
-                            """
-                            INSERT INTO trading_plan_items (
-                                item_id, plan_id, kind, symbol, broker, asset_class,
-                                strategy_id, archetype, side, trigger_spec,
-                                execution_spec, daily_atr_14,
-                                target_qty, target_notional_usd, risk_budget_usd,
-                                initial_stop_price, take_profit_price, valid_until,
-                                sizing_trace, status, reserved_notional_usd, filled_qty,
-                                current_stop_price, approved_qty_cap
-                            ) VALUES (
-                                %s, %s, 'NEW_ENTRY', %s, %s, %s,
-                                %s, %s, %s, %s::jsonb,
-                                %s::jsonb, %s,
-                                %s, %s, %s,
-                                %s, %s, %s,
-                                %s::jsonb, %s, %s, %s,
-                                %s, %s
-                            )
-                            """,
+                            "INSERT INTO trading_plan_items (item_id, plan_id, kind, symbol, broker, asset_class, "
+                            "strategy_id, archetype, side, trigger_spec, execution_spec, daily_atr_14, "
+                            "target_qty, target_notional_usd, risk_budget_usd, initial_stop_price, take_profit_price, "
+                            "valid_until, sizing_trace, status, reserved_notional_usd, filled_qty, current_stop_price, approved_qty_cap) "
+                            "VALUES (%s, %s, 'NEW_ENTRY', %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, "
+                            "%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)",
                             (
-                                item.item_id,
-                                resolved_plan_id,
-                                item.symbol,
-                                item.broker,
-                                item.asset_class,
-                                item.strategy_id,
-                                item.strategy_config.archetype_id.value,
-                                item.risk_envelope.side.value,
-                                json.dumps(item.to_trigger_spec_dict()),
-                                json.dumps(exec_spec_obj.to_dict()),
-                                item.daily_atr_14,
-                                item.risk_envelope.target_qty,
-                                item.risk_envelope.target_notional_usd,
-                                item.risk_envelope.max_risk_budget_usd,
-                                item.risk_envelope.initial_stop_price,
-                                item.risk_envelope.take_profit_price,
-                                item.risk_envelope.valid_until,
-                                json.dumps(dict(item.sizing_trace)),
-                                item.status,
-                                item.reserved_notional_usd,
-                                item.filled_qty,
-                                item.risk_envelope.initial_stop_price,
-                                item.risk_envelope.approved_qty_cap,
+                                item.item_id, resolved_plan_id, item.symbol, item.broker, item.asset_class,
+                                item.strategy_id, item.strategy_config.archetype_id.value, item.risk_envelope.side.value,
+                                json.dumps(item.to_trigger_spec_dict()), json.dumps(exec_spec_obj.to_dict()), item.daily_atr_14,
+                                item.risk_envelope.target_qty, item.risk_envelope.target_notional_usd,
+                                item.risk_envelope.max_risk_budget_usd, item.risk_envelope.initial_stop_price,
+                                item.risk_envelope.take_profit_price, item.risk_envelope.valid_until,
+                                json.dumps(dict(item.sizing_trace)), item.status, item.reserved_notional_usd,
+                                item.filled_qty, item.risk_envelope.initial_stop_price, item.risk_envelope.approved_qty_cap,
                             ),
                         )
                         cur.execute(
-                            """
-                            INSERT INTO trading_plan_tranches (
-                                item_id, tranche_index, weight, qty, trigger_atr, status, filled_qty
-                            ) VALUES (
-                                %s, 0, 1.0, %s, NULL, 'PENDING', 0
-                            )
-                            """,
-                            (
-                                item.item_id,
-                                item.risk_envelope.target_qty,
-                            ),
+                            "INSERT INTO trading_plan_tranches (item_id, tranche_index, weight, qty, trigger_atr, status, filled_qty) "
+                            "VALUES (%s, 0, 1.0, %s, NULL, 'PENDING', 0)",
+                            (item.item_id, item.risk_envelope.target_qty),
                         )
 
                     cur.execute(
@@ -487,11 +471,6 @@ class PlanContractRepository:
                 else:
                     rej_list = []
 
-                def _extract_symbol_str(entry: Any) -> str:
-                    if isinstance(entry, Mapping):
-                        return str(entry.get("symbol") or entry.get("ticker") or "").strip().upper()
-                    return str(entry).strip().upper()
-
                 active_plan_symbols: set[str] = set()
                 plan_id_val = row.get("plan_id")
                 if plan_id_val is not None and self._table_exists(cur, "trading_plan_items"):
@@ -510,23 +489,22 @@ class PlanContractRepository:
                             active_plan_symbols.add(sym_val)
 
                 manual_added = {
-                    _extract_symbol_str(s)
+                    extract_symbol_token(s)
                     for s in (parsed.get("manual_added_symbols") or ())
-                    if _extract_symbol_str(s)
+                    if extract_symbol_token(s)
                 }
                 protected_symbols = manual_added | active_plan_symbols
-                if rej_list and not parsed.get("vetoed_symbols"):
-                    parsed["vetoed_symbols"] = [
-                        sym
-                        for sym in (_extract_symbol_str(s) for s in rej_list)
-                        if sym and sym not in protected_symbols
-                    ]
-                elif protected_symbols and parsed.get("vetoed_symbols"):
-                    parsed["vetoed_symbols"] = [
-                        sym
-                        for sym in (_extract_symbol_str(s) for s in (parsed.get("vetoed_symbols") or ()))
-                        if sym and sym not in protected_symbols
-                    ]
+                raw_veto_candidates = parsed.get("vetoed_symbols") or rej_list
+                if (
+                    raw_veto_candidates
+                    or "vetoed_symbols" in parsed
+                    or parsed.get("carry_over_decisions") is not None
+                ):
+                    parsed["vetoed_symbols"] = filter_effective_rollover_vetoes(
+                        raw_veto_candidates or (),
+                        carry_over_decisions=parsed.get("carry_over_decisions"),
+                        protected_symbols=protected_symbols,
+                    )
                 return parsed
         finally:
             conn.close()
@@ -547,31 +525,27 @@ class PlanContractRepository:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    WITH per_strategy AS (
-                        SELECT DISTINCT ON (i.symbol, i.strategy_id) i.*
-                        FROM trading_plan_items i
-                        JOIN trading_plans p ON p.plan_id = i.plan_id
-                        WHERE p.trading_date = %s
-                          AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
-                          AND p.status = 'LOCKED'
-                        ORDER BY i.symbol ASC,
-                                 i.strategy_id ASC,
-                                 CASE WHEN i.status IN ('CANCELLED', 'EXPIRED', 'CLOSED') THEN 1 ELSE 0 END ASC,
-                                 i.updated_at DESC,
-                                 i.item_id DESC
+                    "SELECT UPPER(i.symbol) AS symbol, ARRAY_AGG(DISTINCT i.strategy_id ORDER BY i.strategy_id) AS strategy_ids "
+                    "FROM trading_plan_items i JOIN trading_plans p ON p.plan_id = i.plan_id "
+                    "WHERE p.trading_date = %s AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
+                    "AND p.status = 'LOCKED' AND i.status NOT IN ('CANCELLED', 'EXPIRED', 'CLOSED') "
+                    "GROUP BY UPPER(i.symbol) HAVING COUNT(DISTINCT i.strategy_id) > 1",
+                    (td, mkt, mkt),
+                )
+                conflicts = cur.fetchall() or []
+                if conflicts:
+                    first = conflicts[0]
+                    raise PlanContractValidationError(
+                        f"Multiple active strategies for ({td.isoformat()}, {first['symbol']}): {first['strategy_ids']}"
                     )
-                    SELECT ps.*
-                    FROM per_strategy ps
-                    WHERE ps.status NOT IN ('CANCELLED', 'EXPIRED')
-                       OR NOT EXISTS (
-                           SELECT 1
-                           FROM per_strategy act
-                           WHERE act.symbol = ps.symbol
-                             AND act.status NOT IN ('CANCELLED', 'EXPIRED', 'CLOSED')
-                       )
-                    ORDER BY ps.symbol ASC, ps.strategy_id ASC, ps.item_id ASC
-                    """,
+                cur.execute(
+                    "SELECT DISTINCT ON (i.symbol) i.* "
+                    "FROM trading_plan_items i JOIN trading_plans p ON p.plan_id = i.plan_id "
+                    "WHERE p.trading_date = %s AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
+                    "AND p.status = 'LOCKED' "
+                    "ORDER BY i.symbol ASC, "
+                    "CASE WHEN i.status IN ('ARMED', 'TRIGGERED', 'PARTIALLY_FILLED', 'FILLED') THEN 0 ELSE 1 END ASC, "
+                    "p.locked_at DESC NULLS LAST, i.updated_at DESC, i.item_id DESC",
                     (td, mkt, mkt),
                 )
                 rows = cur.fetchall()
@@ -651,50 +625,6 @@ class PlanContractRepository:
                 decisions_by_symbol: Dict[str, str] = {}
                 today_plan_id: UUID | None = None
 
-                def _ingest_decisions(raw_decisions: Any) -> None:
-                    if isinstance(raw_decisions, str):
-                        try:
-                            raw_decisions = json.loads(raw_decisions)
-                        except (TypeError, ValueError):
-                            return
-                    if isinstance(raw_decisions, Mapping):
-                        if "carry_over_decisions" in raw_decisions or "vetoed_symbols" in raw_decisions:
-                            for vs in raw_decisions.get("vetoed_symbols") or ():
-                                vs_norm = str(vs).strip().upper()
-                                if vs_norm:
-                                    vetoed_symbols.add(vs_norm)
-                            _ingest_decisions(raw_decisions.get("carry_over_decisions"))
-                            return
-                        for k, v in raw_decisions.items():
-                            sym_k = str(k).strip().upper()
-                            if not sym_k:
-                                continue
-                            if isinstance(v, Mapping):
-                                dec_v = str(
-                                    v.get("decision")
-                                    or v.get("lifecycle_state")
-                                    or v.get("action")
-                                    or v.get("status")
-                                    or ""
-                                ).strip().upper()
-                            else:
-                                dec_v = str(v).strip().upper()
-                            if dec_v:
-                                decisions_by_symbol[sym_k] = dec_v
-                    elif isinstance(raw_decisions, list):
-                        for entry in raw_decisions:
-                            if isinstance(entry, Mapping):
-                                sym_e = str(entry.get("symbol") or "").strip().upper()
-                                dec_e = str(
-                                    entry.get("decision")
-                                    or entry.get("lifecycle_state")
-                                    or entry.get("action")
-                                    or entry.get("status")
-                                    or ""
-                                ).strip().upper()
-                                if sym_e and dec_e:
-                                    decisions_by_symbol[sym_e] = dec_e
-
                 if self._table_exists(cur, "trading_plans"):
                     cur.execute(
                         """
@@ -722,10 +652,16 @@ class PlanContractRepository:
                                 if isinstance(item, str) and item.strip():
                                     vetoed_symbols.add(item.strip().upper())
                                 elif isinstance(item, Mapping):
-                                    _ingest_decisions([item])
+                                    ingest_carry_over_decisions(
+                                        [item], decisions_by_symbol, vetoed_symbols
+                                    )
                         for col_name in ("regime_consensus_json", "carry_over_decisions", "review"):
                             if col_name in plan_row and plan_row.get(col_name) is not None:
-                                _ingest_decisions(plan_row.get(col_name))
+                                ingest_carry_over_decisions(
+                                    plan_row.get(col_name),
+                                    decisions_by_symbol,
+                                    vetoed_symbols,
+                                )
 
                         if today_plan_id is not None and self._table_exists(cur, "trading_plan_events"):
                             cur.execute(
@@ -740,7 +676,11 @@ class PlanContractRepository:
                             )
                             ev_row = cur.fetchone()
                             if ev_row is not None and ev_row.get("payload") is not None:
-                                _ingest_decisions(ev_row.get("payload"))
+                                ingest_carry_over_decisions(
+                                    ev_row.get("payload"),
+                                    decisions_by_symbol,
+                                    vetoed_symbols,
+                                )
 
                 if self._table_exists(cur, "committee_deliberation_runs"):
                     cur.execute(
@@ -755,7 +695,11 @@ class PlanContractRepository:
                     )
                     delib_row = cur.fetchone()
                     if delib_row is not None:
-                        _ingest_decisions(delib_row.get("carry_over_decisions"))
+                        ingest_carry_over_decisions(
+                            delib_row.get("carry_over_decisions"),
+                            decisions_by_symbol,
+                            vetoed_symbols,
+                        )
                         raw_vs = delib_row.get("vetoed_symbols")
                         if isinstance(raw_vs, str):
                             try:
@@ -788,19 +732,9 @@ class PlanContractRepository:
                         )
                         pos_qty = raw_pos_qty
 
-                    sym_dec = decisions_by_symbol.get(sym, "")
-                    if sym in vetoed_symbols or sym_dec in (
-                        "THESIS_INVALIDATED_EXIT",
-                        "EXIT_AT_OPEN",
-                        "VETO",
-                        "VETOED",
-                        "INVALIDATED",
-                        "FORCE_EXIT",
-                        "IMMEDIATE_EXIT",
-                    ):
-                        carry_over_status = "THESIS_INVALIDATED_EXIT"
-                    else:
-                        carry_over_status = "CARRY_OVER_EXIT_ONLY"
+                    carry_over_status = resolve_carry_over_status(
+                        sym, decisions_by_symbol, vetoed_symbols
+                    )
 
                     hist_row = None
                     if has_plan_items_table:

@@ -35,6 +35,10 @@ from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
+from nautilus_trader.quant.contracts.execution_seams import CancelDispatchOutcome
+from nautilus_trader.quant.contracts.execution_seams import CancelFailureContext
+from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
+from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecAlgorithm
 from nautilus_trader.quant.contracts.models import ExecutionSpec
@@ -56,8 +60,12 @@ from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
 from nautilus_trader.quant.governance.tca_context import capture_top_of_book
+from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
 from nautilus_trader.quant.strategies.empirical import empirical_rank_quantile
 from nautilus_trader.quant.strategies.empirical import rolling_atr
+from nautilus_trader.quant.strategies.safe_exit_coordinator import handle_safe_exit_ttl_expiry
+from nautilus_trader.quant.strategies.safe_exit_coordinator import normalize_external_order_claims
+from nautilus_trader.quant.strategies.safe_exit_coordinator import notify_oco_fail_closed
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
@@ -168,6 +176,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             cls,
             strategy_id=resolved_strategy_id,
             order_id_tag=default_tag,
+            external_order_instrument_ids=normalize_external_order_claims(inst_str),
             manage_contingent_orders=manage_contingent_orders,
             log_events=log_events,
             log_commands=log_commands,
@@ -399,7 +408,8 @@ class BaseArchetypeStrategy(Strategy):
         self._order_side_by_cid: Dict[str, Tuple[str, OrderSide]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
         self._submitted_orders_by_cid: Dict[str, Any] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
         self._submitted_orders_audit: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._canceled_order_ids_audit: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._cancel_tracker = SafeCancelOrderTracker(on_cancel_failure=self._on_cancel_failure_freeze)
+        self._canceled_order_ids_audit: List[str] = self._cancel_tracker.terminal_canceled_audit
         self._audit_trail: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._decision_traces: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._managed_client_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
@@ -411,15 +421,13 @@ class BaseArchetypeStrategy(Strategy):
         self._in_submit_order_call: bool = False
         self._pending_reentrant_orders: List[Any] = []
         self._pending_reentrant_cancels: List[Any] = []
-        self._last_stop_exit_ts_ns: int = 0
-        self._post_warmup_bar_seq: int = 0
+        self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
         self._delayed_order_queue: List[Dict[str, Any]] = []
-        self._flushing_delayed_orders: bool = False
+        self._flushing_delayed_orders = False
         self._standalone_clock: Any | None = None
         self._cached_order_factory: OrderFactory | None = None
         self._cached_clock: Any | None = None
-        self._cached_trader_registered: bool = False
-        self._standalone_order_seq: int = 0
+        self._cached_trader_registered, self._standalone_order_seq = False, 0
         self._denied_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._rejected_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
@@ -427,8 +435,7 @@ class BaseArchetypeStrategy(Strategy):
         self._protective_stop_qty: float = 0.0
         self._stop_price: float | None = (
             float(self._risk_envelope.initial_stop_price)
-            if self._risk_envelope is not None
-            and self._risk_envelope.initial_stop_price > Decimal(0)
+            if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0)
             else None
         )
         self._entry_filled_qty: float = 0.0
@@ -787,8 +794,6 @@ class BaseArchetypeStrategy(Strategy):
                     self._pending_reentrant_orders.clear()
                     for queued_order in pending_orders:
                         self._submit_order_safely(queued_order)
-
-    _dispatch_submit_order = _submit_order_safely
 
     def _flush_cross_thread_orders(self) -> None:
         if not self._is_owner_thread():
@@ -1263,73 +1268,7 @@ class BaseArchetypeStrategy(Strategy):
             logger.debug("Skipping safe-exit TTL timer registration: %s", exc)
 
     def _on_safe_exit_ttl_expired(self, event: Any = None) -> None:
-        ev_name = str(getattr(event, "name", "") or "")
-        matched_keys = [
-            inst_key
-            for inst_key, alert_name in list(self._safe_exit_ttl_alert_names.items())
-            if (not ev_name or alert_name == ev_name) and inst_key in self._pending_safe_exits
-        ]
-        for inst_key in matched_keys:
-            self._safe_exit_ttl_alert_names.pop(inst_key, None)
-            spec = self._pending_safe_exits.pop(inst_key, None)
-            if spec is None:
-                continue
-            target_inst: InstrumentId = spec["instrument_id"]
-            sym: str = spec["symbol"]
-            pending_cids = sorted(spec.get("pending_stop_cids", set()))
-            logger.error(
-                "Safe-exit TTL (15s) expired for %s while awaiting protective stop cancel %s; forcing fail-closed exit & freeze",
-                sym,
-                pending_cids,
-            )
-            self._exit_only_mode = True
-            current_abs_pos = abs(self._open_position_signed_qty(target_inst))
-            had_cache_pos = bool(spec.get("had_open_position_in_cache", False))
-            requested_qty = _to_decimal(spec.get("quantity"), "0")
-            if current_abs_pos > Decimal(0):
-                remaining_qty = current_abs_pos
-            elif not had_cache_pos:
-                remaining_qty = requested_qty
-            else:
-                remaining_qty = Decimal(0)
-            exit_qty = (
-                min(requested_qty, remaining_qty)
-                if requested_qty > Decimal(0) and remaining_qty > Decimal(0)
-                else remaining_qty
-            )
-            self._notify_safe_exit_end(sym)
-            if exit_qty > Decimal(0):
-                exit_cid = self._execute_exit_order_submission(
-                    instrument_id=target_inst,
-                    exit_side=spec["exit_side"],
-                    quantity=exit_qty,
-                    reference_price=spec["reference_price"],
-                    reason_tag=f"{spec['reason_tag']}_TTL_TIMEOUT",
-                    signal_tags=spec.get("signal_tags"),
-                )
-                spec["submitted_exit_cid"] = exit_cid
-            actor = self._resolve_telemetry_actor()
-            oco_mon = getattr(actor, "oco_monitor", None) if actor is not None else None
-            if oco_mon is not None:
-                try:
-                    if pending_cids and hasattr(oco_mon, "invalidate_protective_order"):
-                        oco_mon.invalidate_protective_order(
-                            symbol=sym,
-                            broker_order_id=pending_cids[0],
-                            reason=f"SAFE_EXIT_TTL_TIMEOUT:{','.join(pending_cids)}",
-                        )
-                    if hasattr(oco_mon, "verify_position_coverage"):
-                        oco_mon.verify_position_coverage(
-                            symbol=sym,
-                            pos_qty=max(current_abs_pos, exit_qty),
-                            override_reason=f"SAFE_EXIT_TTL_TIMEOUT:{','.join(pending_cids)}",
-                        )
-                except Exception as exc:
-                    logger.error(
-                        "Failed triggering fail-closed OCO alert on safe-exit TTL timeout for %s: %s",
-                        sym,
-                        exc,
-                    )
+        handle_safe_exit_ttl_expiry(self, event)
 
     def _notify_stop_leg_replaced(
         self,
@@ -2361,13 +2300,9 @@ class BaseArchetypeStrategy(Strategy):
         }
         return ""
 
-    def evaluate_bar(self, bar: Bar) -> None:
-        """Legacy primary-bar hook retained for backwards compatibility with subclasses."""
-        _ = bar
-
     def evaluate_primary_bar(self, bar: Bar) -> None:
         """Evaluates primary `15m` bars (implemented by concrete strategy archetypes)."""
-        self.evaluate_bar(bar)
+        _ = bar
 
     def evaluate_execution_bar(self, bar: Bar) -> None:
         """Evaluates `1m` execution bars for armed `HYBRID_15M_1M_BREAKOUT` / `INTRADAY_AVWAP_PULLBACK` entries."""
@@ -3471,100 +3406,71 @@ class BaseArchetypeStrategy(Strategy):
 
         return result
 
+    def _on_cancel_failure_freeze(self, ctx: CancelFailureContext) -> None:
+        reason = f"CANCEL_ORDER_FAILED:{ctx.symbol}:{ctx.client_order_id}:{ctx.reason}"
+        logger.critical(reason)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is None:
+            return
+        if hasattr(backend, "latch_entry_freeze"):
+            backend.latch_entry_freeze(reason=reason, updated_by=f"nautilus:strategy:{ctx.symbol}", alert_event_type="CANCEL_ORDER_FAILURE")
+        elif hasattr(backend, "set_entry_freeze"):
+            backend.set_entry_freeze(True, reason=reason, updated_by=f"nautilus:strategy:{ctx.symbol}")
+
     def _cancel_single_order_safely(self, order_or_cid: Any) -> None:
         cid_str = str(getattr(order_or_cid, "client_order_id", order_or_cid) or "")
-        if cid_str and cid_str not in self._canceled_order_ids_audit:
-            self._canceled_order_ids_audit.append(cid_str)
         if not self._is_owner_thread():
+            self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OFF_THREAD)
             self._pending_cross_thread_cancels.append(order_or_cid)
             return
         if self._in_submit_order_call and self._is_trader_registered():
+            self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_IN_SUBMIT)
             self._pending_reentrant_cancels.append(order_or_cid)
             return
-        tracked_ord = (
-            self._submitted_orders_by_cid.get(cid_str)
-            or self._stop_orders_by_cid.get(cid_str)
-        )
+        outcome = self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_READY)
+        if outcome in (CancelDispatchOutcome.ALREADY_TERMINAL, CancelDispatchOutcome.FAILED_FROZEN):
+            return
+        tracked_ord = self._submitted_orders_by_cid.get(cid_str) or self._stop_orders_by_cid.get(cid_str)
         if self._is_trader_registered() and cid_str:
             try:
                 cached_ord = self.cache.order(ClientOrderId(cid_str))
-                if (
-                    cached_ord is not None
-                    and self._normalized_order_status(cached_ord) == "INITIALIZED"
-                    and (
-                        cid_str in self._stop_orders_by_cid
-                        or (
-                            tracked_ord is not None
-                            and self._normalized_order_status(tracked_ord)
-                            != "INITIALIZED"
-                        )
-                    )
+                if cached_ord is not None and self._normalized_order_status(cached_ord) == "INITIALIZED" and (
+                    cid_str in self._stop_orders_by_cid or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
                 ):
                     return
             except Exception:
                 pass
         prev_in_cancel = self._in_cancel_order_call
         self._in_cancel_order_call = True
-        order_arg = order_or_cid
-        if not hasattr(order_arg, "client_order_id"):
-            order_arg = (
-                self._stop_orders_by_cid.get(cid_str)
-                or self._submitted_orders_by_cid.get(cid_str)
-                or order_or_cid
-            )
+        cid_val = getattr(order_or_cid, "client_order_id", order_or_cid)
+        order_arg = cid_val if isinstance(cid_val, ClientOrderId) else (ClientOrderId(cid_str) if cid_str else order_or_cid)
         reentrant_borrowed = False
         try:
             self.cancel_order(order_arg)
-        except TypeError:
-            try:
-                cid_arg = getattr(order_or_cid, "client_order_id", order_or_cid)
-                self.cancel_order(cid_arg)
-            except RuntimeError as exc:
-                if "already borrowed" in str(exc).lower():
-                    reentrant_borrowed = True
-            except Exception:
-                pass
         except RuntimeError as exc:
             if "already borrowed" in str(exc).lower():
                 reentrant_borrowed = True
             else:
-                try:
-                    cid_arg = getattr(order_or_cid, "client_order_id", order_or_cid)
-                    if cid_arg is not order_or_cid:
-                        self.cancel_order(cid_arg)
-                except Exception:
-                    pass
-        except Exception:
-            try:
-                cid_arg = getattr(order_or_cid, "client_order_id", order_or_cid)
-                if cid_arg is not order_or_cid:
-                    self.cancel_order(cid_arg)
-            except Exception:
-                pass
+                self._cancel_tracker.record_failure(symbol=self._symbol_from_instrument_id(), client_order_id=cid_str, reason=str(exc))
+                raise
+        except Exception as exc:
+            self._cancel_tracker.record_failure(symbol=self._symbol_from_instrument_id(), client_order_id=cid_str, reason=str(exc))
+            raise
         finally:
             self._in_cancel_order_call = prev_in_cancel
             if reentrant_borrowed:
                 self._pending_reentrant_cancels.append(order_or_cid)
             elif not self._in_cancel_order_call:
-                try:
-                    cid_str = str(getattr(order_or_cid, "client_order_id", order_or_cid))
-                    cid_obj = ClientOrderId(cid_str)
-                    if self._is_trader_registered() and self.cache is not None:
-                        cached = self.cache.order(cid_obj)
-                        if (
-                            cached is not None
-                            and self._normalized_order_status(cached) == "CANCELED"
-                        ):
-                            self.on_order_canceled(cached)
-                except Exception:
-                    pass
+                if cid_str and self._is_trader_registered() and self.cache is not None:
+                    cached = self.cache.order(ClientOrderId(cid_str))
+                    if cached is not None and self._normalized_order_status(cached) == "CANCELED":
+                        self.on_order_canceled(cached)
                 if self._pending_reentrant_orders:
                     pending = list(self._pending_reentrant_orders)
                     self._pending_reentrant_orders.clear()
                     for queued_order in pending:
                         self._submit_order_safely(queued_order)
-
-    _dispatch_cancel_order = _cancel_single_order_safely
 
     def _remove_tracked_stop_cid(
         self, cid: str, instrument_id: InstrumentId | None = None
@@ -4496,26 +4402,13 @@ class BaseArchetypeStrategy(Strategy):
             signed_qty = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
             if signed_qty != Decimal(0) and not open_stops:
-                actor = self._resolve_telemetry_actor()
-                if actor is not None and hasattr(actor, "oco_monitor"):
-                    try:
-                        actor.oco_monitor.invalidate_protective_order(
-                            symbol=sym,
-                            broker_order_id=cid,
-                            reason=f"SAFE_EXIT_ORDER_FAILED:{reason}:{cid}",
-                        )
-                        actor.oco_monitor.verify_position_coverage(
-                            symbol=sym,
-                            pos_qty=abs(signed_qty),
-                            override_reason=f"SAFE_EXIT_ORDER_FAILED:{reason}:{cid}",
-                        )
-                    except Exception as exc:
-                        logger.error(
-                            "Failed to trigger OCO verification on safe exit failure for %s (%s): %s",
-                            sym,
-                            cid,
-                            exc,
-                        )
+                notify_oco_fail_closed(
+                    self._resolve_telemetry_actor(),
+                    symbol=sym,
+                    broker_order_id=cid,
+                    pos_qty=abs(signed_qty),
+                    reason=f"SAFE_EXIT_ORDER_FAILED:{reason}:{cid}",
+                )
 
     def on_order_accepted(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
@@ -5814,31 +5707,13 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_order_canceled(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
+        self._cancel_tracker.mark_terminal_canceled(cid)
         deferred_meta = self._deferred_protective_stop_by_cid.pop(cid, None) if cid else None
         deferred_tuple = self._deferred_protective_stop_submission
-        primary_stop_cid = (
-            str(
-                getattr(
-                    self._protective_stop_order_id,
-                    "value",
-                    self._protective_stop_order_id,
-                )
-                or ""
-            )
-            if self._protective_stop_order_id is not None
-            else ""
-        )
+        primary_stop_cid = str(getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id) or "") if self._protective_stop_order_id is not None else ""
         is_deferred_stop_cancel = deferred_meta is not None or (
             deferred_tuple is not None
-            and (
-                not cid
-                or cid == primary_stop_cid
-                or cid in self._stop_orders_by_cid
-                or any(
-                    cid in cids
-                    for cids in self._active_protective_stops_by_inst.values()
-                )
-            )
+            and (not cid or cid == primary_stop_cid or cid in self._stop_orders_by_cid or any(cid in cids for cids in self._active_protective_stops_by_inst.values()))
         )
         is_pending_safe_exit_stop = bool(cid) and any(
             cid in spec.get("pending_stop_cids", set())
@@ -5942,14 +5817,7 @@ class BaseArchetypeStrategy(Strategy):
                     cid,
                     stop_filled=False,
                 )
-            elif (
-                cached_status == "PENDING_UPDATE"
-                or "pending_replace" in reason_lower
-                or "pending_update" in reason_lower
-                or "replace" in reason_lower
-            ):
-                while cid in self._canceled_order_ids_audit:
-                    self._canceled_order_ids_audit.remove(cid)
+            elif cached_status == "PENDING_UPDATE" or "pending_replace" in reason_lower or "pending_update" in reason_lower or "replace" in reason_lower:
                 return
             else:
                 pending_cids.discard(cid)
@@ -6001,8 +5869,6 @@ class BaseArchetypeStrategy(Strategy):
                 else:
                     self._deferred_protective_stop_submission = None
                 # Cancel of the live protective stop was transiently rejected: order remains alive.
-                while cid in self._canceled_order_ids_audit:
-                    self._canceled_order_ids_audit.remove(cid)
                 inst_key = str(target_inst)
                 active_list = self._active_protective_stops_by_inst.setdefault(inst_key, [])
                 if cid not in active_list:
@@ -6061,6 +5927,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_order_expired(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
+        self._cancel_tracker.mark_terminal_canceled(cid)
         is_pending_safe_exit_stop = bool(cid) and any(
             cid in spec.get("pending_stop_cids", set())
             for spec in self._pending_safe_exits.values()
@@ -6542,6 +6409,42 @@ class BaseArchetypeStrategy(Strategy):
         self._exit_only_mode = True
         self._thesis_invalidated = False
         self._pending_thesis_exit = False
+
+    def _apply_plan_sync_stop_delta(self, target_stop: Decimal) -> None:
+        cfg = self._archetype_config
+        cur_stop = self._current_tightest_stop_price(cfg.instrument_id)
+        is_tighter = cur_stop is None or (
+            target_stop > cur_stop if cfg.plan_side == PlanSide.LONG else target_stop < cur_stop
+        )
+        if not is_tighter:
+            return
+        stop_f = float(target_stop)
+        self._stop_price = stop_f
+        self._trailing_stop_price = stop_f
+        if self._risk_envelope is not None:
+            self._risk_envelope = replace(self._risk_envelope, initial_stop_price=target_stop)
+        if self._get_open_protective_stop_orders(cfg.instrument_id):
+            self._replace_protective_stop_price(stop_f, cfg.instrument_id)
+
+    def _apply_plan_sync_delta_on_owner_thread(self, delta: PlanItemSyncDelta) -> None:
+        status_norm = str(delta.status or "").strip().upper()
+        if status_norm in ("CANCELLED", "EXPIRED", "CLOSED") or delta.approved_qty_cap <= Decimal(0):
+            self._exit_only_mode = True
+            self._armed_entry_signal = None
+            self._cancel_open_entry_orders_for_symbol(self._archetype_config.instrument_id)
+        stop_px = delta.current_stop_price
+        if stop_px is not None and stop_px > Decimal(0):
+            self._apply_plan_sync_stop_delta(stop_px)
+
+    def on_plan_item_sync_delta(self, delta: PlanItemSyncDelta) -> None:
+        """Apply incremental `nautilus_plan_gate_sync` cancel or stop-ratchet deltas on the owner thread."""
+        if delta.symbol.strip().upper() != self._symbol_from_instrument_id():
+            return
+        owner_loop = getattr(self, "_owner_loop", None)
+        if not self._is_owner_thread() and owner_loop is not None and not owner_loop.is_closed():
+            owner_loop.call_soon_threadsafe(self._apply_plan_sync_delta_on_owner_thread, delta)
+            return
+        self._apply_plan_sync_delta_on_owner_thread(delta)
 
     def trigger_thesis_invalidated_exit(
         self,
@@ -7270,10 +7173,7 @@ class BaseArchetypeStrategy(Strategy):
             except (TypeError, ValueError):
                 limit_price = None
         if resolved_stop is None:
-            stop_fn = getattr(self, "_stop_loss_price_for_entry", None)
-            if callable(stop_fn):
-                resolved_stop = stop_fn(resolved_ref, resolved_atr)
-            elif (
+            if (
                 self._stop_price is not None
                 and self._stop_price > 0.0
                 and (

@@ -20,6 +20,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod engine;
+pub mod guards;
 pub mod models;
 pub mod risk_gate;
 
@@ -27,4 +28,5 @@ pub mod risk_gate;
 pub mod python;
 
 pub use engine::RustPlanGateEngine;
+pub use guards::{PdtAccountGuardState, PlanSide, SecurityBorrowEligibility};
 pub use models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope};
