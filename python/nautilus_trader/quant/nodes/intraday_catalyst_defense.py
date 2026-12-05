@@ -1,4 +1,5 @@
-"""Strictly exit-only intraday catalyst & macro-calendar defense for `LiveNode`.
+"""
+Strictly exit-only intraday catalyst & macro-calendar defense for `LiveNode`.
 
 Implements Phase 3 intraday defense inside `nautilus_trader.quant.nodes`:
 - **Strict Safety Invariant**: EXIT-ONLY & ENTRY-FREEZE ONLY. Never submits entry
@@ -25,21 +26,39 @@ Implements Phase 3 intraday defense inside `nautilus_trader.quant.nodes`:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from decimal import Decimal
 import json
 import logging
 import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+from typing import Callable
+from typing import Dict
+from typing import Iterable
+from typing import List
+from typing import Mapping
+from typing import Set
+from typing import Tuple
 
 import psycopg2
+
+from nautilus_trader.quant.contracts.execution_seams import BackendProbeStatus
+from nautilus_trader.quant.contracts.execution_seams import FreezeClearRequest
+from nautilus_trader.quant.contracts.execution_seams import FreezeControlPort
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
+from nautilus_trader.quant.contracts.execution_seams import FreezeState
+from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
+from nautilus_trader.quant.contracts.execution_seams import IntradayDefenseDeps
+
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +128,7 @@ SOURCE_INTRADAY_DEFENSE: str = "nautilus:intraday_catalyst_defense"
 SOURCE_MACRO_CALENDAR: str = "nautilus:intraday_macro_calendar"
 
 
-def _parse_bool_env(raw: Optional[str], default: bool) -> bool:
+def _parse_bool_env(raw: str | None, default: bool) -> bool:
     if raw is None or str(raw).strip() == "":
         return bool(default)
     val = str(raw).strip().lower()
@@ -120,14 +139,14 @@ def _parse_bool_env(raw: Optional[str], default: bool) -> bool:
     raise ValueError(f"Invalid boolean configuration value: {raw!r}")
 
 
-def _parse_csv_upper(raw: Optional[str], default: Tuple[str, ...]) -> Tuple[str, ...]:
+def _parse_csv_upper(raw: str | None, default: Tuple[str, ...]) -> Tuple[str, ...]:
     if raw is None or str(raw).strip() == "":
         return tuple(default)
     items = [part.strip().upper() for part in str(raw).split(",") if part.strip()]
     return tuple(dict.fromkeys(items))
 
 
-def _parse_csv_lower(raw: Optional[str], default: Tuple[str, ...]) -> Tuple[str, ...]:
+def _parse_csv_lower(raw: str | None, default: Tuple[str, ...]) -> Tuple[str, ...]:
     if raw is None or str(raw).strip() == "":
         return tuple(default)
     items = [part.strip().lower() for part in str(raw).split(",") if part.strip()]
@@ -169,7 +188,7 @@ def _default_calendar_http_get(url: str, timeout_secs: float) -> Any:
 
 
 def emit_intraday_critical_alert(
-    dsn: Optional[str],
+    dsn: str | None,
     *,
     event_type: str,
     title: str,
@@ -185,29 +204,28 @@ def emit_intraday_critical_alert(
     try:
         conn = psycopg2.connect(dsn_str, connect_timeout=2)
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT to_regclass('public.alert_outbox')")
-                    row = cur.fetchone()
-                    if not row or row[0] is None:
-                        return False
-                    cur.execute(
-                        """
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.alert_outbox')")
+                row = cur.fetchone()
+                if not row or row[0] is None:
+                    return False
+                cur.execute(
+                    """
                         INSERT INTO alert_outbox (
                             event_type, severity, source, title, body, payload, dedup_key, status
                         ) VALUES (
                             %s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s, 'PENDING'
                         )
                         """,
-                        (
-                            str(event_type)[:48],
-                            str(source or SOURCE_INTRADAY_DEFENSE)[:64],
-                            str(title)[:256],
-                            str(body),
-                            json.dumps(dict(payload), default=str),
-                            str(dedup_key)[:256],
-                        ),
-                    )
+                    (
+                        str(event_type)[:48],
+                        str(source or SOURCE_INTRADAY_DEFENSE)[:64],
+                        str(title)[:256],
+                        str(body),
+                        json.dumps(dict(payload), default=str),
+                        str(dedup_key)[:256],
+                    ),
+                )
             return True
         finally:
             conn.close()
@@ -284,7 +302,7 @@ class IntradayDefenseConfig:
             raise ValueError("kafka_topic must be non-empty")
 
     @classmethod
-    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "IntradayDefenseConfig":
+    def from_env(cls, env: Mapping[str, str] | None = None) -> IntradayDefenseConfig:
         src = env if env is not None else os.environ
         raw_brokers = str(src.get("KAFKA_BROKERS") or "").strip()
         brokers = tuple(b.strip() for b in raw_brokers.split(",") if b.strip())
@@ -413,7 +431,7 @@ class MacroCalendarEvent:
     release_session: str = ""
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> "MacroCalendarEvent":
+    def from_dict(cls, raw: Mapping[str, Any]) -> MacroCalendarEvent:
         if not isinstance(raw, Mapping):
             raise ValueError(f"Expected macro event mapping, got {type(raw).__name__}")
         raw_ts = raw.get("event_ts_utc")
@@ -455,7 +473,8 @@ class MacroCalendarEvent:
 
 
 class FreezeReasonCoordinator:
-    """Thread-safe ref-counted coordinator for `ENTRY_FREEZE` reasons.
+    """
+    Thread-safe ref-counted coordinator for `ENTRY_FREEZE` reasons.
 
     Guarantees two invariants:
     1. Overlapping freeze reasons (e.g., FOMC + CPI macro windows, or macro window +
@@ -464,14 +483,11 @@ class FreezeReasonCoordinator:
        macro window are preserved when the macro window releases.
     """
 
-    def __init__(
-        self,
-        set_entry_freeze_fn: Callable[..., None],
-        *,
-        backend_freeze_state_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
-    ) -> None:
-        self._set_entry_freeze_fn = set_entry_freeze_fn
-        self._backend_freeze_state_fn = backend_freeze_state_fn
+    def __init__(self, freeze_port: FreezeControlPort) -> None:
+        """Initialize ref-counted coordinator bound to `FreezeControlPort`."""
+        if freeze_port is None:
+            raise ValueError("FreezeReasonCoordinator requires freeze_port")
+        self._freeze_port = freeze_port
         self._lock = threading.RLock()
         self._reason_counts: Dict[str, int] = {}
         self._preserved_external_reasons: Set[str] = set()
@@ -495,28 +511,37 @@ class FreezeReasonCoordinator:
                 return False
         return True
 
-    def _read_backend_state(self) -> Tuple[bool, str]:
-        if self._backend_freeze_state_fn is None:
-            return False, ""
+    def _read_backend_state(self) -> FreezeStateSnapshot:
         try:
-            active, reason = self._backend_freeze_state_fn()
-            return bool(active), str(reason or "").strip()
-        except Exception:
-            return False, ""
+            snap = self._freeze_port.entry_freeze_state()
+            if not isinstance(snap, FreezeStateSnapshot):
+                raise TypeError(f"Expected FreezeStateSnapshot, got {type(snap).__name__}")
+            return snap
+        except Exception as exc:
+            logger.error("Backend freeze-state probe failed (Fail-Closed): %s", exc, exc_info=True)
+            return FreezeStateSnapshot(
+                probe_status=BackendProbeStatus.UNAVAILABLE,
+                freeze_state=FreezeState.FROZEN,
+                reason="BACKEND_FREEZE_STATE_PROBE_FAILED",
+            )
 
-    def _snapshot_external_freeze_locked(self) -> Tuple[bool, bool]:
-        """Inspects backend freeze state, extracting only non-coordinator external reasons.
-
-        Returns `(backend_active, backend_had_managed_reasons)`.
+    def _snapshot_external_freeze_locked(self) -> Tuple[FreezeStateSnapshot, bool]:
         """
-        active, reason = self._read_backend_state()
-        if not active:
+        Inspects backend freeze state, extracting only non-coordinator external reasons.
+
+        Returns `(snapshot, backend_had_managed_reasons)`. Fails closed on UNAVAILABLE probe.
+        """
+        snap = self._read_backend_state()
+        if snap.probe_status is BackendProbeStatus.UNAVAILABLE:
+            return snap, False
+        if not snap.is_frozen:
             self._preserved_external_reasons.clear()
-            return False, False
+            return snap, False
+        reason = str(snap.reason or "").strip()
         if not reason:
             if not self._reason_counts:
                 self._preserved_external_reasons.add("EXTERNAL_ENTRY_FREEZE")
-            return True, False
+            return snap, False
 
         parts = [p.strip() for p in reason.split("|") if p.strip()]
         saw_managed = False
@@ -527,49 +552,43 @@ class FreezeReasonCoordinator:
             else:
                 current_external.add(part)
         self._preserved_external_reasons = current_external
-        return True, saw_managed
+        return snap, saw_managed
 
     def _format_combined_reason_locked(self) -> str:
         all_reasons = sorted(self._reason_counts.keys()) + sorted(self._preserved_external_reasons)
         return " | ".join(r for r in all_reasons if r)
 
-    def active_managed_reason(self) -> Optional[str]:
+    def active_managed_reason(self) -> str | None:
         """Returns ONLY active coordinator-managed freeze reasons (never preserved external reasons)."""
         with self._lock:
             if not self._reason_counts:
                 return None
             return " | ".join(sorted(self._reason_counts.keys())) or None
 
-    def active_combined_reason(self) -> Optional[str]:
+    def active_combined_reason(self) -> str | None:
         """Returns active managed/preserved freeze reason if held, else `None`."""
         with self._lock:
             if not self._reason_counts and not self._preserved_external_reasons:
                 return None
             return self._format_combined_reason_locked() or None
 
+    def _latch_combined_locked(self, updated_by: str, *, only_if_changed: bool = False) -> None:
+        combined = self._format_combined_reason_locked()
+        if not combined or (only_if_changed and combined == self._last_written_reason):
+            return
+        self._last_written_reason = combined
+        self._freeze_port.latch_entry_freeze(FreezeLatchRequest(reason=combined, updated_by=updated_by))
+
     def reconcile_backend_reasons(self, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> None:
         """Clears stale coordinator-managed DB reasons on startup/recovery while preserving external freezes."""
         with self._lock:
-            backend_active, saw_managed = self._snapshot_external_freeze_locked()
+            snap, saw_managed = self._snapshot_external_freeze_locked()
             if self._reason_counts or self._preserved_external_reasons:
-                combined = self._format_combined_reason_locked()
-                if combined and combined != self._last_written_reason:
-                    self._last_written_reason = combined
-                    self._invoke_backend_freeze(True, combined, updated_by)
+                self._latch_combined_locked(updated_by, only_if_changed=True)
                 return
-            if backend_active and saw_managed:
+            if snap.probe_status is not BackendProbeStatus.UNAVAILABLE and snap.is_frozen and saw_managed:
                 self._last_written_reason = ""
-                self._invoke_backend_freeze(
-                    False,
-                    "Cleared stale intraday defense freeze",
-                    updated_by,
-                )
-
-    def _invoke_backend_freeze(self, active: bool, reason: str, updated_by: str) -> None:
-        try:
-            self._set_entry_freeze_fn(active, reason=reason, updated_by=updated_by)
-        except TypeError:
-            self._set_entry_freeze_fn(active, reason)
+                self._freeze_port.clear_freeze_latch(FreezeClearRequest(reason="Cleared stale intraday defense freeze", updated_by=updated_by))
 
     def acquire(self, reason: str, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> None:
         norm_reason = str(reason or "").strip()
@@ -578,9 +597,7 @@ class FreezeReasonCoordinator:
         with self._lock:
             self._snapshot_external_freeze_locked()
             self._reason_counts[norm_reason] = self._reason_counts.get(norm_reason, 0) + 1
-            combined = self._format_combined_reason_locked()
-            self._last_written_reason = combined
-            self._invoke_backend_freeze(True, combined, updated_by)
+            self._latch_combined_locked(updated_by)
 
     def release(self, reason: str, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> bool:
         """Releases one ref-count for `reason`. Returns True iff backend was unfrozen."""
@@ -588,7 +605,7 @@ class FreezeReasonCoordinator:
         if not norm_reason:
             return False
         with self._lock:
-            self._snapshot_external_freeze_locked()
+            snap, _ = self._snapshot_external_freeze_locked()
             if norm_reason not in self._reason_counts:
                 return False
             next_count = self._reason_counts[norm_reason] - 1
@@ -596,31 +613,16 @@ class FreezeReasonCoordinator:
                 self._reason_counts[norm_reason] = next_count
             else:
                 self._reason_counts.pop(norm_reason, None)
-
             if self._reason_counts or self._preserved_external_reasons:
-                combined = self._format_combined_reason_locked()
-                self._last_written_reason = combined
-                self._invoke_backend_freeze(True, combined, updated_by)
+                self._latch_combined_locked(updated_by)
                 return False
-
-            # Check once more if backend carries an unrecorded external freeze before clearing.
-            active, backend_reason = self._read_backend_state()
-            if (
-                active
-                and backend_reason
-                and backend_reason != self._last_written_reason
-                and not self._is_coordinator_managed_reason(backend_reason)
-            ):
-                self._preserved_external_reasons.add(backend_reason)
-                self._last_written_reason = backend_reason
+            if snap.probe_status is BackendProbeStatus.UNAVAILABLE:
                 return False
-
+            latest, _ = self._snapshot_external_freeze_locked()
+            if latest.probe_status is BackendProbeStatus.UNAVAILABLE or self._preserved_external_reasons:
+                return False
             self._last_written_reason = ""
-            self._invoke_backend_freeze(
-                False,
-                f"Cleared {norm_reason}",
-                updated_by,
-            )
+            self._freeze_port.clear_freeze_latch(FreezeClearRequest(reason=f"Cleared {norm_reason}", updated_by=updated_by))
             return True
 
     def active_reasons(self) -> Tuple[str, ...]:
@@ -640,10 +642,10 @@ class MacroCalendarWindowScheduler:
         *,
         config: IntradayDefenseConfig,
         freeze_coordinator: FreezeReasonCoordinator,
-        alert_emitter: Optional[Callable[..., Any]] = None,
-        http_get: Optional[Callable[[str, float], Any]] = None,
+        alert_emitter: Callable[..., Any] | None = None,
+        http_get: Callable[[str, float], Any] | None = None,
         now_fn: Callable[[], float] = time.time,
-        timer_factory: Optional[Callable[[float, Callable[[], None]], Any]] = None,
+        timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
         self._config = config
         self._freeze_coordinator = freeze_coordinator
@@ -661,8 +663,8 @@ class MacroCalendarWindowScheduler:
         self._macro_windows_loaded: bool = False
         self._unavailable_latched: bool = False
         self._scheduled_events: Tuple[MacroCalendarEvent, ...] = ()
-        self._last_refresh_date: Optional[str] = None
-        self._last_error: Optional[str] = None
+        self._last_refresh_date: str | None = None
+        self._last_error: str | None = None
         self._errors_count: int = 0
 
     @property
@@ -696,7 +698,7 @@ class MacroCalendarWindowScheduler:
             return self._errors_count
 
     @property
-    def last_error(self) -> Optional[str]:
+    def last_error(self) -> str | None:
         with self._lock:
             return self._last_error
 
@@ -719,7 +721,7 @@ class MacroCalendarWindowScheduler:
         self,
         event_id: str,
         reason: str,
-        expected_generation: Optional[int] = None,
+        expected_generation: int | None = None,
     ) -> None:
         with self._lock:
             if self._stopped:
@@ -734,7 +736,7 @@ class MacroCalendarWindowScheduler:
     def _deactivate_event_window(
         self,
         event_id: str,
-        expected_generation: Optional[int] = None,
+        expected_generation: int | None = None,
     ) -> None:
         with self._lock:
             if self._stopped:
@@ -968,7 +970,7 @@ class IntradayCatalystClassifier:
             return tuple(dict.fromkeys(parts))
         return ()
 
-    def classify_severe_tag(self, payload: Mapping[str, Any]) -> Optional[str]:
+    def classify_severe_tag(self, payload: Mapping[str, Any]) -> str | None:
         flags = self.normalize_flags(payload.get("catalyst_flags"))
         severity = str(payload.get("severity") or "").strip().upper()
         headline = str(payload.get("headline") or "").strip()
@@ -1048,67 +1050,55 @@ class IntradayCatalystDefenseConsumer:
     def __init__(
         self,
         *,
-        config: Optional[IntradayDefenseConfig] = None,
-        strategy_lookup: Optional[Callable[[str], Any]] = None,
-        held_position_lookup: Optional[Callable[[str, Any], Decimal]] = None,
-        exit_executor: Optional[Callable[[Any, str], Optional[str]]] = None,
-        set_entry_freeze_fn: Optional[Callable[..., None]] = None,
-        backend_freeze_state_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
-        dsn: Optional[str] = None,
-        alert_emitter: Optional[Callable[..., Any]] = None,
-        calendar_http_get: Optional[Callable[[str, float], Any]] = None,
-        health_http_get: Optional[Callable[[str, float], Any]] = None,
-        kafka_liveness_check_fn: Optional[Callable[[Any], bool]] = None,
-        now_fn: Callable[[], float] = time.time,
-        timer_factory: Optional[Callable[[float, Callable[[], None]], Any]] = None,
-        consumer_factory: Optional[Callable[[IntradayDefenseConfig], Any]] = None,
-        message_iterator_factory: Optional[Callable[[], Iterator[Any]]] = None,
+        config: IntradayDefenseConfig | None = None,
+        freeze_port: FreezeControlPort | None = None,
+        dsn: str | None = None,
+        deps: IntradayDefenseDeps | None = None,
     ) -> None:
+        if freeze_port is None:
+            raise ValueError("IntradayCatalystDefenseConsumer requires freeze_port")
+        eff_deps = deps or IntradayDefenseDeps()
         self._config = config or IntradayDefenseConfig.from_env()
-        self._strategy_lookup = strategy_lookup
-        self._held_position_lookup = held_position_lookup
-        self._exit_executor = exit_executor
+        self._strategy_lookup = eff_deps.strategy_lookup
+        self._held_position_lookup = eff_deps.held_position_lookup
+        self._exit_executor = eff_deps.exit_executor
         self._dsn = str(dsn or "").strip() or None
-        self._alert_emitter = alert_emitter or self._default_alert_emitter
-        self._health_http_get = health_http_get or _default_calendar_http_get
-        self._kafka_liveness_check_fn = kafka_liveness_check_fn
-        self._now_fn = now_fn
-        self._consumer_factory = consumer_factory or _default_kafka_consumer_factory
-        self._message_iterator_factory = message_iterator_factory
+        self._alert_emitter = eff_deps.alert_emitter or self._default_alert_emitter
+        self._health_http_get = eff_deps.health_http_get or _default_calendar_http_get
+        self._kafka_liveness_check_fn = eff_deps.kafka_liveness_check_fn
+        self._now_fn = eff_deps.now_fn if eff_deps.now_fn is not None else time.time
+        self._consumer_factory = eff_deps.consumer_factory or _default_kafka_consumer_factory
+        self._message_iterator_factory = eff_deps.message_iterator_factory
 
-        freeze_fn = set_entry_freeze_fn or (lambda *_args, **_kwargs: None)
-        self._freeze_coordinator = FreezeReasonCoordinator(
-            freeze_fn,
-            backend_freeze_state_fn=backend_freeze_state_fn,
-        )
+        self._freeze_coordinator = FreezeReasonCoordinator(freeze_port)
         self._macro_scheduler = MacroCalendarWindowScheduler(
             config=self._config,
             freeze_coordinator=self._freeze_coordinator,
             alert_emitter=self._alert_emitter,
-            http_get=calendar_http_get,
-            now_fn=now_fn,
-            timer_factory=timer_factory,
+            http_get=eff_deps.calendar_http_get,
+            now_fn=self._now_fn,
+            timer_factory=eff_deps.timer_factory,
         )
         self._classifier = IntradayCatalystClassifier(self._config)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._startup_settled_event = threading.Event()
-        self._worker: Optional[threading.Thread] = None
+        self._worker: threading.Thread | None = None
         self._active_consumer: Any = None
         self._running: bool = False
         self._stopped: bool = False
         self._kafka_connected: bool = False
         self._kafka_degraded_latched: bool = False
         self._consecutive_kafka_errors: int = 0
-        self._news_feeder_healthy: Optional[bool] = None
+        self._news_feeder_healthy: bool | None = None
         self._news_feeder_degraded_latched: bool = False
         self._consecutive_news_feeder_errors: int = 0
         self._last_health_check_ts: float = 0.0
-        self._last_event_utc: Optional[str] = None
+        self._last_event_utc: str | None = None
         self._exits_triggered: int = 0
         self._errors_count: int = 0
-        self._last_error: Optional[str] = None
+        self._last_error: str | None = None
         self._triggered_dedup_keys: Set[str] = set()
         self._cleanup_callbacks: List[Callable[[], None]] = []
 
@@ -1152,8 +1142,8 @@ class IntradayCatalystDefenseConsumer:
     def bind_runtime_callbacks(
         self,
         *,
-        strategy_lookup: Optional[Callable[[str], Any]] = None,
-        held_position_lookup: Optional[Callable[[str, Any], Decimal]] = None,
+        strategy_lookup: Callable[[str], Any] | None = None,
+        held_position_lookup: Callable[[str, Any], Decimal] | None = None,
     ) -> None:
         with self._lock:
             if strategy_lookup is not None:
@@ -1189,7 +1179,7 @@ class IntradayCatalystDefenseConsumer:
             raw_qty = self._held_position_lookup(symbol, strategy)
             return Decimal(str(raw_qty or "0"))
         if strategy is None:
-            return Decimal("0")
+            return Decimal(0)
         pos_fn = getattr(strategy, "_open_position_signed_qty", None)
         if callable(pos_fn):
             return Decimal(str(pos_fn() or "0"))
@@ -1200,7 +1190,7 @@ class IntradayCatalystDefenseConsumer:
                 or f"{symbol}.ALPACA"
             )
             return Decimal(str(tracked.get(inst_id, "0") or "0"))
-        return Decimal("0")
+        return Decimal(0)
 
     def process_news_payload(self, raw_payload: Any) -> bool:
         """Evaluates one real-time news payload; triggers exit ONLY for held severe catalysts."""
@@ -1222,7 +1212,7 @@ class IntradayCatalystDefenseConsumer:
             or payload.get("published_at")
             or payload.get("created_at")
         )
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
         with self._lock:
             self._last_event_utc = str(published_raw).strip() if published_raw else now_iso
 
@@ -1247,7 +1237,7 @@ class IntradayCatalystDefenseConsumer:
                     continue
 
                 held_qty = self._resolve_held_position_qty(sym, strategy)
-                if held_qty == Decimal("0"):
+                if held_qty == Decimal(0):
                     continue
 
                 dedup_token = f"{sym}:{news_id}:{severe_tag}" if news_id else ""
@@ -1421,7 +1411,7 @@ class IntradayCatalystDefenseConsumer:
         if callable(conn_fn) and not bool(conn_fn()):
             raise ConnectionError("Kafka news consumer lost bootstrap broker connection")
 
-    def check_news_feeder_health_once(self) -> Optional[bool]:
+    def check_news_feeder_health_once(self) -> bool | None:
         """Checks configured `news_feeder_health_url`; returns True/False or None if unconfigured."""
         url = str(self._config.news_feeder_health_url or "").strip()
         if not url:
@@ -1542,7 +1532,7 @@ class IntradayCatalystDefenseConsumer:
                 self._kafka_connected = False
             self._startup_settled_event.set()
 
-    def start(self, *, trading_date: Optional[date | str] = None) -> None:
+    def start(self, *, trading_date: date | str | None = None) -> None:
         """Starts macro calendar scheduling and event-driven Kafka consumer thread."""
         if not self._config.enabled:
             return
@@ -1665,15 +1655,15 @@ __all__ = [
     "ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE",
     "ALERT_EVENT_NEWS_CONSUMER_DEGRADED",
     "ALERT_EVENT_NEWS_FEEDER_UNAVAILABLE",
+    "REASON_MACRO_CALENDAR_UNAVAILABLE",
+    "REASON_MACRO_PRE_RELEASE_PREFIX",
+    "REASON_NEWS_CONSUMER_DEGRADED",
+    "REASON_NEWS_FEEDER_UNAVAILABLE",
     "FreezeReasonCoordinator",
     "IntradayCatalystClassifier",
     "IntradayCatalystDefenseConsumer",
     "IntradayDefenseConfig",
     "MacroCalendarEvent",
     "MacroCalendarWindowScheduler",
-    "REASON_MACRO_CALENDAR_UNAVAILABLE",
-    "REASON_MACRO_PRE_RELEASE_PREFIX",
-    "REASON_NEWS_CONSUMER_DEGRADED",
-    "REASON_NEWS_FEEDER_UNAVAILABLE",
     "emit_intraday_critical_alert",
 ]
