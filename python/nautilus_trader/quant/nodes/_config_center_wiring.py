@@ -19,6 +19,8 @@ from evolution_engine.contracts.config_center import ConfigUnavailableError
 from evolution_engine.contracts.config_center import SystemConfig
 from evolution_engine.contracts.config_center import create_config_center_loader
 
+from nautilus_trader.quant.contracts.execution_seams import PlanGateBackend
+
 
 _EXIT_ONLY_CARRY_OVER_STATUSES = frozenset(
     {
@@ -73,39 +75,33 @@ def _config_block_reason(snap: ConfigSnapshot) -> str | None:
 
 @dataclass
 class _PlanGateConfigBridge:
-    backend: object
+    backend: PlanGateBackend
     config_port: ConfigCenterPort
     lock: threading.Lock = field(default_factory=threading.Lock)
     config_frozen: bool = False
 
     def on_snapshot(self, snap: ConfigSnapshot) -> None:
         reason = _config_block_reason(snap)
-        set_cfg = getattr(self.backend, "set_config_freeze", None)
         with self.lock:
             if reason is not None:
                 self.config_frozen = True
-                if callable(set_cfg):
-                    set_cfg(reason)
+                self.backend.set_config_freeze(reason)
                 return
             if not self.config_frozen:
                 return
             self.config_frozen = False
-            if callable(set_cfg):
-                set_cfg(None)
+            self.backend.set_config_freeze(None)
 
 
 def bind_plan_gate_to_config_port(
-    plan_gate_backend: object,
+    plan_gate_backend: PlanGateBackend,
     config_port: ConfigCenterPort,
 ) -> Callable[[], None]:
     """Subscribe `PostgresPlanGateBackend` to `config_port` to block ENTRY/ADD when disabled."""
     bridge = _PlanGateConfigBridge(backend=plan_gate_backend, config_port=config_port)
     unsubscribe = config_port.subscribe(bridge.on_snapshot)
     bridge.on_snapshot(config_port.current())
-
-    close_callbacks = getattr(plan_gate_backend, "_close_callbacks", None)
-    if isinstance(close_callbacks, list):
-        close_callbacks.append(unsubscribe)
+    plan_gate_backend.register_close_callback(unsubscribe)
     return unsubscribe
 
 
@@ -225,13 +221,13 @@ def should_route_broker_exec(
     system_config: SystemConfig | None,
     broker_name: str,
 ) -> bool:
-    """Return True when client config is provided and broker is enabled in `system_config`."""
-    if client_cfg is None:
+    """Return True iff client config and `system_config` explicitly enable the broker."""
+    if client_cfg is None or system_config is None:
         return False
-    if system_config is None:
-        return True
-    key = broker_name.strip().lower()
-    return bool(system_config.brokers.enabled.get(key, True))
+    key = str(broker_name or "").strip().lower()
+    if not key:
+        return False
+    return bool(system_config.brokers.enabled.get(key, False))
 
 
 def resolve_mcp_active_config(

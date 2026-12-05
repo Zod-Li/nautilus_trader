@@ -22,7 +22,6 @@ from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Mapping
-from typing import Protocol
 from typing import Sequence
 from typing import Tuple
 from uuid import UUID
@@ -40,8 +39,15 @@ from nautilus_trader._libnautilus.quant_execution import RustPlanGateOrderReques
 from nautilus_trader._libnautilus.quant_execution import RustPlanItemEnvelope
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderType
+from nautilus_trader.quant.contracts.execution_seams import BackendProbeStatus
+from nautilus_trader.quant.contracts.execution_seams import FreezeClearRequest
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchState
+from nautilus_trader.quant.contracts.execution_seams import FreezeState
+from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import LiveStrategyPlanSyncListener
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
+from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.models import ManualPaperModeViolationError
 from nautilus_trader.quant.contracts.models import PlanContractValidationError
 from nautilus_trader.quant.contracts.models import PlanItemContract
@@ -202,36 +208,6 @@ def _plan_item_to_rust_envelope(item: PlanItemContract) -> RustPlanItemEnvelope:
         max_risk_budget_usd=str(item.risk_envelope.max_risk_budget_usd),
         daily_atr_14=str(eff_daily_atr) if eff_daily_atr is not None else None,
     )
-
-
-class PlanGateBackend(Protocol):
-    """Protocol implemented by `PostgresPlanGateBackend`."""
-
-    def evaluate_and_reserve(self, request: PlanGateOrderRequest) -> PlanGateDecision:
-        """Evaluate pre-trade admission and atomically reserve capacity on approval."""
-        ...
-
-    def release_reservation(
-        self,
-        symbol: str = "",
-        quantity: Decimal | float | str | None = None,
-        *,
-        release_qty: Decimal | float | str | None = None,
-        plan_id: UUID | str | None = None,
-        item_id: UUID | str | None = None,
-        reason: str = "",
-    ) -> None:
-        """Release reserved entry quantity when a previously admitted order is canceled or rejected."""
-        ...
-
-    def set_entry_freeze(
-        self,
-        active: bool,
-        reason: str = "",
-        updated_by: str = "nautilus:plan_gate",
-    ) -> None:
-        """Update the `ENTRY_FREEZE` state in the admission gate."""
-        ...
 
 
 class _AsyncPlanGateDbWorker:
@@ -935,10 +911,11 @@ class PostgresPlanGateBackend:
             self._rust_engine.set_entry_freeze(True, self._monotonic_freeze_reason)
 
     def _on_async_freeze_persisted(self, active: bool) -> None:
-        if active:
-            with self._freeze_lock:
-                if self._monotonic_freeze_latched:
-                    self._db_freeze_persisted = True
+        with self._freeze_lock:
+            if active and self._monotonic_freeze_latched:
+                self._db_freeze_persisted = True
+            elif not active:
+                self._pg_entry_freeze_active = False
 
     @property
     def dsn(self) -> str:
@@ -1290,11 +1267,42 @@ class PostgresPlanGateBackend:
 
     @property
     def entry_freeze(self) -> bool:
-        return bool(
-            self._rust_engine.entry_freeze
-            or self._monotonic_freeze_latched
-            or self._config_freeze_reason
+        with self._freeze_lock:
+            return bool(
+                self._rust_engine.entry_freeze
+                or self._monotonic_freeze_latched
+                or self._config_freeze_reason
+                or self._pg_entry_freeze_active
+            )
+
+    def entry_freeze_state(self) -> FreezeStateSnapshot:
+        """Aggregate Rust, monotonic, config, and PG freeze state into an immutable snapshot."""
+        with self._freeze_lock:
+            rust_frozen = bool(self._rust_engine.entry_freeze)
+            rust_reason = str(self._rust_engine.entry_freeze_reason or "").strip()
+            cfg_reason = str(self._config_freeze_reason or "").strip()
+            mono_latched = bool(self._monotonic_freeze_latched)
+            mono_reason = str(self._monotonic_freeze_reason or "").strip()
+            pg_active = bool(self._pg_entry_freeze_active)
+        frozen = any((rust_frozen, mono_latched, bool(cfg_reason), pg_active))
+        reason = ""
+        if frozen:
+            fallback_reason = "PG_ENTRY_FREEZE_ACTIVE" if pg_active else ""
+            reason = next((r for r in (mono_reason, cfg_reason, rust_reason) if r), fallback_reason)
+        return FreezeStateSnapshot(
+            probe_status=BackendProbeStatus.AVAILABLE,
+            freeze_state=FreezeState.FROZEN if frozen else FreezeState.UNFROZEN,
+            reason=reason,
+            monotonic_latched=(
+                FreezeLatchState.LATCHED if mono_latched else FreezeLatchState.UNLATCHED
+            ),
+            config_reason=cfg_reason,
         )
+
+    def register_close_callback(self, callback: Callable[[], None]) -> None:
+        """Register cleanup callback executed during `close()`."""
+        if callable(callback):
+            self._close_callbacks.append(callback)
 
     @property
     def monotonic_freeze_latched(self) -> bool:
@@ -1314,14 +1322,9 @@ class PostgresPlanGateBackend:
             return Decimal(0)
         return Decimal(self._rust_engine.reserved_qty(norm_sym))
 
-    def latch_entry_freeze(
-        self,
-        reason: str = "",
-        updated_by: str = "nautilus:plan_gate",
-        alert_event_type: str = "PLAN_GATE_ENTRY_FREEZE",
-    ) -> None:
+    def latch_entry_freeze(self, request: FreezeLatchRequest) -> None:
         """Monotonically latches `ENTRY_FREEZE` in O(1) Rust memory and enqueues DB persistence."""
-        reason_str = str(reason or "ENTRY_FREEZE")
+        reason_str = request.reason
         with self._freeze_lock:
             self._freeze_epoch += 1
             self._monotonic_freeze_latched = True
@@ -1332,8 +1335,8 @@ class PostgresPlanGateBackend:
             "kind": "SET_ENTRY_FREEZE",
             "active": True,
             "reason": reason_str,
-            "updated_by": str(updated_by or "nautilus:plan_gate"),
-            "alert_event_type": str(alert_event_type or "PLAN_GATE_ENTRY_FREEZE"),
+            "updated_by": request.updated_by,
+            "alert_event_type": request.alert_event_type,
         }
         self._alerts.append(mutation)
         if self._async_writer is not None:
@@ -1345,22 +1348,68 @@ class PostgresPlanGateBackend:
         """Triggered by `ProtectiveOcoMonitor` when an open position loses protective stop coverage."""
         norm_sym = str(symbol or "").strip().upper()
         self.latch_entry_freeze(
-            reason=str(reason or f"PROTECTIVE_OCO_BREACH for {norm_sym}"),
-            updated_by=(
-                f"nautilus:protective_oco_monitor:{norm_sym}"
-                if norm_sym
-                else "nautilus:protective_oco_monitor"
-            ),
-            alert_event_type="PROTECTIVE_OCO_BREACH",
+            FreezeLatchRequest(
+                reason=str(reason or f"PROTECTIVE_OCO_BREACH for {norm_sym}"),
+                updated_by=(
+                    f"nautilus:protective_oco_monitor:{norm_sym}"
+                    if norm_sym
+                    else "nautilus:protective_oco_monitor"
+                ),
+                alert_event_type="PROTECTIVE_OCO_BREACH",
+            )
         )
 
-    def clear_freeze_latch(
-        self,
-        reason: str = "Manual operator unfreeze",
-        updated_by: str = "operator",
-    ) -> None:
+    def _drain_writer_before_unfreeze(self, writer: _AsyncPlanGateDbWorker) -> bool:
+        timeout = min(float(self._connect_timeout_secs), 2.0)
+        if writer.has_failed_writes or writer.pending_count > 0:
+            writer.flush(timeout_secs=timeout)
+        if writer.has_failed_writes or writer.pending_count > 0:
+            with self._freeze_lock:
+                self._latch_writer_failure_unlocked()
+            return False
+        return True
+
+    def _clear_freeze_state_unlocked(self, reason: str) -> None:
+        self._freeze_epoch += 1
+        self._monotonic_freeze_latched = False
+        self._monotonic_freeze_reason = ""
+        self._pg_entry_freeze_active = False
+        self._db_freeze_persisted = False
+        self._sync_rust_freeze_unlocked(reason)
+        self._rust_engine.set_backend_unavailable(False, "")
+
+    def clear_freeze_latch(self, request: FreezeClearRequest) -> None:
         """Explicitly clears the monotonic freeze latch when all async DB writes have succeeded."""
-        self.set_entry_freeze(False, reason=reason, updated_by=updated_by)
+        writer = self._async_writer
+        if writer is None:
+            with self._freeze_lock:
+                self._clear_freeze_state_unlocked(request.reason)
+            return
+
+        with self._freeze_lock:
+            freeze_epoch_before = self._freeze_epoch
+
+        if not self._drain_writer_before_unfreeze(writer):
+            return
+
+        writer.enqueue_mutations(
+            [
+                {
+                    "kind": "SET_ENTRY_FREEZE",
+                    "active": False,
+                    "reason": request.reason,
+                    "updated_by": request.updated_by,
+                }
+            ]
+        )
+        if self._eager_flush:
+            writer.flush(timeout_secs=min(float(self._connect_timeout_secs), 2.0))
+        with self._freeze_lock:
+            timed_out = self._eager_flush and writer.pending_count > 0
+            if not writer.has_failed_writes and not timed_out and self._freeze_epoch == freeze_epoch_before:
+                self._clear_freeze_state_unlocked(request.reason)
+            elif writer.has_failed_writes or timed_out:
+                self._latch_writer_failure_unlocked()
 
     def register_external_freeze_guard(
         self,
@@ -1404,67 +1453,6 @@ class PostgresPlanGateBackend:
         with self._freeze_lock:
             if not self._config_freeze_reason and not self._monotonic_freeze_latched and not self._pg_entry_freeze_active:
                 self._rust_engine.set_entry_freeze(False, "")
-
-    def set_entry_freeze(
-        self,
-        active: bool,
-        reason: str = "",
-        updated_by: str = "nautilus:plan_gate",
-    ) -> None:
-        """Atomically updates `ENTRY_FREEZE` in O(1) Rust memory and persists to `system_flags`."""
-        if bool(active):
-            self.latch_entry_freeze(reason=reason, updated_by=updated_by)
-            return
-
-        if self._async_writer is None:
-            with self._freeze_lock:
-                self._freeze_epoch += 1
-                self._monotonic_freeze_latched = False
-                self._monotonic_freeze_reason = ""
-                self._db_freeze_persisted = False
-                self._sync_rust_freeze_unlocked(str(reason))
-                self._rust_engine.set_backend_unavailable(False, "")
-            return
-
-        with self._freeze_lock:
-            freeze_epoch_before = self._freeze_epoch
-
-        if self._async_writer.has_failed_writes or self._async_writer.pending_count > 0:
-            self._async_writer.flush(
-                timeout_secs=min(float(self._connect_timeout_secs), 2.0)
-            )
-        if self._async_writer.has_failed_writes:
-            with self._freeze_lock:
-                self._latch_writer_failure_unlocked()
-            return
-
-        self._async_writer.enqueue_mutations(
-            [
-                {
-                    "kind": "SET_ENTRY_FREEZE",
-                    "active": False,
-                    "reason": str(reason),
-                    "updated_by": str(updated_by or "nautilus:plan_gate"),
-                }
-            ]
-        )
-        if self._eager_flush:
-            self._async_writer.flush(
-                timeout_secs=min(float(self._connect_timeout_secs), 2.0)
-            )
-        with self._freeze_lock:
-            if (
-                not self._async_writer.has_failed_writes
-                and self._freeze_epoch == freeze_epoch_before
-            ):
-                self._freeze_epoch += 1
-                self._monotonic_freeze_latched = False
-                self._monotonic_freeze_reason = ""
-                self._db_freeze_persisted = False
-                self._sync_rust_freeze_unlocked(str(reason))
-                self._rust_engine.set_backend_unavailable(False, "")
-            elif self._async_writer.has_failed_writes:
-                self._latch_writer_failure_unlocked()
 
     def flush(self, timeout_secs: float = 5.0) -> None:
         """Waits for all queued asynchronous DB writes to complete."""
@@ -1979,9 +1967,11 @@ class PostgresPlanGateBackend:
                                     paper_exc,
                                 )
                                 self.latch_entry_freeze(
-                                    reason=str(paper_exc),
-                                    updated_by="nautilus:plan_gate:paper_isolation",
-                                    alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
+                                    FreezeLatchRequest(
+                                        reason=str(paper_exc),
+                                        updated_by="nautilus:plan_gate:paper_isolation",
+                                        alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
+                                    )
                                 )
                                 self._rust_engine.set_backend_unavailable(
                                     True, str(paper_exc)
@@ -2276,29 +2266,20 @@ class PostgresPlanGateBackend:
                     self._async_writer.flush(timeout_secs=2.0)
         return decision
 
-    def release_reservation(
-        self,
-        symbol: str = "",
-        quantity: Decimal | float | str | None = None,
-        *,
-        release_qty: Decimal | float | str | None = None,
-        plan_id: UUID | str | None = None,
-        item_id: UUID | str | None = None,
-        reason: str = "",
-    ) -> None:
-        _ = (plan_id, reason)
-        raw_qty = release_qty if release_qty is not None else quantity
-        if raw_qty is None:
+    def release_reservation(self, request: ReleaseReservationRequest) -> None:
+        """Release unfilled reserved entry capacity identified by `ReleaseReservationRequest`."""
+        _ = (request.plan_id, request.reason)
+        if request.quantity is None:
             return
-        qty_dec = _to_decimal(raw_qty, "quantity")
+        qty_dec = _to_decimal(request.quantity, "quantity")
         if qty_dec <= Decimal(0):
             return
         self._poll_notifications_nonblocking()
         pending: List[Dict[str, Any]] = []
         with self._sync_lock:
-            resolved_symbol = str(symbol or "").strip().upper()
-            if not resolved_symbol and item_id is not None:
-                resolved_symbol = self._symbol_by_item_id.get(str(item_id), "")
+            resolved_symbol = request.symbol
+            if not resolved_symbol and request.item_id is not None:
+                resolved_symbol = self._symbol_by_item_id.get(str(request.item_id), "")
             if not resolved_symbol:
                 return
             locked_syms: set[str] = getattr(self, "_closed_cycle_locked_symbols", set())
