@@ -45,9 +45,9 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
-from evolution_engine.contracts.config_center import SystemConfig
 from market_data_service.calendar.nyse import AlpacaCalendar
 from market_data_service.calendar.nyse import CalendarServiceUnavailableError
+from quant_kernel.contracts import SystemConfig
 
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig

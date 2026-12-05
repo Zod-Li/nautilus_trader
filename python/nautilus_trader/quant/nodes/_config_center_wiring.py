@@ -12,12 +12,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 
-from evolution_engine.contracts.config_center import ConfigCenterPort
-from evolution_engine.contracts.config_center import ConfigSnapshot
-from evolution_engine.contracts.config_center import ConfigState
-from evolution_engine.contracts.config_center import ConfigUnavailableError
-from evolution_engine.contracts.config_center import SystemConfig
-from evolution_engine.contracts.config_center import create_config_center_loader
+from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import ConfigSnapshot
+from quant_kernel.contracts import ConfigState
+from quant_kernel.contracts import ConfigUnavailableError
+from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import create_config_center_loader
 
 from nautilus_trader.quant.contracts.execution_seams import PlanGateBackend
 

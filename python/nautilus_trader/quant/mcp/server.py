@@ -48,11 +48,11 @@ from evolution_engine.capital.sizing import PortfolioState
 from evolution_engine.capital.sizing import SizingDecision
 from evolution_engine.capital.sizing import SizingRequest
 from evolution_engine.capital.sizing import size_position
-from evolution_engine.config_center.envelope import load_envelope
-from evolution_engine.contracts.config_center import ConfigCenterPort
-from evolution_engine.contracts.config_center import SystemConfig
-from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
+from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import load_envelope
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
@@ -1441,12 +1441,12 @@ class NautilusMcpServer:
                     f"Approved quantity cap for {sym} is non-positive: {approved_qty_cap}"
                 )
             safety_env = load_envelope()
-            min_order_notional = Decimal(
-                str(safety_env.numeric["risk.max_order_notional_usd"]["min"])
-            )
-            env_max_notional = float(safety_env.numeric["risk.max_order_notional_usd"]["max"])
+            notional_bound = safety_env.require_numeric_bound("risk.max_order_notional_usd")
+            single_name_bound = safety_env.require_numeric_bound("risk.max_single_name_pct")
+            min_order_notional = Decimal(str(notional_bound.min_value))
+            env_max_notional = float(notional_bound.max_value)
             sys_max_notional = float(active_sys_cfg.risk.max_order_notional_usd or env_max_notional)
-            env_single_name_pct = float(safety_env.numeric["risk.max_single_name_pct"]["max"])
+            env_single_name_pct = float(single_name_bound.max_value)
             sys_single_name_pct = float(active_sys_cfg.risk.max_single_name_pct or env_single_name_pct)
             hard_notional_ceiling = max(
                 float(min_order_notional),
@@ -1610,7 +1610,7 @@ class NautilusMcpServer:
         all_scaled_to_zero = bool(validated_items) and scaled_to_zero_items == len(validated_items)
         if not locked_items and not (all_candidates_vetoed or l0_zero_quota or all_scaled_to_zero):
             min_order_notional = Decimal(
-                str(load_envelope().numeric["risk.max_order_notional_usd"]["min"])
+                str(load_envelope().require_numeric_bound("risk.max_order_notional_usd").min_value)
             )
             raise McpPlanLockRejectedError(
                 f"All validated_items were rejected due to sub-${min_order_notional:.2f} dust notional"

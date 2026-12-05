@@ -24,9 +24,9 @@ from urllib.parse import urlparse
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from evolution_engine.config_center.envelope import Envelope
-from evolution_engine.config_center.envelope import load_envelope
-from evolution_engine.config_center.schema import SystemConfig
+from quant_kernel.contracts import Envelope
+from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import load_envelope
 
 
 NY_SESSION_TZ = ZoneInfo("America/New_York")
@@ -801,33 +801,32 @@ class PlanRiskEnvelope:
     ) -> None:
         """Fail-closed validation against `config/risk_envelope.json` hard bounds."""
         env = safety_envelope or load_envelope()
-        num = env.numeric
 
-        notional_bounds = num.get("risk.max_order_notional_usd", {"min": 100, "max": 50000})
-        max_notional_cap = Decimal(str(notional_bounds["max"]))
-        min_notional_floor = Decimal(str(notional_bounds["min"]))
+        notional_bounds = env.require_numeric_bound("risk.max_order_notional_usd")
+        max_notional_cap = Decimal(str(notional_bounds.max_value))
+        min_notional_floor = Decimal(str(notional_bounds.min_value))
         if self.target_notional_usd > max_notional_cap or self.target_notional_usd < min_notional_floor:
             raise PlanContractValidationError(
                 f"target_notional_usd ({self.target_notional_usd}) outside risk.max_order_notional_usd "
                 f"[{min_notional_floor}, {max_notional_cap}]"
             )
 
-        collar_pct_bounds = num.get("execution.limit_collar_pct", {"min": 0.0, "max": 1.0})
-        if self.collar.limit_collar_pct > Decimal(str(collar_pct_bounds["max"])) or (
-            self.collar.limit_collar_pct < Decimal(str(collar_pct_bounds["min"]))
+        collar_pct_bounds = env.require_numeric_bound("execution.limit_collar_pct")
+        if self.collar.limit_collar_pct > Decimal(str(collar_pct_bounds.max_value)) or (
+            self.collar.limit_collar_pct < Decimal(str(collar_pct_bounds.min_value))
         ):
             raise PlanContractValidationError(
                 f"limit_collar_pct ({self.collar.limit_collar_pct}) outside execution.limit_collar_pct "
-                f"[{collar_pct_bounds['min']}, {collar_pct_bounds['max']}]"
+                f"[{collar_pct_bounds.min_value}, {collar_pct_bounds.max_value}]"
             )
 
-        collar_atr_bounds = num.get("execution.limit_collar_atr", {"min": 0.0, "max": 0.5})
-        if self.collar.limit_collar_atr > Decimal(str(collar_atr_bounds["max"])) or (
-            self.collar.limit_collar_atr < Decimal(str(collar_atr_bounds["min"]))
+        collar_atr_bounds = env.require_numeric_bound("execution.limit_collar_atr")
+        if self.collar.limit_collar_atr > Decimal(str(collar_atr_bounds.max_value)) or (
+            self.collar.limit_collar_atr < Decimal(str(collar_atr_bounds.min_value))
         ):
             raise PlanContractValidationError(
                 f"limit_collar_atr ({self.collar.limit_collar_atr}) outside execution.limit_collar_atr "
-                f"[{collar_atr_bounds['min']}, {collar_atr_bounds['max']}]"
+                f"[{collar_atr_bounds.min_value}, {collar_atr_bounds.max_value}]"
             )
 
         if total_equity_usd is not None:
@@ -835,15 +834,15 @@ class PlanRiskEnvelope:
             if eq <= Decimal(0):
                 raise PlanContractValidationError(f"total_equity_usd must be > 0, got {eq}")
 
-            single_name_bounds = num.get("risk.max_single_name_pct", {"min": 0.5, "max": 20.0})
-            max_single_name_usd = eq * (Decimal(str(single_name_bounds["max"])) / Decimal(100))
+            single_name_bounds = env.require_numeric_bound("risk.max_single_name_pct")
+            max_single_name_usd = eq * (Decimal(str(single_name_bounds.max_value)) / Decimal(100))
             if self.target_notional_usd > max_single_name_usd:
                 raise PlanContractValidationError(
                     f"target_notional_usd ({self.target_notional_usd}) exceeds max_single_name_pct cap ({max_single_name_usd})"
                 )
 
-            risk_per_trade_bounds = num.get("risk.risk_per_trade_pct", {"min": 0.05, "max": 2.0})
-            max_risk_per_trade_usd = eq * (Decimal(str(risk_per_trade_bounds["max"])) / Decimal(100))
+            risk_per_trade_bounds = env.require_numeric_bound("risk.risk_per_trade_pct")
+            max_risk_per_trade_usd = eq * (Decimal(str(risk_per_trade_bounds.max_value)) / Decimal(100))
             if self.max_risk_budget_usd > max_risk_per_trade_usd:
                 raise PlanContractValidationError(
                     f"max_risk_budget_usd ({self.max_risk_budget_usd}) exceeds risk_per_trade_pct cap ({max_risk_per_trade_usd})"

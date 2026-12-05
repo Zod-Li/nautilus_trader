@@ -17,11 +17,11 @@ from uuid import UUID
 from uuid import uuid4
 
 import psycopg2
-from evolution_engine.config_center.envelope import Envelope
-from evolution_engine.config_center.envelope import load_envelope
-from evolution_engine.db.dsn import resolve_database_dsn
 from psycopg2.extras import RealDictCursor
 from psycopg2.extras import register_uuid
+from quant_kernel.contracts import Envelope
+from quant_kernel.contracts import load_envelope
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.contracts.carry_over_policy import extract_symbol_token
 from nautilus_trader.quant.contracts.carry_over_policy import filter_effective_rollover_vetoes
@@ -91,10 +91,10 @@ class PlanContractRepository:
         if eq_dec <= Decimal(0):
             raise PlanContractValidationError(f"total_equity_usd must be > 0, got {eq_dec}")
 
-        max_new_pos_bounds = self._safety_envelope.numeric.get(
-            "admission.max_new_positions_per_day", {"min": 0, "max": 5}
+        max_new_pos_bounds = self._safety_envelope.require_numeric_bound(
+            "admission.max_new_positions_per_day"
         )
-        max_new_positions = int(max_new_pos_bounds["max"])
+        max_new_positions = int(max_new_pos_bounds.max_value)
         if len(items) > max_new_positions:
             raise PlanContractValidationError(
                 f"Candidate count ({len(items)}) exceeds admission.max_new_positions_per_day ({max_new_positions})"
@@ -109,11 +109,11 @@ class PlanContractRepository:
             )
             total_new_risk_usd += item.risk_envelope.max_risk_budget_usd
 
-        max_daily_risk_bounds = self._safety_envelope.numeric.get(
-            "risk.max_daily_new_risk_pct", {"min": 0.0, "max": 4.0}
+        max_daily_risk_bounds = self._safety_envelope.require_numeric_bound(
+            "risk.max_daily_new_risk_pct"
         )
         max_daily_risk_usd = eq_dec * (
-            Decimal(str(max_daily_risk_bounds["max"])) / Decimal(100)
+            Decimal(str(max_daily_risk_bounds.max_value)) / Decimal(100)
         )
         if total_new_risk_usd > max_daily_risk_usd:
             raise PlanContractValidationError(

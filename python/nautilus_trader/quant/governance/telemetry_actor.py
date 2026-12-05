@@ -60,7 +60,7 @@ try:
 except ImportError:  # pragma: no cover
     AccountState = None  # type: ignore[assignment,misc]
 
-from evolution_engine.db.dsn import resolve_database_dsn
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
@@ -1739,7 +1739,7 @@ class PostgresTelemetryActor(DataActor):
         """Idempotently ensures `order_fills` and dependent telemetry tables exist via `db/migrations/`."""
         if not self._dsn:
             return
-        from evolution_engine.db_migrate import apply_migrations
+        from quant_kernel.contracts import apply_migrations
 
         apply_migrations(self._dsn)
 

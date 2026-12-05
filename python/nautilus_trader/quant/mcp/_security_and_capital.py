@@ -15,9 +15,9 @@ from typing import List
 from typing import Mapping
 
 import psycopg2
-from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
 from psycopg2.extras import RealDictCursor
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.contracts.execution_seams import McpAuthDecision
 from nautilus_trader.quant.contracts.execution_seams import McpServerSecurityConfig

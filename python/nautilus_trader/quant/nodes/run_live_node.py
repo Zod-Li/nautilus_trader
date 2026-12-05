@@ -35,12 +35,12 @@ from typing import Mapping
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
-from evolution_engine.contracts.config_center import ConfigCenterPort
-from evolution_engine.contracts.config_center import ConfigSnapshot
-from evolution_engine.contracts.config_center import ConfigState
-from evolution_engine.contracts.config_center import ConfigUnavailableError
-from evolution_engine.db.dsn import resolve_database_dsn
-from evolution_engine.db_migrate import apply_migrations
+from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import ConfigSnapshot
+from quant_kernel.contracts import ConfigState
+from quant_kernel.contracts import ConfigUnavailableError
+from quant_kernel.contracts import apply_migrations
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.common import Environment
 from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env

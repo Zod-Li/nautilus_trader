@@ -50,15 +50,17 @@ from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_B
 from evolution_engine.alpha.stats_gates import apply_benjamini_yekutieli_fdr_gate
 from evolution_engine.alpha.stats_gates import compute_by_harmonic_factor
 from evolution_engine.alpha.stats_gates import compute_newey_west_long_run_std
-from evolution_engine.common.rsi_kill_switches import FLAG_FREEZE_RSI_PROPOSALS
-from evolution_engine.common.rsi_kill_switches import is_pg_kill_switch_active
-from evolution_engine.config_center.envelope import load_envelope
-from evolution_engine.contracts.config_center import ConfigCenterPort
-from evolution_engine.contracts.config_center import SystemConfig
-from evolution_engine.db.dsn import resolve_database_dsn
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
 from market_data_service.store.clickhouse_store import _MIN_TRADABLE_RAW_PRICE
 from psycopg2.extras import Json
+from quant_kernel.contracts import FLAG_FREEZE_RSI_PROPOSALS
+from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import KillSwitchQueryContext
+from quant_kernel.contracts import MissingRowPolicy
+from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import is_pg_kill_switch_active
+from quant_kernel.contracts import load_envelope
+from quant_kernel.contracts import resolve_database_dsn
 from scipy.stats import t as _student_t
 
 from nautilus_trader.model import Bar
@@ -1161,10 +1163,7 @@ def is_rsi_proposals_frozen(
     if raw_env in ("1", "TRUE", "YES", "ON"):
         return True
     return is_pg_kill_switch_active(
-        dsn,
-        FLAG_FREEZE_RSI_PROPOSALS,
-        cur=cur,
-        fail_closed=True,
+        dsn, FLAG_FREEZE_RSI_PROPOSALS, context=KillSwitchQueryContext(cur=cur, policy=MissingRowPolicy.FAIL_CLOSED),
     )
 
 
@@ -3335,13 +3334,12 @@ class OfflineRegimePanelCalibrator:
         )
 
         sys_cfg = active_cfg
-        env_num = load_envelope().numeric
-        notional_bounds = env_num["risk.max_order_notional_usd"]
-        min_notional_usd = float(notional_bounds["min"])
-        max_notional_usd = float(notional_bounds["max"])
-        min_stop_frac = float(env_num["risk.risk_per_trade_pct"]["min"]) / 100.0
-        risk_pct_cap = float(env_num["risk.risk_per_trade_pct"]["max"]) / 100.0
-        single_name_pct_cap = float(env_num["risk.max_single_name_pct"]["max"]) / 100.0
+        env = load_envelope()
+        notional_b = env.require_numeric_bound("risk.max_order_notional_usd")
+        risk_b = env.require_numeric_bound("risk.risk_per_trade_pct")
+        min_notional_usd, max_notional_usd = float(notional_b.min_value), float(notional_b.max_value)
+        min_stop_frac, risk_pct_cap = float(risk_b.min_value) / 100.0, float(risk_b.max_value) / 100.0
+        single_name_pct_cap = float(env.require_numeric_bound("risk.max_single_name_pct").max_value) / 100.0
         starting_equity = float(getattr(self._runner, "_starting_capital_usd", 100_000.0))
 
         use_daily_atr_for_sizing = (

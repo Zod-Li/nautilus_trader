@@ -47,13 +47,13 @@ from typing import Tuple
 from zoneinfo import ZoneInfo
 
 import psycopg2
-from evolution_engine.contracts.config_center import ConfigCenterPort
-from evolution_engine.contracts.config_center import ConfigState
-from evolution_engine.contracts.config_center import ConfigUnavailableError
-from evolution_engine.contracts.config_center import SystemConfig
-from evolution_engine.contracts.config_center import create_config_center_loader
-from evolution_engine.db.dsn import resolve_database_dsn
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import ConfigState
+from quant_kernel.contracts import ConfigUnavailableError
+from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import create_config_center_loader
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.adapters.alpaca import AlpacaExecClientConfig
 from nautilus_trader.adapters.alpaca import AlpacaExecutionClientFactory

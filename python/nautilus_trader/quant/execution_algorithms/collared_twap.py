@@ -298,7 +298,7 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
             default_collar_atr is None or str(default_collar_atr).strip() == ""
         )
         if needs_pct_default or needs_atr_default:
-            from evolution_engine.config_center.schema import SystemConfig
+            from quant_kernel.contracts import SystemConfig
 
             exec_cfg = SystemConfig().execution
         else:

@@ -20,8 +20,8 @@ import threading
 from typing import Any
 from typing import Sequence
 
-from evolution_engine.db.dsn import resolve_database_dsn
-from evolution_engine.db_migrate import apply_migrations
+from quant_kernel.contracts import apply_migrations
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.mcp.server import create_production_mcp_server
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode

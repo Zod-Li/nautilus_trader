@@ -28,10 +28,10 @@ from uuid import UUID
 from uuid import uuid5
 
 import psycopg2
-from evolution_engine.db.dsn import resolve_database_dsn
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 from psycopg2.extras import RealDictCursor
 from psycopg2.extras import register_uuid
+from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateDecision
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateEngine
