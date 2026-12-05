@@ -72,6 +72,7 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import Venue
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionHydrator
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
@@ -1136,14 +1137,16 @@ class IsomorphicBacktestRunner:
                 persist_to_db=False,
                 allow_multi_cycle_reentry=not is_single_entry_window(cloned_primary),
             )
+            def _on_oco_freeze(sym: str, reason: str) -> None:
+                eff_reason = str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {sym}"
+                snapshot_backend.latch_entry_freeze(
+                    FreezeLatchRequest(reason=eff_reason, updated_by=f"nautilus:protective_oco_monitor:{sym}")
+                )
+
             oco_monitor = ProtectiveOcoMonitor(
                 dsn=None,
                 persist_to_db=False,
-                on_entry_freeze_callback=lambda sym, reason: snapshot_backend.set_entry_freeze(
-                    True,
-                    reason=reason,
-                    updated_by=f"nautilus:protective_oco_monitor:{sym}",
-                ),
+                on_entry_freeze_callback=_on_oco_freeze,
             )
             tca_registry = OrderTcaContextRegistry()
             primary_exec_spec = getattr(cloned_primary, "execution_spec", None)

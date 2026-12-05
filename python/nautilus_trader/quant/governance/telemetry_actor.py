@@ -62,6 +62,8 @@ except ImportError:  # pragma: no cover
 
 from evolution_engine.db.dsn import resolve_database_dsn
 
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
+from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
@@ -1434,19 +1436,28 @@ class PostgresTelemetryActor(DataActor):
             },
         )
 
-    def _on_oco_entry_freeze(self, symbol: str, reason: str) -> None:
+    def _latch_backend_freeze(
+        self, *, reason: str, updated_by: str, log_error_context: str | None = None,
+    ) -> None:
         backend = self._plan_gate_backend
         if backend is None:
             return
-        set_freeze = getattr(backend, "set_entry_freeze", None)
-        if callable(set_freeze):
-            norm_sym = _normalize_symbol(symbol)
-            updated_by = (
-                f"nautilus:protective_oco_monitor:{norm_sym}"
-                if norm_sym
-                else "nautilus:protective_oco_monitor"
-            )
-            set_freeze(True, reason=reason, updated_by=updated_by)
+        eff_reason = str(reason or "").strip() or "ENTRY_FREEZE"
+        if log_error_context is None:
+            backend.latch_entry_freeze(FreezeLatchRequest(reason=eff_reason, updated_by=updated_by))
+            return
+        try:
+            backend.latch_entry_freeze(FreezeLatchRequest(reason=eff_reason, updated_by=updated_by))
+        except Exception as freeze_exc:
+            logger.error("Failed tripping ENTRY_FREEZE (%s): %s", log_error_context, freeze_exc)
+
+    def _on_oco_entry_freeze(self, symbol: str, reason: str) -> None:
+        norm_sym = _normalize_symbol(symbol)
+        updated_by = f"nautilus:protective_oco_monitor:{norm_sym}" if norm_sym else "nautilus:protective_oco_monitor"
+        self._latch_backend_freeze(
+            reason=str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {norm_sym}",
+            updated_by=updated_by,
+        )
 
     def attach_plan_gate_backend(self, backend: Any | None) -> None:
         self._plan_gate_backend = backend
@@ -1777,17 +1788,11 @@ class PostgresTelemetryActor(DataActor):
             except Exception as exc:
                 reason = f"TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED: {exc}"
                 logger.critical("%s", reason, exc_info=True)
-                if self._plan_gate_backend is not None:
-                    freeze_fn = getattr(self._plan_gate_backend, "set_entry_freeze", None)
-                    if callable(freeze_fn):
-                        try:
-                            freeze_fn(
-                                True,
-                                reason=reason,
-                                updated_by="nautilus:telemetry_actor:on_start",
-                            )
-                        except Exception as freeze_exc:
-                            logger.error("Failed tripping ENTRY_FREEZE after msgbus subscribe failure: %s", freeze_exc)
+                self._latch_backend_freeze(
+                    reason=reason,
+                    updated_by="nautilus:telemetry_actor:on_start",
+                    log_error_context="msgbus subscribe failure",
+                )
                 self._record_subscribe_failure_alert(reason, exc)
                 raise
         if not subscribed:
@@ -2083,13 +2088,10 @@ class PostgresTelemetryActor(DataActor):
             except Exception as exc:
                 reason = f"STARTUP_RECONCILE_DB_ERROR: {exc}"
                 logger.error("Startup reservation reconciliation DB error: %s", exc, exc_info=True)
-                freeze_fn = getattr(self._plan_gate_backend, "set_entry_freeze", None)
-                if callable(freeze_fn):
-                    freeze_fn(
-                        True,
-                        reason=reason,
-                        updated_by="nautilus:telemetry_actor:startup_reconcile",
-                    )
+                self._latch_backend_freeze(
+                    reason=reason,
+                    updated_by="nautilus:telemetry_actor:startup_reconcile",
+                )
                 return
 
         rust_engine = getattr(self._plan_gate_backend, "rust_engine", None)
@@ -2352,23 +2354,11 @@ class PostgresTelemetryActor(DataActor):
     ) -> None:
         norm_sym = _normalize_symbol(symbol)
         reason = f"EXPIRY_CANCEL_CALLBACK_FAILED:{norm_sym}:{context}:{exc}"
-        if self._plan_gate_backend is not None:
-            freeze_fn = getattr(self._plan_gate_backend, "set_entry_freeze", None)
-            if callable(freeze_fn):
-                try:
-                    freeze_fn(
-                        True,
-                        reason=reason,
-                        updated_by=f"nautilus:telemetry_actor:{context}",
-                    )
-                except Exception as freeze_exc:
-                    logger.error(
-                        "Failed setting ENTRY_FREEZE after expiry cancel failure for %s (%s): %s",
-                        norm_sym,
-                        context,
-                        freeze_exc,
-                        exc_info=True,
-                    )
+        self._latch_backend_freeze(
+            reason=reason,
+            updated_by=f"nautilus:telemetry_actor:{context}",
+            log_error_context=f"expiry cancel failure for {norm_sym} ({context})",
+        )
         if self._persist_to_db and self._async_writer is not None:
             session_date = self._resolve_session_date()
             dedup_key = f"expiry_cancel_failed:{norm_sym}:{context}:{session_date.isoformat()}"
@@ -4030,9 +4020,7 @@ class PostgresTelemetryActor(DataActor):
                 unfilled = max(Decimal(0), startup_qty - cum_filled)
                 if unfilled > Decimal(0):
                     self._plan_gate_backend.release_reservation(
-                        startup_sym,
-                        unfilled,
-                        reason=terminal_reason,
+                        ReleaseReservationRequest(symbol=startup_sym, quantity=unfilled, reason=terminal_reason)
                     )
 
     def on_order_initialized(self, event: OrderInitialized) -> None:

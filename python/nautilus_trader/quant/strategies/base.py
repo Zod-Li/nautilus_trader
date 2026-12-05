@@ -38,6 +38,7 @@ from nautilus_trader.model import TimeInForce
 from nautilus_trader.quant.contracts.execution_seams import CancelDispatchOutcome
 from nautilus_trader.quant.contracts.execution_seams import CancelFailureContext
 from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecAlgorithm
@@ -3413,10 +3414,13 @@ class BaseArchetypeStrategy(Strategy):
         backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
         if backend is None:
             return
-        if hasattr(backend, "latch_entry_freeze"):
-            backend.latch_entry_freeze(reason=reason, updated_by=f"nautilus:strategy:{ctx.symbol}", alert_event_type="CANCEL_ORDER_FAILURE")
-        elif hasattr(backend, "set_entry_freeze"):
-            backend.set_entry_freeze(True, reason=reason, updated_by=f"nautilus:strategy:{ctx.symbol}")
+        backend.latch_entry_freeze(
+            FreezeLatchRequest(
+                reason=reason,
+                updated_by=f"nautilus:strategy:{ctx.symbol}",
+                alert_event_type="CANCEL_ORDER_FAILURE",
+            )
+        )
 
     def _cancel_single_order_safely(self, order_or_cid: Any) -> None:
         cid_str = str(getattr(order_or_cid, "client_order_id", order_or_cid) or "")

@@ -76,7 +76,10 @@ from nautilus_trader.model import Quantity
 from nautilus_trader.model import TraderId
 from nautilus_trader.quant.contracts.carry_over_policy import filter_effective_rollover_vetoes
 from nautilus_trader.quant.contracts.carry_over_policy import ingest_carry_over_decisions
+from nautilus_trader.quant.contracts.execution_seams import DeferredPlanGateFreezeAdapter
+from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
+from nautilus_trader.quant.contracts.execution_seams import IntradayDefenseDeps
 from nautilus_trader.quant.contracts.models import MarketableLimitCollar
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanSide
@@ -488,8 +491,7 @@ def verify_plan_instruments_ready(
     if cache_obj is None:
         if items or any(getattr(entry, "instrument", None) is not None for entry in resolved_instruments.values()):
             msg = "LIVE_NODE_INSTRUMENT_CACHE_UNREADY: node.cache is None"
-            if pg_backend is not None and callable(getattr(pg_backend, "set_entry_freeze", None)):
-                pg_backend.set_entry_freeze(True, reason=msg, updated_by="nautilus:readiness_gate")
+            _latch_backend_freeze_safe(pg_backend, msg, "nautilus:readiness_gate", raise_on_error=True)
             _record_live_node_critical_alert(
                 dsn,
                 event_type="LIVE_NODE_INSTRUMENT_CACHE_UNREADY",
@@ -535,15 +537,7 @@ def verify_plan_instruments_ready(
     except Exception as exc:
         msg = f"LIVE_NODE_INSTRUMENT_CACHE_UNREADY: {exc}"
         logger.critical("%s", msg, exc_info=True)
-        if pg_backend is not None and callable(getattr(pg_backend, "set_entry_freeze", None)):
-            try:
-                pg_backend.set_entry_freeze(
-                    True,
-                    reason=msg,
-                    updated_by="nautilus:readiness_gate",
-                )
-            except Exception as freeze_exc:
-                logger.error("Failed latching ENTRY_FREEZE after readiness gate failure: %s", freeze_exc)
+        _latch_backend_freeze_safe(pg_backend, msg, "nautilus:readiness_gate")
         _record_live_node_critical_alert(
             dsn,
             event_type="LIVE_NODE_INSTRUMENT_CACHE_UNREADY",
@@ -686,16 +680,30 @@ def _emit_critical_instrument_alert(
         logger.error("Failed to insert CRITICAL alert %s for %s: %s", event_type, symbol, exc)
 
 
+def _latch_backend_freeze_safe(
+    pg_backend: Any,
+    reason: str,
+    updated_by: str,
+    event_type: str = "PLAN_GATE_ENTRY_FREEZE",
+    *,
+    raise_on_error: bool = False,
+) -> None:
+    if pg_backend is None:
+        return
+    eff_reason = str(reason or "").strip() or str(event_type or "").strip() or "ENTRY_FREEZE"
+    if raise_on_error:
+        pg_backend.latch_entry_freeze(FreezeLatchRequest(reason=eff_reason, updated_by=updated_by, alert_event_type=event_type))
+        return
+    try:
+        pg_backend.latch_entry_freeze(FreezeLatchRequest(reason=eff_reason, updated_by=updated_by, alert_event_type=event_type))
+    except Exception as freeze_exc:
+        logger.error("Failed latching ENTRY_FREEZE (%s): %s", event_type, freeze_exc)
+
+
 def _trip_critical_freeze(
     pg_backend: Any, dsn: str | None, event_type: str, symbol: str, reason: str
 ) -> None:
-    if pg_backend is not None:
-        if hasattr(pg_backend, "latch_entry_freeze"):
-            pg_backend.latch_entry_freeze(
-                reason=reason, updated_by=f"nautilus:live_node:{symbol}", alert_event_type=event_type
-            )
-        elif hasattr(pg_backend, "set_entry_freeze"):
-            pg_backend.set_entry_freeze(True, reason=reason, updated_by=f"nautilus:live_node:{symbol}")
+    _latch_backend_freeze_safe(pg_backend, reason, f"nautilus:live_node:{symbol}", event_type, raise_on_error=True)
     _emit_critical_instrument_alert(
         dsn, event_type=event_type, symbol=symbol, title=reason, body=reason,
         payload={"symbol": symbol, "reason": reason},
@@ -1336,15 +1344,7 @@ class NautilusLiveNodeAssembler:
                 list(remove_symbols),
                 exc,
             )
-            if pg_backend is not None and hasattr(pg_backend, "set_entry_freeze"):
-                try:
-                    pg_backend.set_entry_freeze(
-                        True,
-                        reason=f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}",
-                        updated_by="nautilus:sip_feeder_sync",
-                    )
-                except Exception:
-                    pass
+            _latch_backend_freeze_safe(pg_backend, f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}", "nautilus:sip_feeder_sync")
             _record_live_node_critical_alert(
                 self._dsn,
                 event_type="SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED",
@@ -1737,10 +1737,11 @@ class NautilusLiveNodeAssembler:
                 dsn=self._dsn if persist_telemetry_to_db else None,
                 broker="alpaca",
                 persist_to_db=bool(persist_telemetry_to_db),
-                on_entry_freeze_callback=lambda sym, reason: pg_backend.set_entry_freeze(
-                    True,
-                    reason=reason,
-                    updated_by=f"nautilus:protective_oco_monitor:{sym}",
+                on_entry_freeze_callback=lambda sym, reason: pg_backend.latch_entry_freeze(
+                    FreezeLatchRequest(
+                        reason=str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {sym}",
+                        updated_by=f"nautilus:protective_oco_monitor:{sym}",
+                    )
                 ),
             )
             if hasattr(pg_backend, "register_oco_monitor"):
@@ -1969,8 +1970,7 @@ class NautilusLiveNodeAssembler:
                 if rec is not None:
                     rec.close()
 
-            if hasattr(pg_backend, "_close_callbacks"):
-                pg_backend._close_callbacks.append(_clear_reconciler_refs)
+            pg_backend.register_close_callback(_clear_reconciler_refs)
 
             bundle = AssembledLiveNodeBundle(
                 node=node, trading_date=td, plan_items=tuple(active_items), strategies=tuple(strategies),
@@ -2214,54 +2214,32 @@ def build_intraday_catalyst_defense_for_bundle(
             return result
         return _invoke()
 
-    def _set_entry_freeze(
-        active: bool,
-        *,
-        reason: str = "",
-        updated_by: str = "nautilus:intraday_catalyst_defense",
-    ) -> None:
-        backend = backend_box[0] if backend_box else None
-        if backend is None:
-            return
-        set_fn = getattr(backend, "set_entry_freeze", None)
-        if callable(set_fn):
-            set_fn(bool(active), reason=reason, updated_by=updated_by)
-
-    def _read_backend_freeze_state() -> Tuple[bool, str]:
-        backend = backend_box[0] if backend_box else None
-        if backend is None:
-            return False, ""
-        active = bool(getattr(backend, "entry_freeze", False))
-        reason = str(getattr(backend, "monotonic_freeze_reason", "") or "")
-        return active, reason
-
-    kwargs: Dict[str, Any] = {
-        "config": config or IntradayDefenseConfig.from_env(),
-        "strategy_lookup": _lookup_strategy,
-        "held_position_lookup": _lookup_held_position_qty,
-        "exit_executor": _trigger_exit_on_owner_thread,
-        "set_entry_freeze_fn": _set_entry_freeze,
-        "backend_freeze_state_fn": _read_backend_freeze_state,
-        "dsn": dsn,
-        "calendar_http_get": calendar_http_get,
-        "consumer_factory": consumer_factory,
-        "message_iterator_factory": message_iterator_factory,
-        "alert_emitter": alert_emitter,
-        "timer_factory": timer_factory,
-    }
-    if now_fn is not None:
-        kwargs["now_fn"] = now_fn
-    consumer = IntradayCatalystDefenseConsumer(**kwargs)
+    consumer = IntradayCatalystDefenseConsumer(
+        config=config or IntradayDefenseConfig.from_env(),
+        freeze_port=DeferredPlanGateFreezeAdapter(backend_box),
+        dsn=dsn,
+        deps=IntradayDefenseDeps(
+            strategy_lookup=_lookup_strategy,
+            held_position_lookup=_lookup_held_position_qty,
+            exit_executor=_trigger_exit_on_owner_thread,
+            calendar_http_get=calendar_http_get,
+            consumer_factory=consumer_factory,
+            message_iterator_factory=message_iterator_factory,
+            alert_emitter=alert_emitter,
+            timer_factory=timer_factory,
+            now_fn=now_fn,
+        ),
+    )
 
     backend = backend_box[0] if backend_box else None
-    if backend is not None and hasattr(backend, "register_external_freeze_guard"):
+    if backend is not None:
         backend.register_external_freeze_guard(
             consumer.freeze_coordinator.active_managed_reason
         )
 
     def _clear_refs() -> None:
         b_obj = backend_box[0] if backend_box else None
-        if b_obj is not None and hasattr(b_obj, "register_external_freeze_guard"):
+        if b_obj is not None:
             b_obj.register_external_freeze_guard(None)
         node_box.clear()
         backend_box.clear()
@@ -3479,15 +3457,7 @@ class DailyPlanReconciler:
                 stale_flat_syms,
                 exc,
             )
-            if self._backend is not None and hasattr(self._backend, "set_entry_freeze"):
-                try:
-                    self._backend.set_entry_freeze(
-                        True,
-                        reason=f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}",
-                        updated_by="nautilus:sip_feeder_sync",
-                    )
-                except Exception:
-                    pass
+            _latch_backend_freeze_safe(self._backend, f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}", "nautilus:sip_feeder_sync")
             _record_live_node_critical_alert(
                 getattr(self._assembler, "dsn", None),
                 event_type="SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED",
