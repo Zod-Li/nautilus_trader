@@ -1598,7 +1598,7 @@ class IsomorphicBacktestRunner:
             and (eff_half_bps is None or eff_impact_y is None)
             and len(primary_bars) >= 3
         ):
-            from nautilus_trader.quant.nodes.regime_calibrator import (
+            from nautilus_trader.quant.nodes.microstructure import (
                 CausalMarketMicrostructureEstimator,
             )
 
