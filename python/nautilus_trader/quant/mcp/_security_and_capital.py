@@ -15,7 +15,7 @@ from typing import List
 from typing import Mapping
 
 import psycopg2
-from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
+from market_data_service.contracts import get_gics_sector_map
 from psycopg2.extras import RealDictCursor
 from quant_kernel.contracts import PortfolioState
 from quant_kernel.contracts import resolve_database_dsn

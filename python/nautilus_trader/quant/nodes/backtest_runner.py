@@ -45,8 +45,8 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
-from market_data_service.calendar.nyse import AlpacaCalendar
-from market_data_service.calendar.nyse import CalendarServiceUnavailableError
+from market_data_service.contracts import AlpacaCalendar
+from market_data_service.contracts import CalendarServiceUnavailableError
 from quant_kernel.contracts import IbkrProFeeSchedule
 from quant_kernel.contracts import MarketImpactSpec
 from quant_kernel.contracts import SystemConfig

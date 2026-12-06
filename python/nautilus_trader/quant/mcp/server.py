@@ -44,7 +44,7 @@ from typing import Tuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
+from market_data_service.contracts import get_gics_sector_map
 from quant_kernel.contracts import CUSUM_QUARANTINE_R_H
 from quant_kernel.contracts import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
 from quant_kernel.contracts import ConfigCenterPort
