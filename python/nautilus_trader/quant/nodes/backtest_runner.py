@@ -347,10 +347,11 @@ def _filter_primary_bars(
 
 
 def _sort_bars_deterministic(bars: Sequence[Bar]) -> List[Bar]:
-    return sorted(
-        list(bars),
-        key=lambda b: (int(b.ts_init), _bar_step_ns(b), str(b.bar_type)),
-    )
+    return sorted(list(bars), key=lambda b: (int(b.ts_init), _bar_step_ns(b), str(b.bar_type)))
+
+
+bar_step_ns = _bar_step_ns
+sort_bars_deterministic = _sort_bars_deterministic
 
 
 def _create_default_equity(
