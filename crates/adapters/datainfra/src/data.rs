@@ -62,6 +62,7 @@ use tokio::{sync::watch, task::JoinHandle};
 use crate::{
     arrow_decoder::{PriceAdjustmentMode, f64_to_price, f64_to_quantity},
     calendar::CalendarSessionGate,
+    calendar_refresh::CalendarRefreshDispatcher,
     catalog::block_on_catalog_future,
     clickhouse::{
         BarsQueryRequest, ClickHouseArrowTransport, HttpClickHouseArrowTransport,
@@ -736,6 +737,7 @@ pub struct DataInfraDataClient {
     config: DataInfraConfig,
     clickhouse_transport: Arc<dyn ClickHouseArrowTransport>,
     calendar_gate: CalendarSessionGate,
+    calendar_refresh: CalendarRefreshDispatcher,
     kafka_source: Arc<dyn KafkaPayloadSource>,
     coordinator: Arc<KafkaStreamSessionCoordinator>,
     is_connected: Arc<AtomicBool>,
@@ -755,6 +757,7 @@ pub struct DataInfraDataClient {
 
 impl Drop for DataInfraDataClient {
     fn drop(&mut self) {
+        self.calendar_refresh.shutdown();
         if let Some(ref handle) = self.consumer_task {
             handle.signal_and_abort();
         }
@@ -857,12 +860,16 @@ impl DataInfraDataClient {
             lifecycle_listener,
         ));
         let shared_sender = Arc::new(RwLock::new(data_sender.clone()));
+        let runtime_handle =
+            tokio::runtime::Handle::try_current().unwrap_or_else(|_| get_runtime().handle().clone());
+        let calendar_refresh = CalendarRefreshDispatcher::spawn(calendar_gate.clone(), runtime_handle);
         Ok(Self {
             client_id,
             venue,
             config,
             clickhouse_transport,
             calendar_gate,
+            calendar_refresh,
             kafka_source,
             coordinator,
             is_connected: Arc::new(AtomicBool::new(false)),
@@ -1029,11 +1036,8 @@ impl DataInfraDataClient {
                 session_bounds,
             ));
             if self.calendar_gate.should_refresh_for_bar_open(bar_open_ns) {
-                let gate = self.calendar_gate.clone();
                 let at_ts = Some((bar_open_ns.as_u64() / 1_000_000_000) as i64);
-                block_on_catalog_future(async move {
-                    gate.refresh_session_status(at_ts).await
-                })?;
+                let _ = self.calendar_refresh.try_schedule_refresh(at_ts);
             }
             if !self.calendar_gate.is_within_cached_rth(bar_open_ns)? {
                 return Err(DataInfraError::CalendarGate(format!(
@@ -1042,13 +1046,7 @@ impl DataInfraDataClient {
                 )));
             }
         }
-        dispatch_stream_event(
-            event,
-            &self.subscriptions,
-            &self.shared_sender,
-            false,
-            self.authoritative_session_bounds(),
-        )
+        dispatch_stream_event(event, &self.subscriptions, &self.shared_sender, false, session_bounds)
     }
 
     fn send_data_event(&self, event: DataEvent) -> DataInfraResult<()> {

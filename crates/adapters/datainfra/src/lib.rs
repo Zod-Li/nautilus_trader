@@ -30,6 +30,7 @@
 
 pub mod arrow_decoder;
 pub mod calendar;
+pub mod calendar_refresh;
 pub mod catalog;
 pub mod clickhouse;
 pub mod config;
@@ -53,6 +54,7 @@ pub use calendar::{
     CALENDAR_SESSION_STATUS_PATH, CalendarSessionGate, CalendarSessionStatus, CalendarTransport,
     DEFAULT_CALENDAR_MARKET, HttpCalendarTransport,
 };
+pub use calendar_refresh::CalendarRefreshDispatcher;
 pub use catalog::{DATAINFRA_CATALOG_FACTORY_NAME, DataInfraCatalog};
 pub use clickhouse::{
     BarsQueryRequest, ClickHouseArrowTransport, HttpClickHouseArrowTransport, QuotesQueryRequest,
