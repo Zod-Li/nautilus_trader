@@ -43,6 +43,9 @@ from nautilus_trader.quant.contracts.execution_seams import CancelFailureContext
 from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
+from nautilus_trader.quant.contracts.execution_seams import SafeExitCancelContext
+from nautilus_trader.quant.contracts.execution_seams import SafeExitCancelDecision
+from nautilus_trader.quant.contracts.execution_seams import SafeExitCancelDisposition
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecAlgorithm
 from nautilus_trader.quant.contracts.models import ExecutionSpec
@@ -68,6 +71,7 @@ from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTrack
 from nautilus_trader.quant.strategies.safe_exit_coordinator import handle_safe_exit_ttl_expiry
 from nautilus_trader.quant.strategies.safe_exit_coordinator import normalize_external_order_claims
 from nautilus_trader.quant.strategies.safe_exit_coordinator import notify_oco_fail_closed
+from nautilus_trader.quant.strategies.stop_modify_ack import SafeExitCancelRejectionPolicy
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
@@ -419,8 +423,7 @@ class BaseArchetypeStrategy(Strategy):
         self._processed_fill_keys: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._pending_cross_thread_submits: List[Any] = []
         self._pending_cross_thread_cancels: List[Any] = []
-        self._in_cancel_order_call: bool = False
-        self._in_submit_order_call: bool = False
+        self._in_cancel_order_call, self._in_submit_order_call = False, False
         self._pending_reentrant_orders: List[Any] = []
         self._pending_reentrant_cancels: List[Any] = []
         self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
@@ -456,6 +459,7 @@ class BaseArchetypeStrategy(Strategy):
         self._prior_stop_qty_by_cid: Dict[str, Decimal] = {}
         self._prior_stop_price_by_cid: Dict[str, float] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
         self._attempted_stop_price_by_cid: Dict[str, float] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
+        self._safe_exit_cancel_policy = SafeExitCancelRejectionPolicy()
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
 
     @property
@@ -1155,6 +1159,29 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id=instrument_id,
         )
 
+    def _latch_strategy_entry_freeze(
+        self, *, symbol: str, reason: str, alert_event_type: str,
+    ) -> None:
+        logger.critical(reason)
+        actor = self._resolve_telemetry_actor()
+        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
+        if backend is not None:
+            backend.latch_entry_freeze(
+                FreezeLatchRequest(reason=reason, updated_by=f"nautilus:strategy:{symbol}", alert_event_type=alert_event_type)
+            )
+
+    def _write_safe_exit_cache_flag(self, norm_sym: str, payload: bytes) -> None:
+        if not self._is_owner_thread():
+            return
+        cache_obj = getattr(self, "cache", None)
+        if cache_obj is None or not hasattr(cache_obj, "add"):
+            return
+        try:
+            cache_obj.add(f"__nautilus_safe_exit__{norm_sym}", payload)
+        except Exception as exc:
+            logger.error("Failed persisting safe-exit cache flag for %s: %s", norm_sym, exc)
+            self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_CACHE_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
+
     def _notify_safe_exit_begin(self, symbol: str) -> None:
         norm_sym = str(symbol or "").strip().upper().split(".", 1)[0]
         if not norm_sym:
@@ -1163,14 +1190,10 @@ class BaseArchetypeStrategy(Strategy):
         if actor is not None and hasattr(actor, "begin_safe_exit"):
             try:
                 actor.begin_safe_exit(norm_sym)
-            except Exception:
-                pass
-        if self._is_owner_thread():
-            try:
-                if hasattr(self, "cache") and self.cache is not None and hasattr(self.cache, "add"):
-                    self.cache.add(f"__nautilus_safe_exit__{norm_sym}", b"1")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error("Failed begin_safe_exit for %s: %s", norm_sym, exc)
+                self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_ACTOR_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
+        self._write_safe_exit_cache_flag(norm_sym, b"1")
 
     def _notify_safe_exit_end(self, symbol: str) -> None:
         norm_sym = str(symbol or "").strip().upper().split(".", 1)[0]
@@ -1180,14 +1203,10 @@ class BaseArchetypeStrategy(Strategy):
         if actor is not None and hasattr(actor, "end_safe_exit"):
             try:
                 actor.end_safe_exit(norm_sym)
-            except Exception:
-                pass
-        if self._is_owner_thread():
-            try:
-                if hasattr(self, "cache") and self.cache is not None and hasattr(self.cache, "add"):
-                    self.cache.add(f"__nautilus_safe_exit__{norm_sym}", b"0")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error("Failed end_safe_exit for %s: %s", norm_sym, exc)
+                self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_ACTOR_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
+        self._write_safe_exit_cache_flag(norm_sym, b"0")
 
     def _infer_entry_side_for_position(self, signed_pos: Decimal) -> OrderSide:
         """Infers the original entry OrderSide from signed position quantity, falling back to plan_side when flat."""
@@ -1273,119 +1292,38 @@ class BaseArchetypeStrategy(Strategy):
         handle_safe_exit_ttl_expiry(self, event)
 
     def _notify_stop_leg_replaced(
-        self,
-        symbol: str,
-        old_cid: str,
-        new_cid: str,
-        new_covered_qty: Any = None,
-        stop_price: Any = None,
-        status: str | None = None,
+        self, symbol: str, old_cid: str, new_cid: str,
+        new_covered_qty: Any = None, stop_price: Any = None, status: str | None = None,
     ) -> None:
-        old_cid_str = str(old_cid or "").strip()
-        new_cid_str = str(new_cid or "").strip()
-        if (
-            old_cid_str
-            and new_cid_str
-            and new_cid_str != old_cid_str
-            and not new_cid_str.startswith("deferred-replace-")
-        ):
+        old_cid_str, new_cid_str = str(old_cid or "").strip(), str(new_cid or "").strip()
+        if old_cid_str and new_cid_str and new_cid_str != old_cid_str and not new_cid_str.startswith("deferred-replace-"):
             self._replaced_protective_stop_cids.add(old_cid_str)
         if new_cid_str and not new_cid_str.startswith("deferred-replace-"):
             self._replaced_protective_stop_cids.discard(new_cid_str)
         actor = self._resolve_telemetry_actor()
-        qty_dec = _to_decimal(new_covered_qty, "0")
-        px_dec = _to_decimal(stop_price, "0")
-        target_status = (
-            str(status).strip().upper()
-            if status
-            else (
-                "REPLACING"
-                if str(new_cid or "").startswith("deferred-replace-")
-                else "ACTIVE"
-            )
-        )
+        qty_dec, px_dec = _to_decimal(new_covered_qty, "0"), _to_decimal(stop_price, "0")
+        target_status = str(status).strip().upper() if status else ("REPLACING" if new_cid_str.startswith("deferred-replace-") else "ACTIVE")
         oco_mon = (
-            getattr(actor, "oco_monitor", None)
-            or getattr(actor, "_oco_monitor", None)
-            or (
-                actor
-                if hasattr(actor, "register_protective_order")
-                or hasattr(actor, "on_stop_leg_replaced")
-                else None
-            )
+            getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
+            or (actor if hasattr(actor, "register_protective_order") or hasattr(actor, "on_stop_leg_replaced") else None)
         )
-        if (
-            oco_mon is not None
-            and hasattr(oco_mon, "on_stop_leg_replaced")
-            and qty_dec > Decimal(0)
-            and px_dec > Decimal(0)
-        ):
-            try:
+        try:
+            if oco_mon is not None and hasattr(oco_mon, "on_stop_leg_replaced") and qty_dec > Decimal(0) and px_dec > Decimal(0):
                 oco_mon.on_stop_leg_replaced(
-                    symbol=symbol,
-                    old_broker_order_id=str(old_cid or ""),
-                    new_broker_order_id=str(new_cid or old_cid or ""),
-                    new_covered_qty=qty_dec,
-                    stop_price=Decimal(f"{float(px_dec):.4f}"),
-                    status=target_status,
+                    symbol=symbol, old_broker_order_id=old_cid_str, new_broker_order_id=new_cid_str or old_cid_str,
+                    new_covered_qty=qty_dec, stop_price=Decimal(f"{float(px_dec):.4f}"), status=target_status,
                 )
-            except TypeError:
-                try:
-                    oco_mon.on_stop_leg_replaced(
-                        symbol=symbol,
-                        old_broker_order_id=str(old_cid or ""),
-                        new_broker_order_id=str(new_cid or old_cid or ""),
-                        new_covered_qty=qty_dec,
-                        stop_price=Decimal(f"{float(px_dec):.4f}"),
-                    )
-                except Exception:
-                    pass
-            except Exception:
-                pass
-        if actor is not None and hasattr(actor, "mark_stop_leg_replaced"):
-            try:
-                actor.mark_stop_leg_replaced(
-                    symbol,
-                    old_cid,
-                    new_cid,
-                    new_covered_qty=new_covered_qty,
-                    stop_price=stop_price,
-                    status=target_status,
-                )
+            if actor is not None and hasattr(actor, "mark_stop_leg_replaced"):
+                actor.mark_stop_leg_replaced(symbol, old_cid, new_cid, new_covered_qty=new_covered_qty, stop_price=stop_price, status=target_status)
                 return
-            except TypeError:
-                try:
-                    actor.mark_stop_leg_replaced(
-                        symbol,
-                        old_cid,
-                        new_cid,
-                        new_covered_qty=new_covered_qty,
-                        stop_price=stop_price,
-                    )
-                    return
-                except TypeError:
-                    try:
-                        actor.mark_stop_leg_replaced(symbol, old_cid, new_cid)
-                        return
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-            except Exception:
-                pass
-        if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
-            try:
-                if qty_dec > Decimal(0) and px_dec > Decimal(0):
-                    oco_mon.register_protective_order(
-                        symbol=symbol,
-                        covered_qty=qty_dec,
-                        stop_price=px_dec,
-                        broker_order_id=str(new_cid or old_cid or ""),
-                        status=target_status,
-                        persist=bool(getattr(oco_mon, "_persist_to_db", False)),
-                    )
-            except Exception:
-                pass
+            if oco_mon is not None and hasattr(oco_mon, "register_protective_order") and qty_dec > Decimal(0) and px_dec > Decimal(0):
+                oco_mon.register_protective_order(
+                    symbol=symbol, covered_qty=qty_dec, stop_price=px_dec,
+                    broker_order_id=new_cid_str or old_cid_str, status=target_status, persist=bool(getattr(oco_mon, "_persist_to_db", False)),
+                )
+        except Exception as exc:
+            logger.error("Failed syncing stop leg replacement %s->%s for %s: %s", old_cid_str, new_cid_str, symbol, exc)
+            self._latch_strategy_entry_freeze(symbol=symbol, reason=f"STOP_LEG_SYNC_FAILED:{symbol}:{new_cid_str or old_cid_str}:{exc}", alert_event_type="STOP_LEG_SYNC_FAILED")
 
     def _should_submit_protective_stop(self) -> bool:
         if bool(getattr(self._archetype_config, "submit_protective_stop", False)):
@@ -1686,6 +1624,7 @@ class BaseArchetypeStrategy(Strategy):
         self._active_exit_orders_by_inst.clear()
         self._pending_protective_stops.clear()
         self._pending_safe_exits.clear()
+        self._safe_exit_cancel_policy = SafeExitCancelRejectionPolicy()
         self._tracked_signed_qty_by_inst.clear()
         self._entry_filled_qty = 0.0
         self._trailing_stop_price = None
@@ -3408,19 +3347,24 @@ class BaseArchetypeStrategy(Strategy):
 
         return result
 
-    def _on_cancel_failure_freeze(self, ctx: CancelFailureContext) -> None:
-        reason = f"CANCEL_ORDER_FAILED:{ctx.symbol}:{ctx.client_order_id}:{ctx.reason}"
-        logger.critical(reason)
+    def _invalidate_oco_emergency(
+        self, *, sym: str, cid: str, reason: str, alert_event_type: str,
+    ) -> None:
         actor = self._resolve_telemetry_actor()
-        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
-        if backend is None:
-            return
-        backend.latch_entry_freeze(
-            FreezeLatchRequest(
-                reason=reason,
-                updated_by=f"nautilus:strategy:{ctx.symbol}",
-                alert_event_type="CANCEL_ORDER_FAILURE",
-            )
+        if actor is not None and hasattr(actor, "oco_monitor"):
+            try:
+                actor.oco_monitor.invalidate_protective_order(symbol=sym, broker_order_id=cid, reason=reason)
+            except Exception as exc:
+                logger.error("Emergency OCO invalidation failed for %s (%s): %s", sym, cid, exc)
+                self._latch_strategy_entry_freeze(
+                    symbol=sym, reason=f"EMERGENCY_OCO_INVALIDATE_FAILED:{sym}:{cid}:{exc}", alert_event_type=alert_event_type,
+                )
+
+    def _on_cancel_failure_freeze(self, ctx: CancelFailureContext) -> None:
+        self._latch_strategy_entry_freeze(
+            symbol=ctx.symbol,
+            reason=f"CANCEL_ORDER_FAILED:{ctx.symbol}:{ctx.client_order_id}:{ctx.reason}",
+            alert_event_type="CANCEL_ORDER_FAILURE",
         )
 
     def _cancel_single_order_safely(self, order_or_cid: Any) -> None:
@@ -5010,16 +4954,12 @@ class BaseArchetypeStrategy(Strategy):
             )
             if not exit_cid and str(target_inst) not in self._pending_safe_exits:
                 self._notify_safe_exit_end(sym)
-                actor = self._resolve_telemetry_actor()
-                if actor is not None and hasattr(actor, "oco_monitor"):
-                    try:
-                        actor.oco_monitor.invalidate_protective_order(
-                            symbol=sym,
-                            broker_order_id=cid,
-                            reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_MODIFY_REJECT:{cid}:{reason_str}",
-                        )
-                    except Exception:
-                        pass
+                self._invalidate_oco_emergency(
+                    sym=sym,
+                    cid=cid,
+                    reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_MODIFY_REJECT:{cid}:{reason_str}",
+                    alert_event_type="EMERGENCY_OCO_INVALIDATE_FAILED",
+                )
             return
 
         sym = self._symbol_from_instrument_id(target_inst)
@@ -5693,16 +5633,12 @@ class BaseArchetypeStrategy(Strategy):
                 )
                 if not exit_cid and str(target_inst) not in self._pending_safe_exits:
                     self._notify_safe_exit_end(sym)
-                    actor = self._resolve_telemetry_actor()
-                    if actor is not None and hasattr(actor, "oco_monitor"):
-                        try:
-                            actor.oco_monitor.invalidate_protective_order(
-                                symbol=sym,
-                                broker_order_id=cid,
-                                reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_{norm_status}:{cid}:{reason_msg}",
-                            )
-                        except Exception:
-                            pass
+                    self._invalidate_oco_emergency(
+                        sym=sym,
+                        cid=cid,
+                        reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_{norm_status}:{cid}:{reason_msg}",
+                        alert_event_type="EMERGENCY_OCO_INVALIDATE_FAILED",
+                    )
 
     def on_order_denied(self, event: Any) -> None:
         self._handle_protective_stop_terminal_failure(event, "DENIED")
@@ -5769,69 +5705,104 @@ class BaseArchetypeStrategy(Strategy):
                     fail_reason_prefix="DEFERRED_STOP_REPLACE_SUBMISSION_FAILED",
                 )
 
+    def _escalate_safe_exit_cancel_exhausted(
+        self, *, spec: Dict[str, Any], context: SafeExitCancelContext, decision: SafeExitCancelDecision,
+    ) -> None:
+        self._exit_only_mode = True
+        freeze_reason = decision.freeze_reason or f"SAFE_EXIT_CANCEL_REJECTED:{context.stop_cid}"
+        self._latch_strategy_entry_freeze(
+            symbol=context.symbol, reason=freeze_reason, alert_event_type=decision.alert_event_type or "SAFE_EXIT_CANCEL_REJECTED_EXHAUSTED",
+        )
+        notify_oco_fail_closed(
+            self._resolve_telemetry_actor(), symbol=context.symbol, broker_order_id=context.stop_cid,
+            pos_qty=max(context.open_position_qty, _to_decimal(spec.get("quantity"), "0")), reason=freeze_reason,
+        )
+        self._cancel_safe_exit_ttl_timer(context.instrument_id)
+        self._pending_safe_exits.pop(context.instrument_id, None)
+        self._notify_safe_exit_end(context.symbol)
+        if context.open_stop_count == 0 and context.open_position_qty > Decimal(0):
+            spec["submitted_exit_cid"] = self._execute_exit_order_submission(
+                instrument_id=spec["instrument_id"], exit_side=spec["exit_side"], quantity=context.open_position_qty,
+                reference_price=spec["reference_price"], reason_tag=f"{spec['reason_tag']}_CANCEL_REJECT_FORCE_EXIT", signal_tags=spec.get("signal_tags"),
+            )
+
+    def _apply_safe_exit_cancel_decision(
+        self,
+        *,
+        spec: Dict[str, Any],
+        existing_stop: Any,
+        context: SafeExitCancelContext,
+        decision: SafeExitCancelDecision,
+    ) -> None:
+        disp = decision.disposition
+        if disp in (SafeExitCancelDisposition.ADVANCE_STOP_FILLED, SafeExitCancelDisposition.ADVANCE_STOP_ALREADY_GONE):
+            self._safe_exit_cancel_policy.reset_symbol(context.symbol)
+            stopped_fill = disp is SafeExitCancelDisposition.ADVANCE_STOP_FILLED
+            fill_qty = _to_decimal(getattr(existing_stop, "filled_qty", 0), "0") if (stopped_fill and existing_stop is not None) else Decimal(0)
+            self._advance_pending_safe_exit_for_stop_event(context.stop_cid, stop_filled=stopped_fill, stop_fill_qty_dec=fill_qty)
+            return
+        if disp is SafeExitCancelDisposition.AWAIT_PENDING_REPLACE:
+            return
+        if disp is SafeExitCancelDisposition.RETRY_CANCEL_PRESERVE_INTENT:
+            spec["cancel_retry_count"] = decision.next_retry_count
+            logger.warning(
+                "Safe-exit stop cancel rejected for %s (%s, retry=%d); preserving intent",
+                context.symbol, context.stop_cid, decision.next_retry_count,
+            )
+            self._cancel_single_order_safely(existing_stop if existing_stop is not None else ClientOrderId(context.stop_cid))
+            return
+        self._escalate_safe_exit_cancel_exhausted(spec=spec, context=context, decision=decision)
+
     def on_order_cancel_rejected(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
             return
         reason_str = str(self._event_get(event, "reason", "") or "")
-        reason_lower = reason_str.lower()
         existing_stop = (
             self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
             or self._stop_orders_by_cid.get(cid)
         )
         cached_status = (
-            self._normalized_order_status(existing_stop)
-            if existing_stop is not None
-            else ""
+            self._normalized_order_status(existing_stop) if existing_stop is not None else ""
         )
-        is_filled = (
-            cid in self._filled_order_ids
-            or cached_status == "FILLED"
-            or "already filled" in reason_lower
-            or ("filled" in reason_lower and "not" not in reason_lower and "partial" not in reason_lower)
-        )
-        is_already_gone = (
-            cached_status in ("CANCELED", "EXPIRED", "REJECTED", "DENIED")
-            or "without venueorderid" in reason_lower
-            or "not found" in reason_lower
-            or "404" in reason_lower
-            or "already cancel" in reason_lower
-            or "already expired" in reason_lower
-            or "already rejected" in reason_lower
-        )
-
+        effective_status = "FILLED" if cid in self._filled_order_ids else cached_status
         for inst_key, spec in list(self._pending_safe_exits.items()):
             pending_cids: set[str] = spec.get("pending_stop_cids", set())
             if cid not in pending_cids:
                 continue
             target_inst: InstrumentId = spec["instrument_id"]
-            sym: str = spec["symbol"]
-            if is_filled:
-                fill_qty_dec = (
-                    _to_decimal(getattr(existing_stop, "filled_qty", 0), "0")
-                    if existing_stop is not None
-                    else Decimal(0)
-                )
-                self._advance_pending_safe_exit_for_stop_event(
-                    cid,
-                    stop_filled=True,
-                    stop_fill_qty_dec=fill_qty_dec,
-                )
-            elif is_already_gone:
-                self._advance_pending_safe_exit_for_stop_event(
-                    cid,
-                    stop_filled=False,
-                )
-            elif cached_status == "PENDING_UPDATE" or "pending_replace" in reason_lower or "pending_update" in reason_lower or "replace" in reason_lower:
-                return
-            else:
-                pending_cids.discard(cid)
-                if not pending_cids:
-                    self._cancel_safe_exit_ttl_timer(inst_key)
-                    self._pending_safe_exits.pop(inst_key, None)
-                    self._notify_safe_exit_end(sym)
+            ctx = SafeExitCancelContext(
+                symbol=spec["symbol"],
+                instrument_id=inst_key,
+                stop_cid=cid,
+                cached_status=effective_status,
+                venue_reason=reason_str,
+                open_stop_count=len(self._get_open_protective_stop_orders(target_inst)),
+                open_position_qty=abs(self._open_position_signed_qty(target_inst)),
+                prior_retry_count=int(spec.get("cancel_retry_count", 0) or 0),
+            )
+            decision = self._safe_exit_cancel_policy.evaluate(ctx)
+            self._apply_safe_exit_cancel_decision(
+                spec=spec, existing_stop=existing_stop, context=ctx, decision=decision,
+            )
             return
 
+        reason_lower = reason_str.lower()
+        is_filled = (
+            effective_status == "FILLED"
+            or "already filled" in reason_lower
+            or ("filled" in reason_lower and "not" not in reason_lower and "partial" not in reason_lower)
+        )
+        is_already_gone = (
+            effective_status in ("CANCELED", "EXPIRED", "REJECTED", "DENIED")
+            or any(
+                marker in reason_lower
+                for marker in (
+                    "without venueorderid", "not found", "404",
+                    "already cancel", "already expired", "already rejected",
+                )
+            )
+        )
         deferred_meta = self._deferred_protective_stop_by_cid.pop(cid, None) if cid else None
         deferred_tuple = self._deferred_protective_stop_submission
         if deferred_meta is not None or (
@@ -5989,6 +5960,7 @@ class BaseArchetypeStrategy(Strategy):
         self._exit_retry_count_by_inst.pop(inst_key, None)
         self._active_entry_orders_by_inst.pop(inst_key, None)
         self._notify_safe_exit_end(sym)
+        self._safe_exit_cancel_policy.reset_symbol(sym)
         actor = self._resolve_telemetry_actor()
         if actor is not None and event is not None and hasattr(actor, "on_position_closed"):
             actor.on_position_closed(event)
@@ -6366,11 +6338,7 @@ class BaseArchetypeStrategy(Strategy):
             self._plan_id = str(new_item.plan_id)
         renewed_exec_spec = new_item.execution_spec or renewed_env.execution_spec
         cfg._execution_spec = renewed_exec_spec
-        cfg.exec_algorithm_id = (
-            COLLARED_TWAP_EXEC_ALGORITHM_ID
-            if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
-            else None
-        )
+        cfg.exec_algorithm_id = COLLARED_TWAP_EXEC_ALGORITHM_ID if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP else None
 
         self._risk_envelope = renewed_env
         self._exit_only_mode = False
@@ -6385,6 +6353,7 @@ class BaseArchetypeStrategy(Strategy):
             self._prior_stop_qty_by_cid.clear()
             self._prior_stop_price_by_cid.clear()
             self._attempted_stop_price_by_cid.clear()
+            self._safe_exit_cancel_policy.reset_symbol(self._symbol_from_instrument_id(cfg.instrument_id))
             self._active_protective_stops_by_inst.pop(str(cfg.instrument_id), None)
 
         tightened_float = float(tightened_stop_dec)
