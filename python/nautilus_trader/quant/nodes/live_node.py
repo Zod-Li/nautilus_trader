@@ -51,6 +51,7 @@ from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 from quant_kernel.contracts import ConfigCenterPort
 from quant_kernel.contracts import ConfigState
 from quant_kernel.contracts import ConfigUnavailableError
+from quant_kernel.contracts import IbkrProFeeSchedule
 from quant_kernel.contracts import SystemConfig
 from quant_kernel.contracts import create_config_center_loader
 from quant_kernel.contracts import resolve_database_dsn
@@ -89,7 +90,6 @@ from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithm
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithmConfig
-from nautilus_trader.quant.execution_algorithms.friction import IbkrProFeeSchedule
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor

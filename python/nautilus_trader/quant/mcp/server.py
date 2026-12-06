@@ -8,7 +8,7 @@ Implements Ticket #15 (`15-nautilus-mcp-server-and-tool-schema-seam.md`):
 - Physically blocks dynamic code execution (`eval`/`exec`) and unauthorized tool calls.
 - Enforces the Fail-Closed Stress Falsification Gate: `compile_and_lock_trading_plan`
   rejects any candidate that has not passed `run_stress_falsification` (`passed=True`).
-- Calls the deterministic capital sizing engine (`evolution_engine.capital.sizing.size_position`)
+- Calls the deterministic capital sizing engine (`quant_kernel.contracts.size_position`)
   to bound `target_qty` / `approved_qty_cap` and `max_risk_budget_usd` before atomically locking
   `PlanItemContract` items in PostgreSQL `trading_plans` via `PlanContractRepository`.
 """
@@ -44,15 +44,20 @@ from typing import Tuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from evolution_engine.capital.sizing import PortfolioState
-from evolution_engine.capital.sizing import SizingDecision
-from evolution_engine.capital.sizing import SizingRequest
-from evolution_engine.capital.sizing import size_position
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
+from quant_kernel.contracts import CUSUM_QUARANTINE_R_H
+from quant_kernel.contracts import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
 from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import LotRoundingMode
+from quant_kernel.contracts import PortfolioState
+from quant_kernel.contracts import SectorResolver
+from quant_kernel.contracts import SizingDecision
+from quant_kernel.contracts import SizingRequest
 from quant_kernel.contracts import SystemConfig
 from quant_kernel.contracts import load_envelope
 from quant_kernel.contracts import resolve_database_dsn
+from quant_kernel.contracts import rolling_atr
+from quant_kernel.contracts import size_position
 
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
@@ -104,7 +109,6 @@ from nautilus_trader.quant.nodes.backtest_runner import _sort_bars_deterministic
 from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env
 from nautilus_trader.quant.nodes.live_node import SipFeederSubscriptionClient
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
-from nautilus_trader.quant.strategies.empirical import rolling_atr
 from nautilus_trader.quant.strategies.registry import get_archetype_descriptor
 from nautilus_trader.quant.strategies.registry import list_strategy_archetype_schemas
 
@@ -253,6 +257,21 @@ def _parse_date_to_ns(date_str: str | None, end_of_day: bool = False) -> int | N
 
 def _coerce_optional_decimal(raw: Decimal | float | str | None) -> Decimal | None:
     return Decimal(str(raw)) if raw is not None else None
+
+
+class MarketDataSectorResolver(SectorResolver):
+    """Fail-closed `SectorResolver` adapter delegating to `get_gics_sector_map`."""
+
+    def __init__(self, dsn: str | None = None) -> None:
+        self._dsn = dsn
+
+    def resolve_sector(self, symbol: str) -> str:
+        norm = str(symbol or "").strip().upper()
+        return str(get_gics_sector_map([norm], dsn=self._dsn).get(norm, "UNCLASSIFIED")) if norm else "UNCLASSIFIED"
+
+
+def _audit_sizing_trace(decision: SizingDecision) -> Dict[str, Any]:
+    return decision.trace.to_audit_dict() if decision.trace is not None else {}
 
 
 class HttpControlPlaneCapitalProvider(CapitalSnapshotProvider):
@@ -1287,7 +1306,7 @@ class NautilusMcpServer:
                 entry_price=entry_ref,
                 stop_price=stop_px_for_sizing,
                 conviction=conviction,
-                fractionable=False,
+                rounding_mode=LotRoundingMode.WHOLE_SHARE,
             )
             matched_co = co_dec_map.get(sym)
             effective_stop_px = req_env.initial_stop_price
@@ -1327,7 +1346,7 @@ class NautilusMcpServer:
                             f"Unparseable carry-over qty for {sym}: {raw_co_qty!r}"
                         ) from exc
 
-            decision: SizingDecision = size_position(sizing_req, portfolio_state, active_sys_cfg)
+            decision: SizingDecision = size_position(sizing_req, portfolio_state, active_sys_cfg, sector_resolver=MarketDataSectorResolver(dsn=self._dsn))
             zero_incremental_carry_over = False
             if not decision.approved or decision.qty <= 0:
                 reject_reason_upper = str(decision.reject_reason or "").strip().upper()
@@ -1403,14 +1422,7 @@ class NautilusMcpServer:
                     and eff_raw_qty < 1
                     and eff_budget_notional < entry_ref - 1e-6
                 ):
-                    sizing_decisions[sym] = {
-                        "target_qty": "0",
-                        "approved_qty_cap": "0",
-                        "target_notional_usd": f"{eff_budget_notional:.2f}",
-                        "max_risk_budget_usd": "0.00",
-                        "binding_constraint": "REJECTED_WHOLE_SHARE_BUDGET",
-                        "sizing_trace": dict(decision.trace or {}),
-                    }
+                    sizing_decisions[sym] = {"target_qty": "0", "approved_qty_cap": "0", "target_notional_usd": f"{eff_budget_notional:.2f}", "max_risk_budget_usd": "0.00", "binding_constraint": "REJECTED_WHOLE_SHARE_BUDGET", "sizing_trace": _audit_sizing_trace(decision)}
                     scaled_to_zero_items += 1
                     continue
                 scaled_decision_qty = max(1, raw_dec_qty)
@@ -1480,14 +1492,7 @@ class NautilusMcpServer:
                     target_qty = co_filled_qty
             approved_notional = Decimal(f"{raw_sized_notional:.2f}")
             if approved_notional < min_order_notional and not zero_incremental_carry_over:
-                sizing_decisions[sym] = {
-                    "target_qty": "0",
-                    "approved_qty_cap": "0",
-                    "target_notional_usd": str(approved_notional),
-                    "max_risk_budget_usd": "0.00",
-                    "binding_constraint": "REJECTED_DUST_NOTIONAL",
-                    "sizing_trace": dict(decision.trace or {}),
-                }
+                sizing_decisions[sym] = {"target_qty": "0", "approved_qty_cap": "0", "target_notional_usd": str(approved_notional), "max_risk_budget_usd": "0.00", "binding_constraint": "REJECTED_DUST_NOTIONAL", "sizing_trace": _audit_sizing_trace(decision)}
                 continue
             approved_risk_budget = min(
                 req_env.max_risk_budget_usd,
@@ -1531,7 +1536,7 @@ class NautilusMcpServer:
                 raise McpPlanLockRejectedError(
                     f"Missing required macro_regime for {sym} in item or committee_attestation"
                 )
-            enriched_trace: Dict[str, Any] = dict(decision.trace or {})
+            enriched_trace: Dict[str, Any] = _audit_sizing_trace(decision)
             enriched_trace.update(
                 {
                     "sector": sector,
@@ -1593,7 +1598,7 @@ class NautilusMcpServer:
                 "approved_qty_cap": str(approved_qty_cap),
                 "target_notional_usd": str(approved_notional),
                 "max_risk_budget_usd": str(approved_risk_budget),
-                "binding_constraint": decision.binding_constraint,
+                "binding_constraint": decision.binding_constraint.value if decision.binding_constraint is not None else None,
                 "sizing_trace": enriched_trace,
             }
 
@@ -1956,8 +1961,6 @@ class NautilusMcpServer:
         """
         if not self._dsn:
             return None
-        from evolution_engine.alpha.shadow_ledger import CUSUM_QUARANTINE_R_H
-        from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
 
         return query_authoritative_1d_holdout_edge_pg(
             self._dsn,

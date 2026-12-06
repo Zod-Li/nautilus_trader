@@ -47,7 +47,11 @@ from zoneinfo import ZoneInfo
 
 from market_data_service.calendar.nyse import AlpacaCalendar
 from market_data_service.calendar.nyse import CalendarServiceUnavailableError
+from quant_kernel.contracts import IbkrProFeeSchedule
+from quant_kernel.contracts import MarketImpactSpec
 from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import compute_half_spread_and_sqrt_impact
+from quant_kernel.contracts import rolling_atr
 
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
@@ -85,10 +89,7 @@ from nautilus_trader.quant.contracts.models import rule_612_tick_size
 from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithm
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithmConfig
-from nautilus_trader.quant.execution_algorithms.friction import IbkrProFeeSchedule
 from nautilus_trader.quant.execution_algorithms.friction import IbkrProFixedUsEquityFeeModel
-from nautilus_trader.quant.execution_algorithms.friction import MarketImpactSpec
-from nautilus_trader.quant.execution_algorithms.friction import compute_half_spread_and_sqrt_impact
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
@@ -102,7 +103,6 @@ from nautilus_trader.quant.nodes.alpha_swing_gates import (
     build_conditional_friction_and_delay_results,
 )
 from nautilus_trader.quant.strategies.base import format_datainfra_bar_type
-from nautilus_trader.quant.strategies.empirical import rolling_atr
 from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
 from nautilus_trader.risk import RiskEngineConfig
 

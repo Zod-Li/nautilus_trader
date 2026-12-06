@@ -60,7 +60,15 @@ try:
 except ImportError:  # pragma: no cover
     AccountState = None  # type: ignore[assignment,misc]
 
+from quant_kernel.contracts import ArrivalQuoteContext
+from quant_kernel.contracts import LiquidityRole
+from quant_kernel.contracts import RoundLotPolicy
+from quant_kernel.contracts import ShadowFeePolicyPair
+from quant_kernel.contracts import classify_effective_liquidity_role
+from quant_kernel.contracts import compute_shadow_benchmark_fee
+from quant_kernel.contracts import is_sell_side
 from quant_kernel.contracts import resolve_database_dsn
+from quant_kernel.contracts import resolve_fee_policy
 
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
@@ -68,11 +76,6 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
 from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
-from nautilus_trader.quant.execution_algorithms.friction import RoundLotPolicy
-from nautilus_trader.quant.execution_algorithms.friction import _is_sell_side
-from nautilus_trader.quant.execution_algorithms.friction import classify_effective_liquidity_role
-from nautilus_trader.quant.execution_algorithms.friction import compute_shadow_benchmark_fee
-from nautilus_trader.quant.execution_algorithms.friction import resolve_fee_policy
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
@@ -86,6 +89,14 @@ from nautilus_trader.quant.governance.tca_context import OrderTcaRecord
 
 
 logger = logging.getLogger(__name__)
+
+
+def _build_arrival_quote_ctx(
+    limit_px: Decimal | None, arrival_bid: Decimal | None, arrival_ask: Decimal | None, liquidity_side: str,
+) -> ArrivalQuoteContext:
+    ok = arrival_bid is not None and arrival_ask is not None and arrival_bid > Decimal(0) and arrival_ask >= arrival_bid
+    lim = limit_px if (limit_px is not None and limit_px > Decimal(0)) else None
+    return ArrivalQuoteContext(limit_price=lim, arrival_bid=arrival_bid if ok else None, arrival_ask=arrival_ask if ok else None, declared_liquidity_side=liquidity_side)
 
 
 class _AsyncTelemetryDbWorker:
@@ -5150,7 +5161,7 @@ class PostgresTelemetryActor(DataActor):
                     )
                 )
             )
-        is_sell = _is_sell_side(side)
+        is_sell = is_sell_side(side)
         dir_sign = Decimal(-1) if is_sell else Decimal(1)
         bps_scale = Decimal(10000)
 
@@ -5230,30 +5241,16 @@ class PostgresTelemetryActor(DataActor):
         existing_parent_qty = _existing_dec("parent_original_qty") or Decimal(0)
         effective_order_qty = max(routed_order_qty, dec_parent_qty, existing_parent_qty, cum_qty)
         lot_tier_qty = effective_order_qty
-        round_lot_size, lot_tier = RoundLotPolicy.classify_lot_tier(lot_tier_qty, arrival_price)
+        lot_cls = RoundLotPolicy.classify_lot_tier(lot_tier_qty, arrival_price)
+        round_lot_size, lot_tier = lot_cls.round_lot_size, lot_cls.lot_tier.value
         liquidity_role = (
-            arr.effective_liquidity_role
-            if (arr and arr.effective_liquidity_role and arr.effective_liquidity_role != "UNKNOWN")
-            else (
-                str(existing_tca.get("liquidity_role"))
-                if existing_tca and existing_tca.get("liquidity_role") and str(existing_tca.get("liquidity_role")) != "UNKNOWN"
-                else classify_effective_liquidity_role(
-                    order_type=order_type,
-                    side=side,
-                    limit_price=limit_px,
-                    arrival_bid=arrival_bid,
-                    arrival_ask=arrival_ask,
-                    declared_liquidity_side=liquidity_side,
-                )
-            )
+            arr.effective_liquidity_role if (arr and arr.effective_liquidity_role and arr.effective_liquidity_role != "UNKNOWN")
+            else (str(existing_tca.get("liquidity_role")) if existing_tca and existing_tca.get("liquidity_role") and str(existing_tca.get("liquidity_role")) != "UNKNOWN"
+                  else classify_effective_liquidity_role(order_type=order_type, side=side, arrival=_build_arrival_quote_ctx(limit_px, arrival_bid, arrival_ask, liquidity_side)).value)
         )
         costs = compute_shadow_benchmark_fee(
-            side=side,
-            cumulative_qty=cum_qty,
-            avg_fill_px=avg_fill_px,
-            primary_policy=self._fee_policy,
-            shadow_policy=self._shadow_fee_policy,
-            effective_liquidity_role=liquidity_role,
+            side=side, cumulative_qty=cum_qty, avg_fill_px=avg_fill_px,
+            policy_pair=ShadowFeePolicyPair(primary_policy=self._fee_policy, shadow_policy=self._shadow_fee_policy), effective_liquidity_role=LiquidityRole(str(liquidity_role).strip().upper()),
         )
         reg_fee_usd = (costs.sec_fee_usd + costs.finra_taf_usd)
 

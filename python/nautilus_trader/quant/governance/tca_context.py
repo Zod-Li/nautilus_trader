@@ -1,4 +1,5 @@
-"""Zero-latency in-memory L1 TCA context capture (`Decision`, `Arrival`, `Stop` trigger).
+"""
+Zero-latency in-memory L1 TCA context capture (`Decision`, `Arrival`, `Stop` trigger).
 
 Strictly reads local `cache.quote(instrument_id)` top-of-book quotes already delivered
 by the market-data stream — zero synchronous REST/HTTP lookups on the hot path.
@@ -6,18 +7,20 @@ by the market-data stream — zero synchronous REST/HTTP lookups on the hot path
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass, replace
-from decimal import Decimal
 import math
 import threading
-from typing import Any, Optional
+from collections import OrderedDict
+from dataclasses import dataclass
+from dataclasses import replace
+from decimal import Decimal
+from typing import Any
 
-BPS_MULTIPLIER = Decimal("10000")
+
+BPS_MULTIPLIER = Decimal(10000)
 DEFAULT_TCA_REGISTRY_CAPACITY = 16384
 
 
-def _safe_decimal(val: Any) -> Optional[Decimal]:
+def _safe_decimal(val: Any) -> Decimal | None:
     if val is None or isinstance(val, bool):
         return None
     try:
@@ -50,8 +53,8 @@ class QuoteSnapshot:
     mid_px: Decimal
     spread_bps: Decimal
     quote_ts_ns: int
-    bid_size: Optional[Decimal] = None
-    ask_size: Optional[Decimal] = None
+    bid_size: Decimal | None = None
+    ask_size: Decimal | None = None
 
 
 def capture_top_of_book(
@@ -59,8 +62,9 @@ def capture_top_of_book(
     instrument_id: Any,
     *,
     now_ns: int = 0,
-) -> Optional[QuoteSnapshot]:
-    """Reads `cache.quote(instrument_id)` with zero network I/O.
+) -> QuoteSnapshot | None:
+    """
+    Reads `cache.quote(instrument_id)` with zero network I/O.
 
     NOTE: Nautilus PyO3 `PyCache` exposes `.quote(instrument_id)`, NOT `.quote_tick()`.
     Returns `None` if no valid two-sided quote is available in cache.
@@ -80,11 +84,11 @@ def capture_top_of_book(
     try:
         bid = _safe_decimal(getattr(quote, "bid_price", None))
         ask = _safe_decimal(getattr(quote, "ask_price", None))
-        if bid is None or ask is None or bid <= Decimal("0") or ask <= Decimal("0") or ask < bid:
+        if bid is None or ask is None or bid <= Decimal(0) or ask <= Decimal(0) or ask < bid:
             return None
 
-        mid = (bid + ask) / Decimal("2")
-        if not mid.is_finite() or mid <= Decimal("0"):
+        mid = (bid + ask) / Decimal(2)
+        if not mid.is_finite() or mid <= Decimal(0):
             return None
         spread_bps = ((ask - bid) / mid) * BPS_MULTIPLIER
         if not spread_bps.is_finite():
@@ -118,41 +122,41 @@ def capture_top_of_book(
 class DecisionTcaContext:
     """Decision-anchor metadata captured at signal evaluation / order generation time."""
 
-    signal_ts_ns: Optional[int] = None
-    armed_ts_ns: Optional[int] = None
-    decision_bid: Optional[Decimal] = None
-    decision_ask: Optional[Decimal] = None
-    decision_mid: Optional[Decimal] = None
-    decision_spread_bps: Optional[Decimal] = None
-    decision_quote_ts_ns: Optional[int] = None
-    reference_price: Optional[Decimal] = None
+    signal_ts_ns: int | None = None
+    armed_ts_ns: int | None = None
+    decision_bid: Decimal | None = None
+    decision_ask: Decimal | None = None
+    decision_mid: Decimal | None = None
+    decision_spread_bps: Decimal | None = None
+    decision_quote_ts_ns: int | None = None
+    reference_price: Decimal | None = None
     intent: str = ""
-    plan_id: Optional[str] = None
-    plan_item_id: Optional[str] = None
-    archetype_id: Optional[str] = None
-    exec_algorithm: Optional[str] = None
-    trigger_policy: Optional[str] = None
-    parent_original_qty: Optional[Decimal] = None
-    stop_trigger_price: Optional[Decimal] = None
-    order_type: Optional[str] = None
-    limit_price: Optional[Decimal] = None
-    parent_client_order_id: Optional[str] = None
-    slice_index: Optional[int] = None
+    plan_id: str | None = None
+    plan_item_id: str | None = None
+    archetype_id: str | None = None
+    exec_algorithm: str | None = None
+    trigger_policy: str | None = None
+    parent_original_qty: Decimal | None = None
+    stop_trigger_price: Decimal | None = None
+    order_type: str | None = None
+    limit_price: Decimal | None = None
+    parent_client_order_id: str | None = None
+    slice_index: int | None = None
 
 
 @dataclass(frozen=True)
 class ArrivalTcaContext:
     """Arrival-anchor metadata captured at the instant an order is submitted to execution."""
 
-    arrival_ts_ns: Optional[int] = None
-    arrival_bid: Optional[Decimal] = None
-    arrival_ask: Optional[Decimal] = None
-    arrival_mid: Optional[Decimal] = None
-    arrival_spread_bps: Optional[Decimal] = None
-    arrival_quote_ts_ns: Optional[int] = None
-    order_type: Optional[str] = None
-    limit_price: Optional[Decimal] = None
-    effective_liquidity_role: Optional[str] = None
+    arrival_ts_ns: int | None = None
+    arrival_bid: Decimal | None = None
+    arrival_ask: Decimal | None = None
+    arrival_mid: Decimal | None = None
+    arrival_spread_bps: Decimal | None = None
+    arrival_quote_ts_ns: int | None = None
+    order_type: str | None = None
+    limit_price: Decimal | None = None
+    effective_liquidity_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -170,7 +174,7 @@ class OrderTcaContextRegistry:
     def __init__(self, max_entries: int = DEFAULT_TCA_REGISTRY_CAPACITY) -> None:
         self._max_entries = max(256, int(max_entries))
         self._lock = threading.Lock()
-        self._records: "OrderedDict[str, OrderTcaRecord]" = OrderedDict()
+        self._records: OrderedDict[str, OrderTcaRecord] = OrderedDict()
 
     def _evict_if_needed(self) -> None:
         while len(self._records) > self._max_entries:
@@ -279,11 +283,11 @@ class OrderTcaContextRegistry:
         parent_cid: str,
         child_cid: str,
         *,
-        slice_index: Optional[int] = None,
-        arrival_ctx: Optional[ArrivalTcaContext] = None,
-        child_limit_price: Optional[Decimal] = None,
-        child_order_type: Optional[str] = None,
-        parent_original_qty: Optional[Decimal] = None,
+        slice_index: int | None = None,
+        arrival_ctx: ArrivalTcaContext | None = None,
+        child_limit_price: Decimal | None = None,
+        child_order_type: str | None = None,
+        parent_original_qty: Decimal | None = None,
     ) -> None:
         p_cid = str(parent_cid or "").strip()
         c_cid = str(child_cid or "").strip()
@@ -339,7 +343,7 @@ class OrderTcaContextRegistry:
             self._records.move_to_end(cid)
             self._evict_if_needed()
 
-    def get(self, client_order_id: str) -> Optional[OrderTcaRecord]:
+    def get(self, client_order_id: str) -> OrderTcaRecord | None:
         cid = str(client_order_id or "").strip()
         if not cid:
             return None
@@ -351,6 +355,22 @@ class OrderTcaContextRegistry:
             self._records.clear()
 
 
+def _arrival_quote_context(
+    snap: QuoteSnapshot | None,
+    limit_price: Decimal | None,
+    declared_liquidity_side: str | None,
+) -> Any:
+    from quant_kernel.contracts import ArrivalQuoteContext
+
+    lim_px = limit_price if (limit_price is not None and limit_price > Decimal(0)) else None
+    return ArrivalQuoteContext(
+        limit_price=lim_px,
+        arrival_bid=snap.bid_px if snap is not None else None,
+        arrival_ask=snap.ask_px if snap is not None else None,
+        declared_liquidity_side=declared_liquidity_side,
+    )
+
+
 def build_arrival_context_from_cache(
     cache: Any,
     instrument_id: Any,
@@ -358,25 +378,18 @@ def build_arrival_context_from_cache(
     now_ns: int,
     side: Any,
     order_type: str,
-    limit_price: Optional[Decimal] = None,
-    declared_liquidity_side: Optional[str] = None,
+    limit_price: Decimal | None = None,
+    declared_liquidity_side: str | None = None,
 ) -> ArrivalTcaContext:
     """Captures top-of-book arrival quote from local cache and computes effective liquidity role."""
-    # Deferred: `execution_algorithms/__init__` eagerly imports `collared_twap`, which imports
-    # this module; a top-level import here makes `import ...quant.governance` circular.
-    from nautilus_trader.quant.execution_algorithms.friction import (
-        classify_effective_liquidity_role,
-    )
+    from quant_kernel.contracts import classify_effective_liquidity_role
 
     snap = capture_top_of_book(cache, instrument_id, now_ns=now_ns)
     role = classify_effective_liquidity_role(
         order_type=order_type,
         side=side,
-        limit_price=limit_price,
-        arrival_bid=snap.bid_px if snap is not None else None,
-        arrival_ask=snap.ask_px if snap is not None else None,
-        declared_liquidity_side=declared_liquidity_side,
-    )
+        arrival=_arrival_quote_context(snap, limit_price, declared_liquidity_side),
+    ).value
     return ArrivalTcaContext(
         arrival_ts_ns=now_ns if now_ns > 0 else (snap.quote_ts_ns if snap is not None else None),
         arrival_bid=snap.bid_px if snap is not None else None,
