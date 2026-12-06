@@ -712,8 +712,8 @@ class BaseArchetypeStrategy(Strategy):
                 sid = getattr(self, "id", None)
                 if sid is not None:
                     return str(sid)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Strategy id lookup skipped: %s", exc)
         resolved_sid = getattr(self._archetype_config, "_resolved_strategy_id", None)
         if resolved_sid is not None:
             return str(resolved_sid)
@@ -725,26 +725,26 @@ class BaseArchetypeStrategy(Strategy):
         try:
             if getattr(self, "trader_id", None) is not None:
                 self._cached_trader_registered = True
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Skipping trader_id handle sync: %s", exc)
         try:
             of = getattr(self, "order_factory", None)
             if of is not None and self._cached_order_factory is None:
                 self._cached_order_factory = of
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Skipping order_factory handle sync: %s", exc)
         try:
             clk = getattr(self, "clock", None)
             if clk is not None:
                 self._cached_clock = clk
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Skipping clock handle sync: %s", exc)
         try:
             import asyncio
 
             self._owner_loop = asyncio.get_running_loop()
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            logger.debug("No running event loop during handle sync: %s", exc)
 
     def _get_order_factory(self) -> OrderFactory:
         if self._cached_order_factory is not None:
@@ -758,11 +758,11 @@ class BaseArchetypeStrategy(Strategy):
                         clk = getattr(self, "clock", None)
                         if clk is not None:
                             self._cached_clock = clk
-                    except Exception:
-                        pass
+                    except (AttributeError, RuntimeError) as exc:
+                        logger.debug("Skipping clock cache during factory lookup: %s", exc)
                     return of
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Order factory handle lookup failed: %s", exc)
         return self.order_factory
 
     _resolve_order_factory = _get_order_factory
@@ -849,8 +849,8 @@ class BaseArchetypeStrategy(Strategy):
                 clk = getattr(self, "clock", None) or getattr(self, "_standalone_clock", None)
                 if clk is not None and hasattr(clk, "timestamp_ns"):
                     return int(clk.timestamp_ns() or 0)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Clock timestamp capture skipped: %s", exc)
         return 0
 
     def _resolve_execution_spec(self) -> ExecutionSpec:
@@ -1038,8 +1038,8 @@ class BaseArchetypeStrategy(Strategy):
                         )
                         if inc_dec > Decimal(0):
                             return inc_dec
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Instrument tick lookup skipped for %s: %s", target_inst, exc)
         ref_px = (
             self._risk_envelope.reference_price
             if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal(0)
@@ -1256,8 +1256,8 @@ class BaseArchetypeStrategy(Strategy):
         if clock_obj is not None and hasattr(clock_obj, "cancel_timer"):
             try:
                 clock_obj.cancel_timer(alert_name)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                logger.debug("Safe-exit TTL timer cancel skipped (%s): %s", alert_name, exc)
 
     def _schedule_safe_exit_ttl_timer(
         self, target_inst: InstrumentId, sym: str
@@ -1281,8 +1281,8 @@ class BaseArchetypeStrategy(Strategy):
             if hasattr(clock_obj, "cancel_timer"):
                 try:
                     clock_obj.cancel_timer(alert_name)
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                    logger.debug("Prior safe-exit TTL cancel skipped (%s): %s", alert_name, exc)
             self._safe_exit_ttl_alert_names[inst_key] = alert_name
             clock_obj.set_time_alert_ns(
                 name=alert_name,
@@ -1459,8 +1459,8 @@ class BaseArchetypeStrategy(Strategy):
                 cfg_obj = getattr(self, "config", None)
                 if cfg_obj is not None and bool(getattr(cfg_obj, "submit_protective_stop", False)):
                     return True
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Config submit_protective_stop check skipped: %s", exc)
         return False
 
     def _is_trader_registered(self) -> bool:
@@ -1473,8 +1473,8 @@ class BaseArchetypeStrategy(Strategy):
         except RuntimeError as exc:
             if "already borrowed" in str(exc).lower():
                 return self._cached_trader_registered
-        except Exception:
-            pass
+        except (AttributeError, TypeError) as exc:
+            logger.debug("Trader registration probe skipped: %s", exc)
         return self._cached_trader_registered
 
     def on_start(self) -> None:
@@ -1579,8 +1579,8 @@ class BaseArchetypeStrategy(Strategy):
             alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
             try:
                 clock_obj.cancel_timer(alert_name)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                logger.debug("Prior thesis-exit timer cancel skipped (%s): %s", alert_name, exc)
             clock_obj.set_time_alert_ns(
                 name=alert_name,
                 alert_time_ns=alert_ns,
@@ -1592,6 +1592,26 @@ class BaseArchetypeStrategy(Strategy):
     def _on_rth_open_thesis_exit_timer(self, _event: Any = None) -> None:
         if self._thesis_invalidated and self._pending_thesis_exit:
             self._check_and_execute_pending_thesis_exit_at_price(0.0)
+
+    def _register_carry_over_oco(
+        self, sym: str, covered_qty: Decimal, stop_price: float, broker_order_id: str | None
+    ) -> None:
+        actor = self._resolve_telemetry_actor()
+        oco_mon = getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
+        if oco_mon is None or not hasattr(oco_mon, "register_protective_order"):
+            return
+        try:
+            oco_mon.register_protective_order(
+                symbol=sym,
+                covered_qty=covered_qty,
+                stop_price=Decimal(f"{float(stop_price):.4f}"),
+                broker_order_id=broker_order_id,
+                status="ACTIVE",
+                persist=bool(getattr(oco_mon, "_persist_to_db", False)),
+            )
+        except Exception as exc:
+            logger.error("Carry-over OCO register failed for %s (%s): %s", sym, broker_order_id, exc)
+            self._latch_strategy_entry_freeze(symbol=sym, reason=f"CARRY_OVER_OCO_REGISTER_FAILED:{sym}:{exc}", alert_event_type="CARRY_OVER_OCO_REGISTER_FAILED")
 
     def ensure_carry_over_protective_stop(self) -> str | None:
         return self._ensure_protective_stop_coverage_on_start()
@@ -1621,20 +1641,7 @@ class BaseArchetypeStrategy(Strategy):
                     instrument_id=target_inst,
                     covered_qty=abs_pos,
                 )
-                actor = self._resolve_telemetry_actor()
-                oco_mon = getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
-                if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
-                    try:
-                        oco_mon.register_protective_order(
-                            symbol=sym,
-                            covered_qty=abs_pos,
-                            stop_price=Decimal(f"{stop_px:.4f}"),
-                            broker_order_id=venue_oid or cid or None,
-                            status="ACTIVE",
-                            persist=bool(getattr(oco_mon, "_persist_to_db", False)),
-                        )
-                    except Exception:
-                        pass
+                self._register_carry_over_oco(sym, abs_pos, stop_px, venue_oid or cid or None)
             return cid
         if not self._should_submit_protective_stop() or not self._is_trader_registered():
             return None
@@ -1666,21 +1673,8 @@ class BaseArchetypeStrategy(Strategy):
             stop_loss_price=float(eff_stop),
             parent_entry_cid=f"carry-over-{sym}",
         )
-        actor = self._resolve_telemetry_actor()
-        oco_mon = getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
         if new_cid:
-            if oco_mon is not None and hasattr(oco_mon, "register_protective_order"):
-                try:
-                    oco_mon.register_protective_order(
-                        symbol=sym,
-                        covered_qty=abs_pos,
-                        stop_price=Decimal(f"{float(eff_stop):.4f}"),
-                        broker_order_id=new_cid,
-                        status="ACTIVE",
-                        persist=bool(getattr(oco_mon, "_persist_to_db", False)),
-                    )
-                except Exception:
-                    pass
+            self._register_carry_over_oco(sym, abs_pos, float(eff_stop), new_cid)
         elif pos_qty_fallback := (abs_pos if abs_pos > Decimal(0) else None):
             self._fail_closed_unprotected_position(
                 target_inst=target_inst,
@@ -1781,13 +1775,13 @@ class BaseArchetypeStrategy(Strategy):
                 if hasattr(clk, "cancel_timer"):
                     try:
                         clk.cancel_timer(alert_name)
-                    except Exception:
-                        pass
+                    except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                        logger.debug("Dispose timer cancel skipped (%s): %s", alert_name, exc)
                     for safe_alert_name in list(self._safe_exit_ttl_alert_names.values()):
                         try:
                             clk.cancel_timer(safe_alert_name)
-                        except Exception:
-                            pass
+                        except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                            logger.debug("Dispose safe-exit timer cancel skipped (%s): %s", safe_alert_name, exc)
             self._safe_exit_ttl_alert_names.clear()
             self._standalone_clock = None
             self._cached_order_factory = None
@@ -1818,8 +1812,8 @@ class BaseArchetypeStrategy(Strategy):
         if hasattr(raw_px, "as_double"):
             try:
                 return float(raw_px.as_double())
-            except Exception:
-                pass
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Price as_double conversion failed: %s", exc)
         try:
             return float(raw_px)
         except Exception:
@@ -2826,8 +2820,8 @@ class BaseArchetypeStrategy(Strategy):
             if self._standalone_clock is not None:
                 try:
                     self._standalone_clock.set_time(bar_ts)
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug("Standalone clock advance skipped: %s", exc)
 
         self._highs.append(cleaned_high)
         self._lows.append(cleaned_low)
@@ -2886,8 +2880,8 @@ class BaseArchetypeStrategy(Strategy):
                     )
                     if cached is not None:
                         order_obj = cached
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, RuntimeError) as exc:
+                    logger.debug("Entry order cache lookup skipped (%s): %s", cid, exc)
             if order_obj is None:
                 self._active_entry_orders_by_inst.pop(inst_key, None)
                 continue
@@ -3017,8 +3011,8 @@ class BaseArchetypeStrategy(Strategy):
                     if prec <= 0:
                         return Quantity.from_int(max(1, int(round(float(dec_qty)))))
                     return Quantity(float(dec_qty), prec)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Instrument quantity precision lookup skipped (%s): %s", target_inst, exc)
         if dec_qty == dec_qty.to_integral_value():
             return Quantity.from_int(max(1, int(dec_qty)))
         return Quantity.from_str(str(dec_qty))
@@ -3099,8 +3093,8 @@ class BaseArchetypeStrategy(Strategy):
                         q_dec = quantize_price_rule_612(val_dec, tick_size=tick_dec)
                         return Price.from_str(f"{q_dec:.{prec}f}")
                     return Price(round(val, prec), prec)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Instrument price precision lookup skipped (%s): %s", target_inst, exc)
         q_dec = quantize_price_rule_612(val_dec)
         prec = 4 if q_dec < Decimal("1.00") else 2
         return Price.from_str(f"{q_dec:.{prec}f}")
@@ -3481,8 +3475,8 @@ class BaseArchetypeStrategy(Strategy):
                     cid_str in self._stop_orders_by_cid or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
                 ):
                     return
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.debug("Cancel order cache pre-check skipped (%s): %s", cid_str, exc)
         prev_in_cancel = self._in_cancel_order_call
         self._in_cancel_order_call = True
         cid_val = getattr(order_or_cid, "client_order_id", order_or_cid)
@@ -4465,8 +4459,8 @@ class BaseArchetypeStrategy(Strategy):
             if tracked_stop is not None and getattr(tracked_stop, "venue_order_id", None) is None:
                 try:
                     tracked_stop.venue_order_id = venue_id
-                except Exception:
-                    pass
+                except (AttributeError, TypeError) as exc:
+                    logger.debug("Skipping venue_order_id accept backfill (%s): %s", cid, exc)
 
         primary_stop_cid = (
             str(
@@ -4803,8 +4797,8 @@ class BaseArchetypeStrategy(Strategy):
                                 return ask_val
                             if bid_val > 0.0 and ask_val > 0.0:
                                 return 0.5 * (bid_val + ask_val)
-                        except Exception:
-                            pass
+                        except (AttributeError, TypeError, ValueError) as exc:
+                            logger.debug("Quote tick market price read skipped (%s): %s", target_inst, exc)
 
             if hasattr(cache_obj, "price"):
                 quote_price_fresh = best_bar_ts <= 0 or (
@@ -4822,8 +4816,8 @@ class BaseArchetypeStrategy(Strategy):
                             px_val = self._extract_price_float(px_obj)
                             if px_val > 0.0:
                                 return px_val
-                    except Exception:
-                        pass
+                    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                        logger.debug("Quote cache price read skipped (%s): %s", target_inst, exc)
 
                 tt = None
                 tt_ts = 0
@@ -4848,8 +4842,8 @@ class BaseArchetypeStrategy(Strategy):
                             px_val = self._extract_price_float(px_obj)
                             if px_val > 0.0:
                                 return px_val
-                    except Exception:
-                        pass
+                    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                        logger.debug("Last cache price read skipped (%s): %s", target_inst, exc)
 
         if best_bar_close > 0.0:
             return float(best_bar_close)
@@ -5443,8 +5437,8 @@ class BaseArchetypeStrategy(Strategy):
                 )
                 if cached is not None:
                     order_obj = cached
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.debug("Order status cache lookup skipped (%s): %s", cid, exc)
         if order_obj is not None:
             status_str = self._normalized_order_status(order_obj)
             if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
@@ -6482,8 +6476,9 @@ class BaseArchetypeStrategy(Strategy):
                                 reason_tag=reason_tag,
                             )
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.error("Failed dispatching thesis-invalidated exit for %s: %s", sym, exc)
+                        self._latch_strategy_entry_freeze(symbol=sym, reason=f"THESIS_EXIT_DISPATCH_FAILED:{sym}:{exc}", alert_event_type="THESIS_EXIT_DISPATCH_FAILED")
             return None
 
         signed_pos = self._open_position_signed_qty(target_inst)
@@ -6990,8 +6985,8 @@ class BaseArchetypeStrategy(Strategy):
                 cached = self.cache.order(order.client_order_id)
                 if cached is not None:
                     live_order = cached
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.debug("Entry order post-submit cache lookup skipped (%s): %s", cid, exc)
         status_str = self._normalized_order_status(live_order)
         is_denied_or_rejected = self._is_order_denied_or_rejected(cid)
         if is_denied_or_rejected or status_str in (
