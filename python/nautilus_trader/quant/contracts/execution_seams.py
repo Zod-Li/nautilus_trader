@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
+from decimal import InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING
 from typing import Protocol
@@ -15,7 +17,6 @@ from typing import runtime_checkable
 
 if TYPE_CHECKING:
     from datetime import date
-    from decimal import Decimal
     from uuid import UUID
 
     from quant_kernel.contracts import PortfolioState
@@ -339,7 +340,195 @@ class DeferredPlanGateFreezeAdapter(FreezeControlPort):
         return backend.entry_freeze_state()
 
 
+DEFAULT_MAX_BUFFERED_ALERTS: int = 1024
+DEFAULT_STOP_MODIFY_ACK_TIMEOUT_SECS: float = 10.0
+DEFAULT_MAX_SAFE_EXIT_CANCEL_RETRIES: int = 3
+DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE: int = 4096
+
+
+def _require_non_empty_text(value: str, field_name: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return cleaned
+
+
+def _require_decimal(value: Decimal, field_name: str, *, strictly_positive: bool = False) -> Decimal:
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"{field_name} must be a valid Decimal: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be finite: {value!r}")
+    if strictly_positive and dec <= Decimal(0):
+        raise ValueError(f"{field_name} must be > 0: {dec}")
+    if not strictly_positive and dec < Decimal(0):
+        raise ValueError(f"{field_name} must be >= 0: {dec}")
+    return dec
+
+
+class StopModifyAckOutcome(str, Enum):
+    """止损改单 Broker ACK 核销结果枚举。"""
+
+    COMMITTED_PENDING_MODIFY = "COMMITTED_PENDING_MODIFY"
+    CONFIRMED_WITHOUT_PENDING = "CONFIRMED_WITHOUT_PENDING"
+    STALE_OR_IGNORED = "STALE_OR_IGNORED"
+
+
+class SafeExitCancelDisposition(str, Enum):
+    """Safe-Exit 止损撤单被拒后的确定性处置决策枚举。"""
+
+    ADVANCE_STOP_FILLED = "ADVANCE_STOP_FILLED"
+    ADVANCE_STOP_ALREADY_GONE = "ADVANCE_STOP_ALREADY_GONE"
+    AWAIT_PENDING_REPLACE = "AWAIT_PENDING_REPLACE"
+    RETRY_CANCEL_PRESERVE_INTENT = "RETRY_CANCEL_PRESERVE_INTENT"
+    ESCALATE_FREEZE_AND_FORCE_EXIT = "ESCALATE_FREEZE_AND_FORCE_EXIT"
+
+
+class ProtectiveStopConfirmState(str, Enum):
+    """本地缓存中的止损单确认态枚举。"""
+
+    UNCONFIRMED_NEW = "UNCONFIRMED_NEW"
+    CONFIRMED_ACTIVE = "CONFIRMED_ACTIVE"
+    PENDING_MODIFY_ACK = "PENDING_MODIFY_ACK"
+
+
+@dataclass(frozen=True, slots=True)
+class PendingStopModify:
+    """不可变挂起止损改单凭证，等待 `on_order_updated` Broker ACK 后方可提交 OCO/PlanGate。"""
+
+    client_order_id: str
+    instrument_id: str
+    prior_qty: Decimal
+    prior_stop_price: Decimal
+    attempted_qty: Decimal
+    attempted_stop_price: Decimal
+    submitted_ts_ns: int
+    timeout_timer_name: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "client_order_id",
+            _require_non_empty_text(self.client_order_id, "client_order_id"),
+        )
+        object.__setattr__(
+            self,
+            "instrument_id",
+            _require_non_empty_text(self.instrument_id, "instrument_id"),
+        )
+        object.__setattr__(
+            self,
+            "timeout_timer_name",
+            _require_non_empty_text(self.timeout_timer_name, "timeout_timer_name"),
+        )
+        object.__setattr__(self, "prior_qty", _require_decimal(self.prior_qty, "prior_qty"))
+        object.__setattr__(
+            self, "prior_stop_price", _require_decimal(self.prior_stop_price, "prior_stop_price")
+        )
+        object.__setattr__(
+            self,
+            "attempted_qty",
+            _require_decimal(self.attempted_qty, "attempted_qty", strictly_positive=True),
+        )
+        object.__setattr__(
+            self,
+            "attempted_stop_price",
+            _require_decimal(
+                self.attempted_stop_price, "attempted_stop_price", strictly_positive=True
+            ),
+        )
+        ts_ns = int(self.submitted_ts_ns)
+        if ts_ns < 0:
+            raise ValueError(f"submitted_ts_ns must be >= 0: {ts_ns}")
+        object.__setattr__(self, "submitted_ts_ns", ts_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class StopModifyAckCommand:
+    """提交至 `PendingStopModifyTracker.commit_broker_ack` 的 Broker 更新事件值对象。"""
+
+    client_order_id: str
+    confirmed_qty: Decimal | None
+    confirmed_stop_price: Decimal | None
+    event_ts_ns: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "client_order_id",
+            _require_non_empty_text(self.client_order_id, "client_order_id"),
+        )
+        if self.confirmed_qty is not None:
+            object.__setattr__(
+                self, "confirmed_qty", _require_decimal(self.confirmed_qty, "confirmed_qty")
+            )
+        if self.confirmed_stop_price is not None:
+            object.__setattr__(
+                self,
+                "confirmed_stop_price",
+                _require_decimal(self.confirmed_stop_price, "confirmed_stop_price"),
+            )
+        ts_ns = int(self.event_ts_ns)
+        if ts_ns < 0:
+            raise ValueError(f"event_ts_ns must be >= 0: {ts_ns}")
+        object.__setattr__(self, "event_ts_ns", ts_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class StopModifyAckResult:
+    """`PendingStopModifyTracker.commit_broker_ack` 返回的强类型核销结果。"""
+
+    outcome: StopModifyAckOutcome
+    client_order_id: str
+    instrument_id: str
+    committed_qty: Decimal
+    committed_stop_price: Decimal
+    timeout_timer_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StopModifyRollbackResult:
+    """改单拒单或 ACK 超时回滚结果，用于零污染恢复先验止损基线。"""
+
+    had_pending: bool
+    client_order_id: str
+    instrument_id: str
+    restored_qty: Decimal
+    restored_stop_price: Decimal
+    attempted_stop_price: Decimal
+    timeout_timer_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SafeExitCancelContext:
+    """`SafeExitCancelRejectionPolicy.evaluate` 的无副作用输入快照。"""
+
+    symbol: str
+    instrument_id: str
+    stop_cid: str
+    cached_status: str
+    venue_reason: str
+    open_stop_count: int
+    open_position_qty: Decimal
+    prior_retry_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class SafeExitCancelDecision:
+    """`SafeExitCancelRejectionPolicy.evaluate` 产出的强类型恢复动作。"""
+
+    disposition: SafeExitCancelDisposition
+    next_retry_count: int
+    freeze_reason: str | None
+    alert_event_type: str | None
+
+
 __all__ = [
+    "DEFAULT_MAX_BUFFERED_ALERTS",
+    "DEFAULT_MAX_SAFE_EXIT_CANCEL_RETRIES",
+    "DEFAULT_STOP_MODIFY_ACK_TIMEOUT_SECS",
+    "DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE",
     "BackendProbeStatus",
     "CancelDispatchOutcome",
     "CancelFailureCallback",
@@ -360,10 +549,19 @@ __all__ = [
     "LiveStrategyPlanSyncListener",
     "McpAuthDecision",
     "McpServerSecurityConfig",
+    "PendingStopModify",
     "PlanGateBackend",
     "PlanItemSyncDelta",
     "PlanSyncReservationPolicy",
+    "ProtectiveStopConfirmState",
     "ReleaseReservationRequest",
+    "SafeExitCancelContext",
+    "SafeExitCancelDecision",
+    "SafeExitCancelDisposition",
+    "StopModifyAckCommand",
+    "StopModifyAckOutcome",
+    "StopModifyAckResult",
+    "StopModifyRollbackResult",
     "TrialCountQuery",
     "ValidatedPortfolioExposure",
 ]
