@@ -18,9 +18,10 @@ if TYPE_CHECKING:
     from decimal import Decimal
     from uuid import UUID
 
+    from quant_kernel.contracts import PortfolioState
+
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
-    from nautilus_trader.quant.mcp.server import PortfolioState
     from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayDefenseConfig
 
 

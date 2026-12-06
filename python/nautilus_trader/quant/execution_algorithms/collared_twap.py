@@ -1,4 +1,5 @@
-"""Event-driven, fee-aware `CollaredTwapExecAlgorithm` (`ExecAlgorithmId("COLLARED_TWAP")`).
+"""
+Event-driven, fee-aware `CollaredTwapExecAlgorithm` (`ExecAlgorithmId("COLLARED_TWAP")`).
 
 Implements SPEC-0007 §2.2:
 - Fails closed on uncollared `MarketOrder` entries (`self.deny_order`).
@@ -15,37 +16,38 @@ Implements SPEC-0007 §2.2:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from decimal import ROUND_FLOOR, Decimal
 import logging
 import threading
-from typing import Any, Dict, List, Optional, Set
+from dataclasses import dataclass
+from dataclasses import field
+from decimal import ROUND_FLOOR
+from decimal import Decimal
+from typing import Any
+from typing import Dict
+from typing import List
+from typing import Set
 
-from nautilus_trader.model import (
-    AggregationSource,
-    ClientOrderId,
-    ExecAlgorithmId,
-    OrderSide,
-    OrderStatus,
-    OrderType,
-    Price,
-    PriceType,
-    Quantity,
-    TimeInForce,
-)
-from nautilus_trader.trading import ExecutionAlgorithm, ExecutionAlgorithmConfig
+from quant_kernel.contracts import IbkrProFeeSchedule
 
-from nautilus_trader.quant.contracts.models import (
-    ExecAlgorithm,
-    PlanSide,
-    quantize_price_rule_612,
-    rule_612_tick_size,
-)
-from nautilus_trader.quant.execution_algorithms.friction import IbkrProFeeSchedule
-from nautilus_trader.quant.governance.tca_context import (
-    DecisionTcaContext,
-    build_arrival_context_from_cache,
-)
+from nautilus_trader.model import AggregationSource
+from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import ExecAlgorithmId
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import OrderType
+from nautilus_trader.model import Price
+from nautilus_trader.model import PriceType
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import TimeInForce
+from nautilus_trader.quant.contracts.models import ExecAlgorithm
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import quantize_price_rule_612
+from nautilus_trader.quant.contracts.models import rule_612_tick_size
+from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
+from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
+from nautilus_trader.trading import ExecutionAlgorithm
+from nautilus_trader.trading import ExecutionAlgorithmConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +143,7 @@ class SliceScheduleState:
     side: OrderSide
     total_qty: Decimal
     worst_limit_price: Decimal
-    tick_size: Optional[Decimal]
+    tick_size: Decimal | None
     price_precision: int
     size_precision: int
     min_slice_shares: int
@@ -149,25 +151,25 @@ class SliceScheduleState:
     interval_ns: int
     collar_pct: Decimal
     collar_atr: Decimal
-    daily_atr_14: Optional[Decimal]
+    daily_atr_14: Decimal | None
     quote_stale_ns: int
-    horizon_end_ns: Optional[int] = None
+    horizon_end_ns: int | None = None
     slice_index: int = 0
-    active_child_cid: Optional[str] = None
+    active_child_cid: str | None = None
     waiting_for_cancel: bool = False
     cancel_requested: bool = False
     completed: bool = False
     timer_name: str = ""
     child_cids: List[str] = field(default_factory=list)
 
-    def _effective_tick_size(self, price: Decimal) -> Optional[Decimal]:
+    def _effective_tick_size(self, price: Decimal) -> Decimal | None:
         """Enforces Reg NMS Rule 612 floor (`$0.01` at or above `$1.00`) over sub-penny instrument ticks."""
         if self.tick_size is None:
             return None
         return max(self.tick_size, rule_612_tick_size(price))
 
     def _quantize_for_side(self, price: Decimal) -> Decimal:
-        if price <= Decimal("0"):
+        if price <= Decimal(0):
             return price
         side = PlanSide.LONG if _is_buy_side(self.side) else PlanSide.SHORT
         return quantize_price_rule_612(
@@ -176,10 +178,10 @@ class SliceScheduleState:
             tick_size=self._effective_tick_size(price),
         )
 
-    def compute_slice_limit_price(self, ref_px: Optional[Decimal]) -> Optional[Decimal]:
+    def compute_slice_limit_price(self, ref_px: Decimal | None) -> Decimal | None:
         """Computes dynamic collared limit price from `ref_px`; returns `None` if market exceeds `worst_limit_price`."""
         quantized_worst = self._quantize_for_side(self.worst_limit_price)
-        if ref_px is None or ref_px <= Decimal("0"):
+        if ref_px is None or ref_px <= Decimal(0):
             return quantized_worst
 
         is_buy = _is_buy_side(self.side)
@@ -188,11 +190,11 @@ class SliceScheduleState:
         if not is_buy and ref_px < quantized_worst:
             return None
 
-        pct_offset = ref_px * (self.collar_pct / Decimal("100"))
+        pct_offset = ref_px * (self.collar_pct / Decimal(100))
         if (
             self.daily_atr_14 is not None
-            and self.daily_atr_14 > Decimal("0")
-            and self.collar_atr > Decimal("0")
+            and self.daily_atr_14 > Decimal(0)
+            and self.collar_atr > Decimal(0)
         ):
             allowed_offset = min(pct_offset, self.daily_atr_14 * self.collar_atr)
         else:
@@ -217,8 +219,8 @@ class SliceScheduleState:
 
     def compute_next_slice_qty(self, remaining_qty: Decimal, *, is_final: bool) -> Decimal:
         """Computes next slice size respecting `min_slice_shares` (`200`) without sub-floor dust."""
-        if remaining_qty <= Decimal("0"):
-            return Decimal("0")
+        if remaining_qty <= Decimal(0):
+            return Decimal(0)
         min_multi = Decimal(str(2 * self.min_slice_shares))
         remaining_slices = max(1, self.target_slices - self.slice_index)
         if is_final or remaining_slices <= 1 or remaining_qty < min_multi:
@@ -242,14 +244,14 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
 
     def __new__(
         cls,
-        exec_algorithm_id: Optional[str | ExecAlgorithmId] = None,
+        exec_algorithm_id: str | ExecAlgorithmId | None = None,
         horizon_secs: float = 900.0,
         interval_secs: float = 60.0,
         quote_stale_secs: float = DEFAULT_QUOTE_STALE_SECS,
-        default_collar_pct: Optional[Decimal | float | str] = None,
-        default_collar_atr: Optional[Decimal | float | str] = None,
-        fee_schedule: Optional[IbkrProFeeSchedule] = None,
-        tca_registry: Optional[Any] = None,
+        default_collar_pct: Decimal | float | str | None = None,
+        default_collar_atr: Decimal | float | str | None = None,
+        fee_schedule: IbkrProFeeSchedule | None = None,
+        tca_registry: Any | None = None,
         log_events: bool = True,
         log_commands: bool = True,
     ):
@@ -276,14 +278,14 @@ class CollaredTwapExecAlgorithmConfig(ExecutionAlgorithmConfig):
 
     def __init__(
         self,
-        exec_algorithm_id: Optional[str | ExecAlgorithmId] = None,
+        exec_algorithm_id: str | ExecAlgorithmId | None = None,
         horizon_secs: float = 900.0,
         interval_secs: float = 60.0,
         quote_stale_secs: float = DEFAULT_QUOTE_STALE_SECS,
-        default_collar_pct: Optional[Decimal | float | str] = None,
-        default_collar_atr: Optional[Decimal | float | str] = None,
-        fee_schedule: Optional[IbkrProFeeSchedule] = None,
-        tca_registry: Optional[Any] = None,
+        default_collar_pct: Decimal | float | str | None = None,
+        default_collar_atr: Decimal | float | str | None = None,
+        fee_schedule: IbkrProFeeSchedule | None = None,
+        tca_registry: Any | None = None,
         log_events: bool = True,
         log_commands: bool = True,
     ) -> None:
@@ -322,14 +324,14 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
 
     def __new__(
         cls,
-        config: Optional[CollaredTwapExecAlgorithmConfig] = None,
-    ) -> "CollaredTwapExecAlgorithm":
+        config: CollaredTwapExecAlgorithmConfig | None = None,
+    ) -> CollaredTwapExecAlgorithm:
         effective_config = config or CollaredTwapExecAlgorithmConfig()
         return super().__new__(cls, effective_config)
 
     def __init__(
         self,
-        config: Optional[CollaredTwapExecAlgorithmConfig] = None,
+        config: CollaredTwapExecAlgorithmConfig | None = None,
     ) -> None:
         effective_config = config or CollaredTwapExecAlgorithmConfig()
         super().__init__(effective_config)
@@ -341,7 +343,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         self._primary_by_timer: Dict[str, str] = {}
         self._primaries_by_symbol: Dict[str, Set[str]] = {}
         self._owner_thread_id: int = threading.get_ident()
-        self._cached_clock: Optional[Any] = None
+        self._cached_clock: Any | None = None
 
     @property
     def fee_schedule(self) -> IbkrProFeeSchedule:
@@ -352,7 +354,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             self, "_owner_thread_id", threading.get_ident()
         )
 
-    def _safe_clock(self) -> Optional[Any]:
+    def _safe_clock(self) -> Any | None:
         if not self._is_owner_thread():
             return None
         try:
@@ -366,7 +368,6 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
 
     def on_start(self) -> None:
         self._safe_clock()
-        return None
 
     def on_stop(self) -> None:
         self._cancel_all_timers()
@@ -410,7 +411,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         except Exception:
             pass
 
-    def _resolve_reference_price(self, state: SliceScheduleState) -> Optional[Decimal]:
+    def _resolve_reference_price(self, state: SliceScheduleState) -> Decimal | None:
         cache = getattr(self, "cache", None)
         clock = getattr(self, "clock", None)
         if cache is None:
@@ -427,13 +428,13 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             if is_fresh:
                 bid_dec = _to_dec(getattr(quote, "bid_price", None), "0")
                 ask_dec = _to_dec(getattr(quote, "ask_price", None), "0")
-                if bid_dec > Decimal("0") and ask_dec > Decimal("0"):
-                    return (bid_dec + ask_dec) / Decimal("2")
+                if bid_dec > Decimal(0) and ask_dec > Decimal(0):
+                    return (bid_dec + ask_dec) / Decimal(2)
                 raw_px = ask_dec if _is_buy_side(state.side) else bid_dec
-                if raw_px > Decimal("0"):
+                if raw_px > Decimal(0):
                     return raw_px
                 alt_px = bid_dec if _is_buy_side(state.side) else ask_dec
-                if alt_px > Decimal("0"):
+                if alt_px > Decimal(0):
                     return alt_px
 
         try:
@@ -445,7 +446,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             t_fresh = now_ns <= 0 or t_ts <= 0 or (now_ns - t_ts) <= state.quote_stale_ns
             if t_fresh:
                 trade_px = _to_dec(getattr(trade, "price", None), "0")
-                if trade_px > Decimal("0"):
+                if trade_px > Decimal(0):
                     return trade_px
 
         latest_bar = None
@@ -482,7 +483,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
 
         if latest_bar is not None:
             close_dec = _to_dec(getattr(latest_bar, "close", None), "0")
-            if close_dec > Decimal("0"):
+            if close_dec > Decimal(0):
                 return close_dec
         return None
 
@@ -495,13 +496,13 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         worst_override = exec_params.get("worst_limit_price")
         if worst_override is not None and str(worst_override).strip() != "":
             cand_worst = _to_dec(worst_override, "0")
-            if cand_worst > Decimal("0"):
+            if cand_worst > Decimal(0):
                 worst_limit_px = (
                     min(order_limit, cand_worst)
-                    if _is_buy_side(order.side) and order_limit > Decimal("0")
+                    if _is_buy_side(order.side) and order_limit > Decimal(0)
                     else (
                         max(order_limit, cand_worst)
-                        if not _is_buy_side(order.side) and order_limit > Decimal("0")
+                        if not _is_buy_side(order.side) and order_limit > Decimal(0)
                         else cand_worst
                     )
                 )
@@ -520,7 +521,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
 
         if instrument is not None:
             inst_tick = _to_dec(getattr(instrument, "price_increment", None), "0")
-            tick_size: Optional[Decimal] = inst_tick if inst_tick > Decimal("0") else None
+            tick_size: Decimal | None = inst_tick if inst_tick > Decimal(0) else None
             price_precision = int(getattr(instrument, "price_precision", 2) or 2)
             size_precision = int(getattr(instrument, "size_precision", 0) or 0)
         else:
@@ -566,10 +567,10 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         )
         daily_atr_14 = (
             atr_dec
-            if atr_dec is not None and atr_dec > Decimal("0")
+            if atr_dec is not None and atr_dec > Decimal(0)
             else (
                 daily_atr_dec
-                if daily_atr_dec is not None and daily_atr_dec > Decimal("0")
+                if daily_atr_dec is not None and daily_atr_dec > Decimal(0)
                 else None
             )
         )
@@ -589,7 +590,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             n_eff = max(1, min(n_target, int(total_qty // Decimal(str(min_slice)))))
 
         clk = self._safe_clock()
-        horizon_end_ns: Optional[int] = (
+        horizon_end_ns: int | None = (
             int(clk.timestamp_ns()) + int(round(horizon_secs * 1_000_000_000))
             if clk is not None and horizon_secs > 0
             else None
@@ -645,7 +646,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             if not sym_set:
                 self._primaries_by_symbol.pop(state.symbol, None)
 
-    def _resolve_gate_reference_price(self, state: SliceScheduleState) -> Optional[Decimal]:
+    def _resolve_gate_reference_price(self, state: SliceScheduleState) -> Decimal | None:
         """Mirrors `RustPlanGateEngine`'s cache reference-price precedence (`Mid` -> `Trade`)."""
         cache = getattr(self, "cache", None)
         if cache is None:
@@ -655,7 +656,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             try:
                 mid_obj = price_fn(state.instrument_id, PriceType.MID)
                 mid_dec = _to_dec(mid_obj, "0")
-                if mid_dec > Decimal("0"):
+                if mid_dec > Decimal(0):
                     return mid_dec
             except Exception:
                 pass
@@ -664,7 +665,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             try:
                 trade_obj = trade_fn(state.instrument_id)
                 trade_px = _to_dec(getattr(trade_obj, "price", None), "0")
-                if trade_px > Decimal("0"):
+                if trade_px > Decimal(0):
                     return trade_px
             except Exception:
                 pass
@@ -675,30 +676,26 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         state: SliceScheduleState,
         *,
         cur_px: Decimal,
-        dyn_px: Optional[Decimal],
-    ) -> Optional[Decimal]:
+        dyn_px: Decimal | None,
+    ) -> Decimal | None:
         """Returns the collar-bounded price for direct `primary` submission, or `None` if unchanged."""
         is_buy = _is_buy_side(state.side)
-        candidate: Optional[Decimal] = dyn_px
+        candidate: Decimal | None = dyn_px
 
         quantized_worst = state._quantize_for_side(state.worst_limit_price)
-        if candidate is None and quantized_worst > Decimal("0"):
-            if is_buy and cur_px > quantized_worst:
-                candidate = quantized_worst
-            elif not is_buy and (cur_px <= Decimal("0") or cur_px < quantized_worst):
+        if candidate is None and quantized_worst > Decimal(0):
+            if (is_buy and cur_px > quantized_worst) or (not is_buy and (cur_px <= Decimal(0) or cur_px < quantized_worst)):
                 candidate = quantized_worst
 
         gate_ref_px = self._resolve_gate_reference_price(state)
-        if gate_ref_px is not None and gate_ref_px > Decimal("0"):
+        if gate_ref_px is not None and gate_ref_px > Decimal(0):
             gate_px = state.compute_slice_limit_price(gate_ref_px)
-            if gate_px is not None and gate_px > Decimal("0"):
+            if gate_px is not None and gate_px > Decimal(0):
                 effective = candidate if candidate is not None else cur_px
-                if is_buy and (effective <= Decimal("0") or gate_px < effective):
-                    candidate = gate_px
-                elif not is_buy and (effective <= Decimal("0") or gate_px > effective):
+                if (is_buy and (effective <= Decimal(0) or gate_px < effective)) or (not is_buy and (effective <= Decimal(0) or gate_px > effective)):
                     candidate = gate_px
 
-        if candidate is not None and cur_px > Decimal("0"):
+        if candidate is not None and cur_px > Decimal(0):
             candidate = min(candidate, cur_px) if is_buy else max(candidate, cur_px)
             candidate = state._quantize_for_side(candidate)
         elif candidate is None and cur_px >= Decimal("1.00"):
@@ -725,7 +722,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
                 DecisionTcaContext(
                     parent_original_qty=state.total_qty,
                     order_type="LIMIT",
-                    limit_price=limit_px if limit_px > Decimal("0") else None,
+                    limit_price=limit_px if limit_px > Decimal(0) else None,
                     slice_index=state.slice_index + 1,
                 ),
             )
@@ -735,7 +732,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
                 now_ns=now_ns,
                 side=state.side,
                 order_type="LIMIT",
-                limit_price=limit_px if limit_px > Decimal("0") else None,
+                limit_price=limit_px if limit_px > Decimal(0) else None,
             )
             self._tca_registry.record_arrival(state.primary_cid, arrival_ctx)
         except Exception as exc:
@@ -759,7 +756,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             )
             if (
                 target_px is not None
-                and target_px > Decimal("0")
+                and target_px > Decimal(0)
                 and getattr(primary, "status", None)
                 in (OrderStatus.INITIALIZED, OrderStatus.RELEASED)
             ):
@@ -793,7 +790,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             return
 
         rem_qty = _to_dec(getattr(primary, "leaves_qty", None), "0")
-        if rem_qty <= Decimal("0"):
+        if rem_qty <= Decimal(0):
             state.completed = True
             self._cleanup_schedule(state.primary_cid)
             return
@@ -821,9 +818,9 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             return
 
         gate_ref_px = self._resolve_gate_reference_price(state)
-        if gate_ref_px is not None and gate_ref_px > Decimal("0"):
+        if gate_ref_px is not None and gate_ref_px > Decimal(0):
             gate_px = state.compute_slice_limit_price(gate_ref_px)
-            if gate_px is not None and gate_px > Decimal("0"):
+            if gate_px is not None and gate_px > Decimal(0):
                 dyn_px = (
                     min(dyn_px, gate_px)
                     if _is_buy_side(state.side)
@@ -888,7 +885,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             return
 
         state = self._build_schedule_state(order)
-        if state.worst_limit_price <= Decimal("0"):
+        if state.worst_limit_price <= Decimal(0):
             self.deny_order(
                 order,
                 "INVALID_LIMIT_PRICE: CollaredTwapExecAlgorithm requires positive limit price",
@@ -1056,7 +1053,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         self._primary_by_child.pop(cid, None)
         if state.active_child_cid == cid:
             state.active_child_cid = None
-        if _to_dec(getattr(primary, "leaves_qty", None), "0") <= Decimal("0"):
+        if _to_dec(getattr(primary, "leaves_qty", None), "0") <= Decimal(0):
             self._cleanup_schedule(primary_cid)
             return
         state.slice_index += 1
@@ -1070,7 +1067,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         if cid in self._schedules_by_primary:
             cache = getattr(self, "cache", None)
             primary = cache.order(ClientOrderId(cid)) if cache is not None else None
-            if primary is None or _to_dec(getattr(primary, "leaves_qty", None), "0") <= Decimal("0"):
+            if primary is None or _to_dec(getattr(primary, "leaves_qty", None), "0") <= Decimal(0):
                 self._cleanup_schedule(cid)
             return
 
@@ -1085,9 +1082,9 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
         child_leaves = (
             _to_dec(getattr(child, "leaves_qty", None), "0")
             if child is not None
-            else Decimal("0")
+            else Decimal(0)
         )
-        if child_leaves > Decimal("0") and bool(getattr(child, "is_open", False)):
+        if child_leaves > Decimal(0) and bool(getattr(child, "is_open", False)):
             return
 
         was_waiting = False
@@ -1105,7 +1102,7 @@ class CollaredTwapExecAlgorithm(ExecutionAlgorithm):
             return
 
         primary = cache.order(ClientOrderId(primary_cid)) if cache is not None else None
-        if primary is None or _to_dec(getattr(primary, "leaves_qty", None), "0") <= Decimal("0"):
+        if primary is None or _to_dec(getattr(primary, "leaves_qty", None), "0") <= Decimal(0):
             self._cleanup_schedule(primary_cid)
             return
 

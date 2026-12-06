@@ -17,6 +17,7 @@ from typing import Mapping
 import psycopg2
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
 from psycopg2.extras import RealDictCursor
+from quant_kernel.contracts import PortfolioState
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.contracts.execution_seams import McpAuthDecision
@@ -114,7 +115,7 @@ def _require_non_negative_finite(value: Any, field_name: str) -> float:
 class CapitalSnapshotValidator:
     """Fail-closed validator ensuring `snapshot.complete == True` and finite venue capital metrics."""
 
-    def validate_and_extract(self, snapshot: Any) -> ValidatedPortfolioExposure:
+    def validate_and_extract(self, snapshot: PortfolioState) -> ValidatedPortfolioExposure:
         """Validate completeness and finite positive equity on `PortfolioState`."""
         if (
             isinstance(snapshot, Mapping)
