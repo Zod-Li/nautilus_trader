@@ -580,7 +580,7 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
         ClientId::from(DATAINFRA),
         cfg,
         ch_transport,
-        cal_gate,
+        cal_gate.clone(),
         Some(EventSender::from(tx)),
     )
     .unwrap()
@@ -749,7 +749,7 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
         ClientId::from(DATAINFRA),
         cfg,
         ch_transport,
-        cal_gate,
+        cal_gate.clone(),
         Some(EventSender::from(tx)),
     )
     .unwrap()
@@ -796,12 +796,36 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
         .unwrap();
     assert!(rx.try_recv().is_err(), "Day-1 1d bar must stay open before close/rollover");
 
-    // Roll over via Day-2 09:30 ET 1m bar (`1_779_111_000`).
-    // Must emit Day-1's 1d bar stamped with Day-1's 13:00 ET close (NOT Day-2's 16:00 ET!).
+    // First Day-2 bar (`1_779_111_000`, 09:30 ET) triggers non-blocking async CalendarRefreshDispatcher
+    // and fails closed against the stale Day-1 window; once the background refresh updates cal_gate
+    // to 2026-05-18, the subsequent Day-2 1m bar (`1_779_111_060`) rolls over and emits Day-1's 13:00 ET bar.
+    let first_day2_res = client.ingest_kafka_payload(
+        TOPIC_SIP_BARS_1M,
+        make_1m(1_779_111_000, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1).as_bytes(),
+        UnixNanos::default(),
+    );
+    assert!(
+        first_day2_res.is_err(),
+        "initial cross-day bar must fail closed while async CalendarRefreshDispatcher refreshes"
+    );
+    let wait_start = std::time::Instant::now();
+    loop {
+        if cal_gate
+            .cached_status()
+            .is_some_and(|s| s.trading_date == "2026-05-18")
+        {
+            break;
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "CalendarRefreshDispatcher failed to update cached_status to 2026-05-18 within 2s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     client
         .ingest_kafka_payload(
             TOPIC_SIP_BARS_1M,
-            make_1m(1_779_111_000, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1).as_bytes(),
+            make_1m(1_779_111_060, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1).as_bytes(),
             UnixNanos::default(),
         )
         .unwrap();
@@ -819,12 +843,36 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
     assert_eq!(day1_bar.close, Price::new(191.80, 2));
     assert_eq!(day1_bar.volume, Quantity::new(22_000.0, 0));
 
-    // Late 1m revision (version=2) for Day-1 (12:00 ET) must re-emit Day-1's 1d bar
-    // still stamped with Day-1's 13:00 ET close `ts_event`.
+    // Late 1m revision (version=2) for Day-1 (12:00 ET) triggers async CalendarRefreshDispatcher back to
+    // Day-1 (2026-05-15) without blocking the hot path; once refreshed, version=3 passes and re-emits
+    // Day-1's revised 1d bar still stamped with Day-1's 13:00 ET close `ts_event`.
+    let late_probe_res = client.ingest_kafka_payload(
+        TOPIC_SIP_BARS_1M,
+        make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 14_000.0, 2).as_bytes(),
+        UnixNanos::default(),
+    );
+    assert!(
+        late_probe_res.is_err(),
+        "first cross-day late revision must fail closed while async CalendarRefreshDispatcher refreshes Day-1"
+    );
+    let wait_day1 = std::time::Instant::now();
+    loop {
+        if cal_gate
+            .cached_status()
+            .is_some_and(|s| s.trading_date == "2026-05-15")
+        {
+            break;
+        }
+        assert!(
+            wait_day1.elapsed() < Duration::from_secs(2),
+            "CalendarRefreshDispatcher failed to refresh cached_status back to 2026-05-15 within 2s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     client
         .ingest_kafka_payload(
             TOPIC_SIP_BARS_1M,
-            make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 15_000.0, 2).as_bytes(),
+            make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 15_000.0, 3).as_bytes(),
             UnixNanos::default(),
         )
         .unwrap();
@@ -950,7 +998,7 @@ async fn test_c1_mid_bucket_clickhouse_1m_prewarm_sub_dollar_and_resubscribe_res
         ClientId::from(DATAINFRA),
         cfg,
         ch_transport,
-        cal_gate,
+        cal_gate.clone(),
         Some(EventSender::from(tx)),
     )
     .unwrap()
