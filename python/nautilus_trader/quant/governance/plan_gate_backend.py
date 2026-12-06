@@ -761,6 +761,21 @@ def _run_close_callbacks(callbacks: List[Callable[[], None]]) -> None:
             logger.warning("Plan gate close callback failed: %s", exc)
 
 
+def _first_non_empty(candidates: Sequence[str], fallback: str) -> str:
+    return next((item for item in candidates if item), fallback)
+
+
+def _resolve_freeze_reason(
+    candidates: Sequence[str], pg_active: bool, backend_unavail: bool
+) -> str:
+    fallback = ""
+    if pg_active:
+        fallback = "PG_ENTRY_FREEZE_ACTIVE"
+    elif backend_unavail:
+        fallback = "PLAN_GATE_BACKEND_UNAVAILABLE"
+    return _first_non_empty(candidates, fallback)
+
+
 def _split_freeze_parts(reason: str) -> List[str]:
     parts: List[str] = []
     for raw in reason.split("|"):
@@ -888,6 +903,7 @@ class PostgresPlanGateBackend:
         self._released_cap_by_symbol: Dict[str, Decimal] = {}
         self._reentry_cycle_counts: Dict[str, int] = {}
         self._closed_cycle_locked_symbols: set[str] = set()
+        self._backend_unavailable_reason: str = ""
         self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
         for item in plan_items:
             self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
@@ -1278,22 +1294,26 @@ class PostgresPlanGateBackend:
             )
 
     def entry_freeze_state(self) -> FreezeStateSnapshot:
-        """Aggregate Rust, monotonic, config, and PG freeze state into an immutable snapshot."""
+        """Aggregate Rust, monotonic, config, PG, and availability state into an immutable snapshot."""
         with self._freeze_lock:
             rust_frozen = bool(self._rust_engine.entry_freeze)
             rust_reason = str(self._rust_engine.entry_freeze_reason or "").strip()
-            cfg_reason = str(self._config_freeze_reason or "").strip()
+            cfg_reason = self._config_freeze_reason.strip()
             mono_latched = bool(self._monotonic_freeze_latched)
-            mono_reason = str(self._monotonic_freeze_reason or "").strip()
+            mono_reason = self._monotonic_freeze_reason.strip()
             pg_active = bool(self._pg_entry_freeze_active)
-        frozen = any((rust_frozen, mono_latched, bool(cfg_reason), pg_active))
-        reason = ""
-        if frozen:
-            fallback_reason = "PG_ENTRY_FREEZE_ACTIVE" if pg_active else ""
-            reason = next((r for r in (mono_reason, cfg_reason, rust_reason) if r), fallback_reason)
+            backend_unavail = bool(self._rust_engine.backend_unavailable)
+            unavail_reason = self._backend_unavailable_reason.strip()
+        effective_frozen = any((rust_frozen, mono_latched, bool(cfg_reason), pg_active, backend_unavail))
+        probe_status = BackendProbeStatus.UNAVAILABLE if backend_unavail else BackendProbeStatus.AVAILABLE
+        reason = (
+            _resolve_freeze_reason((mono_reason, cfg_reason, rust_reason, unavail_reason), pg_active, backend_unavail)
+            if effective_frozen
+            else ""
+        )
         return FreezeStateSnapshot(
-            probe_status=BackendProbeStatus.AVAILABLE,
-            freeze_state=FreezeState.FROZEN if frozen else FreezeState.UNFROZEN,
+            probe_status=probe_status,
+            freeze_state=FreezeState.FROZEN if effective_frozen else FreezeState.UNFROZEN,
             reason=reason,
             monotonic_latched=(
                 FreezeLatchState.LATCHED if mono_latched else FreezeLatchState.UNLATCHED
@@ -1371,6 +1391,10 @@ class PostgresPlanGateBackend:
             return False
         return True
 
+    def _clear_backend_unavailable(self) -> None:
+        self._backend_unavailable_reason = ""
+        self._rust_engine.set_backend_unavailable(False, "")
+
     def _clear_freeze_state_unlocked(self, reason: str) -> None:
         self._freeze_epoch += 1
         self._monotonic_freeze_latched = False
@@ -1378,7 +1402,7 @@ class PostgresPlanGateBackend:
         self._pg_entry_freeze_active = False
         self._db_freeze_persisted = False
         self._sync_rust_freeze_unlocked(reason)
-        self._rust_engine.set_backend_unavailable(False, "")
+        self._clear_backend_unavailable()
 
     def clear_freeze_latch(self, request: FreezeClearRequest) -> None:
         """Explicitly clears the monotonic freeze latch when all async DB writes have succeeded."""
@@ -1544,6 +1568,7 @@ class PostgresPlanGateBackend:
         if backend is None:
             return
         logger.critical("PostgreSQL LISTEN/NOTIFY listener exited unexpectedly; latching BACKEND_UNAVAILABLE")
+        backend._backend_unavailable_reason = "PLAN_GATE_NOTIFY_LISTENER_EXITED"
         backend._rust_engine.set_backend_unavailable(True, "PLAN_GATE_NOTIFY_LISTENER_EXITED")
 
     @staticmethod
@@ -1836,7 +1861,7 @@ class PostgresPlanGateBackend:
                                 f"ENTRY_FREEZE_ACTIVE: {self._monotonic_freeze_reason or 'ASYNC_DB_WRITER_FAILURE'}",
                             )
                         else:
-                            self._rust_engine.set_backend_unavailable(False, "")
+                            self._clear_backend_unavailable()
 
                     date_filter = "p.trading_date = %s AND " if self._trading_date is not None else ""
                     date_order = "" if self._trading_date is not None else "p.trading_date DESC, "

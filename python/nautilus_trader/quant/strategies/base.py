@@ -1175,9 +1175,13 @@ class BaseArchetypeStrategy(Strategy):
             )
 
     def _write_safe_exit_cache_flag(self, norm_sym: str, payload: bytes) -> None:
-        if not self._is_owner_thread():
+        if not self._is_owner_thread() or not self._is_trader_registered():
             return
-        cache_obj = getattr(self, "cache", None)
+        try:
+            cache_obj = self.cache
+        except RuntimeError as exc:
+            logger.debug("Skipping safe-exit cache write for %s (unregistered cache): %s", norm_sym, exc)
+            return
         if cache_obj is None or not hasattr(cache_obj, "add"):
             return
         try:
@@ -1395,7 +1399,7 @@ class BaseArchetypeStrategy(Strategy):
                 reference_price=latest_px,
             )
 
-    def _commit_stop_modify_ack(self, cid: str, event: Any, *, target_inst: InstrumentId) -> StopModifyAckResult:
+    def _commit_stop_modify_ack(self, cid: str, event: Any) -> StopModifyAckResult:
         res = self._pending_stop_modify_tracker.commit_broker_ack(build_stop_modify_ack_command(cid, event))
         if res.outcome == StopModifyAckOutcome.STALE_OR_IGNORED:
             return res
@@ -1411,10 +1415,6 @@ class BaseArchetypeStrategy(Strategy):
             tca_reg = self._resolve_tca_registry()
             if tca_reg is not None:
                 tca_reg.update_stop_trigger_price(cid, res.committed_stop_price)
-        if res.outcome == StopModifyAckOutcome.COMMITTED_PENDING_MODIFY and res.committed_qty > Decimal(0) and res.committed_stop_price > Decimal(0):
-            sym = self._symbol_from_instrument_id(target_inst)
-            self._notify_stop_leg_replaced(sym, cid, cid, new_covered_qty=res.committed_qty, stop_price=res.committed_stop_price, status="ACTIVE")
-            self._sync_plan_gate_stop_price(float(res.committed_stop_price), instrument_id=target_inst, covered_qty=res.committed_qty)
         return res
 
     def _notify_stop_leg_replaced(
@@ -4574,7 +4574,7 @@ class BaseArchetypeStrategy(Strategy):
             if pending_ack is not None and pending_ack.instrument_id
             else (InstrumentId.from_str(t_meta[0]) if t_meta is not None else self._archetype_config.instrument_id)
         )
-        ack_res = self._commit_stop_modify_ack(cid, event, target_inst=target_inst)
+        ack_res = self._commit_stop_modify_ack(cid, event)
         if pending_ack is not None and ack_res.outcome == StopModifyAckOutcome.STALE_OR_IGNORED:
             return
         confirmed_qty = self._stop_qty_by_cid.get(cid, Decimal(0))
@@ -4591,6 +4591,8 @@ class BaseArchetypeStrategy(Strategy):
 
         if order_obj is not None and self._is_stop_order_unconfirmed_submitted(order_obj):
             if confirmed_px > 0.0 and confirmed_qty > Decimal(0):
+                if ack_res.outcome == StopModifyAckOutcome.COMMITTED_PENDING_MODIFY and self._pending_protective_stop_sync is None:
+                    self._notify_stop_leg_replaced(self._symbol_from_instrument_id(target_inst), cid, cid, new_covered_qty=confirmed_qty, stop_price=Decimal(f"{confirmed_px:.4f}"), status="ACTIVE")
                 self._sync_plan_gate_stop_price(
                     confirmed_px,
                     instrument_id=target_inst,
@@ -4631,7 +4633,7 @@ class BaseArchetypeStrategy(Strategy):
                 and abs(desired_px - stop_px) >= (tick_f * 0.5)
             )
             if not qty_differs and not px_differs:
-                if ack_res.outcome != StopModifyAckOutcome.COMMITTED_PENDING_MODIFY and confirmed_px > 0.0 and confirmed_qty > Decimal(0):
+                if confirmed_px > 0.0 and confirmed_qty > Decimal(0):
                     sym = self._symbol_from_instrument_id(target_inst)
                     self._notify_stop_leg_replaced(
                         sym,
@@ -4639,6 +4641,7 @@ class BaseArchetypeStrategy(Strategy):
                         cid,
                         new_covered_qty=confirmed_qty,
                         stop_price=Decimal(f"{confirmed_px:.4f}"),
+                        status="ACTIVE",
                     )
                     self._sync_plan_gate_stop_price(
                         confirmed_px,
@@ -4675,6 +4678,7 @@ class BaseArchetypeStrategy(Strategy):
                 cid,
                 new_covered_qty=confirmed_qty,
                 stop_price=Decimal(f"{confirmed_px:.4f}"),
+                status="ACTIVE",
             )
             self._sync_plan_gate_stop_price(
                 confirmed_px,
