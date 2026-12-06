@@ -1,4 +1,5 @@
-"""Pre-audited MeanReversionStrategy and MeanReversionConfig for Nautilus v2.
+"""
+Pre-audited MeanReversionStrategy and MeanReversionConfig for Nautilus v2.
 
 Computes rolling VWAP/anchor residuals, non-parametric Robust MAD Z-scores,
 and empirical rank quantiles over `lookback_window`, routing entry signals through
@@ -8,20 +9,19 @@ and empirical rank quantiles over `lookback_window`, routing entry signals throu
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import List, Optional
+from typing import List
 
-from nautilus_trader.quant.contracts.models import PlanSide, StrategyArchetypeId
-from nautilus_trader.quant.strategies.base import (
-    BaseArchetypeStrategy,
-    BaseArchetypeStrategyConfig,
-)
-from nautilus_trader.quant.strategies.empirical import (
-    empirical_rank_quantile,
-    quantile_to_float,
-    rolling_mad_zscore,
-    rolling_vwap,
-)
-from nautilus_trader.model import Bar, OrderSide
+from quant_kernel.contracts import empirical_rank_quantile
+from quant_kernel.contracts import quantile_to_float
+from quant_kernel.contracts import rolling_mad_zscore
+from quant_kernel.contracts import rolling_vwap
+
+from nautilus_trader.model import Bar
+from nautilus_trader.model import OrderSide
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
 
 
 class MeanReversionConfig(BaseArchetypeStrategyConfig):
@@ -31,7 +31,8 @@ class MeanReversionConfig(BaseArchetypeStrategyConfig):
 
 
 class MeanReversionStrategy(BaseArchetypeStrategy):
-    """Empirical-distribution-driven Mean Reversion strategy (`MEAN_REVERSION`).
+    """
+    Empirical-distribution-driven Mean Reversion strategy (`MEAN_REVERSION`).
 
     Signal construction (Zero Magic Numbers / Red Line R9 compliant):
     1. Rolling volume-weighted anchor price `vwap_anchor` over `slow_window`
@@ -48,7 +49,7 @@ class MeanReversionStrategy(BaseArchetypeStrategy):
         super().__init__(config)
         self._residuals: List[float] = []
         self._mad_zscores: List[float] = []
-        self._anchor_target: Optional[float] = None
+        self._anchor_target: float | None = None
 
     @property
     def mad_zscores(self) -> List[float]:
@@ -64,7 +65,7 @@ class MeanReversionStrategy(BaseArchetypeStrategy):
         typical_prices = [
             (h + lo + c) / 3.0
             for h, lo, c in zip(
-                self._highs[-window:], self._lows[-window:], self._closes[-window:]
+                self._highs[-window:], self._lows[-window:], self._closes[-window:], strict=False
             )
         ]
         return rolling_vwap(typical_prices, self._volumes[-window:], window)
@@ -98,7 +99,7 @@ class MeanReversionStrategy(BaseArchetypeStrategy):
         causal_z_window = z_window[:-1] if len(z_window) >= 2 else z_window
         z_quantile = empirical_rank_quantile(causal_z_window, mad_z)
 
-        if self._open_position_signed_qty() != Decimal("0"):
+        if self._open_position_signed_qty() != Decimal(0):
             return
 
         daily_atr = self._resolve_daily_atr_14(close_px)

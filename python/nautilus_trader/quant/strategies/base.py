@@ -22,6 +22,9 @@ from typing import Sequence
 from typing import Tuple
 from zoneinfo import ZoneInfo
 
+from quant_kernel.contracts import empirical_rank_quantile
+from quant_kernel.contracts import rolling_atr
+
 from nautilus_trader.common import OrderFactory
 from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import Bar
@@ -62,8 +65,6 @@ from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
 from nautilus_trader.quant.governance.tca_context import capture_top_of_book
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
-from nautilus_trader.quant.strategies.empirical import empirical_rank_quantile
-from nautilus_trader.quant.strategies.empirical import rolling_atr
 from nautilus_trader.quant.strategies.safe_exit_coordinator import handle_safe_exit_ttl_expiry
 from nautilus_trader.quant.strategies.safe_exit_coordinator import normalize_external_order_claims
 from nautilus_trader.quant.strategies.safe_exit_coordinator import notify_oco_fail_closed

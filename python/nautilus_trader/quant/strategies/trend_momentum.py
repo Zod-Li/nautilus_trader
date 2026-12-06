@@ -1,4 +1,5 @@
-"""Pre-audited TrendMomentumStrategy and TrendMomentumConfig for Nautilus v2.
+"""
+Pre-audited TrendMomentumStrategy and TrendMomentumConfig for Nautilus v2.
 
 Computes fast/slow slope differentials and volatility-standardized momentum scores,
 evaluates their rolling empirical rank quantiles over `lookback_window`, and routes
@@ -9,21 +10,20 @@ entry signals through `BaseArchetypeStrategy` (`ExecutionSpec` + `PreTradeRiskGa
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import List, Optional
+from typing import List
 
-from nautilus_trader.quant.contracts.models import PlanSide, StrategyArchetypeId
-from nautilus_trader.quant.strategies.base import (
-    BaseArchetypeStrategy,
-    BaseArchetypeStrategyConfig,
-)
-from nautilus_trader.quant.strategies.empirical import (
-    empirical_rank_quantile,
-    quantile_to_float,
-    rolling_linear_slope,
-    rolling_mean,
-    rolling_std,
-)
-from nautilus_trader.model import Bar, OrderSide
+from quant_kernel.contracts import empirical_rank_quantile
+from quant_kernel.contracts import quantile_to_float
+from quant_kernel.contracts import rolling_linear_slope
+from quant_kernel.contracts import rolling_mean
+from quant_kernel.contracts import rolling_std
+
+from nautilus_trader.model import Bar
+from nautilus_trader.model import OrderSide
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
 
 
 class TrendMomentumConfig(BaseArchetypeStrategyConfig):
@@ -33,7 +33,8 @@ class TrendMomentumConfig(BaseArchetypeStrategyConfig):
 
 
 class TrendMomentumStrategy(BaseArchetypeStrategy):
-    """Empirical-distribution-driven Trend Momentum strategy (`TREND_MOMENTUM`).
+    """
+    Empirical-distribution-driven Trend Momentum strategy (`TREND_MOMENTUM`).
 
     Signal construction (Zero Magic Numbers / Red Line R9 compliant):
     1. Rolling fast slope (`fast_window`) vs rolling slow slope (`slow_window`),
@@ -48,7 +49,7 @@ class TrendMomentumStrategy(BaseArchetypeStrategy):
         super().__init__(config)
         self._momentum_scores: List[float] = []
         self._slope_diffs: List[float] = []
-        self._peak_favorable_price: Optional[float] = None
+        self._peak_favorable_price: float | None = None
 
     @property
     def momentum_scores(self) -> List[float]:
@@ -96,7 +97,7 @@ class TrendMomentumStrategy(BaseArchetypeStrategy):
         if history_len < cfg.slow_window:
             return
 
-        if self._open_position_signed_qty() != Decimal("0"):
+        if self._open_position_signed_qty() != Decimal(0):
             return
 
         if (

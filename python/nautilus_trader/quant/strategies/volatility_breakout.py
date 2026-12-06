@@ -1,4 +1,5 @@
-"""Pre-audited VolatilityBreakoutStrategy and VolatilityBreakoutConfig for Nautilus v2.
+"""
+Pre-audited VolatilityBreakoutStrategy and VolatilityBreakoutConfig for Nautilus v2.
 
 Computes rolling price channel quantiles, rolling volume expansion empirical quantiles,
 and `daily_atr_14`-anchored protective stops, routing entry signals through
@@ -8,20 +9,19 @@ and `daily_atr_14`-anchored protective stops, routing entry signals through
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import List, Optional
+from typing import List
 
-from nautilus_trader.quant.contracts.models import PlanSide, StrategyArchetypeId
-from nautilus_trader.quant.strategies.base import (
-    BaseArchetypeStrategy,
-    BaseArchetypeStrategyConfig,
-)
-from nautilus_trader.quant.strategies.empirical import (
-    empirical_quantile_value,
-    empirical_rank_quantile,
-    quantile_to_float,
-    rolling_mean,
-)
-from nautilus_trader.model import Bar, OrderSide
+from quant_kernel.contracts import empirical_quantile_value
+from quant_kernel.contracts import empirical_rank_quantile
+from quant_kernel.contracts import quantile_to_float
+from quant_kernel.contracts import rolling_mean
+
+from nautilus_trader.model import Bar
+from nautilus_trader.model import OrderSide
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
 
 
 class VolatilityBreakoutConfig(BaseArchetypeStrategyConfig):
@@ -31,7 +31,8 @@ class VolatilityBreakoutConfig(BaseArchetypeStrategyConfig):
 
 
 class VolatilityBreakoutStrategy(BaseArchetypeStrategy):
-    """Empirical-distribution-driven Volatility Breakout strategy (`VOLATILITY_BREAKOUT`).
+    """
+    Empirical-distribution-driven Volatility Breakout strategy (`VOLATILITY_BREAKOUT`).
 
     Signal construction (Zero Magic Numbers / Red Line R9 compliant):
     1. Rolling channel breakout quantile `q_price` of current close against trailing
@@ -44,7 +45,7 @@ class VolatilityBreakoutStrategy(BaseArchetypeStrategy):
     def __init__(self, config: VolatilityBreakoutConfig) -> None:
         super().__init__(config)
         self._vol_ratios: List[float] = []
-        self._entry_reference_price: Optional[float] = None
+        self._entry_reference_price: float | None = None
 
     @property
     def volume_expansion_ratios(self) -> List[float]:
@@ -74,7 +75,7 @@ class VolatilityBreakoutStrategy(BaseArchetypeStrategy):
 
         tod_vol_q = self._last_tod_volume_quantile
 
-        if self._open_position_signed_qty() != Decimal("0"):
+        if self._open_position_signed_qty() != Decimal(0):
             return
 
         close_px = self._closes[-1]

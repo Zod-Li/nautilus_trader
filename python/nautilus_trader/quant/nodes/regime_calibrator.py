@@ -46,21 +46,30 @@ from typing import Tuple
 from zoneinfo import ZoneInfo
 
 import psycopg2
-from evolution_engine.alpha.stats_gates import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
-from evolution_engine.alpha.stats_gates import apply_benjamini_yekutieli_fdr_gate
-from evolution_engine.alpha.stats_gates import compute_by_harmonic_factor
-from evolution_engine.alpha.stats_gates import compute_newey_west_long_run_std
 from market_data_service.pipeline.us_equity_universe import get_gics_sector_map
-from market_data_service.store.clickhouse_store import _MIN_TRADABLE_RAW_PRICE
 from psycopg2.extras import Json
 from quant_kernel.contracts import FLAG_FREEZE_RSI_PROPOSALS
+from quant_kernel.contracts import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
+from quant_kernel.contracts import MIN_TRADABLE_RAW_PRICE_USD
+from quant_kernel.contracts import ByFdrConfig
+from quant_kernel.contracts import ByFdrDecision
 from quant_kernel.contracts import ConfigCenterPort
 from quant_kernel.contracts import KillSwitchQueryContext
 from quant_kernel.contracts import MissingRowPolicy
 from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import apply_benjamini_yekutieli_fdr_gate
+from quant_kernel.contracts import compute_by_harmonic_factor
+from quant_kernel.contracts import compute_newey_west_long_run_std
+from quant_kernel.contracts import empirical_rank_quantile
 from quant_kernel.contracts import is_pg_kill_switch_active
 from quant_kernel.contracts import load_envelope
 from quant_kernel.contracts import resolve_database_dsn
+from quant_kernel.contracts import rolling_atr
+from quant_kernel.contracts import rolling_linear_slope
+from quant_kernel.contracts import rolling_mad_zscore
+from quant_kernel.contracts import rolling_mean
+from quant_kernel.contracts import rolling_std
+from quant_kernel.contracts import rolling_vwap
 from scipy.stats import t as _student_t
 
 from nautilus_trader.model import Bar
@@ -149,23 +158,20 @@ from nautilus_trader.quant.nodes.backtest_runner import _normal_ppf
 from nautilus_trader.quant.nodes.backtest_runner import _sort_bars_deterministic
 from nautilus_trader.quant.nodes.backtest_runner import compute_per_period_deflated_sharpe_ratio
 from nautilus_trader.quant.nodes.backtest_runner import compute_rth_bar_close_ns
-from nautilus_trader.quant.strategies.empirical import empirical_rank_quantile
-from nautilus_trader.quant.strategies.empirical import rolling_atr
-from nautilus_trader.quant.strategies.empirical import rolling_linear_slope
-from nautilus_trader.quant.strategies.empirical import rolling_mad_zscore
-from nautilus_trader.quant.strategies.empirical import rolling_mean
-from nautilus_trader.quant.strategies.empirical import rolling_std
-from nautilus_trader.quant.strategies.empirical import rolling_vwap
 
 
 ET_TZ = ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
+
+
+def _unpack_by_fdr_decision(dec: ByFdrDecision | None) -> Tuple[bool, float]:
+    return (dec.passed, dec.adjusted_q_value) if dec is not None else (False, 1.0)
 MIN_POOLED_REGIME_SAMPLE_TRADES: int = 100
 VOL_BUCKET_LOWER_TERTILE: float = 1.0 / 3.0
 VOL_BUCKET_UPPER_TERTILE: float = 2.0 / 3.0
 LIQ_BUCKET_MEDIAN_QUANTILE: float = 0.50
 MIN_EQUITY_TICK_USD: float = float(PENNY_TICK_RULE_612)
-MIN_TRADABLE_STOCK_PRICE_USD: float = float(_MIN_TRADABLE_RAW_PRICE)
+MIN_TRADABLE_STOCK_PRICE_USD: float = float(MIN_TRADABLE_RAW_PRICE_USD)
 DEFAULT_SWING_HORIZON_SESSIONS: int = 5
 ONE_SIDED_ALPHA_005_CRITICAL_T: float = _normal_ppf(0.95)
 TOTAL_3X2_REGIME_CELLS: int = 3 * 2 * len(StrategyArchetypeId)
@@ -4045,14 +4051,8 @@ class OfflineRegimePanelCalibrator:
 
             by_fdr_results = (
                 apply_benjamini_yekutieli_fdr_gate(
-                    p_values_by_spec_name,
-                    q=sig_alpha,
-                    alpha=sig_alpha,
-                    total_family_trials=eff_family_trials,
-                    candidate_series_map=delta_series_by_spec_name,
-                )
-                if p_values_by_spec_name
-                else {}
+                    p_values_by_spec_name, config=ByFdrConfig(q_threshold=sig_alpha, total_family_trials=eff_family_trials), candidate_series_map=delta_series_by_spec_name,
+                ) if p_values_by_spec_name else {}
             )
 
             # Assign exact rank-k BY-FDR hurdle + Breiman 1-SE H0 hysteresis per non-H0 spec
@@ -4062,7 +4062,7 @@ class OfflineRegimePanelCalibrator:
             )
             for rank_idx, s_key in enumerate(non_h0_ranked_keys, start=1):
                 st = stats_by_spec_key[s_key]
-                by_passed, by_q = by_fdr_results.get(st["spec_name"], (False, 1.0))
+                by_passed, by_q = _unpack_by_fdr_decision(by_fdr_results.get(st["spec_name"]))
                 rank_stats = compute_session_clustered_delta_stats(
                     st["delta_by_day"],
                     horizon_sessions=h_lags,

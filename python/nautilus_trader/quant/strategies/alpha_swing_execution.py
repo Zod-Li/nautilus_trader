@@ -25,6 +25,8 @@ from typing import Set
 from typing import Tuple
 from zoneinfo import ZoneInfo
 
+from quant_kernel.contracts import quantile_to_float
+
 from nautilus_trader.model import Bar
 from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionHydrator
@@ -36,7 +38,6 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
-from nautilus_trader.quant.strategies.empirical import quantile_to_float
 
 
 _NY_TZ = ZoneInfo("America/New_York")
