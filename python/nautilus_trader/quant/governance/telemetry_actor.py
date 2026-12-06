@@ -19,6 +19,7 @@ import threading
 import time
 import types
 import weakref
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
@@ -70,6 +71,7 @@ from quant_kernel.contracts import is_sell_side
 from quant_kernel.contracts import resolve_database_dsn
 from quant_kernel.contracts import resolve_fee_policy
 
+from nautilus_trader.quant.contracts.execution_seams import DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.models import PlanSide
@@ -119,7 +121,7 @@ class _AsyncTelemetryDbWorker:
                 self._on_db_error_callback = on_db_error_callback
         self._queue: queue.Queue[Tuple[Callable[[Any], None], threading.Event | None] | None] = queue.Queue()
         self._state_lock = threading.Lock()
-        self._retry_buffer: List[Callable[[Any], None]] = []
+        self._retry_buffer: deque[Callable[[Any], None]] = deque(maxlen=DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
         self._consecutive_failures: int = 0
         self._next_retry_monotonic: float = 0.0
         self._conn: Any | None = None
@@ -166,8 +168,8 @@ class _AsyncTelemetryDbWorker:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Closing telemetry async DB connection skipped: %s", exc)
 
     def _ensure_conn(self) -> Any:
         if self._conn is None or getattr(self._conn, "closed", 1) != 0:
@@ -196,9 +198,10 @@ class _AsyncTelemetryDbWorker:
             logger.error("Telemetry async write-behind batch failed: %s", exc)
             with self._state_lock:
                 merged = combined + list(self._retry_buffer)
-                if len(merged) > 4096:
-                    merged = merged[-4096:]
-                self._retry_buffer = merged
+                dropped = max(0, len(merged) - DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
+                if dropped > 0:
+                    logger.error("Telemetry DB retry buffer overflowed; dropping %d oldest tasks (cap=%d)", dropped, DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
+                self._retry_buffer = deque(merged, maxlen=DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
                 self._consecutive_failures += 1
                 backoff = min(30.0, 0.5 * (2 ** min(self._consecutive_failures, 6)))
                 self._next_retry_monotonic = time.monotonic() + backoff
@@ -517,14 +520,14 @@ class ProtectiveOcoMonitor:
         try:
             if writer is not None:
                 writer.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Closing OCO monitor async writer failed: %s", exc)
 
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("OCO monitor cleanup in __del__ skipped: %s", exc)
 
     def get_position_qty(self, symbol: str) -> Decimal:
         norm = _normalize_symbol(symbol)
@@ -1264,8 +1267,8 @@ def find_active_telemetry_actor(
             try:
                 if cache.get(actor._cache_identity_key) == actor._cache_identity_bytes:
                     return actor
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.debug("Telemetry actor cache identity probe skipped: %s", exc)
     return None
 
 
@@ -1350,12 +1353,12 @@ class PostgresTelemetryActor(DataActor):
         self._processed_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._persisted_plan_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._released_entry_cids: _BoundedFifoSet = _BoundedFifoSet(16384)
-        self._opened_position_ids: Set[str] = set()
+        self._opened_position_ids: Set[str] = _BoundedFifoSet(8192)
         self._startup_entry_reservations: Dict[str, Tuple[str, Decimal]] = {}
         self._scheduled_expiry_item_ids: Set[str] = set()
         self._expiry_targets_by_timer: Dict[str, Tuple[str, UUID, int]] = {}
         self._pending_expiry_by_symbol: Dict[str, Tuple[UUID, int]] = {}
-        self._plan_item_cache: Dict[Tuple[date | None, str, str], Tuple[Any, Any]] = {}
+        self._plan_item_cache: Dict[Tuple[date | None, str, str], Tuple[Any, Any]] = _BoundedFifoDict(2048)
         self._order_meta: _BoundedFifoDict = _BoundedFifoDict(
             8192,
             can_evict=lambda _k, meta: not isinstance(meta, dict)
@@ -1527,8 +1530,8 @@ class PostgresTelemetryActor(DataActor):
         if cache is not None and callable(getattr(cache, "add", None)):
             try:
                 cache.add(f"__nautilus_safe_exit__{norm_sym}", b"1")
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.warning("Safe-exit begin cache write skipped for %s: %s", norm_sym, exc)
 
     def end_safe_exit(self, symbol: str) -> None:
         """Clears the Two-Phase Safe Exit window for `symbol`."""
@@ -1542,8 +1545,8 @@ class PostgresTelemetryActor(DataActor):
         if cache is not None and callable(getattr(cache, "add", None)):
             try:
                 cache.add(f"__nautilus_safe_exit__{norm_sym}", b"0")
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.warning("Safe-exit end cache write skipped for %s: %s", norm_sym, exc)
 
     def is_safe_exit_active(self, symbol: str) -> bool:
         """Returns True if `symbol` is currently in an authorized Two-Phase Safe Exit window."""
@@ -1561,8 +1564,8 @@ class PostgresTelemetryActor(DataActor):
                 raw = cache.get(f"__nautilus_safe_exit__{norm_sym}")
                 if raw == b"1":
                     return True
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.debug("Safe-exit cache read skipped for %s: %s", norm_sym, exc)
         return False
 
     def is_safe_exit_in_flight(self, symbol: str) -> bool:
@@ -1684,24 +1687,19 @@ class PostgresTelemetryActor(DataActor):
             if self._safe_is_registered():
                 try:
                     self._cached_cache = self.cache
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Telemetry cache handle refresh skipped: %s", exc)
                 try:
                     self._cached_clock = self.clock
-                except Exception:
-                    pass
-                if self._cached_cache is not None and callable(
-                    getattr(self._cached_cache, "add", None)
-                ):
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Telemetry clock handle refresh skipped: %s", exc)
+                if self._cached_cache is not None and callable(getattr(self._cached_cache, "add", None)):
                     try:
-                        self._cached_cache.add(
-                            self._cache_identity_key,
-                            self._cache_identity_bytes,
-                        )
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                        self._cached_cache.add(self._cache_identity_key, self._cache_identity_bytes)
+                    except (AttributeError, KeyError, RuntimeError) as exc:
+                        logger.debug("Telemetry actor cache identity bind skipped: %s", exc)
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Telemetry runtime handles refresh skipped: %s", exc)
 
     def _safe_is_registered(self) -> bool:
         if not self._is_owner_thread():
@@ -1774,8 +1772,8 @@ class PostgresTelemetryActor(DataActor):
         try:
             msgbus.subscribe("events.account.*", account_handler)
             subscribed_account = True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Account event msgbus subscription failed: %s", exc)
         self._subscribed_msgbuses.add(bus_id)
         self._msgbus_subscriptions.append(("events.order.*", order_handler))
         self._msgbus_subscriptions.append(("events.position.*", position_handler))
@@ -1866,8 +1864,8 @@ class PostgresTelemetryActor(DataActor):
                         .astimezone(ZoneInfo("America/New_York"))
                         .date()
                     )
-            except Exception:
-                pass
+            except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+                logger.debug("Trading date resolution from clock skipped: %s", exc)
         return datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
 
     @staticmethod
@@ -2301,8 +2299,8 @@ class PostgresTelemetryActor(DataActor):
                 try:
                     if timer_name in set(clk.timer_names()):
                         clk.cancel_timer(timer_name)
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                    logger.debug("Plan expiry timer cancel skipped (%s): %s", timer_name, exc)
                 try:
                     clk.set_time_alert_ns(
                         name=timer_name,
@@ -2469,16 +2467,16 @@ class PostgresTelemetryActor(DataActor):
         try:
             if timer_name in set(clk.timer_names()):
                 clk.cancel_timer(timer_name)
-        except Exception:
-            pass
+        except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+            logger.debug("Prior expiry reconcile timer cancel skipped (%s): %s", timer_name, exc)
         try:
             clk.set_time_alert_ns(
                 name=timer_name,
                 alert_time_ns=now_ns + 1_000_000_000,
                 allow_past=True,
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("Expiry reconcile timer schedule failed (%s): %s", timer_name, exc)
 
     def _trigger_pending_expiry_cancel_if_needed(self, meta: Dict[str, Any]) -> None:
         sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
@@ -2519,8 +2517,8 @@ class PostgresTelemetryActor(DataActor):
                 try:
                     if rec_name in set(clk.timer_names()):
                         clk.cancel_timer(rec_name)
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                    logger.debug("Reconcile timer cancel skipped (%s): %s", rec_name, exc)
             self._persist_item_expired(item_id, valid_until_ns=vu_ns)
 
     def flush(self, timeout_secs: float = 5.0) -> None:
@@ -2531,8 +2529,8 @@ class PostgresTelemetryActor(DataActor):
             if callable(backend_flush):
                 try:
                     backend_flush(timeout_secs=timeout_secs)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Plan gate backend flush failed during telemetry flush: %s", exc)
         if self._async_writer is not None:
             self._async_writer.flush(timeout_secs=timeout_secs)
         self._oco_monitor.flush(timeout_secs=timeout_secs)
@@ -2556,8 +2554,8 @@ class PostgresTelemetryActor(DataActor):
             try:
                 if active_timers is None or timer_name in active_timers:
                     clk.cancel_timer(timer_name)
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                logger.debug("Cancel expiry timer skipped (%s): %s", timer_name, exc)
 
     def _unsubscribe_message_buses(self) -> None:
         if not self._is_owner_thread():
@@ -2570,8 +2568,8 @@ class PostgresTelemetryActor(DataActor):
             if callable(unsub):
                 try:
                     unsub(topic, handler)
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, RuntimeError) as exc:
+                    logger.debug("Msgbus unsubscribe skipped (%s): %s", topic, exc)
         self._msgbus_bindings.clear()
         self._msgbus_subscriptions.clear()
         self._subscribed_msgbuses.clear()
@@ -2638,26 +2636,24 @@ class PostgresTelemetryActor(DataActor):
         if self._oco_monitor is not None:
             try:
                 self._oco_monitor.remove_entry_freeze_callback(self._on_oco_entry_freeze)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("OCO freeze callback removal on_dispose skipped: %s", exc)
             if self._owns_oco_monitor:
                 try:
                     self._oco_monitor.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Closing OCO monitor on_dispose failed: %s", exc)
                 self._async_writer = None
         else:
             self._async_writer = None
         self._cancel_symbol_entries_callback = None
         self._plan_gate_backend = None
         self._plan_repo = None
-        if getattr(self, "_owns_execution_publisher", False) and getattr(
-            self, "_execution_publisher", None
-        ) is not None:
+        if getattr(self, "_owns_execution_publisher", False) and getattr(self, "_execution_publisher", None) is not None:
             try:
                 self._execution_publisher.close(timeout_secs=2.0)  # type: ignore[union-attr]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Closing execution publisher on_dispose failed: %s", exc)
         self._msgbus_subscriptions.clear()
         self._subscribed_msgbuses.clear()
         self._clear_runtime_collections()
@@ -2677,28 +2673,26 @@ class PostgresTelemetryActor(DataActor):
             if self._async_writer is not None:
                 try:
                     self._async_writer.flush(timeout_secs=2.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Async writer flush on close failed: %s", exc)
         if self._oco_monitor is not None:
             try:
                 self._oco_monitor.remove_entry_freeze_callback(self._on_oco_entry_freeze)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("OCO freeze callback removal on close skipped: %s", exc)
             try:
                 self._oco_monitor.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Closing OCO monitor on close failed: %s", exc)
         self._async_writer = None
         self._cancel_symbol_entries_callback = None
         self._plan_gate_backend = None
         self._plan_repo = None
-        if getattr(self, "_owns_execution_publisher", False) and getattr(
-            self, "_execution_publisher", None
-        ) is not None:
+        if getattr(self, "_owns_execution_publisher", False) and getattr(self, "_execution_publisher", None) is not None:
             try:
                 self._execution_publisher.close(timeout_secs=2.0)  # type: ignore[union-attr]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Closing execution publisher on close failed: %s", exc)
         self._msgbus_subscriptions.clear()
         self._subscribed_msgbuses.clear()
         self._clear_runtime_collections()
@@ -2706,8 +2700,8 @@ class PostgresTelemetryActor(DataActor):
     def __del__(self) -> None:
         try:
             self.close(_from_gc=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Telemetry actor cleanup in __del__ skipped: %s", exc)
 
     def on_bar(self, bar: Any) -> None:
         _ = bar
@@ -2736,8 +2730,8 @@ class PostgresTelemetryActor(DataActor):
         try:
             if hasattr(clk, "timer_exists") and clk.timer_exists(timer_name):
                 clk.cancel_timer(timer_name)
-        except Exception:
-            pass
+        except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+            logger.debug("OCO verify timer cancel skipped (%s): %s", timer_name, exc)
         try:
             clk.set_time_alert_ns(
                 name=timer_name,
@@ -2916,8 +2910,8 @@ class PostgresTelemetryActor(DataActor):
         for acct in accounts or []:
             try:
                 self.on_account_state(acct)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Account state replay skipped in sync_from_cache: %s", exc)
 
     def _has_open_protective_stop_for_symbol(self, symbol: str) -> bool:
         norm_sym = _normalize_symbol(symbol)
@@ -3081,18 +3075,6 @@ class PostgresTelemetryActor(DataActor):
             prev_cov = self._oco_monitor.get_coverage(sym)
             if prev_cov is not None and prev_cov.status == "REPLACING":
                 return
-            if prev_cov is None or prev_cov.broker_order_id in {cid, vid, ""}:
-                try:
-                    db_cov = self._oco_monitor.refresh_symbol_coverage_from_db(sym)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed refreshing DB protective_orders for %s on canceled stop leg: %s",
-                        sym,
-                        exc,
-                    )
-                    db_cov = None
-                if db_cov is not None:
-                    prev_cov = db_cov
             if (
                 prev_cov is not None
                 and prev_cov.broker_order_id not in {cid, vid, ""}
@@ -3425,8 +3407,8 @@ class PostgresTelemetryActor(DataActor):
                 order_obj = cache.order(ClientOrderId(cid))
                 if order_obj is not None:
                     cached_meta.update(self._cache_order_metadata(order_obj))
-        except Exception:
-            pass
+        except (AttributeError, KeyError, RuntimeError) as exc:
+            logger.debug("Order metadata cache lookup skipped (%s): %s", cid, exc)
 
         inst_id = str(
             getattr(event, "instrument_id", None)
