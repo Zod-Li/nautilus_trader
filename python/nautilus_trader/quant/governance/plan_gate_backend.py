@@ -11,6 +11,7 @@ import threading
 import time
 import types
 import weakref
+from collections import deque
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -39,6 +40,7 @@ from nautilus_trader._libnautilus.quant_execution import RustPlanGateOrderReques
 from nautilus_trader._libnautilus.quant_execution import RustPlanItemEnvelope
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderType
+from nautilus_trader.quant.contracts.execution_seams import DEFAULT_MAX_BUFFERED_ALERTS
 from nautilus_trader.quant.contracts.execution_seams import BackendProbeStatus
 from nautilus_trader.quant.contracts.execution_seams import FreezeClearRequest
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
@@ -329,8 +331,8 @@ class _AsyncPlanGateDbWorker:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Closing plan gate write connection failed: %s", exc)
 
     def _ensure_conn(self) -> Any:
         if self._write_conn is None or getattr(self._write_conn, "closed", 1) != 0:
@@ -430,8 +432,8 @@ class _AsyncPlanGateDbWorker:
                     if m.get("kind") == "SET_ENTRY_FREEZE":
                         try:
                             freeze_persisted_cb(bool(m.get("active", True)))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Freeze persisted callback failed: %s", exc)
             return True
         except Exception as exc:
             self._handle_batch_failure(combined, exc)
@@ -745,8 +747,8 @@ def _close_attr_handles(
         if handle is not None:
             try:
                 closer(handle)
-            except exc_types:
-                pass
+            except exc_types as exc:
+                logger.debug("Closing plan gate handle skipped (%s): %s", attr, exc)
 
 
 def _run_close_callbacks(callbacks: List[Callable[[], None]]) -> None:
@@ -755,8 +757,8 @@ def _run_close_callbacks(callbacks: List[Callable[[], None]]) -> None:
     for cb in pending:
         try:
             cb()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Plan gate close callback failed: %s", exc)
 
 
 def _split_freeze_parts(reason: str) -> List[str]:
@@ -886,7 +888,7 @@ class PostgresPlanGateBackend:
         self._released_cap_by_symbol: Dict[str, Decimal] = {}
         self._reentry_cycle_counts: Dict[str, int] = {}
         self._closed_cycle_locked_symbols: set[str] = set()
-        self._alerts: List[Dict[str, Any]] = []
+        self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
         for item in plan_items:
             self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
         if self._persist_to_db:
@@ -1468,8 +1470,8 @@ class PostgresPlanGateBackend:
         if self._listen_wake_w is not None:
             try:
                 os.write(self._listen_wake_w, b"\x01")
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Listener wake pipe write skipped: %s", exc)
         listen_thread = self._listen_thread
         self._listen_thread = None
         if (
@@ -1484,12 +1486,12 @@ class PostgresPlanGateBackend:
         if writer is not None:
             try:
                 self.flush_rust_mutations(1024)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Flushing rust mutations on close failed: %s", exc)
             try:
                 writer.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Closing async writer failed: %s", exc)
         self._async_writer = None
         self._db_worker = None
         self._oco_monitor = None
@@ -1500,8 +1502,8 @@ class PostgresPlanGateBackend:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Plan gate cleanup in __del__ skipped: %s", exc)
 
     def _open_listen_conn(self) -> Any:
         conn = psycopg2.connect(
@@ -1521,108 +1523,108 @@ class PostgresPlanGateBackend:
         return conn
 
     @staticmethod
+    def _close_listen_conn_safely(backend: PostgresPlanGateBackend, conn: Any | None = None) -> None:
+        with backend._listen_poll_lock:
+            target = backend._listen_conn if conn is None else conn
+            try:
+                if target is not None:
+                    target.close()
+            except Exception as exc:
+                logger.debug("Closing listen connection skipped: %s", exc)
+            backend._listen_conn = None
+
+    @staticmethod
+    def _latch_notify_listener_exit_if_unexpected(
+        backend_ref: weakref.ReferenceType[PostgresPlanGateBackend],
+        stop_event: threading.Event,
+    ) -> None:
+        if stop_event.is_set():
+            return
+        backend = backend_ref()
+        if backend is None:
+            return
+        logger.critical("PostgreSQL LISTEN/NOTIFY listener exited unexpectedly; latching BACKEND_UNAVAILABLE")
+        backend._rust_engine.set_backend_unavailable(True, "PLAN_GATE_NOTIFY_LISTENER_EXITED")
+
+    @staticmethod
     def _notify_listener_loop_weak(
         backend_ref: weakref.ReferenceType[PostgresPlanGateBackend],
         stop_event: threading.Event,
     ) -> None:
-        while not stop_event.is_set():
-            backend = backend_ref()
-            if backend is None:
-                break
-            conn = backend._listen_conn
-            if conn is None or getattr(conn, "closed", 1) != 0:
-                try:
-                    with backend._listen_poll_lock:
-                        conn = backend._open_listen_conn()
-                        backend._listen_conn = conn
-                    backend.sync_from_db(preserve_higher_reservation=True)
-                except Exception as exc:
-                    backend._rust_engine.set_backend_unavailable(
-                        True, f"PostgreSQL LISTEN connection failed ({exc})"
-                    )
-                    backend = None
-                    conn = None
-                    if stop_event.wait(1.0):
-                        break
-                    continue
-
-            r_fd = backend._listen_wake_r
-            wait_fds: List[Any] = [conn]
-            if r_fd is not None:
-                wait_fds.append(r_fd)
-            backend = None
-            try:
-                readable, _, _ = select.select(wait_fds, [], [], 5.0)
-            except Exception as exc:
-                wait_fds = []
-                conn = None
-                if stop_event.is_set():
-                    break
+        try:
+            while not stop_event.is_set():
                 backend = backend_ref()
                 if backend is None:
                     break
-                backend._rust_engine.set_backend_unavailable(
-                    True, f"PostgreSQL notification wait failed ({exc})"
-                )
-                with backend._listen_poll_lock:
-                    cur_conn = backend._listen_conn
+                conn = backend._listen_conn
+                if conn is None or getattr(conn, "closed", 1) != 0:
                     try:
-                        if cur_conn is not None:
-                            cur_conn.close()
-                    except Exception:
-                        pass
-                    backend._listen_conn = None
-                backend = None
-                if stop_event.wait(0.5):
-                    break
-                continue
-
-            if r_fd is not None and r_fd in readable:
-                try:
-                    os.read(r_fd, 1024)
-                except OSError:
-                    pass
-                if stop_event.is_set():
-                    wait_fds = []
-                    conn = None
-                    break
-
-            if conn in readable:
-                if stop_event.is_set():
-                    wait_fds = []
-                    conn = None
-                    break
-                backend = backend_ref()
-                if backend is None:
-                    wait_fds = []
-                    conn = None
-                    break
-                try:
-                    with backend._listen_poll_lock:
-                        conn.poll()
-                        had_notifies = bool(conn.notifies)
-                        conn.notifies.clear()
-                    if had_notifies and not stop_event.is_set():
+                        with backend._listen_poll_lock:
+                            conn = backend._open_listen_conn()
+                            backend._listen_conn = conn
                         backend.sync_from_db(preserve_higher_reservation=True)
+                    except Exception as exc:
+                        backend._rust_engine.set_backend_unavailable(True, f"PostgreSQL LISTEN connection failed ({exc})")
+                        backend = None
+                        conn = None
+                        if stop_event.wait(1.0):
+                            break
+                        continue
+                r_fd = backend._listen_wake_r
+                wait_fds: List[Any] = [conn] + ([r_fd] if r_fd is not None else [])
+                backend = None
+                try:
+                    readable, _, _ = select.select(wait_fds, [], [], 5.0)
                 except Exception as exc:
-                    backend._rust_engine.set_backend_unavailable(
-                        True, f"PostgreSQL notification poll failed ({exc})"
-                    )
-                    with backend._listen_poll_lock:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        backend._listen_conn = None
-                    backend = None
                     wait_fds = []
                     conn = None
+                    if stop_event.is_set():
+                        break
+                    backend = backend_ref()
+                    if backend is None:
+                        break
+                    backend._rust_engine.set_backend_unavailable(True, f"PostgreSQL notification wait failed ({exc})")
+                    PostgresPlanGateBackend._close_listen_conn_safely(backend)
+                    backend = None
                     if stop_event.wait(0.5):
                         break
                     continue
-                backend = None
-            wait_fds = []
-            conn = None
+                if r_fd is not None and r_fd in readable:
+                    try:
+                        os.read(r_fd, 1024)
+                    except OSError as exc:
+                        logger.debug("Draining wake pipe skipped: %s", exc)
+                    if stop_event.is_set():
+                        wait_fds = []
+                        conn = None
+                        break
+                if conn in readable and not stop_event.is_set():
+                    backend = backend_ref()
+                    if backend is None:
+                        wait_fds = []
+                        conn = None
+                        break
+                    try:
+                        with backend._listen_poll_lock:
+                            conn.poll()
+                            had_notifies = bool(conn.notifies)
+                            conn.notifies.clear()
+                        if had_notifies and not stop_event.is_set():
+                            backend.sync_from_db(preserve_higher_reservation=True)
+                    except Exception as exc:
+                        backend._rust_engine.set_backend_unavailable(True, f"PostgreSQL notification poll failed ({exc})")
+                        PostgresPlanGateBackend._close_listen_conn_safely(backend, conn)
+                        backend = None
+                        wait_fds = []
+                        conn = None
+                        if stop_event.wait(0.5):
+                            break
+                        continue
+                    backend = None
+                wait_fds = []
+                conn = None
+        finally:
+            PostgresPlanGateBackend._latch_notify_listener_exit_if_unexpected(backend_ref, stop_event)
 
     def _notify_listener_loop(self) -> None:
         self._notify_listener_loop_weak(weakref.ref(self), self._listen_stop_event)
@@ -1654,31 +1656,6 @@ class PostgresPlanGateBackend:
             )
         finally:
             self._start_notify_listener()
-
-    def _poll_notifications_nonblocking(self) -> None:
-        if not self._persist_to_db:
-            return
-        if self._listen_thread is not None and self._listen_thread.is_alive():
-            return
-        conn = self._listen_conn
-        if conn is None or getattr(conn, "closed", 1) != 0:
-            return
-        try:
-            with self._listen_poll_lock:
-                readable, _, _ = select.select([conn], [], [], 0.0)
-                if not readable:
-                    return
-                conn.poll()
-                had_notifies = bool(conn.notifies)
-                conn.notifies.clear()
-            if had_notifies:
-                self.sync_from_db(preserve_higher_reservation=True)
-        except Exception as exc:
-            self._rust_engine.set_backend_unavailable(
-                True, f"PostgreSQL notification poll failed ({exc})"
-            )
-
-    _poll_notify_and_sync = _poll_notifications_nonblocking
 
     def _read_external_freeze_guard(self) -> str:
         guard_fn = self._external_freeze_guard_fn
@@ -2224,7 +2201,6 @@ class PostgresPlanGateBackend:
                 is_exit_bypass=True,
             )
 
-        self._poll_notifications_nonblocking()
         self._maybe_reanchor_multi_cycle_envelope(request)
         norm_sym = str(request.symbol or "").strip().upper()
         req_for_rust = request
@@ -2274,7 +2250,6 @@ class PostgresPlanGateBackend:
         qty_dec = _to_decimal(request.quantity, "quantity")
         if qty_dec <= Decimal(0):
             return
-        self._poll_notifications_nonblocking()
         pending: List[Dict[str, Any]] = []
         with self._sync_lock:
             resolved_symbol = request.symbol
