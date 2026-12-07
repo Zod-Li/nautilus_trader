@@ -57,11 +57,8 @@ from quant_kernel.contracts import create_config_center_loader
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.adapters.alpaca import AlpacaExecClientConfig
-from nautilus_trader.adapters.alpaca import AlpacaExecutionClientFactory
-from nautilus_trader.adapters.alpaca import load_alpaca_equity_instruments
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
-from nautilus_trader.adapters.datainfra import DataInfraDataClientFactory
 from nautilus_trader.common import CacheConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveDataEngineConfig
@@ -77,6 +74,8 @@ from nautilus_trader.model import Quantity
 from nautilus_trader.model import TraderId
 from nautilus_trader.quant.contracts.carry_over_policy import filter_effective_rollover_vetoes
 from nautilus_trader.quant.contracts.carry_over_policy import ingest_carry_over_decisions
+from nautilus_trader.quant.contracts.execution_seams import DEFAULT_QUOTE_STALE_SECS
+from nautilus_trader.quant.contracts.execution_seams import BorrowEligibilityUpdate
 from nautilus_trader.quant.contracts.execution_seams import DeferredPlanGateFreezeAdapter
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
@@ -101,6 +100,16 @@ from nautilus_trader.quant.nodes._config_center_wiring import should_route_broke
 from nautilus_trader.quant.nodes.backtest_runner import _create_default_equity
 from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayCatalystDefenseConsumer
 from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayDefenseConfig
+from nautilus_trader.quant.nodes.live_guard_sync import CriticalAlertRecord
+from nautilus_trader.quant.nodes.live_guard_sync import LiveGuardCoordinator
+from nautilus_trader.quant.nodes.live_guard_sync import borrow_update_from_cache_row
+from nautilus_trader.quant.nodes.live_guard_sync import cleanup_failed_live_node_build
+from nautilus_trader.quant.nodes.live_guard_sync import extract_catalog_entry_parts
+from nautilus_trader.quant.nodes.live_guard_sync import hydrate_plan_guards
+from nautilus_trader.quant.nodes.live_guard_sync import load_alpaca_catalog_entries_for_live_node
+from nautilus_trader.quant.nodes.live_guard_sync import record_critical_alert_outbox
+from nautilus_trader.quant.nodes.live_guard_sync import record_live_catalog_item
+from nautilus_trader.quant.nodes.live_guard_sync import wire_and_build_node_clients
 from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import required_warmup_bars
@@ -437,22 +446,12 @@ def _record_live_node_critical_alert(
     payload: Mapping[str, Any],
     dedup_key: str,
 ) -> None:
-    dsn_str = str(dsn or "").strip()
-    if not dsn_str.startswith(("postgresql://", "postgres://")):
-        return
-    try:
-        import psycopg2
-
-        with psycopg2.connect(dsn_str, connect_timeout=2) as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key)
-                VALUES (%s, 'CRITICAL', 'nautilus:live_node', %s, %s, %s::jsonb, %s)
-                """,
-                (event_type, title, body, json.dumps(dict(payload)), dedup_key),
-            )
-    except Exception as exc:
-        logger.error("Failed persisting %s alert into alert_outbox: %s", event_type, exc)
+    record_critical_alert_outbox(
+        dsn,
+        CriticalAlertRecord(
+            event_type=event_type, title=title, body=body, payload=payload, dedup_key=dedup_key,
+        ),
+    )
 
 
 def verify_rust_live_node_contract(node: Any) -> Any:
@@ -571,6 +570,7 @@ class ResolvedInstrumentEntry:
     instrument: Equity | None
     status: str
     reason: str = ""
+    borrow_update: BorrowEligibilityUpdate | None = None
 
 
 def _is_carry_over_item(item: PlanItemContract) -> bool:
@@ -584,23 +584,6 @@ def _is_carry_over_item(item: PlanItemContract) -> bool:
         or item.sizing_trace.get("carry_over_position_qty") is not None
         or item.filled_qty > Decimal(0)
     )
-
-
-def _metadata_record_from_equity(eq: Equity) -> Dict[str, Any]:
-    return {
-        "symbol": str(eq.id.symbol).split(".", 1)[0].strip().upper(),
-        "asset_class": "us_equity",
-        "status": "active",
-        "tradable": True,
-        "marginable": True,
-        "shortable": True,
-        "easy_to_borrow": False,
-        "fractionable": False,
-        "min_order_size": str(getattr(eq, "min_quantity", None) or getattr(eq, "lot_size", None) or "1"),
-        "price_increment": str(eq.price_increment),
-        "price_precision": int(eq.price_precision),
-        "lot_size": str(getattr(eq, "lot_size", None) or "1"),
-    }
 
 
 def _equity_from_metadata_record(
@@ -817,6 +800,7 @@ class AssembledLiveNodeBundle:
     reconciler: DailyPlanReconciler | None = None
     instrument_statuses: Mapping[str, str] = field(default_factory=dict)
     intraday_catalyst_defense: IntradayCatalystDefenseConsumer | None = None
+    guard_coordinator: LiveGuardCoordinator | None = None
 
     @property
     def instruments(self) -> Tuple[str, ...]:
@@ -1094,27 +1078,30 @@ class NautilusLiveNodeAssembler:
                         venue_str,
                         ref_price=ref_px if ref_px > 0.0 else None,
                     )
+                    borrow_up = borrow_update_from_cache_row(sym, cached_rows[sym])
                 else:
                     eq = _create_default_equity(
                         sym,
                         venue_str,
                         ref_price=ref_px if ref_px > 0.0 else None,
                     )
+                    borrow_up = None
                 resolved[sym] = ResolvedInstrumentEntry(
                     symbol=sym,
                     instrument=eq,
                     status="RESOLVED_OFFLINE",
+                    borrow_update=borrow_up,
                 )
             return resolved
 
-        loader = self._instrument_loader or load_alpaca_equity_instruments
+        loader = self._instrument_loader or load_alpaca_catalog_entries_for_live_node
         ref_prices = {
             sym: float(items_by_sym[sym].risk_envelope.reference_price)
             for sym in syms
             if items_by_sym[sym].risk_envelope.reference_price > Decimal(0)
         }
         venue_default = items_by_sym[syms[0]].venue or "ALPACA"
-        live_map: Dict[str, Equity] = {}
+        live_map: Dict[str, tuple[Equity, BorrowEligibilityUpdate | None, Dict[str, Any] | None]] = {}
         try:
             batch_eqs = loader(
                 syms,
@@ -1122,10 +1109,11 @@ class NautilusLiveNodeAssembler:
                 ref_prices=ref_prices,
                 venue=venue_default,
             )
-            for eq in batch_eqs or ():
+            for raw_obj in batch_eqs or ():
+                eq, borrow_up, meta = extract_catalog_entry_parts(raw_obj)
                 eq_sym = str(eq.id.symbol).split(".", 1)[0].strip().upper()
                 if eq_sym:
-                    live_map[eq_sym] = eq
+                    live_map[eq_sym] = (eq, borrow_up, meta)
         except Exception as batch_exc:
             logger.warning(
                 "Batch Alpaca instrument resolution failed (%s); isolating per symbol",
@@ -1142,31 +1130,16 @@ class NautilusLiveNodeAssembler:
             )
             ref_px = float(item.risk_envelope.reference_price or 0.0)
             if sym in live_map:
-                eq = live_map[sym]
-                upserts.append(_metadata_record_from_equity(eq))
-                resolved[sym] = ResolvedInstrumentEntry(
-                    symbol=sym,
-                    instrument=eq,
-                    status="RESOLVED_LIVE",
-                )
+                record_live_catalog_item(sym, live_map[sym], upserts, resolved, ResolvedInstrumentEntry)
                 continue
 
             try:
                 single_eqs = loader(
-                    [sym],
-                    config=self._alpaca_config,
-                    ref_prices=({sym: ref_px} if ref_px > 0.0 else {}),
-                    venue=venue_str,
+                    [sym], config=self._alpaca_config, ref_prices=({sym: ref_px} if ref_px > 0.0 else {}), venue=venue_str,
                 )
                 if not single_eqs:
                     raise ValueError(f"Alpaca returned empty instrument list for {sym}")
-                eq = single_eqs[0]
-                upserts.append(_metadata_record_from_equity(eq))
-                resolved[sym] = ResolvedInstrumentEntry(
-                    symbol=sym,
-                    instrument=eq,
-                    status="RESOLVED_LIVE",
-                )
+                record_live_catalog_item(sym, extract_catalog_entry_parts(single_eqs[0]), upserts, resolved, ResolvedInstrumentEntry)
             except Exception as exc:
                 is_confirmed_untradable = isinstance(exc, ValueError)
                 if _is_carry_over_item(item):
@@ -1676,62 +1649,37 @@ class NautilusLiveNodeAssembler:
         if self._cache_config is not None:
             builder.with_cache_config(self._cache_config)
 
-        builder.add_data_client(
-            None,
-            DataInfraDataClientFactory(),
-            self._datainfra_config,
+        pg_backend: PostgresPlanGateBackend | None = (
+            plan_gate_backend
+            if plan_gate_backend is not None
+            else PostgresPlanGateBackend(dsn=self._dsn, trading_date=td, market=self._market)
         )
-
-        routed_venues: List[str] = []
-        if should_route_broker_exec(self._alpaca_config, self._system_config, "alpaca"):
-            builder.add_exec_client(
-                None,
-                AlpacaExecutionClientFactory(),
-                self._alpaca_config,
-            )
-            routed_venues.append("ALPACA")
-
-        for extra in self._extra_exec_clients:
-            builder.add_exec_client(
-                extra.name,
-                extra.factory,
-                extra.config,
-            )
-            routed_venues.append(extra.venue.strip().upper())
-
-        node = builder.build()
-        node_handle = (
-            node.handle()
-            if not hasattr(node, "trader")
-            and hasattr(node, "handle")
-            and callable(node.handle)
-            else None
+        guard_coordinator = LiveGuardCoordinator(
+            guard_sink=pg_backend, freeze_port=pg_backend, dsn=self._dsn if persist_telemetry_to_db else None,
         )
+        route_alpaca = should_route_broker_exec(self._alpaca_config, self._system_config, "alpaca")
+        node = None
         collared_twap: CollaredTwapExecAlgorithm | None = None
         telemetry_actor: PostgresTelemetryActor | None = None
-        pg_backend: PostgresPlanGateBackend | None = None
         try:
-            env_label = "LIVE" if self._environment == Environment.LIVE else "PAPER"
-            pg_backend = (
-                plan_gate_backend
-                if plan_gate_backend is not None
-                else PostgresPlanGateBackend(
-                    dsn=self._dsn,
-                    trading_date=td,
-                    market=self._market,
-                )
+            node, routed_venues = wire_and_build_node_clients(
+                builder, self._datainfra_config, self._alpaca_config if route_alpaca else None,
+                self._extra_exec_clients, guard_coordinator,
             )
+            node_handle = (
+                node.handle() if not hasattr(node, "trader") and hasattr(node, "handle") and callable(node.handle) else None
+            )
+            env_label = "LIVE" if self._environment == Environment.LIVE else "PAPER"
             cache_obj = verify_rust_live_node_contract(node)
             verify_plan_instruments_ready(
-                cache_obj,
-                active_items,
-                resolved_instruments,
-                pg_backend=pg_backend,
-                dsn=self._dsn,
-                trading_date=td,
-                venue=str(getattr(self._datainfra_config, "default_venue", "ALPACA") or "ALPACA"),
+                cache_obj, active_items, resolved_instruments, pg_backend=pg_backend, dsn=self._dsn,
+                trading_date=td, venue=str(getattr(self._datainfra_config, "default_venue", "ALPACA") or "ALPACA"),
             )
             node.set_pre_trade_risk_gate(pg_backend.as_pre_trade_risk_gate())
+            hydrate_plan_guards(
+                guard_coordinator, active_items, resolved_instruments,
+                self._alpaca_config if "ALPACA" in routed_venues else None,
+            )
 
             oco_monitor = ProtectiveOcoMonitor(
                 dsn=self._dsn if persist_telemetry_to_db else None,
@@ -1759,6 +1707,10 @@ class NautilusLiveNodeAssembler:
                 exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
                 horizon_secs=float(getattr(first_spec, "twap_horizon_secs", 900) or 900.0),
                 interval_secs=float(getattr(first_spec, "twap_interval_secs", 60) or 60.0),
+                quote_stale_secs=float(
+                    getattr(first_spec, "quote_stale_secs", DEFAULT_QUOTE_STALE_SECS)
+                    or DEFAULT_QUOTE_STALE_SECS
+                ),
                 default_collar_pct=Decimal(str(first_collar.limit_collar_pct)),
                 default_collar_atr=Decimal(str(first_collar.limit_collar_atr)),
                 fee_schedule=self._fee_schedule,
@@ -1791,6 +1743,7 @@ class NautilusLiveNodeAssembler:
                 cancel_symbol_entries_callback=collared_twap.cancel_symbol_entries,
                 tca_registry=tca_registry,
             )
+            telemetry_actor.bind_live_guard_coordinator(guard_coordinator)
             node.add_exec_algorithm(collared_twap)
             node.add_actor(telemetry_actor)
             if hasattr(node, "trader") and getattr(node, "trader", None) is not None:
@@ -1948,68 +1901,30 @@ class NautilusLiveNodeAssembler:
             )
 
             reconciler = DailyPlanReconciler(
-                plan_gate_backend=pg_backend,
-                telemetry_actor=telemetry_actor,
-                strategies_by_symbol={
-                    item.symbol: strat for item, strat in zip(active_items, strategies, strict=False)
-                },
+                plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor,
+                strategies_by_symbol={item.symbol: strat for item, strat in zip(active_items, strategies, strict=False)},
                 plan_items_by_symbol={item.symbol: item for item in active_items},
-                node=node,
-                node_handle=node_handle,
-                assembler=self,
-                repository=self._repo,
-                warmup_bar_loader=self._historical_bar_loader,
-                use_limit_orders=use_limit_orders,
-                submit_protective_stop=submit_protective_stop,
-                sip_feeder_client=self._sip_feeder_client,
+                node=node, node_handle=node_handle, assembler=self, repository=self._repo,
+                warmup_bar_loader=self._historical_bar_loader, use_limit_orders=use_limit_orders,
+                submit_protective_stop=submit_protective_stop, sip_feeder_client=self._sip_feeder_client,
             )
+            reconciler.bind_live_guard_coordinator(guard_coordinator)
             weak_rec = weakref.ref(reconciler)
-
-            def _clear_reconciler_refs() -> None:
-                rec = weak_rec()
-                if rec is not None:
-                    rec.close()
-
-            pg_backend.register_close_callback(_clear_reconciler_refs)
+            pg_backend.register_close_callback(lambda: weak_rec().close() if weak_rec() is not None else None)
 
             bundle = AssembledLiveNodeBundle(
                 node=node, trading_date=td, plan_items=tuple(active_items), strategies=tuple(strategies),
                 plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, routed_venues=tuple(routed_venues),
                 exec_algorithm=collared_twap, reconciler=reconciler, instrument_statuses=instrument_statuses,
+                guard_coordinator=guard_coordinator,
             )
-            intraday_defense = self.build_intraday_catalyst_defense(
-                bundle,
-                persist_alerts_to_db=bool(persist_telemetry_to_db),
-            )
+            intraday_defense = self.build_intraday_catalyst_defense(bundle, persist_alerts_to_db=bool(persist_telemetry_to_db))
             reconciler.bind_intraday_defense(intraday_defense)
             if self._config_port is not None:
                 bind_plan_gate_to_config_port(pg_backend, self._config_port)
             return replace(bundle, intraday_catalyst_defense=intraday_defense)
         except Exception:
-            if pg_backend is not None and plan_gate_backend is None:
-                try:
-                    pg_backend.close()
-                except Exception:
-                    pass
-            if telemetry_actor is not None:
-                try:
-                    telemetry_actor._cancel_symbol_entries_callback = None
-                    telemetry_actor._plan_gate_backend = None
-                    telemetry_actor._plan_repo = None
-                    telemetry_actor.close()
-                except Exception:
-                    pass
-                telemetry_actor = None
-            if collared_twap is not None:
-                collared_twap._schedules_by_primary.clear()
-                collared_twap._primary_by_child.clear()
-                collared_twap._primary_by_timer.clear()
-                collared_twap._primaries_by_symbol.clear()
-                collared_twap = None
-            try:
-                node.dispose()
-            except Exception:
-                pass
+            cleanup_failed_live_node_build(pg_backend, telemetry_actor, collared_twap, node, plan_gate_backend is None)
             node = None  # type: ignore[assignment]
             raise
 
@@ -2319,11 +2234,7 @@ class DailyPlanReconciler:
         self._submit_protective_stop = bool(submit_protective_stop)
         self._sip_feeder_client = (
             sip_feeder_client
-            or (
-                assembler._sip_feeder_client
-                if assembler is not None and hasattr(assembler, "_sip_feeder_client")
-                else None
-            )
+            or (assembler._sip_feeder_client if assembler is not None and hasattr(assembler, "_sip_feeder_client") else None)
             or SipFeederSubscriptionClient(base_url=sip_feeder_url)
         )
 
@@ -2354,6 +2265,7 @@ class DailyPlanReconciler:
             self._backend, "trading_date", None
         )
         self._last_report: DailyPlanRolloverReport | None = None
+        self._guard_coordinator: LiveGuardCoordinator | None = None
         self._owner_thread_id: int = threading.get_ident()
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._pending_node_strategies: List[BaseArchetypeStrategy] = []
@@ -2533,6 +2445,22 @@ class DailyPlanReconciler:
             assembler=assembler,
             warmup_bar_loader=warmup_bar_loader,
         )
+
+    def bind_live_guard_coordinator(self, coordinator: LiveGuardCoordinator | None) -> None:
+        """Attaches a `LiveGuardCoordinator` so daily rollovers refresh borrow and PDT guards."""
+        self._guard_coordinator = coordinator
+
+    def _sync_rollover_guards(
+        self,
+        items: Sequence[PlanItemContract],
+        resolved_inst_map: Mapping[str, ResolvedInstrumentEntry],
+    ) -> None:
+        if self._guard_coordinator is None:
+            return
+        alpaca_cfg = getattr(self._assembler, "_alpaca_config", None) if self._assembler is not None else None
+        sys_cfg = getattr(self._assembler, "_system_config", None) if self._assembler is not None else None
+        routed_cfg = alpaca_cfg if alpaca_cfg is not None and should_route_broker_exec(alpaca_cfg, sys_cfg, "alpaca") else None
+        hydrate_plan_guards(self._guard_coordinator, items, resolved_inst_map, routed_cfg)
 
     @property
     def trading_date(self) -> date | None:
@@ -2820,6 +2748,7 @@ class DailyPlanReconciler:
                 self._pending_cache_instruments.append(
                     (list(verifiable_items), dict(resolved_inst_map), trading_date)
                 )
+            self._sync_rollover_guards(verifiable_items, resolved_inst_map)
 
             vetoed_set: Set[str] = {
                 str(s).strip().upper() for s in (vetoed_symbols or ()) if str(s).strip()
@@ -2883,10 +2812,8 @@ class DailyPlanReconciler:
                 )
 
             all_symbols = sorted(
-                set(self._strategies_by_symbol.keys())
-                | set(pos_by_symbol.keys())
-                | set(new_items_by_symbol.keys())
-                | vetoed_set
+                set(self._strategies_by_symbol.keys()) | set(pos_by_symbol.keys())
+                | set(new_items_by_symbol.keys()) | vetoed_set
             )
             decisions: List[SymbolRolloverDecision] = []
             newly_mounted_symbols: Set[str] = set()
