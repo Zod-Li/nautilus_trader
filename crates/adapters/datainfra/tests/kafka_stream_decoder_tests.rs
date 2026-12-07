@@ -48,6 +48,7 @@ enum LifecycleTransition {
     Connected { endpoint: String },
     Disconnected { endpoint: String, reason: String },
     Reconnected { endpoint: String, attempt: u32 },
+    Fault { endpoint: String, reason: String },
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +85,13 @@ impl StreamLifecycleListener for RecordingLifecycleListener {
                 endpoint: endpoint.to_string(),
                 attempt,
             });
+    }
+
+    fn on_stream_fault(&self, endpoint: &str, reason: &str) {
+        self.transitions.lock().push(LifecycleTransition::Fault {
+            endpoint: endpoint.to_string(),
+            reason: reason.to_string(),
+        });
     }
 }
 
@@ -701,6 +709,10 @@ fn test_kafka_stream_session_coordinator_isolates_lifecycle_and_fails_closed_whe
     coordinator.notify_connected();
     assert!(coordinator.is_connected());
 
+    // 6. Unexpected fault -> marks disconnected, notifies on_stream_disconnected AND on_stream_fault
+    coordinator.notify_fault("broker socket reset");
+    assert!(!coordinator.is_connected());
+
     assert_eq!(
         listener.snapshot(),
         vec![
@@ -722,6 +734,14 @@ fn test_kafka_stream_session_coordinator_isolates_lifecycle_and_fails_closed_whe
             LifecycleTransition::Reconnected {
                 endpoint: "kafka://192.168.3.100:9092".to_string(),
                 attempt: 2,
+            },
+            LifecycleTransition::Disconnected {
+                endpoint: "kafka://192.168.3.100:9092".to_string(),
+                reason: "broker socket reset".to_string(),
+            },
+            LifecycleTransition::Fault {
+                endpoint: "kafka://192.168.3.100:9092".to_string(),
+                reason: "broker socket reset".to_string(),
             },
         ]
     );

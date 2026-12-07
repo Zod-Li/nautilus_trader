@@ -68,7 +68,8 @@ use nautilus_datainfra::{
     DataInfraError, DataInfraResult, HttpCalendarTransport, HttpClickHouseArrowTransport,
     KafkaBrokerEnvelope, KafkaPayloadFrame, KafkaPayloadSource, StreamDecodeOutcome,
     StreamLifecycleListener, TOPIC_SIP_BARS_1M, TOPIC_SIP_QUOTES, TOPIC_SIP_STATUSES,
-    parse_datainfra_bar_type, to_instrument_id,
+    config::StreamFaultCallback, parse_datainfra_bar_type, stream::FaultEscalatingStreamListener,
+    to_instrument_id,
 };
 use nautilus_model::{
     data::{
@@ -962,8 +963,10 @@ struct RecordingLifecycleObserver {
     connected: AtomicUsize,
     disconnected: AtomicUsize,
     reconnected: AtomicUsize,
+    faulted: AtomicUsize,
     last_endpoint: Mutex<Option<String>>,
     last_disconnect_reason: Mutex<Option<String>>,
+    last_fault_reason: Mutex<Option<String>>,
 }
 
 impl StreamLifecycleListener for RecordingLifecycleObserver {
@@ -981,6 +984,12 @@ impl StreamLifecycleListener for RecordingLifecycleObserver {
     fn on_stream_reconnected(&self, endpoint: &str, _attempt: u32) {
         self.reconnected.fetch_add(1, Ordering::SeqCst);
         *self.last_endpoint.lock() = Some(endpoint.to_string());
+    }
+
+    fn on_stream_fault(&self, endpoint: &str, reason: &str) {
+        self.faulted.fetch_add(1, Ordering::SeqCst);
+        *self.last_endpoint.lock() = Some(endpoint.to_string());
+        *self.last_fault_reason.lock() = Some(reason.to_string());
     }
 }
 
@@ -1465,6 +1474,7 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
     client.disconnect().await.expect("disconnect");
     assert!(client.is_disconnected());
     assert_eq!(observer.disconnected.load(Ordering::SeqCst), 1);
+    assert_eq!(observer.faulted.load(Ordering::SeqCst), 0);
 
     cal_server.await.expect("calendar server completed cleanly");
     ch_server.abort();
@@ -2001,6 +2011,7 @@ async fn test_datainfra_data_client_ephemeral_tcp_kafka_broker_e2e_async_streami
     assert!(client.is_disconnected());
     assert!(!client.is_consumer_task_running());
     assert_eq!(observer.disconnected.load(Ordering::SeqCst), 1);
+    assert_eq!(observer.faulted.load(Ordering::SeqCst), 0);
     assert_eq!(
         observer.last_disconnect_reason.lock().as_deref(),
         Some("client disconnect")
@@ -2502,4 +2513,176 @@ async fn test_ticket02_warmup_filters_unclosed_15m_1h_1d_bars_and_sql_views_guar
     }
 
     ch_server.abort();
+}
+
+#[derive(Debug, Default)]
+struct FailingKafkaPayloadSource;
+
+#[async_trait]
+impl KafkaPayloadSource for FailingKafkaPayloadSource {
+    async fn next_frame(&self) -> DataInfraResult<Option<KafkaPayloadFrame>> {
+        Err(DataInfraError::Transport(
+            "injected kafka read fault".to_string(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_w2_02c1_kafka_fault_escalates_and_graceful_disconnect_or_reset_does_not_fault() {
+    // 1. Spin up ephemeral calendar-service HTTP listener returning 200 OK RTH open (for 2 connect calls).
+    let cal_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral calendar-service listener");
+    let cal_addr = cal_listener.local_addr().unwrap();
+
+    let cal_server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = cal_listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            assert!(req.contains("/v1/calendar/session-status"));
+            write_http_response(
+                &mut socket,
+                "200 OK",
+                "application/json",
+                br#"{
+                    "market": "US_EQUITY",
+                    "queried_at_utc": 1777900000,
+                    "trading_date": "2026-05-04",
+                    "is_trading_day": true,
+                    "is_rth_open": true,
+                    "rth_open_utc": 1777896600,
+                    "rth_close_utc": 1777920000,
+                    "is_early_close": false,
+                    "next_rth_open_utc": 1777983000,
+                    "source": "ALPACA"
+                }"#,
+            )
+            .await;
+        }
+    });
+
+    // 2. Kafka consumer Err(e) -> notify_fault -> on_stream_fault -> FaultEscalatingStreamListener
+    //    invokes StreamFaultCallback asynchronously without blocking Tokio I/O.
+    let fault_calls = Arc::new(AtomicUsize::new(0));
+    let recorded_fault: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let fault_notify = Arc::new(tokio::sync::Notify::new());
+
+    let fault_calls_cb = Arc::clone(&fault_calls);
+    let recorded_fault_cb = Arc::clone(&recorded_fault);
+    let fault_notify_cb = Arc::clone(&fault_notify);
+    let cb = StreamFaultCallback(Arc::new(move |endpoint, reason| {
+        fault_calls_cb.fetch_add(1, Ordering::SeqCst);
+        *recorded_fault_cb.lock() = Some((endpoint.to_string(), reason.to_string()));
+        fault_notify_cb.notify_one();
+    }));
+
+    // Verify FaultEscalatingStreamListener directly does not escalate on_stream_disconnected
+    let direct_calls = Arc::new(AtomicUsize::new(0));
+    let direct_calls_cb = Arc::clone(&direct_calls);
+    let direct_listener = FaultEscalatingStreamListener::new(StreamFaultCallback(Arc::new(
+        move |_ep, _rsn| {
+            direct_calls_cb.fetch_add(1, Ordering::SeqCst);
+        },
+    )));
+    direct_listener.on_stream_connected("127.0.0.1:9092");
+    direct_listener.on_stream_disconnected("127.0.0.1:9092", "client disconnect");
+    tokio::task::yield_now().await;
+    assert_eq!(direct_calls.load(Ordering::SeqCst), 0);
+
+    let cfg_fault = make_test_config(
+        "http://127.0.0.1:8123",
+        &format!("http://{cal_addr}"),
+        "ALPACA",
+    )
+    .with_stream_fault_callback(Some(cb));
+    let expected_endpoint = cfg_fault.kafka_brokers[0].clone();
+
+    let mut fault_client = DataInfraDataClient::with_transports(
+        ClientId::from("DATAINFRA-W202C1-FAULT"),
+        cfg_fault.clone(),
+        Arc::new(HttpClickHouseArrowTransport::new(cfg_fault.clone()).unwrap()),
+        CalendarSessionGate::from_config(&cfg_fault).unwrap(),
+        None,
+    )
+    .expect("construct DataInfraDataClient with stream_fault_callback")
+    .with_kafka_source(Arc::new(FailingKafkaPayloadSource));
+
+    fault_client
+        .connect()
+        .await
+        .expect("connect fault_client");
+
+    tokio::time::timeout(Duration::from_secs(3), fault_notify.notified())
+        .await
+        .expect("timed out waiting for non-blocking StreamFaultCallback");
+
+    assert_eq!(fault_calls.load(Ordering::SeqCst), 1);
+    let (ep, rsn) = recorded_fault
+        .lock()
+        .clone()
+        .expect("fault callback payload recorded");
+    assert_eq!(ep, expected_endpoint);
+    assert!(
+        rsn.contains("injected kafka read fault"),
+        "expected fault reason to propagate, got: {rsn}"
+    );
+
+    fault_client
+        .disconnect()
+        .await
+        .expect("disconnect fault_client");
+
+    // 3. Graceful disconnect() / reset() must ONLY notify on_stream_disconnected, never on_stream_fault.
+    let clean_fault_calls = Arc::new(AtomicUsize::new(0));
+    let clean_fault_calls_cb = Arc::clone(&clean_fault_calls);
+    let clean_cb = StreamFaultCallback(Arc::new(move |_ep, _rsn| {
+        clean_fault_calls_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    let cfg_clean = make_test_config(
+        "http://127.0.0.1:8123",
+        &format!("http://{cal_addr}"),
+        "ALPACA",
+    )
+    .with_stream_fault_callback(Some(clean_cb));
+
+    let mut clean_client = DataInfraDataClient::with_transports(
+        ClientId::from("DATAINFRA-W202C1-CLEAN"),
+        cfg_clean.clone(),
+        Arc::new(HttpClickHouseArrowTransport::new(cfg_clean.clone()).unwrap()),
+        CalendarSessionGate::from_config(&cfg_clean).unwrap(),
+        None,
+    )
+    .expect("construct clean DataInfraDataClient")
+    .with_kafka_source(Arc::new(IdleKafkaPayloadSource));
+
+    clean_client
+        .connect()
+        .await
+        .expect("connect clean_client");
+    clean_client
+        .disconnect()
+        .await
+        .expect("graceful disconnect");
+    clean_client.reset().expect("graceful reset");
+
+    tokio::task::yield_now().await;
+    assert_eq!(
+        clean_fault_calls.load(Ordering::SeqCst),
+        0,
+        "graceful disconnect/reset must never trigger on_stream_fault"
+    );
+
+    // Also verify RecordingLifecycleObserver observes disconnect without fault on graceful reset/disconnect
+    let observer = Arc::new(RecordingLifecycleObserver::default());
+    let coordinator = nautilus_datainfra::KafkaStreamSessionCoordinator::new(
+        "kafka://127.0.0.1:9092",
+        nautilus_datainfra::CanonicalStreamDecoder::new("ALPACA", 2, 0, 128),
+        observer.clone(),
+    );
+    coordinator.notify_connected();
+    coordinator.notify_disconnected("graceful reset");
+    assert_eq!(observer.disconnected.load(Ordering::SeqCst), 1);
+    assert_eq!(observer.faulted.load(Ordering::SeqCst), 0);
+
+    cal_server.await.expect("calendar server completed cleanly");
 }
