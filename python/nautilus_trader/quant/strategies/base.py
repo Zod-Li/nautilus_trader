@@ -2203,6 +2203,28 @@ class BaseArchetypeStrategy(Strategy):
             if is_primary:
                 self._instrument_halted = halted
 
+    @staticmethod
+    def _extract_bar_ts_ns(bar: Bar) -> int:
+        raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
+        raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
+        return raw_ts_event if raw_ts_event > 0 else raw_ts_init
+
+    def _bar_instrument_id(self, bar: Bar) -> InstrumentId:
+        if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id"):
+            return bar.bar_type.instrument_id
+        return self._archetype_config.instrument_id
+
+    def _extract_valid_bar_ohlc(self, bar: Bar, target_inst: InstrumentId) -> tuple[float, float, float, float] | None:
+        bar_open_val = float(bar.open.as_double()) if hasattr(bar, "open") else float(bar.close.as_double())
+        bar_high_val, bar_low_val, close_px = float(bar.high.as_double()), float(bar.low.as_double()), float(bar.close.as_double())
+        if not all(math.isfinite(p) and p > 0.0 for p in (bar_open_val, bar_high_val, bar_low_val, close_px)) or bar_high_val < bar_low_val:
+            logger.warning(
+                "Skipping malformed bar in stop/take-profit check for %s: OHLC=(%s, %s, %s, %s)",
+                target_inst, bar_open_val, bar_high_val, bar_low_val, close_px,
+            )
+            return None
+        return bar_open_val, bar_high_val, bar_low_val, close_px
+
     def _check_and_execute_take_profit_or_corrected_stop(
         self,
         bar: Bar,
@@ -2212,42 +2234,19 @@ class BaseArchetypeStrategy(Strategy):
     ) -> bool:
         if self._in_warmup:
             return False
-        target_inst = (
-            bar.bar_type.instrument_id
-            if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id")
-            else self._archetype_config.instrument_id
-        )
-        is_primary_bar = not hasattr(bar, "bar_type") or bar.bar_type == self._archetype_config.bar_type
-        raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
-        raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
-        bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
-        bar_open_val = float(bar.open.as_double()) if hasattr(bar, "open") else float(bar.close.as_double())
-        bar_high_val, bar_low_val, close_px = (
-            float(bar.high.as_double()),
-            float(bar.low.as_double()),
-            float(bar.close.as_double()),
-        )
-        if (
-            not all(math.isfinite(p) and p > 0.0 for p in (bar_open_val, bar_high_val, bar_low_val, close_px))
-            or bar_high_val < bar_low_val
-        ):
-            logger.warning(
-                "Skipping malformed bar in stop/take-profit check for %s: OHLC=(%s, %s, %s, %s)",
-                target_inst,
-                bar_open_val,
-                bar_high_val,
-                bar_low_val,
-                close_px,
-            )
+        target_inst = self._bar_instrument_id(bar)
+        ohlc = self._extract_valid_bar_ohlc(bar, target_inst)
+        if ohlc is None:
             return False
+        is_primary_bar = not hasattr(bar, "bar_type") or bar.bar_type == self._archetype_config.bar_type
         stream_kind = BarStreamKind.PRIMARY if is_primary_bar else BarStreamKind.EXECUTION
         raw_high_px, raw_low_px = self._feature_window.current_raw_extremes(bar, stream_kind=stream_kind)
         step_ns = resolve_bar_protection_step_ns(bar, self._archetype_config.entry_policy, stream_kind)
         scope = StopProtectionScope.STOP_AND_TAKE_PROFIT if include_stop_check else StopProtectionScope.TAKE_PROFIT_ONLY
         req = BarProtectionCheckInput(
             instrument_id=target_inst,
-            bar_ts_ns=bar_ts,
-            close_px=close_px,
+            bar_ts_ns=self._extract_bar_ts_ns(bar),
+            close_px=ohlc[3],
             raw_high_px=raw_high_px,
             raw_low_px=raw_low_px,
             stop_reason_tag=stop_reason_tag,
@@ -2278,91 +2277,73 @@ class BaseArchetypeStrategy(Strategy):
         """Evaluates `1m` execution bars for armed `HYBRID_15M_1M_BREAKOUT` / `INTRADAY_AVWAP_PULLBACK` entries."""
         self._entry_dispatcher.evaluate_execution_bar(bar)
 
+    def _is_halted_and_flat(self, target_inst: InstrumentId) -> bool:
+        return (
+            self._is_instrument_halted(target_inst)
+            and self._open_position_signed_qty(target_inst) == Decimal(0)
+            and self._current_position_qty(target_inst) <= 0.0
+        )
+
+    def _run_bar_protection_and_ratchet(self, bar: Bar) -> bool:
+        if self._check_and_execute_pending_thesis_exit(bar):
+            return True
+        if self._check_and_execute_take_profit_or_corrected_stop(bar, include_stop_check=True, stop_reason_tag=None):
+            return True
+        self._update_daily_atr_chandelier_ratchet(bar)
+        return False
+
+    def _handle_corrected_primary_bar(self, bar: Bar, outcome: BarIngestionOutcome) -> None:
+        bar_ts = self._extract_bar_ts_ns(bar)
+        if (
+            outcome is BarIngestionOutcome.CORRECTED_EXISTING
+            and not self._in_warmup
+            and bar_ts > 0
+            and bar_ts == self._feature_window.last_bar_ts_ns
+        ):
+            self._check_and_execute_take_profit_or_corrected_stop(
+                bar, include_stop_check=True, stop_reason_tag="CORRECTED_BAR_STOP_EXIT"
+            )
+
+    def _handle_primary_bar(self, bar: Bar) -> None:
+        if hasattr(bar, "high") and hasattr(bar, "low") and hasattr(bar, "close"):
+            outcome = self._record_primary_bar(bar)
+            if outcome is not BarIngestionOutcome.APPENDED:
+                self._handle_corrected_primary_bar(bar, outcome)
+                return
+            if self._in_warmup:
+                self.evaluate_primary_bar(bar)
+                return
+            if self._run_bar_protection_and_ratchet(bar):
+                return
+        if self._is_halted_and_flat(self._bar_instrument_id(bar)):
+            return
+        if self._entry_dispatcher.is_entry_past_valid_until(self._extract_bar_ts_ns(bar)):
+            self._entry_dispatcher.clear_armed_signal()
+        self.evaluate_primary_bar(bar)
+
+    def _handle_execution_bar(self, bar: Bar) -> None:
+        if not self._feature_window.ingest_execution_bar(bar) or self._in_warmup:
+            return
+        if self._is_owner_thread():
+            self._flush_cross_thread_orders()
+        bar_ts = self._extract_bar_ts_ns(bar)
+        self._expire_stale_unfilled_entry_orders(now_ts_ns=bar_ts)
+        if self._run_bar_protection_and_ratchet(bar) or self._is_halted_and_flat(self._bar_instrument_id(bar)):
+            return
+        if self._entry_dispatcher.is_entry_past_valid_until(bar_ts):
+            self._entry_dispatcher.clear_armed_signal()
+            return
+        self.evaluate_execution_bar(bar)
+
     def on_bar(self, bar: Bar) -> None:
         if not hasattr(bar, "bar_type"):
             return
-        exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
         if bar.bar_type == self._archetype_config.bar_type:
-            if hasattr(bar, "high") and hasattr(bar, "low") and hasattr(bar, "close"):
-                outcome = self._record_primary_bar(bar)
-                if outcome is not BarIngestionOutcome.APPENDED:
-                    raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
-                    raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
-                    bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
-                    if (
-                        outcome is BarIngestionOutcome.CORRECTED_EXISTING
-                        and not self._in_warmup
-                        and bar_ts > 0
-                        and bar_ts == self._feature_window.last_bar_ts_ns
-                    ):
-                        self._check_and_execute_take_profit_or_corrected_stop(
-                            bar,
-                            include_stop_check=True,
-                            stop_reason_tag="CORRECTED_BAR_STOP_EXIT",
-                        )
-                    return
-                if self._in_warmup:
-                    self.evaluate_primary_bar(bar)
-                    return
-                if self._check_and_execute_pending_thesis_exit(bar):
-                    return
-                if self._check_and_execute_take_profit_or_corrected_stop(
-                    bar,
-                    include_stop_check=True,
-                    stop_reason_tag=None,
-                ):
-                    return
-                self._update_daily_atr_chandelier_ratchet(bar)
-            target_inst = (
-                bar.bar_type.instrument_id
-                if hasattr(bar.bar_type, "instrument_id")
-                else self._archetype_config.instrument_id
-            )
-            if (
-                self._is_instrument_halted(target_inst)
-                and self._open_position_signed_qty(target_inst) == Decimal(0)
-                and self._current_position_qty(target_inst) <= 0.0
-            ):
-                return
-            bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
-            if self._entry_dispatcher.is_entry_past_valid_until(bar_ts):
-                self._entry_dispatcher.clear_armed_signal()
-            self.evaluate_primary_bar(bar)
+            self._handle_primary_bar(bar)
             return
-
+        exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
         if exec_bar_type is not None and bar.bar_type == exec_bar_type:
-            if not self._feature_window.ingest_execution_bar(bar):
-                return
-            raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
-            raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
-            bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
-            if self._in_warmup:
-                return
-            if self._is_owner_thread():
-                self._flush_cross_thread_orders()
-            self._expire_stale_unfilled_entry_orders(now_ts_ns=bar_ts)
-            if self._check_and_execute_pending_thesis_exit(bar):
-                return
-            if self._check_and_execute_take_profit_or_corrected_stop(
-                bar, include_stop_check=True, stop_reason_tag=None
-            ):
-                return
-            self._update_daily_atr_chandelier_ratchet(bar)
-            target_inst = (
-                bar.bar_type.instrument_id
-                if hasattr(bar.bar_type, "instrument_id")
-                else self._archetype_config.instrument_id
-            )
-            if (
-                self._is_instrument_halted(target_inst)
-                and self._open_position_signed_qty(target_inst) == Decimal(0)
-                and self._current_position_qty(target_inst) <= 0.0
-            ):
-                return
-            if self._entry_dispatcher.is_entry_past_valid_until(bar_ts):
-                self._entry_dispatcher.clear_armed_signal()
-                return
-            self.evaluate_execution_bar(bar)
+            self._handle_execution_bar(bar)
 
     def _has_explicit_plan_atr(self) -> bool:
         return self._feature_window.has_explicit_plan_atr()
