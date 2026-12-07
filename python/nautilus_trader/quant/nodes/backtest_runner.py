@@ -79,6 +79,7 @@ from nautilus_trader.model import Venue
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionHydrator
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
+from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePolicy
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
@@ -1196,6 +1197,11 @@ class IsomorphicBacktestRunner:
                 submit_protective_stop=submit_protective_stop, execution_delay_bars=execution_delay_bars,
             )
             strategy.bind_telemetry_actor(telemetry_actor)
+            strategy.set_reentry_lifecycle_policy(
+                ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED
+                if is_single_entry_window(cloned_primary)
+                else ReentryLifecyclePolicy.MULTI_CYCLE_REANCHOR
+            )
             _bind_held_session_hydrator_for_bars(strategy, engine_bar_list)
             if has_raw_divergence and hasattr(strategy, "bind_dual_track_bar_extremes"):
                 strategy.bind_dual_track_bar_extremes(cleaned_by_ts_ns=cleaned_by_ts_ns, raw_by_ts_ns=raw_by_ts_ns)
@@ -1219,15 +1225,8 @@ class IsomorphicBacktestRunner:
                 engine_slippage_active=engine_slippage_active,
             )
         finally:
-            if strategy is not None:
-                if hasattr(strategy, "_telemetry_actor_ref"):
-                    strategy._telemetry_actor_ref = None
-                if hasattr(strategy, "_cached_order_factory"):
-                    strategy._cached_order_factory = None
-                if hasattr(strategy, "_cached_clock"):
-                    strategy._cached_clock = None
-                if hasattr(strategy, "_warmup_loader"):
-                    strategy._warmup_loader = None
+            if strategy is not None and hasattr(strategy, "release_runtime_handles"):
+                strategy.release_runtime_handles()
             if collared_twap is not None:
                 collared_twap._schedules_by_primary.clear()
                 collared_twap._primary_by_child.clear()

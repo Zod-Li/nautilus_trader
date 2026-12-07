@@ -44,6 +44,7 @@ from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PendingStopModify
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
+from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePolicy
 from nautilus_trader.quant.contracts.execution_seams import StopModifyAckOutcome
 from nautilus_trader.quant.contracts.execution_seams import StopModifyAckResult
 from nautilus_trader.quant.contracts.execution_seams import StopModifyRollbackResult
@@ -267,7 +268,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             resolved_spec = ExecutionSpec.from_dict(
                 execution_spec, default_bar_timeframe=self.bar_timeframe
             )
-        self._execution_spec: ExecutionSpec = resolved_spec
+        self._execution_spec, self.reentry_lifecycle_policy = resolved_spec, ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED
 
         if exec_algorithm_id is None:
             self.exec_algorithm_id: ExecAlgorithmId | None = None
@@ -368,9 +369,7 @@ class BaseArchetypeStrategy(Strategy):
         super().__init__(config)
         self._owner_thread_id: int = threading.get_ident()
         self._archetype_config = config
-        self._risk_envelope: PlanRiskEnvelope | None = getattr(
-            config, "_plan_risk_envelope", None
-        )
+        self._risk_envelope: PlanRiskEnvelope | None = getattr(config, "_plan_risk_envelope", None)
         self._highs: List[float] = []
         self._lows: List[float] = []
         self._raw_highs: List[float] = []
@@ -470,6 +469,7 @@ class BaseArchetypeStrategy(Strategy):
             host=self, governance=self._governance
         )
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+        self._reentry_lifecycle_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy(getattr(config, "reentry_lifecycle_policy", ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED))
 
     @property
     def _pending_safe_exits(self) -> Mapping[str, SafeExitSpec]:
@@ -1248,9 +1248,58 @@ class BaseArchetypeStrategy(Strategy):
             clock_obj = self._cached_clock
         return clock_obj
 
-    def open_position_signed_qty(self, instrument_id: InstrumentId) -> Decimal:
+    def open_position_signed_qty(self, instrument_id: InstrumentId | None = None) -> Decimal:
         """`SafeExitHostPort`: return signed open position quantity in cache or ledger."""
         return self._open_position_signed_qty(instrument_id)
+
+    def symbol_root(self, instrument_id: InstrumentId | None = None) -> str:
+        """Return uppercase root symbol for `instrument_id` or strategy primary instrument."""
+        return self._symbol_from_instrument_id(instrument_id)
+
+    def mark_instrument_halted(self, instrument_id: InstrumentId | None = None) -> None:
+        """Mark the strategy (and optional `instrument_id`) halted against new entries."""
+        self._instrument_halted = True
+        if instrument_id is not None:
+            self._halted_by_inst[str(instrument_id)] = True
+
+    def bind_owner_thread(self, thread_id: int | None = None) -> None:
+        """Bind strategy owner thread identifier to current or explicit thread ID."""
+        self._owner_thread_id = threading.get_ident() if thread_id is None else int(thread_id)
+
+    def is_owner_thread(self) -> bool:
+        """Return True when called on the bound strategy owner thread."""
+        return self._is_owner_thread()
+
+    def owner_loop(self) -> Any | None:
+        """Return cached asyncio event loop captured during `on_start`, if any."""
+        return getattr(self, "_owner_loop", None)
+
+    def flush_cross_thread_orders(self) -> None:
+        """Flush queued cross-thread submit and cancel commands on the owner thread."""
+        self._flush_cross_thread_orders()
+
+    def get_open_protective_stop_orders(self, instrument_id: InstrumentId | None = None) -> tuple[Any, ...]:
+        """Return currently open/in-flight protective stop orders for `instrument_id`."""
+        return tuple(self._get_open_protective_stop_orders(instrument_id))
+
+    def current_tightest_stop_price(self, instrument_id: InstrumentId | None = None) -> Decimal | None:
+        """Return tightest active/planned protective stop price for `instrument_id`."""
+        return self._current_tightest_stop_price(instrument_id)
+
+    def reentry_lifecycle_policy(self) -> ReentryLifecyclePolicy:
+        """Return configured post-flat reentry lifecycle policy (`ProtectiveStopHostPort`)."""
+        return self._reentry_lifecycle_policy
+
+    def set_reentry_lifecycle_policy(self, policy: ReentryLifecyclePolicy) -> None:
+        """Update configured post-flat reentry lifecycle policy."""
+        self._reentry_lifecycle_policy = ReentryLifecyclePolicy(policy)
+
+    def release_runtime_handles(self) -> None:
+        """Release external actor, order-factory, clock, and warmup-loader references on teardown."""
+        self.bind_telemetry_actor(None)
+        self._cached_order_factory = None
+        self._cached_clock = None
+        self._warmup_loader = None
 
     def lookup_order_status(self, cid: str) -> tuple[str, Decimal]:
         """`SafeExitHostPort`: return `(normalized_status, filled_qty)` from cache."""

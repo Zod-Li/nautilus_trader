@@ -1872,7 +1872,7 @@ class NautilusLiveNodeAssembler:
                 if inst_status == "DEGRADED_CACHED_INSTRUMENT" and co_status != "THESIS_INVALIDATED_EXIT":
                     strategy.enter_carry_over_exit_only_mode()
                 elif inst_status == "VENUE_HALTED_FROZEN":
-                    strategy._instrument_halted = True
+                    strategy.mark_instrument_halted()
                     if co_status != "THESIS_INVALIDATED_EXIT":
                         strategy.enter_carry_over_exit_only_mode()
                 self._mount_built_strategy(node, strategy, item.symbol, pg_backend)
@@ -2038,13 +2038,20 @@ def build_intraday_catalyst_defense_for_bundle(
                     continue
         return None
 
+    def _resolve_strategy_owner_loop(rec_obj: Any, strategy: Any) -> Any:
+        rec_loop = getattr(rec_obj, "_event_loop", None) if rec_obj is not None else None
+        if rec_loop is not None:
+            return rec_loop
+        loop_fn = getattr(strategy, "owner_loop", None)
+        return loop_fn() if callable(loop_fn) else None
+
     def _run_on_owner_thread(
         strategy: Any,
         owner_fn: Callable[[], Any],
         timeout_secs: float = 2.0,
     ) -> Tuple[bool, Any]:
         rec = weak_reconciler() if weak_reconciler is not None else None
-        is_owner_fn = getattr(strategy, "_is_owner_thread", None)
+        is_owner_fn = getattr(strategy, "is_owner_thread", None)
         is_owner = (
             bool(is_owner_fn())
             if callable(is_owner_fn)
@@ -2052,9 +2059,7 @@ def build_intraday_catalyst_defense_for_bundle(
         )
         if is_owner:
             return True, owner_fn()
-        owner_loop = (
-            getattr(rec, "_event_loop", None) if rec is not None else None
-        ) or getattr(strategy, "_owner_loop", None)
+        owner_loop = _resolve_strategy_owner_loop(rec, strategy)
         if (
             owner_loop is not None
             and not owner_loop.is_closed()
@@ -2086,13 +2091,8 @@ def build_intraday_catalyst_defense_for_bundle(
                     cache_qty = None
                 if cache_qty is not None:
                     return cache_qty
-            open_qty_fn = getattr(strategy, "_open_position_signed_qty", None)
-            if callable(open_qty_fn):
-                return _to_decimal(open_qty_fn(), "0")
-            tracked = getattr(strategy, "_tracked_signed_qty_by_inst", None)
-            if isinstance(tracked, Mapping) and inst_id is not None:
-                return _to_decimal(tracked.get(str(inst_id), Decimal(0)), "0")
-            return Decimal(0)
+            open_qty_fn = getattr(strategy, "open_position_signed_qty", None)
+            return _to_decimal(open_qty_fn(), "0") if callable(open_qty_fn) else Decimal(0)
 
         try:
             executed, result = _run_on_owner_thread(strategy, _read_on_owner_thread, timeout_secs=1.0)
@@ -2101,13 +2101,8 @@ def build_intraday_catalyst_defense_for_bundle(
         except Exception:
             pass
 
-        open_qty_fn = getattr(strategy, "_open_position_signed_qty", None)
-        if callable(open_qty_fn):
-            return _to_decimal(open_qty_fn(), "0")
-        tracked = getattr(strategy, "_tracked_signed_qty_by_inst", None)
-        if isinstance(tracked, Mapping) and inst_id is not None:
-            return _to_decimal(tracked.get(str(inst_id), Decimal(0)), "0")
-        return Decimal(0)
+        open_qty_fn = getattr(strategy, "open_position_signed_qty", None)
+        return _to_decimal(open_qty_fn(), "0") if callable(open_qty_fn) else Decimal(0)
 
     def _trigger_exit_on_owner_thread(strategy: Any, reason_tag: str) -> str | None:
         trigger_fn = getattr(strategy, "trigger_thesis_invalidated_exit", None)
@@ -2351,10 +2346,10 @@ class DailyPlanReconciler:
         self._start_strategy_if_running(trader, strat, sym, dsn)
 
     def _mount_strategy_on_node(self, strat: BaseArchetypeStrategy) -> None:
-        strat._owner_thread_id = threading.get_ident()
+        strat.bind_owner_thread()
         if self._node is None:
             return
-        sym = strat._symbol_from_instrument_id() if hasattr(strat, "_symbol_from_instrument_id") else str(getattr(strat, "id", strat))
+        sym = strat.symbol_root() if hasattr(strat, "symbol_root") else str(getattr(strat, "id", strat))
         dsn = getattr(self._assembler, "dsn", None)
         trader = getattr(self._node, "trader", None)
         if trader is not None:
@@ -2387,12 +2382,12 @@ class DailyPlanReconciler:
         dsn = getattr(self._assembler, "dsn", None)
         for sym, strat in list(self._strategies_by_symbol.items()):
             if self._is_owner_thread():
-                strat._owner_thread_id = threading.get_ident()
-            if hasattr(strat, "_is_owner_thread") and strat._is_owner_thread():
+                strat.bind_owner_thread()
+            if hasattr(strat, "is_owner_thread") and strat.is_owner_thread():
                 try:
-                    strat._flush_cross_thread_orders()
-                    strat._open_position_signed_qty()
-                    strat._get_open_protective_stop_orders()
+                    strat.flush_cross_thread_orders()
+                    strat.open_position_signed_qty()
+                    strat.get_open_protective_stop_orders()
                 except Exception as exc:
                     _trip_critical_freeze(self._backend, dsn, "LIVE_NODE_FLUSH_CROSS_THREAD_FAILED", sym, str(exc))
                     raise
@@ -2612,7 +2607,7 @@ class DailyPlanReconciler:
                         and it.symbol in open_positions_by_symbol
                     ):
                         return _to_decimal(open_positions_by_symbol.get(it.symbol), "0") == Decimal(0)
-                    return strat_existing._open_position_signed_qty() == Decimal(0)
+                    return strat_existing.open_position_signed_qty() == Decimal(0)
 
                 need_warmup_items = [
                     it
@@ -2771,7 +2766,7 @@ class DailyPlanReconciler:
             # Determine open positions from T-1
             pos_by_symbol: Dict[str, Decimal] = {}
             for sym, strat in self._strategies_by_symbol.items():
-                signed_qty = strat._open_position_signed_qty()
+                signed_qty = strat.open_position_signed_qty()
                 if signed_qty != Decimal(0):
                     pos_by_symbol[sym] = signed_qty
 
@@ -2782,7 +2777,7 @@ class DailyPlanReconciler:
                     if qty_dec != Decimal(0):
                         pos_by_symbol[norm_sym] = qty_dec
                         strat = self._strategies_by_symbol.get(norm_sym)
-                        if strat is not None and strat._open_position_signed_qty() == Decimal(0):
+                        if strat is not None and strat.open_position_signed_qty() == Decimal(0):
                             strat.set_tracked_position_signed_qty(qty_dec)
                     else:
                         pos_by_symbol.pop(norm_sym, None)
@@ -2854,7 +2849,7 @@ class DailyPlanReconciler:
                         if inst_entry.status == "DEGRADED_CACHED_INSTRUMENT" and strat is not None:
                             strat.enter_carry_over_exit_only_mode()
                         elif inst_entry.status == "VENUE_HALTED_FROZEN" and strat is not None:
-                            strat._instrument_halted = True
+                            strat.mark_instrument_halted()
                             strat.enter_carry_over_exit_only_mode()
 
                     try:
@@ -2900,7 +2895,7 @@ class DailyPlanReconciler:
                         invalidated_item.risk_envelope.initial_stop_price
                     )
                     if strat is not None:
-                        eff_stop = strat._current_tightest_stop_price() or eff_stop
+                        eff_stop = strat.current_tightest_stop_price() or eff_stop
                         exit_cid = strat.trigger_thesis_invalidated_exit(
                             execute_immediately=execute_thesis_exits_immediately,
                             reason_tag="THESIS_INVALIDATED_EXIT",
@@ -2938,12 +2933,12 @@ class DailyPlanReconciler:
                         == new_item.risk_envelope.side
                     )
                     if can_reuse_strat:
-                        if strat._open_position_signed_qty() == Decimal(0):
+                        if strat.open_position_signed_qty() == Decimal(0):
                             strat.set_tracked_position_signed_qty(pos_qty)
                         renewed_env = strat.apply_renewed_plan_item(new_item)
                     else:
                         strat_tightest = (
-                            strat._current_tightest_stop_price()
+                            strat.current_tightest_stop_price()
                             if strat is not None
                             else None
                         )
@@ -2996,7 +2991,7 @@ class DailyPlanReconciler:
                         if inst_entry.status == "DEGRADED_CACHED_INSTRUMENT" and strat is not None:
                             strat.enter_carry_over_exit_only_mode()
                         elif inst_entry.status == "VENUE_HALTED_FROZEN" and strat is not None:
-                            strat._instrument_halted = True
+                            strat.mark_instrument_halted()
                             strat.enter_carry_over_exit_only_mode()
 
                     carried_reserved = max(new_item.filled_qty, abs(pos_qty))
@@ -3060,7 +3055,7 @@ class DailyPlanReconciler:
                         if inst_entry.status == "DEGRADED_CACHED_INSTRUMENT" and strat is not None:
                             strat.enter_carry_over_exit_only_mode()
                         elif inst_entry.status == "VENUE_HALTED_FROZEN" and strat is not None:
-                            strat._instrument_halted = True
+                            strat.mark_instrument_halted()
                             strat.enter_carry_over_exit_only_mode()
 
                     try:
@@ -3092,7 +3087,7 @@ class DailyPlanReconciler:
                     eff_stop = base_contract.risk_envelope.initial_stop_price
                     if strat is not None:
                         strat.enter_carry_over_exit_only_mode()
-                        tightest = strat._current_tightest_stop_price()
+                        tightest = strat.current_tightest_stop_price()
                         if tightest is not None and tightest > Decimal(0):
                             eff_stop = tightest
 
