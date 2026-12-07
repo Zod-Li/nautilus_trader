@@ -6,6 +6,7 @@ import logging
 import math
 import threading
 import time
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import date
@@ -13,6 +14,7 @@ from datetime import datetime
 from decimal import ROUND_CEILING
 from decimal import ROUND_FLOOR
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 from typing import Callable
 from typing import Dict
@@ -132,10 +134,264 @@ def _to_decimal(val: Any, default: str = "0") -> Decimal:
     return Decimal(token)
 
 
+class OrderPricingMode(str, Enum):
+    """Order entry pricing mode replacing `use_limit_orders: bool`."""
+
+    COLLARED_LIMIT = "COLLARED_LIMIT"
+    MARKET_NO_COLLAR = "MARKET_NO_COLLAR"
+
+
+class StrategyProtectiveStopPolicy(str, Enum):
+    """Automatic protective stop submission policy replacing `submit_protective_stop: bool`."""
+
+    REQUIRED = "REQUIRED"
+    DISABLED = "DISABLED"
+
+
+class ContingentOrderHandling(str, Enum):
+    """Contingent order handling policy matching Nautilus `StrategyConfig.manage_contingent_orders`."""
+
+    DISABLED = "DISABLED"
+    MANAGED = "MANAGED"
+
+
+class StrategyLogVerbosity(str, Enum):
+    """Strategy engine event/command logging mode replacing `log_events/log_commands: bool`."""
+
+    EVENTS_AND_COMMANDS = "EVENTS_AND_COMMANDS"
+    EVENTS_ONLY = "EVENTS_ONLY"
+    COMMANDS_ONLY = "COMMANDS_ONLY"
+    QUIET = "QUIET"
+
+
+def _coerce_plan_side(val: str | PlanSide) -> PlanSide:
+    return val if isinstance(val, PlanSide) else PlanSide(str(val).strip().lower())
+
+
+def _coerce_execution_spec(val: ExecutionSpec | Mapping[str, Any] | None, bar_timeframe: str) -> ExecutionSpec:
+    if isinstance(val, ExecutionSpec):
+        return val
+    if val is None:
+        return ExecutionSpec(bar_timeframe=bar_timeframe)
+    return ExecutionSpec.from_dict(val, default_bar_timeframe=bar_timeframe)
+
+
+def _coerce_exec_algo_id(val: str | ExecAlgorithmId | None) -> ExecAlgorithmId | None:
+    if val is None or isinstance(val, ExecAlgorithmId):
+        return val
+    clean = str(val).strip()
+    return ExecAlgorithmId(clean) if clean else None
+
+
+def _coerce_positive_atr(val: Decimal | float | str | None) -> Decimal | None:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        f_val = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(f_val) and f_val > 0.0):
+        return None
+    dec = _to_decimal(val, "0")
+    return dec if dec > Decimal(0) else None
+
+
+def _clean_opt_id(val: str | None) -> str | None:
+    if val is None:
+        return None
+    clean = str(val).strip()
+    return clean or None
+
+
+@dataclass(frozen=True, slots=True)
+class EntryPolicyConfig:
+    """Immutable VO 1: instrument, timeframe, empirical window, entry side, and execution spec."""
+
+    instrument_id: InstrumentId | str
+    archetype_id: StrategyArchetypeId = StrategyArchetypeId.TREND_MOMENTUM
+    bar_timeframe: str = "15m"
+    lookback_window: int = 30
+    fast_window: int = 5
+    slow_window: int = 20
+    entry_quantile_threshold: Decimal = Decimal("0.80")
+    exit_quantile_threshold: Decimal = Decimal("0.35")
+    trade_qty: Decimal = Decimal(100)
+    plan_side: PlanSide = PlanSide.LONG
+    pricing_mode: OrderPricingMode = OrderPricingMode.COLLARED_LIMIT
+    execution_delay_bars: int = 0
+    execution_spec: ExecutionSpec | None = None
+    exec_algorithm_id: ExecAlgorithmId | None = COLLARED_TWAP_EXEC_ALGORITHM_ID
+
+    def __post_init__(self) -> None:
+        inst_str = str(self.instrument_id).strip()
+        tf = str(self.bar_timeframe).strip()
+        qty_dec = _to_decimal(self.trade_qty, "100")
+        if not qty_dec.is_finite() or qty_dec <= Decimal(0):
+            raise ValueError(f"trade_qty must be > 0, got {qty_dec}")
+        arch = self.archetype_id if isinstance(self.archetype_id, StrategyArchetypeId) else StrategyArchetypeId(str(self.archetype_id).strip())
+        eq = _to_decimal(self.entry_quantile_threshold, "0.80")
+        xq = _to_decimal(self.exit_quantile_threshold, "0.35")
+        ArchetypeStrategyConfig(
+            archetype_id=arch,
+            instrument_id=inst_str,
+            bar_timeframe=tf,
+            lookback_window=int(self.lookback_window),
+            fast_window=int(self.fast_window),
+            slow_window=int(self.slow_window),
+            entry_quantile_threshold=eq,
+            exit_quantile_threshold=xq,
+            atr_stop_multiplier=Decimal("2.0"),
+        )
+        object.__setattr__(self, "instrument_id", InstrumentId.from_str(inst_str))
+        object.__setattr__(self, "archetype_id", arch)
+        object.__setattr__(self, "bar_timeframe", tf)
+        object.__setattr__(self, "lookback_window", int(self.lookback_window))
+        object.__setattr__(self, "fast_window", int(self.fast_window))
+        object.__setattr__(self, "slow_window", int(self.slow_window))
+        object.__setattr__(self, "entry_quantile_threshold", eq)
+        object.__setattr__(self, "exit_quantile_threshold", xq)
+        object.__setattr__(self, "trade_qty", qty_dec)
+        object.__setattr__(self, "plan_side", _coerce_plan_side(self.plan_side))
+        object.__setattr__(self, "pricing_mode", OrderPricingMode(self.pricing_mode))
+        object.__setattr__(self, "execution_delay_bars", max(0, int(self.execution_delay_bars)))
+        object.__setattr__(self, "execution_spec", _coerce_execution_spec(self.execution_spec, tf))
+        object.__setattr__(self, "exec_algorithm_id", _coerce_exec_algo_id(self.exec_algorithm_id))
+
+    @property
+    def bar_type(self) -> BarType:
+        return format_datainfra_bar_type(self.instrument_id, self.bar_timeframe)
+
+    @property
+    def execution_bar_timeframe(self) -> str:
+        return "1m"
+
+    @property
+    def execution_bar_type(self) -> BarType:
+        return format_datainfra_bar_type(self.instrument_id, "1m")
+
+    @property
+    def required_warmup_bars(self) -> int:
+        return required_warmup_bars(self.lookback_window)
+
+    @property
+    def use_limit_orders(self) -> bool:
+        return self.pricing_mode is OrderPricingMode.COLLARED_LIMIT
+
+    @property
+    def archetype_contract(self) -> ArchetypeStrategyConfig:
+        return ArchetypeStrategyConfig(
+            archetype_id=self.archetype_id,
+            instrument_id=str(self.instrument_id),
+            bar_timeframe=self.bar_timeframe,
+            lookback_window=self.lookback_window,
+            fast_window=self.fast_window,
+            slow_window=self.slow_window,
+            entry_quantile_threshold=self.entry_quantile_threshold,
+            exit_quantile_threshold=self.exit_quantile_threshold,
+            atr_stop_multiplier=Decimal("2.0"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StopRatchetConfig:
+    """Immutable VO 2: ATR stop multiplier, daily ATR anchor, plan envelope, stop & reentry policy."""
+
+    atr_stop_multiplier: Decimal = Decimal("2.0")
+    stop_policy: StrategyProtectiveStopPolicy = StrategyProtectiveStopPolicy.DISABLED
+    reentry_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED
+    daily_atr_14: Decimal | None = None
+    plan_risk_envelope: PlanRiskEnvelope | None = None
+    plan_item_id: str | None = None
+    plan_id: str | None = None
+
+    def __post_init__(self) -> None:
+        mult = _to_decimal(self.atr_stop_multiplier, "2.0")
+        if not mult.is_finite() or mult <= Decimal(0):
+            raise ValueError(f"atr_stop_multiplier must be > 0, got {mult}")
+        object.__setattr__(self, "atr_stop_multiplier", mult)
+        object.__setattr__(self, "stop_policy", StrategyProtectiveStopPolicy(self.stop_policy))
+        object.__setattr__(self, "reentry_policy", ReentryLifecyclePolicy(self.reentry_policy))
+        object.__setattr__(self, "daily_atr_14", _coerce_positive_atr(self.daily_atr_14))
+        object.__setattr__(self, "plan_item_id", _clean_opt_id(self.plan_item_id))
+        object.__setattr__(self, "plan_id", _clean_opt_id(self.plan_id))
+
+    @property
+    def submit_protective_stop(self) -> bool:
+        return self.stop_policy is StrategyProtectiveStopPolicy.REQUIRED
+
+    @property
+    def plan_initial_stop_price(self) -> Decimal | None:
+        return self.plan_risk_envelope.initial_stop_price if self.plan_risk_envelope is not None else None
+
+    @property
+    def plan_max_risk_budget_usd(self) -> Decimal | None:
+        return self.plan_risk_envelope.max_risk_budget_usd if self.plan_risk_envelope is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryStrategyConfig:
+    """Immutable VO 3: strategy identity, order tag, and engine logging verbosity."""
+
+    strategy_id: StrategyId | str | None = None
+    order_id_tag: str | None = None
+    contingent_handling: ContingentOrderHandling = ContingentOrderHandling.DISABLED
+    log_verbosity: StrategyLogVerbosity = StrategyLogVerbosity.EVENTS_AND_COMMANDS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "order_id_tag", _clean_opt_id(self.order_id_tag))
+        object.__setattr__(self, "contingent_handling", ContingentOrderHandling(self.contingent_handling))
+        object.__setattr__(self, "log_verbosity", StrategyLogVerbosity(self.log_verbosity))
+
+    @classmethod
+    def resolve_strategy_id(
+        cls,
+        archetype_id: StrategyArchetypeId,
+        strategy_id: str | StrategyId | None,
+        default_tag: str,
+    ) -> StrategyId:
+        if isinstance(strategy_id, StrategyId):
+            return strategy_id
+        raw_sid = str(strategy_id or "").strip()
+        if not raw_sid:
+            return StrategyId(f"{archetype_id.value}-{default_tag}")
+        if "-" in raw_sid:
+            return StrategyId(raw_sid)
+        if "_" in raw_sid:
+            head, tail = raw_sid.rsplit("_", 1)
+            if head and tail:
+                return StrategyId(f"{head}-{tail}")
+        return StrategyId(f"{raw_sid}-{default_tag}")
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyContractBuildOptions:
+    """Contract-level build options for `from_plan_item` and `strategies/registry.py`."""
+
+    pricing_mode: OrderPricingMode = OrderPricingMode.COLLARED_LIMIT
+    stop_policy: StrategyProtectiveStopPolicy = StrategyProtectiveStopPolicy.REQUIRED
+    execution_delay_bars: int = 0
+    reentry_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "pricing_mode", OrderPricingMode(self.pricing_mode))
+        object.__setattr__(self, "stop_policy", StrategyProtectiveStopPolicy(self.stop_policy))
+        object.__setattr__(self, "execution_delay_bars", max(0, int(self.execution_delay_bars)))
+        object.__setattr__(self, "reentry_policy", ReentryLifecyclePolicy(self.reentry_policy))
+
+
 class BaseArchetypeStrategyConfig(StrategyConfig):
     """Base `StrategyConfig` for pre-audited empirical-distribution-driven strategies."""
 
     ARCHETYPE_ID: StrategyArchetypeId = StrategyArchetypeId.TREND_MOMENTUM
+
+    @classmethod
+    def resolve_strategy_id(
+        cls,
+        strategy_id: str | StrategyId | None,
+        default_tag: str,
+    ) -> StrategyId:
+        """Resolve canonical Nautilus `StrategyId` for `cls.ARCHETYPE_ID`."""
+        return TelemetryStrategyConfig.resolve_strategy_id(cls.ARCHETYPE_ID, strategy_id, default_tag)
 
     @classmethod
     def _resolve_strategy_id(
@@ -143,18 +399,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         strategy_id: str | StrategyId | None,
         default_tag: str,
     ) -> StrategyId:
-        if isinstance(strategy_id, StrategyId):
-            return strategy_id
-        if strategy_id:
-            raw_sid = str(strategy_id).strip()
-            if "-" not in raw_sid:
-                if "_" in raw_sid:
-                    head, tail = raw_sid.rsplit("_", 1)
-                    raw_sid = f"{head}-{tail}" if head and tail else f"{raw_sid}-{default_tag}"
-                else:
-                    raw_sid = f"{raw_sid}-{default_tag}"
-            return StrategyId(raw_sid)
-        return StrategyId(f"{cls.ARCHETYPE_ID.value}-{default_tag}")
+        return TelemetryStrategyConfig.resolve_strategy_id(cls.ARCHETYPE_ID, strategy_id, default_tag)
 
     def __new__(
         cls,
@@ -304,6 +549,39 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
                 self._plan_daily_atr_14 = None
         else:
             self._plan_daily_atr_14 = None
+
+    @property
+    def entry_policy(self) -> EntryPolicyConfig:
+        """Return immutable `EntryPolicyConfig` view derived from this strategy config."""
+        return EntryPolicyConfig(
+            instrument_id=self.instrument_id,
+            archetype_id=self.ARCHETYPE_ID,
+            bar_timeframe=self.bar_timeframe,
+            lookback_window=self.lookback_window,
+            fast_window=self.fast_window,
+            slow_window=self.slow_window,
+            entry_quantile_threshold=self.entry_quantile_threshold,
+            exit_quantile_threshold=self.exit_quantile_threshold,
+            trade_qty=self.trade_qty,
+            plan_side=self.plan_side,
+            pricing_mode=OrderPricingMode.COLLARED_LIMIT if self.use_limit_orders else OrderPricingMode.MARKET_NO_COLLAR,
+            execution_delay_bars=self.execution_delay_bars,
+            execution_spec=self._execution_spec,
+            exec_algorithm_id=self.exec_algorithm_id,
+        )
+
+    @property
+    def stop_ratchet(self) -> StopRatchetConfig:
+        """Return immutable `StopRatchetConfig` view derived from this strategy config."""
+        return StopRatchetConfig(
+            atr_stop_multiplier=self.atr_stop_multiplier,
+            stop_policy=StrategyProtectiveStopPolicy.REQUIRED if self.submit_protective_stop else StrategyProtectiveStopPolicy.DISABLED,
+            reentry_policy=self.reentry_lifecycle_policy,
+            daily_atr_14=self._plan_daily_atr_14,
+            plan_risk_envelope=self._plan_risk_envelope,
+            plan_item_id=self._plan_item_id,
+            plan_id=self._plan_id,
+        )
 
     @property
     def required_warmup_bars(self) -> int:
