@@ -44,6 +44,7 @@ from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PendingStopModify
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
+from nautilus_trader.quant.contracts.execution_seams import PositionLifecycleKind
 from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePolicy
 from nautilus_trader.quant.contracts.execution_seams import StopModifyAckOutcome
 from nautilus_trader.quant.contracts.execution_seams import StopModifyAckResult
@@ -67,7 +68,6 @@ from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORD
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoList
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
-from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -4909,7 +4909,7 @@ class BaseArchetypeStrategy(Strategy):
             )
         )
 
-    def _on_order_terminal(self, event: Any, status_str: str) -> None:
+    def _on_order_terminal(self, event: Any, status_str: str, *, was_stop: bool | None = None) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
             return
@@ -4956,17 +4956,15 @@ class BaseArchetypeStrategy(Strategy):
         if dedup_key in self._processed_terminal_events:
             return
         self._processed_terminal_events.add(dedup_key)
-        was_protective_stop = self._is_tracked_protective_stop(cid)
+        was_protective_stop = self._stop_manager.is_tracked_stop(cid) if was_stop is None else was_stop
         removed_entry_inst_keys: List[str] = []
         if not parent_still_open:
             for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
                 if e_spec.get("cid") in (cid, base_cid):
                     self._active_entry_orders_by_inst.pop(e_inst_key, None)
                     removed_entry_inst_keys.append(e_inst_key)
-            self._pending_protective_stops.pop(cid, None)
-            if "-E" in cid:
-                self._pending_protective_stops.pop(base_cid, None)
-        self._remove_tracked_stop_cid(cid)
+            self._stop_manager.clear_pending_entry_stop(cid)
+        self._stop_manager.registry.remove_tracked_stop(cid, None, self)
         self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_CANCELED_OR_GONE)
         self._safe_exit_machine.on_exit_order_terminal_failure(cid, status_str)
         if (
@@ -4990,7 +4988,7 @@ class BaseArchetypeStrategy(Strategy):
                 term_inst_key not in self._active_entry_orders_by_inst
                 and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
                 and self._current_position_qty(term_inst) <= 0.0
-                and not self._pending_protective_stops
+                and not self._stop_manager.registry.has_pending_entry_stops()
             ):
                 self._trailing_stop_price = None
                 self._peak_favorable_price = None
@@ -5067,108 +5065,26 @@ class BaseArchetypeStrategy(Strategy):
             self._governance.end_safe_exit(sym)
         return exit_cid
 
-    def _handle_protective_stop_terminal_failure(self, event: Any, status_str: str) -> None:
+    def _handle_terminal_order_event(self, event: Any, status_str: str) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
-        t_meta = self._order_side_by_cid.get(cid)
-        target_inst = (
-            InstrumentId.from_str(t_meta[0])
-            if t_meta is not None
-            else self._archetype_config.instrument_id
-        )
-        is_protective_stop = self._is_tracked_protective_stop(cid)
         norm_status = str(status_str or "").strip().upper()
-        self._on_order_terminal(event, norm_status)
-        if is_protective_stop:
-            pos_qty = self._current_position_qty(target_inst)
-            if pos_qty > 0.0 or self._entry_filled_qty > 0.0:
-                self._exit_only_mode = True
-                sym = self._symbol_from_instrument_id(target_inst)
-                reason_msg = str(self._event_get(event, "reason", "UNKNOWN") or "UNKNOWN")
-                logger.error(
-                    "Protective stop order %s %s for %s while holding position (qty=%s, reason=%s); "
-                    "canceling open entries and triggering emergency fail-closed safe exit",
-                    cid,
-                    norm_status.lower(),
-                    target_inst,
-                    pos_qty or self._entry_filled_qty,
-                    reason_msg,
-                )
-                self._cancel_open_entry_orders_for_symbol(target_inst)
-                self._governance.begin_safe_exit(sym)
-                exit_cid = self._submit_exit(
-                    reason=f"PROTECTIVE_STOP_{norm_status}_FAIL_CLOSED",
-                    instrument_id=target_inst,
-                )
-                if not exit_cid and not self._safe_exit_machine.is_active_for(target_inst):
-                    self._governance.end_safe_exit(sym)
-                    self._invalidate_oco_emergency(
-                        sym=sym,
-                        cid=cid,
-                        reason=f"EMERGENCY_EXIT_FAILED_ON_STOP_{norm_status}:{cid}:{reason_msg}",
-                        alert_event_type="EMERGENCY_OCO_INVALIDATE_FAILED",
-                    )
+        was_stop = self._stop_manager.is_tracked_stop(cid)
+        if not (norm_status == "EXPIRED" and self._safe_exit_machine.is_pending_stop_cid(cid)):
+            self._stop_manager.on_order_terminal_failure(event, norm_status)
+        self._on_order_terminal(event, norm_status, was_stop=was_stop)
 
     def on_order_denied(self, event: Any) -> None:
-        self._handle_protective_stop_terminal_failure(event, "DENIED")
+        self._handle_terminal_order_event(event, "DENIED")
 
     def on_order_rejected(self, event: Any) -> None:
-        self._handle_protective_stop_terminal_failure(event, "REJECTED")
+        self._handle_terminal_order_event(event, "REJECTED")
 
     def on_order_canceled(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         self._cancel_tracker.mark_terminal_canceled(cid)
-        deferred_meta = self._deferred_protective_stop_by_cid.pop(cid, None) if cid else None
-        deferred_tuple = self._deferred_protective_stop_submission
-        primary_stop_cid = str(getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id) or "") if self._protective_stop_order_id is not None else ""
-        is_deferred_stop_cancel = deferred_meta is not None or (
-            deferred_tuple is not None
-            and (not cid or cid == primary_stop_cid or cid in self._stop_orders_by_cid or any(cid in cids for cids in self._active_protective_stops_by_inst.values()))
-        )
-        is_pending_safe_exit_stop = self._safe_exit_machine.is_pending_stop_cid(cid)
-        is_replaced_stop_cancel = False
-        if cid and cid in self._replaced_protective_stop_cids:
-            self._replaced_protective_stop_cids.discard(cid)
-            t_meta = self._order_side_by_cid.get(cid)
-            cancel_inst = (
-                InstrumentId.from_str(t_meta[0])
-                if t_meta is not None
-                else self._archetype_config.instrument_id
-            )
-            pos_flat = (
-                abs(self._open_position_signed_qty(cancel_inst)) <= Decimal(0)
-                and self._entry_filled_qty <= 0.0
-            )
-            has_live_replacement = any(
-                str(getattr(s, "client_order_id", "") or "") != cid
-                for s in self._get_open_protective_stop_orders(cancel_inst)
-            )
-            is_replaced_stop_cancel = pos_flat or has_live_replacement
-        is_unexpected_stop_cancel = (
-            bool(cid)
-            and not is_deferred_stop_cancel
-            and not is_pending_safe_exit_stop
-            and not is_replaced_stop_cancel
-            and self._is_tracked_protective_stop(cid)
-        )
-        if is_unexpected_stop_cancel:
-            self._handle_protective_stop_terminal_failure(event, "CANCELED")
-        else:
-            self._on_order_terminal(event, "CANCELED")
-        if is_deferred_stop_cancel:
-            consumed = self._consume_deferred_protective_stop_event(
-                cid=cid,
-                deferred_meta=deferred_meta,
-                deferred_tuple=deferred_tuple,
-            )
-            if consumed is not None:
-                target_inst, _target_qty, target_stop_px, parent_entry_cid = consumed
-                self._submit_deferred_replacement_stop(
-                    target_inst=target_inst,
-                    trigger_cid=cid,
-                    target_stop_px=target_stop_px,
-                    parent_entry_cid=parent_entry_cid,
-                    fail_reason_prefix="DEFERRED_STOP_REPLACE_SUBMISSION_FAILED",
-                )
+        was_stop = self._stop_manager.is_tracked_stop(cid)
+        self._stop_manager.on_order_canceled(event)
+        self._on_order_terminal(event, "CANCELED", was_stop=was_stop)
 
     def _is_exit_order_closed(self, cid: str, leaves_dec: Decimal | None) -> bool:
         if leaves_dec is not None and leaves_dec <= Decimal(0):
@@ -5234,151 +5150,29 @@ class BaseArchetypeStrategy(Strategy):
         completion = ExitOrderCompletionState.CLOSED_OR_EXHAUSTED if exit_closed else ExitOrderCompletionState.OPEN_PARTIAL
         urgency = StrategyExitUrgency.FAIL_CLOSED_FORCED if (self._thesis_invalidated or self._exit_only_mode) else StrategyExitUrgency.NORMAL
         self._safe_exit_machine.on_exit_order_fill(cid, completion, urgency)
-        if urgency is StrategyExitUrgency.NORMAL and exit_closed and self._should_submit_protective_stop():
-            rem_signed = self._open_position_signed_qty(matched_inst)
-            if rem_signed != Decimal(0):
-                self._cover_residual_after_normal_exit(cid, matched_inst, rem_signed, event)
+        if urgency is not StrategyExitUrgency.NORMAL or not exit_closed or not self._should_submit_protective_stop():
+            return
+        rem_signed = self._open_position_signed_qty(matched_inst)
+        if rem_signed != Decimal(0):
+            ev_px, ev_ts = self._extract_event_price_and_ts(event)
+            self._stop_manager.on_exit_residual_uncovered(matched_inst, rem_signed, ev_px, ev_ts)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
             return
-        reason_str = str(self._event_get(event, "reason", "") or "")
-        existing_stop = (
-            self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
-            or self._stop_orders_by_cid.get(cid)
-        )
-        cached_status = (
-            self._normalized_order_status(existing_stop) if existing_stop is not None else ""
-        )
-        effective_status = "FILLED" if cid in self._filled_order_ids else cached_status
         if self._safe_exit_machine.is_pending_stop_cid(cid):
-            fill_qty = _to_decimal(getattr(existing_stop, "filled_qty", 0), "0") if existing_stop is not None else Decimal(0)
-            self._safe_exit_machine.on_stop_cancel_rejected(cid, reason_str, effective_status, fill_qty)
+            reason_str = str(self._event_get(event, "reason", "") or "")
+            cached_status, filled_qty = self.lookup_order_status(cid)
+            effective_status = "FILLED" if cid in self._filled_order_ids else cached_status
+            self._safe_exit_machine.on_stop_cancel_rejected(cid, reason_str, effective_status, filled_qty)
             return
-
-        reason_lower = reason_str.lower()
-        is_filled = (
-            effective_status == "FILLED"
-            or "already filled" in reason_lower
-            or ("filled" in reason_lower and "not" not in reason_lower and "partial" not in reason_lower)
-        )
-        is_already_gone = (
-            effective_status in ("CANCELED", "EXPIRED", "REJECTED", "DENIED")
-            or any(
-                marker in reason_lower
-                for marker in (
-                    "without venueorderid", "not found", "404",
-                    "already cancel", "already expired", "already rejected",
-                )
-            )
-        )
-        deferred_meta = self._deferred_protective_stop_by_cid.pop(cid, None) if cid else None
-        deferred_tuple = self._deferred_protective_stop_submission
-        if deferred_meta is not None or (
-            deferred_tuple is not None and self._is_tracked_protective_stop(cid)
-        ):
-            target_inst = (
-                deferred_meta["instrument_id"]
-                if deferred_meta is not None
-                else self._archetype_config.instrument_id
-            )
-            if deferred_tuple is not None:
-                target_qty, target_stop_px = deferred_tuple
-            else:
-                target_qty = float(deferred_meta["target_qty"])
-                target_stop_px = float(deferred_meta["target_stop_px"])
-            sym = self._symbol_from_instrument_id(target_inst)
-            if is_already_gone and not is_filled:
-                self._remove_tracked_stop_cid(cid, target_inst)
-                consumed = self._consume_deferred_protective_stop_event(
-                    cid=cid,
-                    deferred_meta=deferred_meta,
-                    deferred_tuple=deferred_tuple,
-                )
-                if consumed is not None:
-                    c_inst, _c_qty, c_stop_px, c_parent_cid = consumed
-                    self._submit_deferred_replacement_stop(
-                        target_inst=c_inst,
-                        trigger_cid=cid,
-                        target_stop_px=c_stop_px,
-                        parent_entry_cid=c_parent_cid,
-                        fail_reason_prefix="DEFERRED_STOP_CANCEL_REJECTED_REPLACE_FAILED",
-                    )
-            elif not is_filled:
-                if deferred_meta is not None and isinstance(deferred_meta.get("pending_cids"), set):
-                    deferred_meta["pending_cids"].discard(cid)
-                    if not deferred_meta["pending_cids"]:
-                        self._deferred_protective_stop_groups.pop(str(target_inst), None)
-                        if not self._deferred_protective_stop_groups:
-                            self._deferred_protective_stop_submission = None
-                else:
-                    self._deferred_protective_stop_submission = None
-                # Cancel of the live protective stop was transiently rejected: order remains alive.
-                inst_key = str(target_inst)
-                active_list = self._active_protective_stops_by_inst.setdefault(inst_key, [])
-                if cid not in active_list:
-                    active_list.append(cid)
-                if existing_stop is not None:
-                    self._stop_orders_by_cid[cid] = existing_stop
-                pos_qty = self._current_position_qty(target_inst)
-                existing_qty = self._stop_qty_by_cid.get(
-                    cid,
-                    _to_decimal(getattr(existing_stop, "quantity", 0), "0")
-                    if existing_stop is not None
-                    else Decimal(f"{max(pos_qty, target_qty):.6f}"),
-                )
-                existing_px = self._stop_price_by_cid.get(cid, 0.0)
-                if existing_px <= 0.0 and existing_stop is not None:
-                    existing_px = self._extract_price_float(
-                        getattr(existing_stop, "trigger_price", None)
-                    )
-                if existing_px <= 0.0:
-                    existing_px = float(target_stop_px or self._stop_price or 0.0)
-                if existing_qty > Decimal(0) and existing_px > 0.0:
-                    self._notify_stop_leg_replaced(
-                        sym,
-                        cid,
-                        cid,
-                        new_covered_qty=existing_qty,
-                        stop_price=float(existing_px),
-                        status="ACTIVE",
-                    )
-                tick_f = float(self._resolve_tick_size(target_inst))
-                needs_resync = pos_qty > 0.0 and target_stop_px > 0.0 and (
-                    abs(float(existing_qty) - pos_qty) > 1e-6
-                    or abs(float(existing_px) - float(target_stop_px)) >= (tick_f * 0.5)
-                )
-                if needs_resync:
-                    if (
-                        existing_stop is not None
-                        and not self._is_stop_order_unconfirmed_submitted(existing_stop)
-                    ):
-                        mod_cid = self._apply_atomic_protective_stop_modify(
-                            existing_stop,
-                            target_qty=float(pos_qty),
-                            target_stop_px=float(target_stop_px),
-                            instrument_id=target_inst,
-                        )
-                        if not mod_cid:
-                            self._pending_protective_stop_sync = (
-                                float(pos_qty),
-                                float(target_stop_px),
-                            )
-                    else:
-                        self._pending_protective_stop_sync = (
-                            float(pos_qty),
-                            float(target_stop_px),
-                        )
+        self._stop_manager.on_order_cancel_rejected(event)
 
     def on_order_expired(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         self._cancel_tracker.mark_terminal_canceled(cid)
-        is_pending_safe_exit_stop = self._safe_exit_machine.is_pending_stop_cid(cid)
-        if is_pending_safe_exit_stop:
-            self._on_order_terminal(event, "EXPIRED")
-            return
-        self._handle_protective_stop_terminal_failure(event, "EXPIRED")
+        self._handle_terminal_order_event(event, "EXPIRED")
 
     def _sync_tracked_position_from_event(self, event: Any) -> None:
         inst_id = self._event_get(event, "instrument_id", None)
@@ -5405,15 +5199,11 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_position_opened(self, event: Any) -> None:
         self._sync_tracked_position_from_event(event)
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and event is not None and hasattr(actor, "on_position_opened"):
-            actor.on_position_opened(event)
+        self._governance.forward_position_event(PositionLifecycleKind.OPENED, event)
 
     def on_position_changed(self, event: Any) -> None:
         self._sync_tracked_position_from_event(event)
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and event is not None and hasattr(actor, "on_position_changed"):
-            actor.on_position_changed(event)
+        self._governance.forward_position_event(PositionLifecycleKind.CHANGED, event)
 
     def on_position_closed(self, event: Any) -> None:
         inst_id = self._event_get(event, "instrument_id", None)
@@ -5422,37 +5212,18 @@ class BaseArchetypeStrategy(Strategy):
         self._tracked_signed_qty_by_inst.pop(inst_key, None)
         self._safe_exit_machine.on_position_closed(target_inst)
         self._active_entry_orders_by_inst.pop(inst_key, None)
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and event is not None and hasattr(actor, "on_position_closed"):
-            actor.on_position_closed(event)
-        backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
-        if (
-            backend is not None
-            and getattr(backend, "reentry_policy", None) is ReentryPolicy.SINGLE_CYCLE
-            and (inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id))
-            and self._open_position_signed_qty(target_inst) == Decimal(0)
-        ):
-            self._exit_only_mode = True
-        if inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id):
-            if self._open_position_signed_qty(target_inst) == Decimal(0):
-                self._stop_price = None
-                inst_cids = list(self._active_protective_stops_by_inst.pop(str(target_inst), ()))
-                for old_scid in inst_cids:
-                    self._stop_orders_by_cid.pop(old_scid, None)
-                    self._stop_qty_by_cid.pop(old_scid, None)
-                    self._stop_price_by_cid.pop(old_scid, None)
-                    self._unconfirmed_stop_cids.discard(old_scid)
-                    self._stop_submitted_bar_seq_by_cid.pop(old_scid, None)
+        self._governance.forward_position_event(PositionLifecycleKind.CLOSED, event)
+        is_primary = inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id)
+        if is_primary and self._open_position_signed_qty(target_inst) == Decimal(0):
+            if self._reentry_lifecycle_policy is ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED:
+                self._exit_only_mode = True
+            self._stop_manager.on_position_closed(target_inst)
+        if is_primary:
             self._trailing_stop_price = None
             self._peak_favorable_price = None
             self._armed_entry_signal = None
             self._pending_thesis_exit = False
             self._entry_filled_qty = 0.0
-            self._pending_protective_stop_sync = None
-            self._deferred_protective_stop_submission = None
-            self._deferred_protective_stop_groups.clear()
-            self._deferred_protective_stop_by_cid.clear()
-            self._clear_pending_stop_timers(inst_key)
 
     def _current_tightest_stop_price(
         self, instrument_id: InstrumentId | None = None
