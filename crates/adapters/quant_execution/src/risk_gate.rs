@@ -30,27 +30,13 @@ use rust_decimal::Decimal;
 
 use crate::{
     engine::RustPlanGateEngine,
-    models::{RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy},
+    models::{
+        CANONICAL_EXIT_INTENTS, CANONICAL_EXIT_TAGS, DEFAULT_MAX_QUOTE_AGE_NS,
+        RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
+    },
 };
 
 const EXIT_INTENT_PARAM_KEYS: [&str; 3] = ["intent", "order_intent", "position_intent"];
-const EXIT_INTENT_VALUES: [&str; 7] = [
-    "EXIT",
-    "CLOSE",
-    "REDUCE",
-    "STOP",
-    "TAKE_PROFIT",
-    "TP",
-    "FLATTEN",
-];
-const EXIT_TAG_VALUES: [&str; 6] = [
-    "EXIT",
-    "CLOSE",
-    "STOP_LOSS",
-    "TAKE_PROFIT",
-    "TP",
-    "SAFE_EXIT",
-];
 const TAKE_PROFIT_VALUES: [&str; 2] = ["TAKE_PROFIT", "TP"];
 const SAFE_EXIT_CACHE_PREFIX: &str = "__nautilus_safe_exit__";
 
@@ -193,7 +179,7 @@ fn has_exit_intent(order: &OrderAny) -> bool {
     if let Some(params) = order.exec_algorithm_params() {
         for key in EXIT_INTENT_PARAM_KEYS {
             if let Some(val) = get_param_str(params, key)
-                && EXIT_INTENT_VALUES
+                && CANONICAL_EXIT_INTENTS
                     .iter()
                     .any(|expected| val.trim().eq_ignore_ascii_case(expected))
             {
@@ -203,7 +189,7 @@ fn has_exit_intent(order: &OrderAny) -> bool {
     }
     if let Some(tags) = order.tags() {
         for tag in tags {
-            if EXIT_TAG_VALUES
+            if CANONICAL_EXIT_TAGS
                 .iter()
                 .any(|expected| tag.as_str().trim().eq_ignore_ascii_case(expected))
             {
@@ -235,9 +221,10 @@ fn parse_param_decimal(order: &OrderAny, keys: &[&str]) -> Option<Decimal> {
     None
 }
 
-const DEFAULT_MAX_QUOTE_AGE_NS: u64 = 60_000_000_000;
-
-fn resolve_quote_max_age_ns(order: &OrderAny) -> u64 {
+fn resolve_quote_max_age_ns(
+    order: &OrderAny,
+    plan_item: Option<&RustPlanItemEnvelope>,
+) -> u64 {
     if let Some(secs) = parse_param_decimal(order, &["quote_stale_secs"])
         && secs > Decimal::ZERO
     {
@@ -247,6 +234,9 @@ fn resolve_quote_max_age_ns(order: &OrderAny) -> u64 {
         {
             return nanos;
         }
+    }
+    if let Some(ns) = plan_item.map(|p| p.quote_stale_ns).filter(|&ns| ns > 0) {
+        return ns;
     }
     DEFAULT_MAX_QUOTE_AGE_NS
 }
@@ -292,9 +282,10 @@ fn resolve_reference_price(
     order: &OrderAny,
     cache: &Cache,
     ts_now: UnixNanos,
+    plan_item: Option<&RustPlanItemEnvelope>,
 ) -> Option<Decimal> {
     let inst_id = order.instrument_id();
-    let max_quote_age_ns = resolve_quote_max_age_ns(order);
+    let max_quote_age_ns = resolve_quote_max_age_ns(order, plan_item);
     let now_u64 = ts_now.as_u64();
 
     let quote_candidate = cache.quote(&inst_id).and_then(|q| {
@@ -1159,7 +1150,7 @@ fn build_gate_request(
 ) -> RustPlanGateOrderRequest {
     let norm_sym = normalize_symbol(&order.instrument_id());
     let (evaluation_ts_ns, evaluation_ts_iso) = resolve_eval_timestamp(order, ts_now);
-    let reference_price = resolve_reference_price(order, cache, ts_now);
+    let reference_price = resolve_reference_price(order, cache, ts_now, plan_item);
     let atr = resolve_atr(order, plan_item);
     let stop_loss_price = if is_verified_exit {
         None
@@ -1252,51 +1243,24 @@ fn check_reduce_only_modify_per_order(
     let open_pos_qty = open_opposite_pos_qty(cache, &inst_id, order.order_side());
     let new_leaves = (new_qty - order.filled_qty().as_decimal()).max(Decimal::ZERO);
 
-    if order.is_reduce_only() {
-        if open_pos_qty > Decimal::ZERO {
-            let linked_entry_leaves_qty = if prefill_oto {
-                active_opposite_linked_entry_leaves_qty(order, cache, &[])
-            } else {
-                Decimal::ZERO
-            };
-            let capacity = open_pos_qty + linked_entry_leaves_qty;
-            if new_leaves > capacity {
-                if linked_entry_leaves_qty > Decimal::ZERO {
-                    return Err(format!(
-                        "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_leaves ({new_leaves}) > total_opp_capacity ({capacity})"
-                    ));
-                }
-                return Err(format!(
-                    "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_leaves ({new_leaves}) > open_pos_qty ({open_pos_qty})"
-                ));
-            }
-        } else {
-            if new_qty > order.quantity().as_decimal() {
-                return Err(format!(
-                    "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_qty ({new_qty}) > order_qty ({})",
-                    order.quantity()
-                ));
-            }
-            if modify.quantity.is_some() {
-                let order_position_closed = order
-                    .position_id()
-                    .as_ref()
-                    .or_else(|| cache.position_id(&order.client_order_id()))
-                    .is_some_and(|pos_id| cache.is_position_closed(pos_id));
-                if order_position_closed {
-                    return Err(
-                        "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: position already closed".to_string(),
-                    );
-                }
-                if !has_active_opposite_linked_entry(order, cache)
-                    && !cache
-                        .positions_closed_refs(None, Some(&inst_id), None, None, None)
-                        .is_empty()
-                {
-                    return Err(
-                        "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: position already closed".to_string(),
-                    );
-                }
+    if order.is_reduce_only() && open_pos_qty <= Decimal::ZERO {
+        if new_qty > order.quantity().as_decimal() {
+            return Err(format!(
+                "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_qty ({new_qty}) > order_qty ({})",
+                order.quantity()
+            ));
+        }
+        if modify.quantity.is_some() {
+            let order_position_closed = order
+                .position_id()
+                .as_ref()
+                .or_else(|| cache.position_id(&order.client_order_id()))
+                .is_some_and(|pos_id| cache.is_position_closed(pos_id));
+            if order_position_closed
+                || (!has_active_opposite_linked_entry(order, cache)
+                    && !cache.positions_closed_refs(None, Some(&inst_id), None, None, None).is_empty())
+            {
+                return Err("REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: position already closed".to_string());
             }
         }
     } else if open_pos_qty > Decimal::ZERO {
@@ -1307,23 +1271,13 @@ fn check_reduce_only_modify_per_order(
         };
         let capacity = open_pos_qty + linked_entry_leaves_qty;
         if new_leaves > capacity {
-            if linked_entry_leaves_qty > Decimal::ZERO {
-                return Err(format!(
-                    "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_leaves ({new_leaves}) > total_opp_capacity ({capacity})"
-                ));
-            }
-            return Err(format!(
-                "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_leaves ({new_leaves}) > open_pos_qty ({open_pos_qty})"
-            ));
+            let label = if linked_entry_leaves_qty > Decimal::ZERO { "total_opp_capacity" } else { "open_pos_qty" };
+            return Err(format!("REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_leaves ({new_leaves}) > {label} ({capacity})"));
         }
     } else {
-        let linked_entry_leaves_qty =
-            active_opposite_linked_entry_leaves_qty(order, cache, &[]);
+        let linked_entry_leaves_qty = active_opposite_linked_entry_leaves_qty(order, cache, &[]);
         if linked_entry_leaves_qty <= Decimal::ZERO {
-            return Err(
-                "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: no open position or active linked entry"
-                    .to_string(),
-            );
+            return Err("REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: no open position or active linked entry".to_string());
         }
         if new_leaves > linked_entry_leaves_qty {
             return Err(format!(
@@ -1347,112 +1301,90 @@ fn check_reduce_only_modify_per_order(
         let safe_exit = is_safe_exit_active(cache, &norm_sym);
         let plan_item = engine.plan_item_for_symbol(&norm_sym);
 
+        let (side_lbl, cmp_sym, cmp_verb, is_looser): (&str, &str, &str, fn(Decimal, Decimal) -> bool) =
+            match order.order_side() {
+                OrderSide::Sell => ("LONG", "<", "raising", |a, b| a < b),
+                OrderSide::Buy => ("SHORT", ">", "lowering", |a, b| a > b),
+            };
         if let Some(new_stop) = modify.trigger_price.map(|p| p.as_decimal()) {
             if new_stop <= Decimal::ZERO {
+                return Err(format!("INVALID_STOP_LOSS_PRICE: trigger_price ({new_stop}) must be > 0"));
+            }
+            if let Some(cur) = current_stop
+                && is_looser(new_stop, cur)
+            {
+                return Err(format!("STOP_LOSS_LOOSENING_PROHIBITED: {side_lbl} stop modify {new_stop} {cmp_sym} current {cur}"));
+            }
+            if !safe_exit
+                && let Some(item) = plan_item.as_ref()
+                && item.initial_stop_price > Decimal::ZERO
+                && current_stop.is_none_or(|cur| !is_looser(cur, item.initial_stop_price))
+                && is_looser(new_stop, item.initial_stop_price)
+            {
                 return Err(format!(
-                    "INVALID_STOP_LOSS_PRICE: trigger_price ({new_stop}) must be > 0"
+                    "STOP_LOSS_LOOSENING_PROHIBITED: {side_lbl} stop modify {new_stop} {cmp_sym} initial_stop_price ({})",
+                    item.initial_stop_price
                 ));
             }
-            match order.order_side() {
-                OrderSide::Sell => {
-                    if let Some(cur) = current_stop
-                        && new_stop < cur
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: LONG stop modify {new_stop} < current {cur}"
-                        ));
-                    }
-                    if !safe_exit
-                        && let Some(item) = plan_item.as_ref()
-                        && item.initial_stop_price > Decimal::ZERO
-                        && current_stop.is_none_or(|cur| cur >= item.initial_stop_price)
-                        && new_stop < item.initial_stop_price
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: LONG stop modify {new_stop} < initial_stop_price ({})",
-                            item.initial_stop_price
-                        ));
-                    }
-                }
-                OrderSide::Buy => {
-                    if let Some(cur) = current_stop
-                        && new_stop > cur
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: SHORT stop modify {new_stop} > current {cur}"
-                        ));
-                    }
-                    if !safe_exit
-                        && let Some(item) = plan_item.as_ref()
-                        && item.initial_stop_price > Decimal::ZERO
-                        && current_stop.is_none_or(|cur| cur <= item.initial_stop_price)
-                        && new_stop > item.initial_stop_price
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: SHORT stop modify {new_stop} > initial_stop_price ({})",
-                            item.initial_stop_price
-                        ));
-                    }
-                }
-            }
         }
-
         if let Some(new_lim) = modify.price.map(|p| p.as_decimal()) {
-            let eff_trig = modify
-                .trigger_price
-                .map(|p| p.as_decimal())
-                .or(current_stop);
+            let new_trig_opt = modify.trigger_price.map(|p| p.as_decimal());
+            let eff_trig = new_trig_opt.or(current_stop);
             let cur_lim = order.price().map(|p| p.as_decimal());
-            let trig_tightened = match (
-                order.order_side(),
-                modify.trigger_price.map(|p| p.as_decimal()),
-                current_stop,
-            ) {
-                (OrderSide::Sell, Some(ns), Some(cs)) => ns > cs,
-                (OrderSide::Buy, Some(ns), Some(cs)) => ns < cs,
-                _ => false,
-            };
-            match order.order_side() {
-                OrderSide::Sell => {
-                    if let Some(trig) = eff_trig
-                        && new_lim > trig
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: LONG stop limit_price ({new_lim}) > trigger_price ({trig})"
-                        ));
-                    }
-                    if !safe_exit
-                        && !trig_tightened
-                        && let Some(cur_l) = cur_lim
-                        && new_lim > cur_l
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: LONG stop limit_price ({new_lim}) > current ({cur_l}) without raising trigger_price"
-                        ));
-                    }
-                }
-                OrderSide::Buy => {
-                    if let Some(trig) = eff_trig
-                        && new_lim < trig
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: SHORT stop limit_price ({new_lim}) < trigger_price ({trig})"
-                        ));
-                    }
-                    if !safe_exit
-                        && !trig_tightened
-                        && let Some(cur_l) = cur_lim
-                        && new_lim < cur_l
-                    {
-                        return Err(format!(
-                            "STOP_LOSS_LOOSENING_PROHIBITED: SHORT stop limit_price ({new_lim}) < current ({cur_l}) without lowering trigger_price"
-                        ));
-                    }
-                }
+            let trig_tightened = matches!((new_trig_opt, current_stop), (Some(ns), Some(cs)) if is_looser(cs, ns));
+            let lim_cmp = if order.order_side() == OrderSide::Sell { ">" } else { "<" };
+            if let Some(trig) = eff_trig
+                && is_looser(trig, new_lim)
+            {
+                return Err(format!("STOP_LOSS_LOOSENING_PROHIBITED: {side_lbl} stop limit_price ({new_lim}) {lim_cmp} trigger_price ({trig})"));
+            }
+            if !safe_exit && !trig_tightened
+                && let Some(cur_l) = cur_lim
+                && is_looser(cur_l, new_lim)
+            {
+                return Err(format!("STOP_LOSS_LOOSENING_PROHIBITED: {side_lbl} stop limit_price ({new_lim}) {lim_cmp} current ({cur_l}) without {cmp_verb} trigger_price"));
             }
         }
     }
 
+    Ok(())
+}
+
+struct ExitBatchCtx<'a> {
+    exclude_cids: &'a [ClientOrderId],
+    post_batch: &'a [(&'a OrderAny, Decimal)],
+}
+
+fn check_exit_unlinked_capacity(
+    engine: &RustPlanGateEngine,
+    order: &OrderAny,
+    cache: &Cache,
+    new_leaves: Decimal,
+    ctx: &ExitBatchCtx<'_>,
+) -> Result<(), String> {
+    let inst_id = order.instrument_id();
+    let is_non_upward_modify = new_leaves <= order.leaves_qty().as_decimal();
+    let open_pos_qty = open_opposite_pos_qty(cache, &inst_id, order.order_side());
+    if open_pos_qty > Decimal::ZERO && is_non_upward_modify && new_leaves <= open_pos_qty {
+        return Ok(());
+    }
+    let other_unlinked = open_unlinked_exit_qty_with_oto_spillover(
+        engine,
+        order,
+        cache,
+        ctx.exclude_cids,
+        ctx.post_batch,
+        &[],
+    );
+    if open_pos_qty > Decimal::ZERO {
+        return check_modify_exit_capacity(order, cache, open_pos_qty, other_unlinked, new_leaves);
+    }
+    let linked_entry_leaves = active_opposite_linked_entry_leaves_qty(order, cache, &[]);
+    if other_unlinked + new_leaves > linked_entry_leaves {
+        return Err(format!(
+            "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: other_unlinked_exit_leaves ({other_unlinked}) + new_leaves ({new_leaves}) > linked_entry_leaves_qty ({linked_entry_leaves})"
+        ));
+    }
     Ok(())
 }
 
@@ -1464,95 +1396,18 @@ fn check_reduce_only_modify(
 ) -> Result<(), String> {
     check_reduce_only_modify_per_order(engine, modify, order, cache)?;
 
-    let inst_id = order.instrument_id();
-    let norm_sym = normalize_symbol(&inst_id);
-    let new_qty = modify
-        .quantity
-        .map_or_else(|| order.quantity().as_decimal(), |q| q.as_decimal());
+    let norm_sym = normalize_symbol(&order.instrument_id());
+    let new_qty = modify.quantity.map_or_else(|| order.quantity().as_decimal(), |q| q.as_decimal());
 
     check_active_oto_child_cap(order, new_qty, cache, &[], &[], &[], true)?;
-
-    let open_pos_qty = open_opposite_pos_qty(cache, &inst_id, order.order_side());
-    let new_leaves = (new_qty - order.filled_qty().as_decimal()).max(Decimal::ZERO);
-    let is_non_upward_modify = new_leaves <= order.leaves_qty().as_decimal();
-
-    if order.is_reduce_only() {
-        let safe_exit = is_safe_exit_active(cache, &norm_sym);
-        let has_unlinked_exit = !safe_exit && has_open_unlinked_exit(engine, order, cache, &[]);
-        if has_unlinked_exit {
-            if open_pos_qty > Decimal::ZERO {
-                if !(is_non_upward_modify && new_leaves <= open_pos_qty) {
-                    let other_unlinked_exit_leaves = open_unlinked_exit_qty_with_oto_spillover(
-                        engine,
-                        order,
-                        cache,
-                        &[],
-                        &[],
-                        &[],
-                    );
-                    check_modify_exit_capacity(
-                        order,
-                        cache,
-                        open_pos_qty,
-                        other_unlinked_exit_leaves,
-                        new_leaves,
-                    )?;
-                }
-            } else {
-                let linked_entry_leaves_qty =
-                    active_opposite_linked_entry_leaves_qty(order, cache, &[]);
-                let other_unlinked_exit_leaves = open_unlinked_exit_qty_with_oto_spillover(
-                    engine,
-                    order,
-                    cache,
-                    &[],
-                    &[],
-                    &[],
-                );
-                if other_unlinked_exit_leaves + new_leaves > linked_entry_leaves_qty {
-                    return Err(format!(
-                        "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: other_unlinked_exit_leaves ({other_unlinked_exit_leaves}) + new_leaves ({new_leaves}) > linked_entry_leaves_qty ({linked_entry_leaves_qty})"
-                    ));
-                }
-            }
-        }
-    } else if open_pos_qty > Decimal::ZERO {
-        if !(is_non_upward_modify && new_leaves <= open_pos_qty) {
-            let other_unlinked_exit_leaves = open_unlinked_exit_qty_with_oto_spillover(
-                engine,
-                order,
-                cache,
-                &[],
-                &[],
-                &[],
-            );
-            check_modify_exit_capacity(
-                order,
-                cache,
-                open_pos_qty,
-                other_unlinked_exit_leaves,
-                new_leaves,
-            )?;
-        }
-    } else {
-        let other_unlinked_exit_leaves = open_unlinked_exit_qty_with_oto_spillover(
-            engine,
-            order,
-            cache,
-            &[],
-            &[],
-            &[],
-        );
-        let linked_entry_leaves_qty =
-            active_opposite_linked_entry_leaves_qty(order, cache, &[]);
-        if other_unlinked_exit_leaves + new_leaves > linked_entry_leaves_qty {
-            return Err(format!(
-                "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: other_unlinked_exit_leaves ({other_unlinked_exit_leaves}) + new_leaves ({new_leaves}) > linked_entry_leaves_qty ({linked_entry_leaves_qty})"
-            ));
-        }
+    if order.is_reduce_only()
+        && (is_safe_exit_active(cache, &norm_sym) || !has_open_unlinked_exit(engine, order, cache, &[]))
+    {
+        return Ok(());
     }
-
-    Ok(())
+    let new_leaves = (new_qty - order.filled_qty().as_decimal()).max(Decimal::ZERO);
+    let ctx = ExitBatchCtx { exclude_cids: &[], post_batch: &[] };
+    check_exit_unlinked_capacity(engine, order, cache, new_leaves, &ctx)
 }
 
 fn check_single_modify(
@@ -1586,7 +1441,7 @@ fn check_single_modify(
     }
 
     let (eval_ts_ns, eval_ts_iso) = resolve_eval_timestamp(order, ts_now);
-    let ref_px = resolve_reference_price(order, cache, ts_now);
+    let ref_px = resolve_reference_price(order, cache, ts_now, plan_item.as_ref());
     let atr = resolve_atr(order, plan_item.as_ref());
     let stop_loss_px = resolve_stop_loss_price(order, cache, None);
 
