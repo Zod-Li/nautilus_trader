@@ -52,6 +52,7 @@ from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import LiveStrategyPlanSyncListener
 from nautilus_trader.quant.contracts.execution_seams import PdtAccountStateUpdate
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
+from nautilus_trader.quant.contracts.execution_seams import PlanSyncReservationPolicy
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.models import ManualPaperModeViolationError
 from nautilus_trader.quant.contracts.models import PlanContractValidationError
@@ -62,6 +63,7 @@ from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerCallbacks
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerConfig
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerSnapshot
 from nautilus_trader.quant.governance.async_pg_worker import TaggedAsyncPgTask
 
 
@@ -701,6 +703,131 @@ def _parse_single_db_plan_row(
         return None
 
 
+class PostgresPlanGateSync:
+    """PostgreSQL sync collaborator owning `AsyncPgWorker`, `LISTEN/NOTIFY` pipe thread, and DB queries."""
+
+    def __init__(self, gate: Any, config: PostgresPlanGateSyncConfig) -> None:
+        self._config = config
+        self._gate_ref = weakref.ref(gate)
+        self._rust_engine: RustPlanGateEngine = gate.rust_engine
+        self._applier = PlanGateMutationApplier(config.market, config.trading_date)
+        self._failure_lock = threading.Lock()
+        self._failure_freeze_enqueued: bool = False
+        self._db_query_lock = threading.Lock()
+        self._query_conn: Any | None = None
+        self._async_writer: AsyncPgWorker = AsyncPgWorker(
+            AsyncPgWorkerConfig(
+                dsn=config.dsn,
+                worker_name="nautilus-plangate-async-db-writer",
+                connect_timeout_secs=max(1, int(config.connect_timeout_secs)),
+            ),
+            AsyncPgWorkerCallbacks(
+                on_batch_failure=self._on_async_pg_batch_failure,
+                on_batch_committed=self._on_async_pg_batch_committed,
+            ),
+        )
+
+    def start(self) -> None:
+        """Opens `LISTEN` connection, performs initial DB sync, and starts notify listener thread."""
+        gate = self._gate_ref()
+        if gate is not None:
+            gate._initialize_sync_and_triggers()
+
+    def set_trading_date(self, trading_date: date | None) -> None:
+        self._config = replace(self._config, trading_date=trading_date)
+        self._applier.set_trading_date(trading_date)
+
+    def snapshot(self) -> AsyncPgWorkerSnapshot:
+        return self._async_writer.snapshot()
+
+    def has_failed_or_pending_freeze(self) -> bool:
+        snap = self._async_writer.snapshot()
+        return bool(snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags)
+
+    def writer_is_idle_clean(self) -> bool:
+        snap = self._async_writer.snapshot()
+        return not snap.has_failed_writes and snap.pending_count == 0 and "SET_ENTRY_FREEZE_ACTIVE" not in snap.pending_tags
+
+    def writer_has_pending_or_failed(self) -> bool:
+        snap = self._async_writer.snapshot()
+        return bool(snap.pending_count > 0 or snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags)
+
+    def enqueue_mutations(self, mutations: Sequence[PlanGateMutationRecord]) -> None:
+        if mutations:
+            self._async_writer.submit_batch([self._applier.build_tagged_task(m) for m in mutations])
+
+    def drain_writer_before_unfreeze(self, timeout_secs: float) -> bool:
+        timeout = min(float(self._config.connect_timeout_secs), float(timeout_secs))
+        snap = self._async_writer.snapshot()
+        if snap.has_failed_writes or snap.pending_count > 0:
+            self._async_writer.flush(timeout_secs=timeout)
+            snap = self._async_writer.snapshot()
+        return not snap.has_failed_writes and snap.pending_count == 0 and "SET_ENTRY_FREEZE_ACTIVE" not in snap.pending_tags
+
+    def flush(self, timeout_secs: float = 5.0) -> None:
+        self._async_writer.flush(timeout_secs=timeout_secs)
+
+    def _on_async_pg_batch_failure(self, exc: Exception) -> None:
+        reason = f"ASYNC_DB_WRITER_FAILURE: {exc}"
+        unavail = f"ENTRY_FREEZE_ACTIVE: {reason}"
+        gate = self._gate_ref()
+        if gate is not None:
+            gate._on_async_write_failure(reason)
+            with gate._freeze_lock:
+                gate._backend_unavailable_reason = unavail
+        self._rust_engine.set_backend_unavailable(True, unavail)
+        with self._failure_lock:
+            if self._failure_freeze_enqueued and "SET_ENTRY_FREEZE_ACTIVE" in self._async_writer.snapshot().pending_tags:
+                return
+            self._failure_freeze_enqueued = True
+        rec = PlanGateMutationRecord(
+            kind=PlanGateMutationKind.SET_ENTRY_FREEZE, freeze_state=FreezeState.FROZEN,
+            reason=reason, updated_by="nautilus:plan_gate:async_writer",
+            alert_event_type="PLAN_GATE_ASYNC_DB_WRITE_FAILED",
+        )
+        self._async_writer.submit_tagged(self._applier.build_tagged_task(rec))
+
+    def _on_async_pg_batch_committed(self, committed_tags: tuple[str, ...]) -> None:
+        gate = self._gate_ref()
+        if "SET_ENTRY_FREEZE_ACTIVE" in committed_tags:
+            with self._failure_lock:
+                self._failure_freeze_enqueued = False
+            if gate is not None:
+                gate._on_async_freeze_persisted(True)
+        elif "SET_ENTRY_FREEZE_INACTIVE" in committed_tags and gate is not None:
+            gate._on_async_freeze_persisted(False)
+
+    def _ensure_query_conn(self) -> Any:
+        conn = self._query_conn
+        if conn is None or getattr(conn, "closed", 1) != 0:
+            conn = psycopg2.connect(
+                self._config.dsn,
+                cursor_factory=RealDictCursor,
+                connect_timeout=max(1, int(self._config.connect_timeout_secs)),
+            )
+            conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+            self._query_conn = conn
+        return conn
+
+    def sync_from_db(
+        self,
+        *,
+        policy: PlanSyncReservationPolicy = PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION,
+    ) -> None:
+        """Synchronizes `system_flags` and `trading_plan_items` with PostgreSQL."""
+        gate = self._gate_ref()
+        if gate is not None:
+            gate.sync_from_db(preserve_higher_reservation=(policy is PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION))
+
+    def close(self) -> None:
+        """Closes `AsyncPgWorker` and PG query connection."""
+        try:
+            self._async_writer.close()
+        except Exception as exc:
+            logger.warning("Closing async writer failed: %s", exc)
+        _close_attr_handles(self, ("_query_conn",), lambda c: c.close(), (Exception,))
+
+
 class PostgresPlanGateBackend:
     """In-memory O(1) Rust `PlanGate` backend synchronized with PostgreSQL via `LISTEN/NOTIFY` and async write-behind persistence."""
 
@@ -732,13 +859,11 @@ class PostgresPlanGateBackend:
         init_reason = str(entry_freeze_reason or ("ENTRY_FREEZE" if init_freeze else ""))
         self._rust_engine = RustPlanGateEngine(init_freeze, init_reason)
         self._listen_conn: Any | None = None
-        self._query_conn: Any | None = None
         self._listen_stop_event = threading.Event()
         self._listen_wake_r: int | None = None
         self._listen_wake_w: int | None = None
         self._listen_thread: threading.Thread | None = None
         self._listen_poll_lock = threading.Lock()
-        self._db_query_lock = threading.Lock()
         self._sync_lock = threading.RLock()
         self._freeze_lock = threading.RLock()
         self._freeze_epoch: int = 0
@@ -746,7 +871,6 @@ class PostgresPlanGateBackend:
         self._monotonic_freeze_reason: str = init_reason
         self._external_freeze_guard_fn: Callable[[], str | None] | None = None
         self._db_freeze_persisted: bool = False
-        self._failure_freeze_enqueued: bool = False
         self._known_symbols: set[str] = set()
         self._symbol_by_item_id: Dict[str, str] = {}
         self._items_by_symbol: Dict[str, PlanItemContract] = {}
@@ -761,87 +885,25 @@ class PostgresPlanGateBackend:
         self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
         for item in plan_items:
             self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
-        self._mutation_applier: PlanGateMutationApplier | None = None
-        self._async_writer: AsyncPgWorker | None = None
+        self._pg_sync: PostgresPlanGateSync | None = None
         if self._persist_to_db:
-            self._init_async_persistence()
-
-    def _init_async_persistence(self) -> None:
-        self._mutation_applier = PlanGateMutationApplier(self._market, self._trading_date)
-        self._async_writer = AsyncPgWorker(
-            AsyncPgWorkerConfig(
-                dsn=self._dsn,
-                worker_name="nautilus-plangate-async-db-writer",
-                connect_timeout_secs=self._connect_timeout_secs,
-            ),
-            AsyncPgWorkerCallbacks(
-                on_batch_failure=self._on_async_pg_batch_failure,
-                on_batch_committed=self._on_async_pg_batch_committed,
-            ),
-        )
-        self._initialize_sync_and_triggers()
-
-    def _on_async_pg_batch_failure(self, exc: Exception) -> None:
-        reason = f"ASYNC_DB_WRITER_FAILURE: {exc}"
-        unavail = f"ENTRY_FREEZE_ACTIVE: {reason}"
-        self._on_async_write_failure(reason)
-        with self._freeze_lock:
-            self._backend_unavailable_reason = unavail
-        self._rust_engine.set_backend_unavailable(True, unavail)
-        writer, applier = self._async_writer, self._mutation_applier
-        if writer is None or applier is None:
-            return
-        with self._freeze_lock:
-            already_pending = self._failure_freeze_enqueued and "SET_ENTRY_FREEZE_ACTIVE" in writer.snapshot().pending_tags
-            if already_pending:
-                return
-            self._failure_freeze_enqueued = True
-        rec = PlanGateMutationRecord(
-            kind=PlanGateMutationKind.SET_ENTRY_FREEZE, freeze_state=FreezeState.FROZEN,
-            reason=reason, updated_by="nautilus:plan_gate:async_writer",
-            alert_event_type="PLAN_GATE_ASYNC_DB_WRITE_FAILED",
-        )
-        writer.submit_tagged(applier.build_tagged_task(rec))
-
-    def _on_async_pg_batch_committed(self, committed_tags: tuple[str, ...]) -> None:
-        if "SET_ENTRY_FREEZE_ACTIVE" in committed_tags:
-            with self._freeze_lock:
-                self._failure_freeze_enqueued = False
-            self._on_async_freeze_persisted(True)
-        elif "SET_ENTRY_FREEZE_INACTIVE" in committed_tags:
-            self._on_async_freeze_persisted(False)
+            self._pg_sync = PostgresPlanGateSync(
+                self,
+                PostgresPlanGateSyncConfig(
+                    dsn=self._dsn,
+                    market=self._market,
+                    trading_date=self._trading_date,
+                    connect_timeout_secs=self._connect_timeout_secs,
+                ),
+            )
+            self._pg_sync.start()
 
     def _enqueue_writer_mutations(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
-        writer, applier = self._async_writer, self._mutation_applier
-        if writer is None or applier is None:
+        if self._pg_sync is None:
             return
-        tasks = [
-            applier.build_tagged_task(m if isinstance(m, PlanGateMutationRecord) else PlanGateMutationRecord.from_rust_payload(m))
-            for m in mutations
-        ]
-        if tasks:
-            writer.submit_batch(tasks)
-
-    def _has_writer_failed_or_pending_freeze(self) -> bool:
-        writer = self._async_writer
-        if writer is None:
-            return False
-        snap = writer.snapshot()
-        return bool(snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags)
-
-    def _writer_is_idle_clean(self) -> bool:
-        writer = self._async_writer
-        if writer is None:
-            return True
-        snap = writer.snapshot()
-        return not snap.has_failed_writes and snap.pending_count == 0 and "SET_ENTRY_FREEZE_ACTIVE" not in snap.pending_tags
-
-    def _writer_has_pending_or_failed(self) -> bool:
-        writer = self._async_writer
-        if writer is None:
-            return False
-        snap = writer.snapshot()
-        return bool(snap.pending_count > 0 or snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags)
+        self._pg_sync.enqueue_mutations(
+            [m if isinstance(m, PlanGateMutationRecord) else PlanGateMutationRecord.from_rust_payload(m) for m in mutations]
+        )
 
     def _on_async_write_failure(self, reason: str) -> None:
         with self._freeze_lock:
@@ -1086,7 +1148,7 @@ class PostgresPlanGateBackend:
 
         if (
             persist_db
-            and self._async_writer is not None
+            and self._pg_sync is not None
             and str(item.status or "").strip().upper()
             not in ("FILLED", "EXPIRED", "CANCELLED", "CLOSED")
         ):
@@ -1143,8 +1205,8 @@ class PostgresPlanGateBackend:
     ) -> None:
         """Hot-reloads `trading_date` on `PostgresPlanGateBackend` during daily rollover."""
         self._trading_date = trading_date
-        if self._mutation_applier is not None:
-            self._mutation_applier.set_trading_date(trading_date)
+        if self._pg_sync is not None:
+            self._pg_sync.set_trading_date(trading_date)
         if clear_runtime_items:
             with self._sync_lock:
                 self._runtime_items_by_symbol.clear()
@@ -1310,35 +1372,10 @@ class PostgresPlanGateBackend:
             )
         )
 
-    def _drain_writer_before_unfreeze(self, writer: AsyncPgWorker) -> bool:
-        timeout = min(float(self._connect_timeout_secs), 2.0)
-        snap = writer.snapshot()
-        if snap.has_failed_writes or snap.pending_count > 0:
-            writer.flush(timeout_secs=timeout)
-            snap = writer.snapshot()
-        if snap.has_failed_writes or snap.pending_count > 0 or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags:
-            with self._freeze_lock:
-                self._latch_writer_failure_unlocked()
-            return False
-        return True
-
-    def _clear_backend_unavailable(self) -> None:
-        self._backend_unavailable_reason = ""
-        self._rust_engine.set_backend_unavailable(False, "")
-
-    def _clear_freeze_state_unlocked(self, reason: str) -> None:
-        self._freeze_epoch += 1
-        self._monotonic_freeze_latched = False
-        self._monotonic_freeze_reason = ""
-        self._pg_entry_freeze_active = False
-        self._db_freeze_persisted = False
-        self._sync_rust_freeze_unlocked(reason)
-        self._clear_backend_unavailable()
-
     def clear_freeze_latch(self, request: FreezeClearRequest) -> None:
         """Explicitly clears the monotonic freeze latch when all async DB writes have succeeded."""
-        writer = self._async_writer
-        if writer is None:
+        pg_sync = self._pg_sync
+        if pg_sync is None:
             with self._freeze_lock:
                 self._clear_freeze_state_unlocked(request.reason)
             return
@@ -1346,10 +1383,12 @@ class PostgresPlanGateBackend:
         with self._freeze_lock:
             freeze_epoch_before = self._freeze_epoch
 
-        if not self._drain_writer_before_unfreeze(writer):
+        if not pg_sync.drain_writer_before_unfreeze(2.0):
+            with self._freeze_lock:
+                self._latch_writer_failure_unlocked()
             return
 
-        self._enqueue_writer_mutations(
+        pg_sync.enqueue_mutations(
             [
                 PlanGateMutationRecord(
                     kind=PlanGateMutationKind.SET_ENTRY_FREEZE,
@@ -1359,7 +1398,7 @@ class PostgresPlanGateBackend:
                 )
             ]
         )
-        snap = writer.snapshot()
+        snap = pg_sync.snapshot()
         with self._freeze_lock:
             has_block = snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags
             if not has_block and self._freeze_epoch == freeze_epoch_before:
@@ -1402,7 +1441,7 @@ class PostgresPlanGateBackend:
             if self._monotonic_freeze_latched:
                 self._rust_engine.set_entry_freeze(True, self._monotonic_freeze_reason or "ENTRY_FREEZE")
                 return
-            should_sync = bool(self._persist_to_db and self._async_writer is not None)
+            should_sync = bool(self._persist_to_db and self._pg_sync is not None)
         if should_sync:
             self.sync_from_db(preserve_higher_reservation=True)
             return
@@ -1410,11 +1449,24 @@ class PostgresPlanGateBackend:
             if not self._config_freeze_reason and not self._monotonic_freeze_latched and not self._pg_entry_freeze_active:
                 self._rust_engine.set_entry_freeze(False, "")
 
+    def _clear_backend_unavailable(self) -> None:
+        self._backend_unavailable_reason = ""
+        self._rust_engine.set_backend_unavailable(False, "")
+
+    def _clear_freeze_state_unlocked(self, reason: str) -> None:
+        self._freeze_epoch += 1
+        self._monotonic_freeze_latched = False
+        self._monotonic_freeze_reason = ""
+        self._pg_entry_freeze_active = False
+        self._db_freeze_persisted = False
+        self._sync_rust_freeze_unlocked(reason)
+        self._clear_backend_unavailable()
+
     def flush(self, timeout_secs: float = 5.0) -> None:
         """Waits for all queued asynchronous DB writes to complete."""
         self.flush_rust_mutations(1024)
-        if self._async_writer is not None:
-            self._async_writer.flush(timeout_secs=timeout_secs)
+        if self._pg_sync is not None:
+            self._pg_sync.flush(timeout_secs=timeout_secs)
 
     def close(self) -> None:
         """Flushes pending writes and closes background DB, listener thread, pipe fds, and sockets."""
@@ -1436,22 +1488,19 @@ class PostgresPlanGateBackend:
             listen_thread.join(timeout=2.0)
         _close_attr_handles(self, ("_listen_wake_w", "_listen_wake_r"), os.close, (OSError,))
 
-        writer = self._async_writer
-        if writer is not None:
+        pg_sync = getattr(self, "_pg_sync", None)
+        if pg_sync is not None:
             try:
                 self.flush_rust_mutations(1024)
             except Exception as exc:
                 logger.warning("Flushing rust mutations on close failed: %s", exc)
-            try:
-                writer.close()
-            except Exception as exc:
-                logger.warning("Closing async writer failed: %s", exc)
-        self._async_writer = None
-        self._mutation_applier = None
+            finally:
+                self._pg_sync = None
+            pg_sync.close()
         self._oco_monitor = None
         if getattr(self, "_plan_sync_listeners", None):
             self._plan_sync_listeners.clear()
-        _close_attr_handles(self, ("_listen_conn", "_query_conn"), lambda c: c.close(), (Exception,))
+        _close_attr_handles(self, ("_listen_conn",), lambda c: c.close(), (Exception,))
 
     def __del__(self) -> None:
         try:
@@ -1624,11 +1673,12 @@ class PostgresPlanGateBackend:
     def _latch_or_clear_monotonic_freeze(
         self, freeze_epoch_before: int, can_clear_before_query: bool
     ) -> Tuple[bool, str]:
+        pg_sync = self._pg_sync
         can_clear = (
             self._freeze_epoch == freeze_epoch_before
             and can_clear_before_query
             and self._db_freeze_persisted
-            and self._writer_is_idle_clean()
+            and (pg_sync is None or pg_sync.writer_is_idle_clean())
         )
         if can_clear:
             self._freeze_epoch += 1
@@ -1666,7 +1716,7 @@ class PostgresPlanGateBackend:
     ) -> Tuple[bool, str]:
         with self._freeze_lock:
             self._pg_entry_freeze_active = bool(db_freeze_active)
-            writer_pending = self._has_writer_failed_or_pending_freeze()
+            writer_pending = bool(self._pg_sync is not None and self._pg_sync.has_failed_or_pending_freeze())
             guard_reason = self._read_external_freeze_guard()
             if db_freeze_active or writer_pending or guard_reason:
                 return self._latch_from_sync_unlocked(db_freeze_active, db_freeze_reason, guard_reason)
@@ -1690,21 +1740,14 @@ class PostgresPlanGateBackend:
                     logger.error("PlanSyncListener failed for %s: %s", delta.symbol, exc)
 
     def _flush_and_connect_for_sync(self) -> Any | None:
+        pg_sync = self._pg_sync
+        if pg_sync is None:
+            return None
         self.flush_rust_mutations(1024)
-        if self._writer_has_pending_or_failed() and self._async_writer is not None:
-            self._async_writer.flush(timeout_secs=min(float(self._connect_timeout_secs), 1.0))
-        conn = self._query_conn
-        if conn is not None and getattr(conn, "closed", 1) == 0:
-            return conn
+        if pg_sync.writer_has_pending_or_failed():
+            pg_sync.flush(timeout_secs=min(float(self._connect_timeout_secs), 1.0))
         try:
-            conn = psycopg2.connect(
-                self._dsn,
-                cursor_factory=RealDictCursor,
-                connect_timeout=self._connect_timeout_secs,
-            )
-            conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-            self._query_conn = conn
-            return conn
+            return pg_sync._ensure_query_conn()
         except Exception as exc:
             self._rust_engine.set_backend_unavailable(True, f"PostgreSQL connection failed ({exc})")
             return None
@@ -1725,7 +1768,7 @@ class PostgresPlanGateBackend:
                 if self._monotonic_freeze_latched:
                     self._db_freeze_persisted = True
         with self._freeze_lock:
-            if self._async_writer is not None and self._async_writer.snapshot().has_failed_writes:
+            if self._pg_sync is not None and self._pg_sync.snapshot().has_failed_writes:
                 unavail_msg = self._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
                 self._rust_engine.set_backend_unavailable(True, f"ENTRY_FREEZE_ACTIVE: {unavail_msg}")
             else:
@@ -1789,8 +1832,10 @@ class PostgresPlanGateBackend:
                 self._alerts.extend(late_pending)
                 self._enqueue_writer_mutations(late_pending)
             with self._freeze_lock:
+                pg_sync = self._pg_sync
+                writer_busy = bool(pg_sync is not None and pg_sync.writer_has_pending_or_failed())
                 eff_preserve = bool(
-                    effective_preserve or late_pending or self._monotonic_freeze_latched or self._writer_has_pending_or_failed()
+                    effective_preserve or late_pending or self._monotonic_freeze_latched or writer_busy
                 )
             prev_res = self._snapshot_prev_reserved(rows) if eff_preserve else {}
             prior_known = set(self._known_symbols)
@@ -1836,18 +1881,19 @@ class PostgresPlanGateBackend:
 
     def sync_from_db(self, preserve_higher_reservation: bool = True) -> None:
         """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
-        if not self._persist_to_db or self._async_writer is None:
+        pg_sync = self._pg_sync
+        if not self._persist_to_db or pg_sync is None:
             return
-        with self._db_query_lock:
+        with pg_sync._db_query_lock:
             conn = self._flush_and_connect_for_sync()
             if conn is None:
                 return
             with self._freeze_lock:
                 freeze_epoch_before = self._freeze_epoch
                 effective_preserve = bool(
-                    preserve_higher_reservation or self._monotonic_freeze_latched or self._writer_has_pending_or_failed()
+                    preserve_higher_reservation or self._monotonic_freeze_latched or pg_sync.writer_has_pending_or_failed()
                 )
-                can_clear_before = self._db_freeze_persisted and self._writer_is_idle_clean()
+                can_clear_before = self._db_freeze_persisted and pg_sync.writer_is_idle_clean()
             try:
                 with conn.cursor() as cur:
                     self._sync_flag_and_persist_latch(cur, freeze_epoch_before, can_clear_before)

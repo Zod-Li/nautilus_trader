@@ -23,6 +23,7 @@ from nautilus_trader.quant.governance.plan_gate_backend import PlanGateMutationK
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateMutationRecord
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
+from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateSync
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateSyncConfig
 from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
@@ -72,6 +73,7 @@ __all__ = [
     "PlanGateMutationRecord",
     "PlanGateOrderRequest",
     "PostgresPlanGateBackend",
+    "PostgresPlanGateSync",
     "PostgresPlanGateSyncConfig",
     "PostgresTelemetryActor",
     "PostgresTelemetryActorConfig",
