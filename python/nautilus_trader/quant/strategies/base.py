@@ -164,6 +164,55 @@ def _bound_short_plan_stop(eff_ref: float, eff_raw: float, plan_stop: float, pla
     return eff_raw
 
 
+_NY_TZ = ZoneInfo("America/New_York")
+_MIN_VALID_EPOCH_NS = 100_000_000_000_000_000
+_HALT_ACTION_NAMES = frozenset({
+    "HALT", "HALTED", "PAUSE", "PAUSED", "SUSPEND", "SUSPENDED",
+    "NOT_AVAILABLE_FOR_TRADING", "NOT_AVAILABLE", "TRADING_HALT", "CLOSE", "CLOSED",
+})
+_RESUME_ACTION_NAMES = frozenset({"TRADING", "OPEN", "RESUME", "RESUMED", "NORMAL", "ACTIVE"})
+_HALT_ACTION_INTS = frozenset({8, 9, 10, 12, 15})
+_RESUME_ACTION_INT = 7
+
+
+def _epoch_ns_to_ny_datetime(ts_ns: int) -> datetime:
+    dt_utc = datetime.fromtimestamp(ts_ns / 1_000_000_000.0, tz=UTC) if ts_ns > _MIN_VALID_EPOCH_NS else datetime.now(UTC)
+    return dt_utc.astimezone(_NY_TZ)
+
+
+def _parse_action_name_and_int(raw_action: Any) -> tuple[str, int | None]:
+    if raw_action is None:
+        return "", None
+    action_int: int | None = None
+    if isinstance(raw_action, int) and not isinstance(raw_action, bool):
+        action_int = int(raw_action)
+    else:
+        try:
+            action_int = int(raw_action)
+        except Exception:
+            action_int = None
+    name_attr = getattr(raw_action, "name", None)
+    if name_attr is not None:
+        return str(name_attr).strip().upper(), action_int
+    text = str(raw_action).strip().upper()
+    return (text.rsplit(".", 1)[-1] if "." in text else text), action_int
+
+
+def _parse_instrument_halt_state(raw_action: Any, is_trading_flag: Any) -> bool | None:
+    action_name, action_int = _parse_action_name_and_int(raw_action)
+    halted: bool | None = None
+    if action_name in _HALT_ACTION_NAMES or action_int in _HALT_ACTION_INTS:
+        halted = True
+    elif action_name in _RESUME_ACTION_NAMES or action_int == _RESUME_ACTION_INT:
+        halted = False
+    if isinstance(is_trading_flag, bool):
+        if not is_trading_flag:
+            return True
+        if halted is None:
+            return False
+    return halted
+
+
 class OrderPricingMode(str, Enum):
     """Order entry pricing mode replacing `use_limit_orders: bool`."""
 
@@ -1970,82 +2019,64 @@ class BaseArchetypeStrategy(Strategy):
             logger.debug("Trader registration probe skipped: %s", exc)
         return self._cached_trader_registered
 
-    def on_start(self) -> None:
-        self._sync_engine_handles()
-        if (
-            self._warmup_loader is not None
-            and self._feature_window.warmup_bar_count == 0
-            and not self._feature_window.is_warmed_up
-        ):
+    def _distinct_execution_bar_type(self) -> BarType | None:
+        exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
+        return exec_bar_type if exec_bar_type is not None and exec_bar_type != self._archetype_config.bar_type else None
+
+    def _invoke_stream_sub(self, method_name: str, target: Any) -> None:
+        fn = getattr(self, method_name, None)
+        if not callable(fn):
+            return
+        try:
+            fn(target)
+        except Exception as exc:
+            logger.debug("Skipping %s for %s (unattached harness): %s", method_name, target, exc)
+
+    def _subscribe_quotes_safely(self) -> None:
+        try:
+            self.subscribe_quotes(self.instrument_id)
+        except Exception as exc:
+            if self._is_trader_registered():
+                logger.warning("Failed to subscribe_quotes on_start for %s: %s", self.instrument_id, exc)
+            else:
+                logger.debug("Skipping subscribe_quotes on_start for %s (unattached harness): %s", self.instrument_id, exc)
+
+    def _maybe_run_warmup_loader(self) -> None:
+        if self._warmup_loader is not None and self._feature_window.warmup_bar_count == 0 and not self._feature_window.is_warmed_up:
             loaded_bars = self._warmup_loader()
             if loaded_bars:
                 self.warmup_historical_bars(loaded_bars)
+
+    def _subscribe_market_data(self) -> None:
+        self._invoke_stream_sub("subscribe_bars", self._archetype_config.bar_type)
+        if (exec_bt := self._distinct_execution_bar_type()) is not None:
+            self._invoke_stream_sub("subscribe_bars", exec_bt)
+        self._subscribe_quotes_safely()
+        self._invoke_stream_sub("subscribe_instrument_status", self.instrument_id)
+
+    def _start_pending_thesis_exit_if_needed(self) -> None:
+        if not (self._thesis_invalidated and self._pending_thesis_exit):
+            return
+        if self._is_rth_open_ts():
+            self._check_and_execute_pending_thesis_exit_at_price(0.0)
+        else:
+            self._schedule_rth_open_thesis_exit_timer()
+
+    def on_start(self) -> None:
+        self._sync_engine_handles()
+        self._maybe_run_warmup_loader()
         if self._is_owner_thread():
-            try:
-                self.subscribe_bars(self._archetype_config.bar_type)
-            except Exception as exc:
-                logger.debug(
-                    "Skipping subscribe_bars on_start for %s (unattached harness): %s",
-                    self._archetype_config.bar_type,
-                    exc,
-                )
-            exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
-            if exec_bar_type is not None and exec_bar_type != self._archetype_config.bar_type:
-                try:
-                    self.subscribe_bars(exec_bar_type)
-                except Exception as exc:
-                    logger.debug(
-                        "Skipping subscribe_bars on_start for %s (unattached harness): %s",
-                        exec_bar_type,
-                        exc,
-                    )
-            try:
-                self.subscribe_quotes(self.instrument_id)
-            except Exception as exc:
-                if self._is_trader_registered():
-                    logger.warning(
-                        "Failed to subscribe_quotes on_start for %s: %s",
-                        self.instrument_id,
-                        exc,
-                    )
-                else:
-                    logger.debug(
-                        "Skipping subscribe_quotes on_start for %s (unattached harness): %s",
-                        self.instrument_id,
-                        exc,
-                    )
-            if hasattr(self, "subscribe_instrument_status"):
-                try:
-                    self.subscribe_instrument_status(self.instrument_id)
-                except Exception as exc:
-                    logger.debug(
-                        "Skipping subscribe_instrument_status on_start for %s (unattached harness): %s",
-                        self.instrument_id,
-                        exc,
-                    )
+            self._subscribe_market_data()
             self._ensure_protective_stop_coverage_on_start()
-            if self._thesis_invalidated and self._pending_thesis_exit:
-                if self._is_rth_open_ts():
-                    self._check_and_execute_pending_thesis_exit_at_price(0.0)
-                else:
-                    self._schedule_rth_open_thesis_exit_timer()
+            self._start_pending_thesis_exit_if_needed()
 
     def _is_rth_open_ts(self, ts_ns: int | None = None) -> bool:
         resolved_ns = int(ts_ns or 0)
         if resolved_ns <= 0 and self._is_owner_thread():
-            try:
-                clock_obj = getattr(self, "clock", None) or self._cached_clock
-                if clock_obj is not None and hasattr(clock_obj, "timestamp_ns"):
-                    resolved_ns = int(clock_obj.timestamp_ns() or 0)
-            except Exception:
-                resolved_ns = 0
+            resolved_ns = self.current_clock_ns()
         if resolved_ns <= 0:
             resolved_ns = int(self._last_bar_ts_ns or 0)
-        if resolved_ns > 100_000_000_000_000_000:
-            dt_utc = datetime.fromtimestamp(resolved_ns / 1_000_000_000.0, tz=UTC)
-        else:
-            dt_utc = datetime.now(UTC)
-        ny_dt = dt_utc.astimezone(ZoneInfo("America/New_York"))
+        ny_dt = _epoch_ns_to_ny_datetime(resolved_ns)
         if ny_dt.weekday() >= 5:
             return False
         minutes_of_day = ny_dt.hour * 60 + ny_dt.minute
@@ -2055,30 +2086,18 @@ class BaseArchetypeStrategy(Strategy):
         if not self._is_owner_thread():
             return
         try:
-            clock_obj = getattr(self, "clock", None) or self._cached_clock
+            clock_obj = self._resolve_timer_clock()
             if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
                 return
             now_ns = int(clock_obj.timestamp_ns() or 0) if hasattr(clock_obj, "timestamp_ns") else 0
-            if now_ns > 100_000_000_000_000_000:
-                now_utc = datetime.fromtimestamp(now_ns / 1_000_000_000.0, tz=UTC)
-            else:
-                now_utc = datetime.now(UTC)
-            ny_tz = ZoneInfo("America/New_York")
-            ny_now = now_utc.astimezone(ny_tz)
+            ny_now = _epoch_ns_to_ny_datetime(now_ns)
             rth_open_ny = ny_now.replace(hour=9, minute=30, second=0, microsecond=0)
             if ny_now >= rth_open_ny:
                 return
             alert_ns = int(rth_open_ny.astimezone(UTC).timestamp() * 1_000_000_000)
             alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
-            try:
-                clock_obj.cancel_timer(alert_name)
-            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                logger.debug("Prior thesis-exit timer cancel skipped (%s): %s", alert_name, exc)
-            clock_obj.set_time_alert_ns(
-                name=alert_name,
-                alert_time_ns=alert_ns,
-                callback=self._on_rth_open_thesis_exit_timer,
-            )
+            self._cancel_named_timer(alert_name)
+            clock_obj.set_time_alert_ns(name=alert_name, alert_time_ns=alert_ns, callback=self._on_rth_open_thesis_exit_timer)
         except Exception as exc:
             logger.debug("Skipping RTH open thesis exit timer registration: %s", exc)
 
@@ -2096,43 +2115,14 @@ class BaseArchetypeStrategy(Strategy):
         return cid
 
     def on_stop(self) -> None:
-        if self._is_owner_thread():
-            if hasattr(self, "unsubscribe_bars"):
-                try:
-                    self.unsubscribe_bars(self._archetype_config.bar_type)
-                except Exception as exc:
-                    logger.debug(
-                        "Skipping unsubscribe_bars on_stop for %s: %s",
-                        self._archetype_config.bar_type,
-                        exc,
-                    )
-                exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
-                if exec_bar_type is not None and exec_bar_type != self._archetype_config.bar_type:
-                    try:
-                        self.unsubscribe_bars(exec_bar_type)
-                    except Exception as exc:
-                        logger.debug(
-                            "Skipping unsubscribe_bars on_stop for %s: %s",
-                            exec_bar_type,
-                            exc,
-                        )
-            try:
-                self.unsubscribe_quotes(self.instrument_id)
-            except Exception as exc:
-                logger.debug(
-                    "Skipping unsubscribe_quotes on_stop for %s: %s",
-                    self.instrument_id,
-                    exc,
-                )
-            if hasattr(self, "unsubscribe_instrument_status"):
-                try:
-                    self.unsubscribe_instrument_status(self.instrument_id)
-                except Exception as exc:
-                    logger.debug(
-                        "Skipping unsubscribe_instrument_status on_stop for %s: %s",
-                        self.instrument_id,
-                        exc,
-                    )
+        if not self._is_owner_thread():
+            return
+        if hasattr(self, "unsubscribe_bars"):
+            self._invoke_stream_sub("unsubscribe_bars", self._archetype_config.bar_type)
+            if (exec_bt := self._distinct_execution_bar_type()) is not None:
+                self._invoke_stream_sub("unsubscribe_bars", exec_bt)
+        self._invoke_stream_sub("unsubscribe_quotes", self.instrument_id)
+        self._invoke_stream_sub("unsubscribe_instrument_status", self.instrument_id)
 
     def on_reset(self) -> None:
         parent_reset = getattr(super(), "on_reset", None)
@@ -2147,44 +2137,25 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_thesis_exit = False
 
     def on_dispose(self) -> None:
-        if self._is_owner_thread():
-            alert_name = (
-                f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
-            )
-            clock_obj: Any | None = None
-            try:
-                clock_obj = getattr(self, "clock", None)
-            except Exception:
-                clock_obj = None
-            if clock_obj is None:
-                clock_obj = self._cached_clock
-            if clock_obj is not None and hasattr(clock_obj, "cancel_timer"):
-                try:
-                    clock_obj.cancel_timer(alert_name)
-                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                    logger.debug("Dispose timer cancel skipped (%s): %s", alert_name, exc)
-            self._safe_exit_machine.reset_all()
-            self._stop_manager.reset_all()
-            self._cached_order_factory = None
-            self._cached_clock = None
-            self.bind_telemetry_actor(None)
-            self._warmup_loader = None
+        if not self._is_owner_thread():
+            return
+        alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
+        self._cancel_named_timer(alert_name)
+        self._safe_exit_machine.reset_all()
+        self._stop_manager.reset_all()
+        self.release_runtime_handles()
+
+    def _quote_reference_price(self, tick: Any) -> float:
+        bid_px = self._extract_price_float(getattr(tick, "bid_price", None))
+        ask_px = self._extract_price_float(getattr(tick, "ask_price", None))
+        return 0.5 * (bid_px + ask_px) if (bid_px > 0.0 and ask_px > 0.0) else max(bid_px, ask_px, 0.0)
 
     def on_quote(self, tick: Any) -> None:
-        if tick is None or self._in_warmup:
+        if tick is None or self._in_warmup or not (self._thesis_invalidated and self._pending_thesis_exit):
             return
-        if self._thesis_invalidated and self._pending_thesis_exit:
-            tick_ts = int(
-                getattr(tick, "ts_event", 0) or getattr(tick, "ts_init", 0) or 0
-            )
-            if tick_ts == 0 or self._is_rth_open_ts(tick_ts):
-                bid_px = self._extract_price_float(getattr(tick, "bid_price", None))
-                ask_px = self._extract_price_float(getattr(tick, "ask_price", None))
-                if bid_px > 0.0 and ask_px > 0.0:
-                    ref_px = 0.5 * (bid_px + ask_px)
-                else:
-                    ref_px = max(bid_px, ask_px, 0.0)
-                self._check_and_execute_pending_thesis_exit_at_price(ref_px)
+        tick_ts = int(getattr(tick, "ts_event", 0) or getattr(tick, "ts_init", 0) or 0)
+        if tick_ts == 0 or self._is_rth_open_ts(tick_ts):
+            self._check_and_execute_pending_thesis_exit_at_price(self._quote_reference_price(tick))
 
     @staticmethod
     def _extract_price_float(raw_px: Any) -> float:
@@ -2216,74 +2187,17 @@ class BaseArchetypeStrategy(Strategy):
         if data is None:
             return
         inst_id = self._event_get(data, "instrument_id", None)
+        prim_id = self._archetype_config.instrument_id
         if inst_id is not None:
             inst_str = str(inst_id)
-            prim_str = str(self._archetype_config.instrument_id)
-            prim_sym = self._symbol_from_instrument_id(
-                self._archetype_config.instrument_id
-            )
-            inst_sym = self._symbol_from_instrument_id(inst_id)
-            is_primary = inst_str == prim_str or inst_sym == prim_sym
+            is_primary = inst_str == str(prim_id) or self._symbol_from_instrument_id(inst_id) == self._symbol_from_instrument_id(prim_id)
         else:
-            inst_str = str(self._archetype_config.instrument_id)
+            inst_str = str(prim_id)
             is_primary = True
-
         raw_action = self._event_get(data, "action", None)
         if raw_action is None:
             raw_action = self._event_get(data, "status", None)
-
-        action_name = ""
-        action_int: int | None = None
-        if raw_action is not None:
-            if isinstance(raw_action, int) and not isinstance(raw_action, bool):
-                action_int = int(raw_action)
-            else:
-                try:
-                    action_int = int(raw_action)
-                except Exception:
-                    action_int = None
-            name_attr = getattr(raw_action, "name", None)
-            if name_attr is not None:
-                action_name = str(name_attr).strip().upper()
-            else:
-                s = str(raw_action).strip().upper()
-                if "." in s:
-                    s = s.rsplit(".", 1)[-1]
-                action_name = s
-
-        is_trading_flag = self._event_get(data, "is_trading", None)
-
-        halted: bool | None = None
-        if action_name in (
-            "HALT",
-            "HALTED",
-            "PAUSE",
-            "PAUSED",
-            "SUSPEND",
-            "SUSPENDED",
-            "NOT_AVAILABLE_FOR_TRADING",
-            "NOT_AVAILABLE",
-            "TRADING_HALT",
-            "CLOSE",
-            "CLOSED",
-        ) or action_int in (8, 9, 10, 12, 15):
-            halted = True
-        elif action_name in (
-            "TRADING",
-            "OPEN",
-            "RESUME",
-            "RESUMED",
-            "NORMAL",
-            "ACTIVE",
-        ) or action_int == 7:
-            halted = False
-
-        if isinstance(is_trading_flag, bool):
-            if not is_trading_flag:
-                halted = True
-            elif halted is None and is_trading_flag:
-                halted = False
-
+        halted = _parse_instrument_halt_state(raw_action, self._event_get(data, "is_trading", None))
         if halted is not None:
             self._halted_by_inst[inst_str] = halted
             if is_primary:
