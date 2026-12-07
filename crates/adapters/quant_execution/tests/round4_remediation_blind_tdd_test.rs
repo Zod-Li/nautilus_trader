@@ -26,7 +26,10 @@ use nautilus_model::{
     orders::{LimitOrder, Order, OrderAny, StopMarketOrder},
     types::{Currency, Price, Quantity},
 };
-use nautilus_quant_execution::{RustPlanGateEngine, RustPlanItemEnvelope};
+use nautilus_quant_execution::{
+    RustPlanGateEngine, RustPlanGateOrderRequest, RustPlanItemEnvelope,
+    models::RustStopFloorPolicy,
+};
 use nautilus_risk::PreTradeRiskGate;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -86,6 +89,7 @@ fn make_item(
         initial_stop_price,
         max_risk_budget_usd,
         daily_atr_14: Some(dec!(2.00)),
+        quote_stale_ns: 0,
     }
 }
 
@@ -166,8 +170,8 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     );
 
     // 1d. LONG gap-down branch (`entry_ref <= initial_stop_price`):
-    //     implied_plan_ref=100, initial_stop=90 => max_plan_stop_dist=10.
-    //     With current_limit_price=88 (<=90), effective_stop_floor = 88 - 10 = 78.
+    //     validate_entry_modify enforces StrictPlanInitialStop (90.00), so stop=79.00 (< 90.00)
+    //     at current_limit_price=88.00 is rejected with STOP_LOSS_FLOOR_VIOLATION.
     let err_gap_floor = engine
         .validate_entry_modify(
             "AAPL",
@@ -182,10 +186,29 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
             TS_NOW as i64,
             "2026-10-22T14:30:00Z",
         )
-        .expect_err("LONG gap-down stop below effective_stop_floor must fail");
+        .expect_err("LONG gap-down stop below initial_stop_price must fail under StrictPlanInitialStop");
     assert!(
         err_gap_floor.contains("STOP_LOSS_FLOOR_VIOLATION"),
         "got: {err_gap_floor}"
+    );
+    let err_gap_strict = engine
+        .validate_entry_modify(
+            "AAPL",
+            None,
+            dec!(10),
+            None,
+            Some(dec!(88.00)),
+            None,
+            Some(dec!(79.00)),
+            None,
+            None,
+            TS_NOW as i64,
+            "2026-10-22T14:30:00Z",
+        )
+        .expect_err("validate_entry_modify enforces StrictPlanInitialStop (79.00 < 90.00)");
+    assert!(
+        err_gap_strict.contains("STOP_LOSS_FLOOR_VIOLATION"),
+        "got: {err_gap_strict}"
     );
     assert!(
         engine
@@ -194,15 +217,63 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
                 None,
                 dec!(10),
                 None,
-                Some(dec!(88.00)),
+                Some(dec!(98.00)),
                 None,
-                Some(dec!(79.00)),
+                Some(dec!(91.00)),
                 None,
                 None,
                 TS_NOW as i64,
                 "2026-10-22T14:30:00Z",
             )
             .is_ok()
+    );
+
+    //     Multi-period gap-down CollarTranslatedDistance (on evaluate_and_reserve):
+    //     implied_plan_ref=100, initial_stop=90 => max_plan_stop_dist=10.
+    //     With reference_price=88 (<=90), effective_stop_floor = 88 - 10 = 78.
+    let gap_engine = RustPlanGateEngine::new(false, String::new());
+    gap_engine.upsert_plan_item(
+        make_item("AAPL", "LONG", dec!(10), dec!(1000), dec!(90.00), dec!(500)),
+        false,
+    );
+    let gap_long_base = RustPlanGateOrderRequest {
+        client_order_id: "GAP-L-1".to_string(),
+        strategy_id: "STRAT-R4".to_string(),
+        instrument_id: "AAPL.ALPACA".to_string(),
+        symbol: "AAPL".to_string(),
+        venue: "ALPACA".to_string(),
+        order_side: "BUY".to_string(),
+        order_type: "LIMIT".to_string(),
+        quantity: dec!(5),
+        is_reduce_only: false,
+        evaluation_ts_ns: TS_NOW as i64,
+        evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
+        limit_price: Some(dec!(88.00)),
+        reference_price: Some(dec!(88.00)),
+        atr: Some(dec!(2.00)),
+        collar_market_order: true,
+        is_exit_intent: false,
+        cache_open_entry_qty: dec!(0),
+        cache_filled_entry_qty: dec!(0),
+        stop_loss_price: Some(dec!(77.50)),
+        stop_floor_policy: RustStopFloorPolicy::CollarTranslatedDistance,
+    };
+    let d_gap_bad = gap_engine.evaluate_and_reserve(&gap_long_base);
+    assert!(!d_gap_bad.allowed);
+    assert!(
+        d_gap_bad
+            .reason
+            .unwrap_or_default()
+            .contains("STOP_LOSS_BELOW_PLAN_FLOOR")
+    );
+    let mut gap_long_ok = gap_long_base;
+    gap_long_ok.client_order_id = "GAP-L-2".to_string();
+    gap_long_ok.stop_loss_price = Some(dec!(79.00));
+    let d_gap_ok = gap_engine.evaluate_and_reserve(&gap_long_ok);
+    assert!(
+        d_gap_ok.allowed,
+        "CollarTranslatedDistance should admit stop 79.00 >= 78.00, got {:?}",
+        d_gap_ok.reason
     );
 
     // 1e. SHORT stop <= 0 / stop <= entry_ref / stop > effective_stop_ceiling
@@ -246,9 +317,8 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
         "got: {err_short_ceil}"
     );
 
-    // SHORT gap-up branch (`entry_ref >= initial_stop_price`):
-    // implied_plan_ref=100, initial_stop=110 => max_plan_stop_dist=10.
-    // With current_limit_price=112 (>=110), effective_stop_ceiling = 112 + 10 = 122.
+    // SHORT gap-up branch: validate_entry_modify enforces StrictPlanInitialStop (110.00),
+    // while CollarTranslatedDistance translates ceiling = 112 + 10 = 122 on evaluate_and_reserve.
     let err_short_gap_ceil = engine
         .validate_entry_modify(
             "TSLA",
@@ -263,10 +333,29 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
             TS_NOW as i64,
             "2026-10-22T14:30:00Z",
         )
-        .expect_err("SHORT gap-up stop above effective_stop_ceiling must fail");
+        .expect_err("SHORT gap-up stop above initial_stop_price must fail under StrictPlanInitialStop");
     assert!(
         err_short_gap_ceil.contains("STOP_LOSS_FLOOR_VIOLATION"),
         "got: {err_short_gap_ceil}"
+    );
+    let err_short_gap_strict = engine
+        .validate_entry_modify(
+            "TSLA",
+            None,
+            dec!(10),
+            None,
+            Some(dec!(112.00)),
+            None,
+            Some(dec!(120.00)),
+            None,
+            None,
+            TS_NOW as i64,
+            "2026-10-22T14:30:00Z",
+        )
+        .expect_err("validate_entry_modify enforces StrictPlanInitialStop (120.00 > 110.00)");
+    assert!(
+        err_short_gap_strict.contains("STOP_LOSS_FLOOR_VIOLATION"),
+        "got: {err_short_gap_strict}"
     );
     assert!(
         engine
@@ -275,15 +364,59 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
                 None,
                 dec!(10),
                 None,
-                Some(dec!(112.00)),
+                Some(dec!(102.00)),
                 None,
-                Some(dec!(120.00)),
+                Some(dec!(109.00)),
                 None,
                 None,
                 TS_NOW as i64,
                 "2026-10-22T14:30:00Z",
             )
             .is_ok()
+    );
+
+    gap_engine.upsert_plan_item(
+        make_item("TSLA", "SHORT", dec!(10), dec!(1000), dec!(110.00), dec!(500)),
+        false,
+    );
+    let gap_short_base = RustPlanGateOrderRequest {
+        client_order_id: "GAP-S-1".to_string(),
+        strategy_id: "STRAT-R4".to_string(),
+        instrument_id: "TSLA.ALPACA".to_string(),
+        symbol: "TSLA".to_string(),
+        venue: "ALPACA".to_string(),
+        order_side: "SELL".to_string(),
+        order_type: "LIMIT".to_string(),
+        quantity: dec!(5),
+        is_reduce_only: false,
+        evaluation_ts_ns: TS_NOW as i64,
+        evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
+        limit_price: Some(dec!(112.00)),
+        reference_price: Some(dec!(112.00)),
+        atr: Some(dec!(2.00)),
+        collar_market_order: true,
+        is_exit_intent: false,
+        cache_open_entry_qty: dec!(0),
+        cache_filled_entry_qty: dec!(0),
+        stop_loss_price: Some(dec!(123.00)),
+        stop_floor_policy: RustStopFloorPolicy::CollarTranslatedDistance,
+    };
+    let d_short_gap_bad = gap_engine.evaluate_and_reserve(&gap_short_base);
+    assert!(!d_short_gap_bad.allowed);
+    assert!(
+        d_short_gap_bad
+            .reason
+            .unwrap_or_default()
+            .contains("STOP_LOSS_ABOVE_PLAN_CEILING")
+    );
+    let mut gap_short_ok = gap_short_base;
+    gap_short_ok.client_order_id = "GAP-S-2".to_string();
+    gap_short_ok.stop_loss_price = Some(dec!(120.00));
+    let d_short_gap_ok = gap_engine.evaluate_and_reserve(&gap_short_ok);
+    assert!(
+        d_short_gap_ok.allowed,
+        "CollarTranslatedDistance should admit SHORT stop 120.00 <= 122.00, got {:?}",
+        d_short_gap_ok.reason
     );
 
     // 2) Modifying ONLY `new_qty` (new_limit_price=None, new_trigger_price=None)

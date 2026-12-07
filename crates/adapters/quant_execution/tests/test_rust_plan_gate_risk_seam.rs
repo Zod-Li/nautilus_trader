@@ -107,6 +107,7 @@ fn make_plan_item(
         initial_stop_price,
         max_risk_budget_usd: dec!(500),
         daily_atr_14: Some(dec!(2.00)),
+        quote_stale_ns: 0,
     }
 }
 
@@ -1261,6 +1262,7 @@ fn test_compute_worst_limit_price_reg_nms_rule_612_boundary_crossovers() {
         initial_stop_price: dec!(0.50),
         max_risk_budget_usd: dec!(50),
         daily_atr_14: None,
+        quote_stale_ns: 0,
     };
 
     // 1. LONG 0.9950 + 2.0% => 1.0149 >= $1.00 => 1.01 (2 dp, NOT 1.0149)
@@ -1338,6 +1340,7 @@ fn make_plan_item_with_notional(
         initial_stop_price,
         max_risk_budget_usd: dec!(1000),
         daily_atr_14: Some(daily_atr_14),
+        quote_stale_ns: 0,
     }
 }
 
