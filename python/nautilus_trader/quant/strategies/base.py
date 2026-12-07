@@ -72,6 +72,12 @@ from nautilus_trader.quant.strategies.bar_feature_window import BarIngestionOutc
 from nautilus_trader.quant.strategies.bar_feature_window import BarStreamKind
 from nautilus_trader.quant.strategies.bar_feature_window import DualTrackBarExtremes
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
+from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionAction
+from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionCheckInput
+from nautilus_trader.quant.strategies.chandelier_ratchet import ChandelierTrailingRatchet
+from nautilus_trader.quant.strategies.chandelier_ratchet import ExposurePresence
+from nautilus_trader.quant.strategies.chandelier_ratchet import StopProtectionScope
+from nautilus_trader.quant.strategies.chandelier_ratchet import resolve_bar_protection_step_ns
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
 from nautilus_trader.quant.strategies.protective_stop_models import FillCompleteness
@@ -650,11 +656,10 @@ class BaseArchetypeStrategy(Strategy):
         self._archetype_config = config
         self._risk_envelope: PlanRiskEnvelope | None = getattr(config, "_plan_risk_envelope", None)
         self._feature_window = BarFeatureWindow(config.entry_policy, config.stop_ratchet)
-        self._trailing_stop_price: float | None = None
+        self._ratchet = ChandelierTrailingRatchet(self)
         self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
         self._telemetry_actor_ref: Any | None = None
-        self._peak_favorable_price: float | None = None
         self._armed_entry_signal: Dict[str, Any] | None = None
         self._in_warmup: bool = False
         self._warmup_loader: Callable[[], Sequence[Bar]] | None = None
@@ -849,7 +854,7 @@ class BaseArchetypeStrategy(Strategy):
     def reset_rolling_windows(self) -> None:
         """Clears rolling bar and indicator windows when a flat strategy is re-warmed up."""
         self._feature_window.reset()
-        self._peak_favorable_price = None
+        self._ratchet.restore_entry_anchor(self._ratchet.trailing_stop_price, None)
         self._armed_entry_signal = None
 
     def bind_dual_track_bar_extremes(
@@ -889,8 +894,28 @@ class BaseArchetypeStrategy(Strategy):
             self._entry_filled_qty = float(abs(qty_dec))
 
     @property
+    def ratchet(self) -> ChandelierTrailingRatchet:
+        return self._ratchet
+
+    @property
     def trailing_stop_price(self) -> float | None:
-        return self._trailing_stop_price
+        return self._ratchet.trailing_stop_price
+
+    @property
+    def _trailing_stop_price(self) -> float | None:
+        return self._ratchet.trailing_stop_price
+
+    @_trailing_stop_price.setter
+    def _trailing_stop_price(self, value: float | None) -> None:
+        self._ratchet.restore_entry_anchor(value, self._ratchet.peak_favorable_price)
+
+    @property
+    def _peak_favorable_price(self) -> float | None:
+        return self._ratchet.peak_favorable_price
+
+    @_peak_favorable_price.setter
+    def _peak_favorable_price(self, value: float | None) -> None:
+        self._ratchet.restore_entry_anchor(self._ratchet.trailing_stop_price, value)
 
     @property
     def submitted_order_ids(self) -> List[str]:
@@ -1460,7 +1485,7 @@ class BaseArchetypeStrategy(Strategy):
     def clear_trailing_stop_on_flat(self, instrument_id: InstrumentId) -> None:
         """`SafeExitHostPort`: clear trailing stop anchor when flat."""
         _ = instrument_id
-        self._trailing_stop_price = None
+        self._ratchet.restore_entry_anchor(None, self._ratchet.peak_favorable_price)
 
     def schedule_ttl_timer(self, alert_name: str, delay_ns: int, callback: Callable[[object], None]) -> None:
         """`SafeExitHostPort`: register Safe-Exit TTL timer on strategy clock."""
@@ -1546,7 +1571,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def current_trailing_stop_price(self) -> float | None:
         """`ProtectiveStopHostPort`: return current chandelier/trailing stop floor."""
-        return self._trailing_stop_price
+        return self._ratchet.trailing_stop_price
 
     def entry_filled_qty(self, instrument_id: InstrumentId) -> Decimal:
         """`ProtectiveStopHostPort`: return tracked entry filled quantity for `instrument_id`."""
@@ -1733,8 +1758,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_stop_cleared_when_flat(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: clear strategy-owned anchors after stop clears on flat."""
-        self._trailing_stop_price = None
-        self._peak_favorable_price = None
+        self._ratchet.clear_on_flat()
         if hasattr(self, "_anchor_target"):
             self._anchor_target = None
         if hasattr(self, "_entry_reference_price"):
@@ -1746,18 +1770,78 @@ class BaseArchetypeStrategy(Strategy):
 
     def sync_trailing_stop_price(self, price: float | None) -> None:
         """`ProtectiveStopHostPort`: synchronize strategy-held trailing stop from confirmed or hydrated stop."""
-        if price is not None and price > 0.0:
-            self._trailing_stop_price = float(price)
+        self._ratchet.sync_stop_price(price)
 
     def _sync_trailing_from_confirmed_stop(self) -> None:
         conf_px = self._stop_manager.confirmed_stop_price
-        if conf_px is None or conf_px <= 0.0:
-            return
-        plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
-        if self._trailing_stop_price is None or self._trailing_stop_price <= 0.0 or (plan_side == PlanSide.LONG and conf_px > self._trailing_stop_price) or (
-            plan_side == PlanSide.SHORT and conf_px < self._trailing_stop_price
-        ):
-            self._trailing_stop_price = conf_px
+        if conf_px is not None and conf_px > 0.0:
+            self._ratchet.apply_confirmed_stop_price(
+                conf_px,
+                getattr(self._archetype_config, "plan_side", PlanSide.LONG),
+            )
+
+    def entry_policy(self) -> EntryPolicyConfig:
+        """`ChandelierRatchetHostPort`: return immutable entry policy configuration."""
+        return self._archetype_config.entry_policy
+
+    def stop_ratchet_config(self) -> StopRatchetConfig:
+        """`ChandelierRatchetHostPort`: return active stop-ratchet configuration."""
+        cfg = self._archetype_config.stop_ratchet
+        eff_env = self._risk_envelope or cfg.plan_risk_envelope
+        return replace(cfg, plan_risk_envelope=eff_env) if eff_env is not cfg.plan_risk_envelope else cfg
+
+    def has_same_or_pre_entry_open_position(
+        self, instrument_id: InstrumentId, bar_ts_ns: int, step_ns: int
+    ) -> bool:
+        """`ChandelierRatchetHostPort`: return True when position opened on/after bar start."""
+        try:
+            open_positions = list(self.cache.positions_open(instrument_id=instrument_id) or [])
+        except Exception:
+            open_positions = []
+        bar_start_ts = bar_ts_ns - step_ns if step_ns > 0 else bar_ts_ns
+        has_multi_min = step_ns > 60_000_000_000
+        return any(
+            int(getattr(pos, "ts_opened", 0) or 0) >= bar_ts_ns
+            or (has_multi_min and int(getattr(pos, "ts_opened", 0) or 0) > bar_start_ts)
+            for pos in open_positions
+        )
+
+    def is_safe_exit_active_for(self, instrument_id: InstrumentId) -> bool:
+        """`ChandelierRatchetHostPort`: return True while Safe-Exit state machine is active."""
+        return self._safe_exit_machine.is_active_for(instrument_id)
+
+    def resolve_daily_atr_14(self) -> float:
+        """`ChandelierRatchetHostPort`: resolve causal daily ATR-14 anchor."""
+        return self._feature_window.resolve_daily_atr_14()
+
+    def open_stop_prices(self, instrument_id: InstrumentId) -> tuple[float, ...]:
+        """`ChandelierRatchetHostPort`: return registered prices of open protective stops."""
+        return tuple(
+            float(self._stop_manager.registry.stop_price_for(str(getattr(s, "client_order_id", "") or "")) or 0.0)
+            for s in self._get_open_protective_stop_orders(instrument_id)
+        )
+
+    def confirmed_stop_price(self) -> float | None:
+        """`ChandelierRatchetHostPort`: return latest confirmed protective stop price."""
+        return self._stop_manager.confirmed_stop_price
+
+    def replace_protective_stop_price(
+        self, new_stop_px: float, instrument_id: InstrumentId
+    ) -> str | None:
+        """`ChandelierRatchetHostPort`: submit protective stop replacement at `new_stop_px`."""
+        return self._stop_manager.replace_stop_price(
+            float(new_stop_px), instrument_id or self._archetype_config.instrument_id
+        )
+
+    def submit_protection_exit(self, request: SafeExitInitiationRequest) -> None:
+        """`ChandelierRatchetHostPort`: dispatch plan-gated protective exit from ratchet breach."""
+        self._submit_plan_gated_exit(
+            exit_side=request.exit_side,
+            reference_price=request.reference_price,
+            quantity=float(request.quantity),
+            instrument_id=request.instrument_id,
+            reason_tag=request.reason_tag,
+        )
 
     def _cancel_named_timer(self, timer_name: str | None) -> None:
         if not timer_name or not self._is_owner_thread():
@@ -1969,8 +2053,7 @@ class BaseArchetypeStrategy(Strategy):
         self._safe_exit_machine.reset_all()
         self._tracked_signed_qty_by_inst.clear()
         self._entry_filled_qty = 0.0
-        self._trailing_stop_price = None
-        self._peak_favorable_price = None
+        self._ratchet.clear_on_flat()
         self._armed_entry_signal = None
         self._pending_thesis_exit = False
 
@@ -2117,16 +2200,6 @@ class BaseArchetypeStrategy(Strategy):
             if is_primary:
                 self._instrument_halted = halted
 
-    def _default_stop_reason_tag(self) -> str:
-        archetype_id = getattr(self._archetype_config, "ARCHETYPE_ID", None)
-        if archetype_id == StrategyArchetypeId.VOLATILITY_BREAKOUT:
-            return "VOL_ADAPTIVE_STOP"
-        if archetype_id == StrategyArchetypeId.MEAN_REVERSION:
-            return "MEAN_REV_DISASTER_STOP"
-        if archetype_id == StrategyArchetypeId.ALPHA_SWING_EXECUTION:
-            return "ALPHA_SWING_CHANDELIER_STOP"
-        return "ATR_TRAILING_STOP"
-
     def _check_and_execute_take_profit_or_corrected_stop(
         self,
         bar: Bar,
@@ -2141,27 +2214,18 @@ class BaseArchetypeStrategy(Strategy):
             if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id")
             else self._archetype_config.instrument_id
         )
-        signed_pos = self._open_position_signed_qty(target_inst)
-        pos_qty = float(abs(signed_pos)) if signed_pos != Decimal(0) else self._current_position_qty(target_inst)
-        if pos_qty <= 0.0:
-            return False
-        is_long = signed_pos > Decimal(0) if signed_pos != Decimal(0) else (self._archetype_config.plan_side == PlanSide.LONG)
-        is_primary_bar = (
-            not hasattr(bar, "bar_type")
-            or bar.bar_type == self._archetype_config.bar_type
-        )
+        is_primary_bar = not hasattr(bar, "bar_type") or bar.bar_type == self._archetype_config.bar_type
         raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
         raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
         bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
         bar_open_val = float(bar.open.as_double()) if hasattr(bar, "open") else float(bar.close.as_double())
-        bar_high_val = float(bar.high.as_double())
-        bar_low_val = float(bar.low.as_double())
-        close_px = float(bar.close.as_double())
+        bar_high_val, bar_low_val, close_px = (
+            float(bar.high.as_double()),
+            float(bar.low.as_double()),
+            float(bar.close.as_double()),
+        )
         if (
-            not all(
-                math.isfinite(p) and p > 0.0
-                for p in (bar_open_val, bar_high_val, bar_low_val, close_px)
-            )
+            not all(math.isfinite(p) and p > 0.0 for p in (bar_open_val, bar_high_val, bar_low_val, close_px))
             or bar_high_val < bar_low_val
         ):
             logger.warning(
@@ -2174,100 +2238,20 @@ class BaseArchetypeStrategy(Strategy):
             )
             return False
         stream_kind = BarStreamKind.PRIMARY if is_primary_bar else BarStreamKind.EXECUTION
-        raw_high_px, raw_low_px = self._feature_window.current_raw_extremes(
-            bar,
-            stream_kind=stream_kind,
+        raw_high_px, raw_low_px = self._feature_window.current_raw_extremes(bar, stream_kind=stream_kind)
+        step_ns = resolve_bar_protection_step_ns(bar, self._archetype_config.entry_policy, stream_kind)
+        scope = StopProtectionScope.STOP_AND_TAKE_PROFIT if include_stop_check else StopProtectionScope.TAKE_PROFIT_ONLY
+        req = BarProtectionCheckInput(
+            instrument_id=target_inst,
+            bar_ts_ns=bar_ts,
+            close_px=close_px,
+            raw_high_px=raw_high_px,
+            raw_low_px=raw_low_px,
+            stop_reason_tag=stop_reason_tag,
+            protection_scope=scope,
+            step_ns=step_ns,
         )
-
-        if bar_ts > 0 and self._is_owner_thread():
-            try:
-                open_positions = list(
-                    self.cache.positions_open(instrument_id=target_inst) or []
-                )
-            except Exception:
-                open_positions = []
-            bar_bt = getattr(bar, "bar_type", None)
-            step_ns = 0
-            bar_spec = getattr(bar_bt, "spec", None)
-            if bar_spec is not None:
-                try:
-                    raw_step = int(getattr(bar_spec, "step", 0) or 0)
-                    agg_str = str(getattr(bar_spec, "aggregation", "") or "").upper()
-                    if raw_step > 0:
-                        if "MINUTE" in agg_str:
-                            step_ns = raw_step * 60_000_000_000
-                        elif "HOUR" in agg_str:
-                            step_ns = raw_step * 3_600_000_000_000
-                        elif "DAY" in agg_str:
-                            step_ns = raw_step * 86_400_000_000_000
-                except (TypeError, ValueError):
-                    step_ns = 0
-            if step_ns <= 0 and is_primary_bar:
-                tf_key = str(getattr(self._archetype_config, "bar_timeframe", "") or "").strip().lower()
-                step_ns = {
-                    "1m": 60_000_000_000,
-                    "5m": 300_000_000_000,
-                    "15m": 900_000_000_000,
-                    "30m": 1_800_000_000_000,
-                    "1h": 3_600_000_000_000,
-                    "4h": 14_400_000_000_000,
-                    "1d": 86_400_000_000_000,
-                }.get(tf_key, 0)
-            bar_start_ts = bar_ts - step_ns if step_ns > 0 else bar_ts
-            exec_bt = getattr(self._archetype_config, "execution_bar_type", None)
-            has_multi_min_exec_sub = (
-                is_primary_bar
-                and exec_bt is not None
-                and exec_bt != self._archetype_config.bar_type
-                and step_ns > 60_000_000_000
-            )
-            has_same_or_pre_entry_open = any(
-                (
-                    int(getattr(pos, "ts_opened", 0) or 0) >= bar_ts
-                    or (
-                        has_multi_min_exec_sub
-                        and int(getattr(pos, "ts_opened", 0) or 0) > bar_start_ts
-                    )
-                )
-                for pos in open_positions
-            )
-            if has_same_or_pre_entry_open:
-                return False
-
-        if include_stop_check and self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
-            stop_hit = (raw_low_px <= self._trailing_stop_price) if is_long else (raw_high_px >= self._trailing_stop_price)
-            if stop_hit:
-                exit_side = OrderSide.SELL if is_long else OrderSide.BUY
-                resolved_stop_tag = (
-                    stop_reason_tag
-                    if stop_reason_tag is not None and str(stop_reason_tag).strip() != ""
-                    else self._default_stop_reason_tag()
-                )
-                self._submit_plan_gated_exit(
-                    exit_side=exit_side,
-                    reference_price=close_px,
-                    quantity=pos_qty,
-                    instrument_id=target_inst,
-                    reason_tag=resolved_stop_tag,
-                )
-                return True
-
-        env = self._risk_envelope or getattr(self._archetype_config, "_plan_risk_envelope", None)
-        tp_dec = getattr(env, "take_profit_price", None) if env is not None else None
-        if tp_dec is not None and Decimal(str(tp_dec)) > Decimal(0):
-            tp_px = float(tp_dec)
-            tp_hit = (raw_high_px >= tp_px) if is_long else (raw_low_px <= tp_px)
-            if tp_hit:
-                exit_side = OrderSide.SELL if is_long else OrderSide.BUY
-                self._submit_plan_gated_exit(
-                    exit_side=exit_side,
-                    reference_price=close_px,
-                    quantity=pos_qty,
-                    instrument_id=target_inst,
-                    reason_tag="TAKE_PROFIT_REACHED",
-                )
-                return True
-        return False
+        return self._ratchet.evaluate_bar_protection(req) is not BarProtectionAction.NONE
 
     def _current_intraday_avwap(self) -> float:
         return self._feature_window.current_intraday_avwap()
@@ -2556,10 +2540,9 @@ class BaseArchetypeStrategy(Strategy):
             else close_px + (atr_mult * stop_atr)
         )
         stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
-        prev_stop = self._trailing_stop_price
-        prev_peak = self._peak_favorable_price
-        self._trailing_stop_price = stop_px
-        self._peak_favorable_price = high_px if order_side == OrderSide.BUY else low_px
+        prev_stop, prev_peak = self._ratchet.record_entry_anchor(
+            stop_px, high_px if order_side == OrderSide.BUY else low_px
+        )
         use_implicit_atr = (
             bool(self._archetype_config.use_limit_orders)
             or self._has_explicit_plan_atr()
@@ -2574,8 +2557,7 @@ class BaseArchetypeStrategy(Strategy):
             tags=armed.get("tags"),
         )
         if not entry_cid or self._is_order_denied_or_rejected(entry_cid):
-            self._trailing_stop_price = prev_stop
-            self._peak_favorable_price = prev_peak
+            self._ratchet.restore_entry_anchor(prev_stop, prev_peak)
 
     def on_bar(self, bar: Bar) -> None:
         if not hasattr(bar, "bar_type"):
@@ -3465,8 +3447,7 @@ class BaseArchetypeStrategy(Strategy):
         return fill_qty_dec
 
     def _clear_flat_stop_fill_state(self, inst_key: str) -> None:
-        self._trailing_stop_price = None
-        self._peak_favorable_price = None
+        self._ratchet.clear_on_flat()
         if inst_key == str(self._archetype_config.instrument_id):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
             self._entry_filled_qty = 0.0
@@ -3650,8 +3631,7 @@ class BaseArchetypeStrategy(Strategy):
                 and self._current_position_qty(term_inst) <= 0.0
                 and not self._stop_manager.registry.has_pending_entry_stops()
             ):
-                self._trailing_stop_price = None
-                self._peak_favorable_price = None
+                self._ratchet.clear_on_flat()
                 if hasattr(self, "_anchor_target"):
                     self._anchor_target = None
                 if hasattr(self, "_entry_reference_price"):
@@ -3778,8 +3758,7 @@ class BaseArchetypeStrategy(Strategy):
                 self._exit_only_mode = True
             self._stop_manager.on_position_closed(target_inst)
         if is_primary:
-            self._trailing_stop_price = None
-            self._peak_favorable_price = None
+            self._ratchet.clear_on_flat()
             self._armed_entry_signal = None
             self._pending_thesis_exit = False
             self._entry_filled_qty = 0.0
@@ -3796,8 +3775,8 @@ class BaseArchetypeStrategy(Strategy):
         new_stop_price: float,
         instrument_id: InstrumentId | None = None,
     ) -> str | None:
-        return self._stop_manager.replace_stop_price(
-            float(new_stop_price),
+        return self.replace_protective_stop_price(
+            new_stop_price,
             instrument_id or self._archetype_config.instrument_id,
         )
 
@@ -3845,8 +3824,7 @@ class BaseArchetypeStrategy(Strategy):
             current_stop_dec = None
             tightened_stop_dec = proposed_stop_dec
             self._stop_manager.registry.confirmed_stop_price = None
-            self._trailing_stop_price = None
-            self._peak_favorable_price = None
+            self._ratchet.clear_on_flat()
 
         renewed_tp = self._clear_crossed_take_profit(
             new_env.side, tightened_stop_dec, new_env.take_profit_price
@@ -3890,14 +3868,9 @@ class BaseArchetypeStrategy(Strategy):
             self._safe_exit_machine.reset_cancel_retries(self._symbol_from_instrument_id(cfg.instrument_id))
             self._stop_manager.on_position_closed(cfg.instrument_id)
 
+        exposure = ExposurePresence.OPEN_EXPOSURE if self._open_position_signed_qty(cfg.instrument_id) != Decimal(0) else ExposurePresence.FLAT
+        self._ratchet.apply_renewed_envelope(tightened_stop_dec, exposure)
         tightened_float = float(tightened_stop_dec)
-        if self._trailing_stop_price is not None:
-            if cfg.plan_side == PlanSide.LONG:
-                self._trailing_stop_price = max(self._trailing_stop_price, tightened_float)
-            else:
-                self._trailing_stop_price = min(self._trailing_stop_price, tightened_float)
-        elif self._open_position_signed_qty(cfg.instrument_id) != Decimal(0):
-            self._trailing_stop_price = tightened_float
 
         if (
             current_stop_dec is None
@@ -3928,7 +3901,7 @@ class BaseArchetypeStrategy(Strategy):
             return
         stop_f = float(target_stop)
         self._stop_manager.registry.confirmed_stop_price = stop_f
-        self._trailing_stop_price = stop_f
+        self._ratchet.sync_stop_price(stop_f)
         if self._risk_envelope is not None:
             self._risk_envelope = replace(self._risk_envelope, initial_stop_price=target_stop)
             cfg._plan_risk_envelope = self._risk_envelope
@@ -4219,11 +4192,7 @@ class BaseArchetypeStrategy(Strategy):
                         eff_floor = float(eff_floor_dec)
                         if float(stop_loss_price) < eff_floor < reference_price:
                             stop_loss_price = eff_floor
-                            if (
-                                self._trailing_stop_price is not None
-                                and self._trailing_stop_price < float(stop_loss_price)
-                            ):
-                                self._trailing_stop_price = float(stop_loss_price)
+                            self._ratchet.tighten_stop_if_active(float(stop_loss_price), PlanSide.LONG)
                 elif order_side == OrderSide.SELL:
                     raw_ceil_dec: Decimal | None = None
                     if ref_dec < plan_stop_dec:
@@ -4237,11 +4206,7 @@ class BaseArchetypeStrategy(Strategy):
                         eff_ceil = float(eff_ceil_dec)
                         if float(stop_loss_price) > eff_ceil > reference_price:
                             stop_loss_price = eff_ceil
-                            if (
-                                self._trailing_stop_price is not None
-                                and self._trailing_stop_price > float(stop_loss_price)
-                            ):
-                                self._trailing_stop_price = float(stop_loss_price)
+                            self._ratchet.tighten_stop_if_active(float(stop_loss_price), PlanSide.SHORT)
             is_coherent_plan_env = (
                 plan_ref_px > 0.0
                 and plan_stop_px > 0.0
