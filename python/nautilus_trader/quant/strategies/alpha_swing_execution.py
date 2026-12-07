@@ -38,6 +38,7 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
 
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -170,119 +171,95 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
         slot = max(1, int(math.ceil(elapsed_min / bar_minutes)))
         return sess_date, slot
 
-    def evaluate_primary_bar(self, bar: Bar) -> None:
-        if self._in_warmup:
-            return
-
-        cfg = self._archetype_config
-        sess_date, rth_slot = self._bar_ny_session_date_and_slot(bar, cfg.bar_timeframe)
-        if sess_date is None or rth_slot is None:
-            return
-
-        target_inst = (
-            bar.bar_type.instrument_id
-            if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id")
-            else cfg.instrument_id
-        )
-        inst_key = str(target_inst)
-        signed_pos = self._open_position_signed_qty(target_inst)
-        close_px = float(self._closes[-1]) if self._closes else float(bar.close.as_double())
-        high_px = float(self._highs[-1]) if self._highs else float(bar.high.as_double())
-        low_px = float(self._lows[-1]) if self._lows else float(bar.low.as_double())
-        horizon_sessions = max(1, int(cfg.slow_window))
-
-        if signed_pos != Decimal(0):
-            if self._entry_session_date is None:
-                self._entry_session_date = sess_date
-            self._distinct_held_sessions.add(sess_date)
-            horizon_matured = len(self._distinct_held_sessions) > horizon_sessions
-            has_pending_delayed_exit = any(
-                item.get("action") == "exit" for item in self._delayed_order_queue
+    def _handle_open_position_bar(
+        self, target_inst: Any, sess_date: date, signed_pos: Decimal, close_px: float
+    ) -> None:
+        if self._entry_session_date is None:
+            self._entry_session_date = sess_date
+        self._distinct_held_sessions.add(sess_date)
+        horizon_sessions = max(1, int(self._archetype_config.slow_window))
+        if len(self._distinct_held_sessions) > horizon_sessions and not self.has_pending_exit_for(target_inst):
+            exit_side = OrderSide.SELL if signed_pos > Decimal(0) else OrderSide.BUY
+            # Prevent same-session wash re-entry right after a matured horizon exit.
+            self._last_attempted_session_date = sess_date
+            self._submit_plan_gated_exit(
+                exit_side=exit_side,
+                reference_price=close_px,
+                quantity=float(abs(signed_pos)),
+                instrument_id=target_inst,
+                reason_tag="HORIZON_MATURITY_EXIT",
             )
-            if (
-                horizon_matured
-                and not self._active_exit_orders_by_inst.get(inst_key)
-                and inst_key not in self._pending_safe_exits
-                and not has_pending_delayed_exit
-            ):
-                exit_side = OrderSide.SELL if signed_pos > Decimal(0) else OrderSide.BUY
-                # Prevent same-session wash re-entry right after a matured horizon exit
-                # (also keeps `+1 bar` delayed exit runs phase-locked to baseline sessions).
-                self._last_attempted_session_date = sess_date
-                self._submit_plan_gated_exit(
-                    exit_side=exit_side,
-                    reference_price=close_px,
-                    quantity=float(abs(signed_pos)),
-                    instrument_id=target_inst,
-                    reason_tag="HORIZON_MATURITY_EXIT",
-                )
-            return
 
-        # Position is flat: clear holding counters from any completed prior cycle
-        if self._distinct_held_sessions or self._entry_session_date is not None:
-            self._clear_holding_cycle_state()
-
-        daily_atr = self._resolve_daily_atr_14(close_px)
-        n = len(self._closes)
+    def _can_attempt_opening_entry(self, sess_date: date, rth_slot: int, close_px: float, daily_atr: float) -> bool:
+        cfg = self._archetype_config
         if (
             self._exit_only_mode
             or self._thesis_invalidated
-            or n < cfg.lookback_window
+            or len(self._closes) < cfg.lookback_window
             or self._has_inflight_or_open_entry_order()
             or daily_atr <= 0.0
             or close_px <= 0.0
         ):
-            return
-
+            return False
         opening_window_bars = max(1, int(cfg.fast_window))
-        if rth_slot <= 0 or rth_slot > opening_window_bars:
-            return
-        if self._last_attempted_session_date == sess_date:
-            return
+        return 0 < rth_slot <= opening_window_bars and self._last_attempted_session_date != sess_date
 
-        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
-        tod_vol_q = self._last_tod_volume_quantile
-        if cfg.plan_side == PlanSide.LONG:
-            raw_stop = close_px - (atr_mult * daily_atr)
-            if raw_stop <= 0.0:
-                return
-            stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
-            prev_stop = self._trailing_stop_price
-            prev_peak = self._peak_favorable_price
-            prev_attempt_date = self._last_attempted_session_date
-            self._trailing_stop_price = stop_px
-            self._peak_favorable_price = high_px
-            self._last_attempted_session_date = sess_date
-            cid = self._dispatch_entry_signal(
-                order_side=OrderSide.BUY,
-                bar=bar,
-                reference_price=close_px,
-                stop_loss_price=stop_px,
-                tags=["ALPHA_SWING_EXECUTION_LONG_ENTRY"],
-                tod_volume_quantile=tod_vol_q,
-            )
-            if not cid or self._is_order_denied_or_rejected(cid):
-                self._trailing_stop_price = prev_stop
-                self._peak_favorable_price = prev_peak
-                self._last_attempted_session_date = prev_attempt_date
-        elif cfg.plan_side == PlanSide.SHORT:
-            raw_stop = close_px + (atr_mult * daily_atr)
-            stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
-            prev_stop = self._trailing_stop_price
-            prev_peak = self._peak_favorable_price
-            prev_attempt_date = self._last_attempted_session_date
-            self._trailing_stop_price = stop_px
-            self._peak_favorable_price = low_px
-            self._last_attempted_session_date = sess_date
-            cid = self._dispatch_entry_signal(
-                order_side=OrderSide.SELL,
-                bar=bar,
-                reference_price=close_px,
-                stop_loss_price=stop_px,
-                tags=["ALPHA_SWING_EXECUTION_SHORT_ENTRY"],
-                tod_volume_quantile=tod_vol_q,
-            )
-            if not cid or self._is_order_denied_or_rejected(cid):
-                self._trailing_stop_price = prev_stop
-                self._peak_favorable_price = prev_peak
-                self._last_attempted_session_date = prev_attempt_date
+    def _resolve_bar_instrument(self, bar: Bar) -> Any:
+        if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id"):
+            return bar.bar_type.instrument_id
+        return self._archetype_config.instrument_id
+
+    def _resolve_bar_close(self, bar: Bar) -> float:
+        return float(self._closes[-1]) if self._closes else float(bar.close.as_double())
+
+    def _resolve_bar_peak_price(self, bar: Bar, plan_side: PlanSide) -> float:
+        if plan_side == PlanSide.LONG:
+            return float(self._highs[-1]) if self._highs else float(bar.high.as_double())
+        return float(self._lows[-1]) if self._lows else float(bar.low.as_double())
+
+    def _emit_opening_entry(self, bar: Bar, sess_date: date, close_px: float, daily_atr: float) -> None:
+        cfg = self._archetype_config
+        if cfg.plan_side not in (PlanSide.LONG, PlanSide.SHORT):
+            return
+        is_long = cfg.plan_side == PlanSide.LONG
+        order_side, tag, sign = (
+            (OrderSide.BUY, "ALPHA_SWING_EXECUTION_LONG_ENTRY", -1.0)
+            if is_long
+            else (OrderSide.SELL, "ALPHA_SWING_EXECUTION_SHORT_ENTRY", 1.0)
+        )
+        stop_offset = quantile_to_float(cfg.atr_stop_multiplier) * daily_atr
+        raw_stop = close_px + (sign * stop_offset)
+        if is_long and raw_stop <= 0.0:
+            return
+        prev_attempt_date = self._last_attempted_session_date
+        self._last_attempted_session_date = sess_date
+        req = EntrySignalRequest(
+            order_side=order_side,
+            bar=bar,
+            reference_price=close_px,
+            stop_loss_price=self._resolve_entry_stop_price(close_px, raw_stop),
+            peak_favorable_price=self._resolve_bar_peak_price(bar, cfg.plan_side),
+            tags=(tag,),
+            tod_volume_quantile=self._last_tod_volume_quantile,
+        )
+        cid = self.dispatch_entry_signal(req)
+        if not cid or self._is_order_denied_or_rejected(cid):
+            self._last_attempted_session_date = prev_attempt_date
+
+    def evaluate_primary_bar(self, bar: Bar) -> None:
+        if self._in_warmup:
+            return
+        cfg = self._archetype_config
+        sess_date, rth_slot = self._bar_ny_session_date_and_slot(bar, cfg.bar_timeframe)
+        if sess_date is None or rth_slot is None:
+            return
+        target_inst = self._resolve_bar_instrument(bar)
+        signed_pos = self.open_position_signed_qty(target_inst)
+        close_px = self._resolve_bar_close(bar)
+        if signed_pos != Decimal(0):
+            self._handle_open_position_bar(target_inst, sess_date, signed_pos, close_px)
+            return
+        self._clear_holding_cycle_state()
+        daily_atr = self._resolve_daily_atr_14(close_px)
+        if self._can_attempt_opening_entry(sess_date, rth_slot, close_px, daily_atr):
+            self._emit_opening_entry(bar, sess_date, close_px, daily_atr)

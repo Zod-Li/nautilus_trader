@@ -94,7 +94,6 @@ from nautilus_trader.quant.strategies.protective_stop_models import StopOrderSub
 from nautilus_trader.quant.strategies.safe_exit_machine import ExitOrderCompletionState
 from nautilus_trader.quant.strategies.safe_exit_machine import MarketExitOrderRequest
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
-from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitSpec
 from nautilus_trader.quant.strategies.safe_exit_machine import StopEventDisposition
 from nautilus_trader.quant.strategies.safe_exit_machine import StrategyExitUrgency
 from nautilus_trader.quant.strategies.safe_exit_machine import TwoPhaseSafeExitMachine
@@ -667,23 +666,6 @@ class BaseArchetypeStrategy(Strategy):
         self._reentry_lifecycle_policy: ReentryLifecyclePolicy = config.stop_ratchet.reentry_policy
 
     @property
-    def _pending_safe_exits(self) -> Mapping[str, SafeExitSpec]:
-        # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:205
-        return self._safe_exit_machine.pending_safe_exits_view
-
-    @property
-    def _active_exit_orders_by_inst(self) -> Mapping[str, str]:
-        # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:204
-        return self._safe_exit_machine.active_exit_orders_view
-
-    @property
-    def _delayed_order_queue(self) -> tuple[Mapping[str, str], ...]:
-        # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:200 until Slice 5I
-        if self._entry_dispatcher.has_pending_delayed_exit(self._archetype_config.instrument_id):
-            return ({"action": "exit"},)
-        return ()
-
-    @property
     def instrument_id(self) -> InstrumentId:
         return self._archetype_config.instrument_id
 
@@ -866,22 +848,6 @@ class BaseArchetypeStrategy(Strategy):
     @property
     def trailing_stop_price(self) -> float | None:
         return self._ratchet.trailing_stop_price
-
-    @property
-    def _trailing_stop_price(self) -> float | None:
-        return self._ratchet.trailing_stop_price
-
-    @_trailing_stop_price.setter
-    def _trailing_stop_price(self, value: float | None) -> None:
-        self._ratchet.restore_entry_anchor(value, self._ratchet.peak_favorable_price)
-
-    @property
-    def _peak_favorable_price(self) -> float | None:
-        return self._ratchet.peak_favorable_price
-
-    @_peak_favorable_price.setter
-    def _peak_favorable_price(self, value: float | None) -> None:
-        self._ratchet.restore_entry_anchor(self._ratchet.trailing_stop_price, value)
 
     @property
     def submitted_order_ids(self) -> List[str]:
@@ -1667,10 +1633,6 @@ class BaseArchetypeStrategy(Strategy):
     def on_stop_cleared_when_flat(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: clear strategy-owned anchors after stop clears on flat."""
         self._ratchet.clear_on_flat()
-        if hasattr(self, "_anchor_target"):
-            self._anchor_target = None
-        if hasattr(self, "_entry_reference_price"):
-            self._entry_reference_price = None
         inst_key = str(instrument_id)
         if inst_key == str(self._archetype_config.instrument_id):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
@@ -2447,27 +2409,6 @@ class BaseArchetypeStrategy(Strategy):
         target_inst = instrument_id or self._archetype_config.instrument_id
         return self._safe_exit_machine.is_active_for(target_inst) or self._entry_dispatcher.has_pending_delayed_exit(target_inst)
 
-    def _dispatch_entry_signal(
-        self,
-        *,
-        order_side: OrderSide,
-        bar: Bar,
-        reference_price: float,
-        stop_loss_price: float,
-        tags: List[str] | None = None,
-        tod_volume_quantile: float | None = None,
-    ) -> str:
-        """Dispatches or arms an entry signal according to `ExecutionSpec.trigger_policy`."""
-        req = EntrySignalRequest(
-            order_side=order_side,
-            bar=bar,
-            reference_price=reference_price,
-            stop_loss_price=stop_loss_price,
-            tags=tuple(tags or ()),
-            tod_volume_quantile=tod_volume_quantile,
-        )
-        return self.dispatch_entry_signal(req)
-
     def evaluate_primary_bar(self, bar: Bar) -> None:
         """Evaluates primary `15m` bars (implemented by concrete strategy archetypes)."""
         _ = bar
@@ -3003,10 +2944,6 @@ class BaseArchetypeStrategy(Strategy):
         if inst_key == str(self._archetype_config.instrument_id):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
             self._entry_filled_qty = 0.0
-        if hasattr(self, "_anchor_target"):
-            self._anchor_target = None
-        if hasattr(self, "_entry_reference_price"):
-            self._entry_reference_price = None
 
     def _route_fill_to_exit_or_stop(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> bool:
         if self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_FILLED, fill_qty=fill_qty):
@@ -3156,10 +3093,6 @@ class BaseArchetypeStrategy(Strategy):
                 and not self._stop_manager.registry.has_pending_entry_stops()
             ):
                 self._ratchet.clear_on_flat()
-                if hasattr(self, "_anchor_target"):
-                    self._anchor_target = None
-                if hasattr(self, "_entry_reference_price"):
-                    self._entry_reference_price = None
 
     def _handle_terminal_order_event(self, event: Any, status_str: str) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
@@ -3200,7 +3133,7 @@ class BaseArchetypeStrategy(Strategy):
         return False
 
     def _find_active_exit_inst(self, cid: str) -> InstrumentId | None:
-        for inst_key, active_cid in self._active_exit_orders_by_inst.items():
+        for inst_key, active_cid in self._safe_exit_machine.active_exit_orders_view.items():
             if active_cid == cid:
                 return InstrumentId.from_str(inst_key)
         return None
