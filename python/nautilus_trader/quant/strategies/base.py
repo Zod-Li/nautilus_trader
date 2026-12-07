@@ -23,8 +23,6 @@ from typing import Sequence
 from typing import Tuple
 from zoneinfo import ZoneInfo
 
-from quant_kernel.contracts import empirical_rank_quantile
-
 from nautilus_trader.common import OrderFactory
 from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import Bar
@@ -873,62 +871,6 @@ class BaseArchetypeStrategy(Strategy):
                 raw_by_key=raw_by_ts_ns or {},
             )
         )
-
-    def _current_bar_raw_low(
-        self,
-        fallback: float | None = None,
-        *,
-        is_primary: bool = True,
-        bar_ts_ns: int | None = None,
-        bar_type: Any | None = None,
-    ) -> float:
-        if not is_primary:
-            if bar_ts_ns is not None and int(bar_ts_ns) > 0:
-                raw_pair = (
-                    self._raw_bar_extremes_by_ts_ns.get((str(bar_type), int(bar_ts_ns)))
-                    if bar_type is not None
-                    else None
-                )
-                if raw_pair is None:
-                    raw_pair = self._raw_bar_extremes_by_ts_ns.get(int(bar_ts_ns))
-                if raw_pair is not None:
-                    return float(raw_pair[1])
-            if fallback is not None:
-                return float(fallback)
-            return float(self._last_exec_low) if self._last_exec_low > 0.0 else 0.0
-        if self._raw_lows:
-            return float(self._raw_lows[-1])
-        if fallback is not None:
-            return float(fallback)
-        return float(self._lows[-1]) if self._lows else 0.0
-
-    def _current_bar_raw_high(
-        self,
-        fallback: float | None = None,
-        *,
-        is_primary: bool = True,
-        bar_ts_ns: int | None = None,
-        bar_type: Any | None = None,
-    ) -> float:
-        if not is_primary:
-            if bar_ts_ns is not None and int(bar_ts_ns) > 0:
-                raw_pair = (
-                    self._raw_bar_extremes_by_ts_ns.get((str(bar_type), int(bar_ts_ns)))
-                    if bar_type is not None
-                    else None
-                )
-                if raw_pair is None:
-                    raw_pair = self._raw_bar_extremes_by_ts_ns.get(int(bar_ts_ns))
-                if raw_pair is not None:
-                    return float(raw_pair[0])
-            if fallback is not None:
-                return float(fallback)
-            return float(self._last_exec_high) if self._last_exec_high > 0.0 else 0.0
-        if self._raw_highs:
-            return float(self._raw_highs[-1])
-        if fallback is not None:
-            return float(fallback)
-        return float(self._highs[-1]) if self._highs else 0.0
 
     def set_tracked_position_signed_qty(
         self,
@@ -2327,53 +2269,8 @@ class BaseArchetypeStrategy(Strategy):
                 return True
         return False
 
-    def _update_intraday_avwap(
-        self,
-        bar_ts_ns: int,
-        high_px: float,
-        low_px: float,
-        close_px: float,
-        vol_px: float,
-    ) -> None:
-        if bar_ts_ns > 100_000_000_000_000_000:
-            ny_dt = datetime.fromtimestamp(
-                bar_ts_ns / 1_000_000_000.0, tz=UTC
-            ).astimezone(ZoneInfo("America/New_York"))
-            sess_date = ny_dt.date()
-            if self._avwap_session_date != sess_date:
-                self._avwap_session_date = sess_date
-                self._avwap_cum_pv = 0.0
-                self._avwap_cum_vol = 0.0
-        typ_px = (high_px + low_px + close_px) / 3.0
-        eff_vol = max(0.0, float(vol_px))
-        if eff_vol > 0.0 and typ_px > 0.0:
-            self._avwap_cum_pv += typ_px * eff_vol
-            self._avwap_cum_vol += eff_vol
-
     def _current_intraday_avwap(self) -> float:
         return self._feature_window.current_intraday_avwap()
-
-    def _update_rth_tod_volume(self, bar_ts_ns: int, vol_px: float) -> float | None:
-        """Tracks rolling 20-day RTH cumulative volume at the same NY time-of-day and returns empirical quantile."""
-        if bar_ts_ns <= 100_000_000_000_000_000:
-            return None
-        ny_dt = datetime.fromtimestamp(
-            bar_ts_ns / 1_000_000_000.0, tz=UTC
-        ).astimezone(ZoneInfo("America/New_York"))
-        sess_date = ny_dt.date()
-        tod_min = ny_dt.hour * 60 + ny_dt.minute
-        if self._rth_cum_vol_date != sess_date:
-            self._rth_cum_vol_date = sess_date
-            self._rth_cum_vol_today = 0.0
-        self._rth_cum_vol_today += max(0.0, float(vol_px))
-        hist = self._rth_cum_vol_history_by_tod.setdefault(tod_min, [])
-        q_val: float | None = None
-        if len(hist) >= 2:
-            q_val = empirical_rank_quantile(hist[-20:], self._rth_cum_vol_today)
-        hist.append(self._rth_cum_vol_today)
-        if len(hist) > 60:
-            del hist[:-60]
-        return q_val
 
     def _update_daily_atr_chandelier_ratchet(self, bar: Bar) -> None:
         """Ratchets protective stop strictly monotonically using `daily_atr_14` and throttled by `c_collar_atr * daily_atr_14`."""
@@ -2767,15 +2664,7 @@ class BaseArchetypeStrategy(Strategy):
             self.evaluate_execution_bar(bar)
 
     def _has_explicit_plan_atr(self) -> bool:
-        cfg = self._archetype_config
-        env = self._risk_envelope or getattr(cfg, "_plan_risk_envelope", None)
-        env_atr = getattr(env, "daily_atr_14", None) if env is not None else None
-        if env_atr is not None and float(env_atr) > 0.0 and math.isfinite(float(env_atr)):
-            return True
-        cfg_atr = getattr(cfg, "_plan_daily_atr_14", None)
-        if cfg_atr is not None and float(cfg_atr) > 0.0 and math.isfinite(float(cfg_atr)):
-            return True
-        return False
+        return self._feature_window.has_explicit_plan_atr()
 
     def _resolve_entry_limit_price(
         self,
@@ -3393,23 +3282,18 @@ class BaseArchetypeStrategy(Strategy):
                     best_is_exec = is_exec
 
         if is_primary_inst:
-            exec_ts = max(0, int(getattr(self, "_last_exec_bar_ts_ns", 0) or 0))
-            exec_close = float(getattr(self, "_last_exec_close", 0.0) or 0.0)
+            snap = self._feature_window.latest_price_snapshot()
+            exec_ts, exec_close = max(0, int(snap.exec_ts_ns)), float(snap.exec_close)
             if exec_close > 0.0 and (
                 best_bar_close <= 0.0
                 or exec_ts > best_bar_ts
                 or (exec_ts == best_bar_ts and not best_is_exec)
             ):
-                best_bar_close = exec_close
-                best_bar_ts = exec_ts
-                best_is_exec = True
+                best_bar_close, best_bar_ts, best_is_exec = exec_close, exec_ts, True
 
-            prim_ts = max(0, int(getattr(self, "_last_bar_ts_ns", 0) or 0))
-            prim_close = float(self._closes[-1]) if getattr(self, "_closes", None) else 0.0
+            prim_ts, prim_close = max(0, int(snap.primary_ts_ns)), float(snap.primary_close)
             if prim_close > 0.0 and (best_bar_close <= 0.0 or prim_ts > best_bar_ts):
-                best_bar_close = prim_close
-                best_bar_ts = prim_ts
-                best_is_exec = False
+                best_bar_close, best_bar_ts, best_is_exec = prim_close, prim_ts, False
 
         if cache_obj is not None:
             qt = None
@@ -4047,6 +3931,8 @@ class BaseArchetypeStrategy(Strategy):
         self._trailing_stop_price = stop_f
         if self._risk_envelope is not None:
             self._risk_envelope = replace(self._risk_envelope, initial_stop_price=target_stop)
+            cfg._plan_risk_envelope = self._risk_envelope
+            self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
         if self._get_open_protective_stop_orders(cfg.instrument_id):
             self._replace_protective_stop_price(stop_f, cfg.instrument_id)
 
