@@ -84,35 +84,13 @@ DEFAULT_MACRO_IMPORTANCE_LEVELS: Tuple[str, ...] = ("HIGH",)
 DEFAULT_UNCONDITIONAL_SEVERE_FLAGS: Tuple[str, ...] = ("OFFERING_DILUTION",)
 DEFAULT_CONDITIONAL_SEVERE_FLAGS: Tuple[str, ...] = ("REGULATORY_LEGAL",)
 DEFAULT_EXPLICIT_SEVERE_FLAGS: Tuple[str, ...] = (
-    "TRADING_HALT",
-    "BANKRUPTCY",
-    "FRAUD_INVESTIGATION",
-    "DELISTING",
-    "FDA_REJECTION",
+    "TRADING_HALT", "BANKRUPTCY", "FRAUD_INVESTIGATION", "DELISTING", "FDA_REJECTION",
 )
 DEFAULT_REGULATORY_SEVERE_KEYWORDS: Tuple[str, ...] = (
-    "halt",
-    "halted",
-    "trading halt",
-    "fda",
-    "sec investigation",
-    "sec probe",
-    "fraud",
-    "subpoena",
-    "indictment",
-    "doj",
-    "criminal",
-    "delist",
-    "delisting",
-    "bankruptcy",
-    "chapter 11",
+    "halt", "halted", "trading halt", "fda", "sec investigation", "sec probe", "fraud",
+    "subpoena", "indictment", "doj", "criminal", "delist", "delisting", "bankruptcy", "chapter 11",
 )
-DEFAULT_EXPLICIT_SEVERITY_LEVELS: Tuple[str, ...] = (
-    "CRITICAL",
-    "SEVERE",
-    "HIGH_RISK",
-    "EMERGENCY",
-)
+DEFAULT_EXPLICIT_SEVERITY_LEVELS: Tuple[str, ...] = ("CRITICAL", "SEVERE", "HIGH_RISK", "EMERGENCY")
 
 REASON_MACRO_CALENDAR_UNAVAILABLE: str = "MACRO_CALENDAR_UNAVAILABLE"
 REASON_MACRO_PRE_RELEASE_PREFIX: str = "MACRO_EVENT_PRE_RELEASE:"
@@ -317,64 +295,34 @@ class IntradayDefenseConfig:
         return cls(
             enabled=_parse_bool_env(src.get("INTRADAY_DEFENSE_ENABLED"), True),
             kafka_brokers=brokers,
-            kafka_topic=(
-                str(src.get("KAFKA_NEWS_TOPIC") or DEFAULT_KAFKA_NEWS_TOPIC).strip()
-                or DEFAULT_KAFKA_NEWS_TOPIC
-            ),
-            kafka_group_id=(
-                str(src.get("INTRADAY_NEWS_KAFKA_GROUP_ID") or DEFAULT_KAFKA_GROUP_ID).strip()
-                or DEFAULT_KAFKA_GROUP_ID
-            ),
-            kafka_auto_offset_reset=(
-                str(
-                    src.get("INTRADAY_NEWS_KAFKA_AUTO_OFFSET_RESET")
-                    or DEFAULT_KAFKA_AUTO_OFFSET_RESET
-                ).strip()
-                or DEFAULT_KAFKA_AUTO_OFFSET_RESET
-            ),
-            kafka_consumer_timeout_ms=int(
-                src.get("INTRADAY_NEWS_KAFKA_TIMEOUT_MS") or DEFAULT_KAFKA_CONSUMER_TIMEOUT_MS
-            ),
+            kafka_topic=str(src.get("KAFKA_NEWS_TOPIC") or DEFAULT_KAFKA_NEWS_TOPIC).strip() or DEFAULT_KAFKA_NEWS_TOPIC,
+            kafka_group_id=str(src.get("INTRADAY_NEWS_KAFKA_GROUP_ID") or DEFAULT_KAFKA_GROUP_ID).strip() or DEFAULT_KAFKA_GROUP_ID,
+            kafka_auto_offset_reset=str(
+                src.get("INTRADAY_NEWS_KAFKA_AUTO_OFFSET_RESET") or DEFAULT_KAFKA_AUTO_OFFSET_RESET
+            ).strip() or DEFAULT_KAFKA_AUTO_OFFSET_RESET,
+            kafka_consumer_timeout_ms=int(src.get("INTRADAY_NEWS_KAFKA_TIMEOUT_MS") or DEFAULT_KAFKA_CONSUMER_TIMEOUT_MS),
             kafka_reconnect_initial_backoff_secs=float(
-                src.get("INTRADAY_NEWS_RECONNECT_INITIAL_BACKOFF_SECS")
-                or DEFAULT_KAFKA_RECONNECT_INITIAL_BACKOFF_SECS
+                src.get("INTRADAY_NEWS_RECONNECT_INITIAL_BACKOFF_SECS") or DEFAULT_KAFKA_RECONNECT_INITIAL_BACKOFF_SECS
             ),
             kafka_reconnect_max_backoff_secs=float(
-                src.get("INTRADAY_NEWS_RECONNECT_MAX_BACKOFF_SECS")
-                or DEFAULT_KAFKA_RECONNECT_MAX_BACKOFF_SECS
+                src.get("INTRADAY_NEWS_RECONNECT_MAX_BACKOFF_SECS") or DEFAULT_KAFKA_RECONNECT_MAX_BACKOFF_SECS
             ),
             kafka_max_consecutive_failures_before_freeze=int(
-                src.get("INTRADAY_NEWS_MAX_FAILURES_BEFORE_FREEZE")
-                or DEFAULT_KAFKA_MAX_FAILURES_BEFORE_FREEZE
+                src.get("INTRADAY_NEWS_MAX_FAILURES_BEFORE_FREEZE") or DEFAULT_KAFKA_MAX_FAILURES_BEFORE_FREEZE
             ),
-            startup_settle_timeout_secs=float(
-                src.get("INTRADAY_DEFENSE_STARTUP_SETTLE_SECS")
-                or DEFAULT_STARTUP_SETTLE_TIMEOUT_SECS
-            ),
-            max_kafka_payload_bytes=int(
-                src.get("INTRADAY_NEWS_MAX_PAYLOAD_BYTES")
-                or DEFAULT_MAX_KAFKA_PAYLOAD_BYTES
-            ),
+            startup_settle_timeout_secs=float(src.get("INTRADAY_DEFENSE_STARTUP_SETTLE_SECS") or DEFAULT_STARTUP_SETTLE_TIMEOUT_SECS),
+            max_kafka_payload_bytes=int(src.get("INTRADAY_NEWS_MAX_PAYLOAD_BYTES") or DEFAULT_MAX_KAFKA_PAYLOAD_BYTES),
             kafka_health_check_interval_secs=float(
-                src.get("INTRADAY_KAFKA_HEALTH_CHECK_INTERVAL_SECS")
-                or DEFAULT_HEALTH_CHECK_INTERVAL_SECS
+                src.get("INTRADAY_KAFKA_HEALTH_CHECK_INTERVAL_SECS") or DEFAULT_HEALTH_CHECK_INTERVAL_SECS
             ),
             news_feeder_health_url=str(src.get("NEWS_FEEDER_HEALTH_URL") or "").strip(),
-            news_feeder_health_timeout_secs=float(
-                src.get("NEWS_FEEDER_HEALTH_TIMEOUT_SECS")
-                or DEFAULT_NEWS_FEEDER_HEALTH_TIMEOUT_SECS
-            ),
+            news_feeder_health_timeout_secs=float(src.get("NEWS_FEEDER_HEALTH_TIMEOUT_SECS") or DEFAULT_NEWS_FEEDER_HEALTH_TIMEOUT_SECS),
             news_feeder_health_check_interval_secs=float(
-                src.get("NEWS_FEEDER_HEALTH_CHECK_INTERVAL_SECS")
-                or DEFAULT_HEALTH_CHECK_INTERVAL_SECS
+                src.get("NEWS_FEEDER_HEALTH_CHECK_INTERVAL_SECS") or DEFAULT_HEALTH_CHECK_INTERVAL_SECS
             ),
             calendar_service_url=raw_cal_url,
-            calendar_timeout_secs=float(
-                src.get("INTRADAY_MACRO_CALENDAR_TIMEOUT_SECS") or DEFAULT_CALENDAR_TIMEOUT_SECS
-            ),
-            calendar_market=(
-                str(src.get("TRADING_MARKET") or "US_EQUITY").strip().upper() or "US_EQUITY"
-            ),
+            calendar_timeout_secs=float(src.get("INTRADAY_MACRO_CALENDAR_TIMEOUT_SECS") or DEFAULT_CALENDAR_TIMEOUT_SECS),
+            calendar_market=str(src.get("TRADING_MARKET") or "US_EQUITY").strip().upper() or "US_EQUITY",
             pre_release_freeze_secs=int(
                 src.get("INTRADAY_MACRO_PRE_RELEASE_FREEZE_SECS")
                 if src.get("INTRADAY_MACRO_PRE_RELEASE_FREEZE_SECS") not in (None, "")
@@ -385,34 +333,13 @@ class IntradayDefenseConfig:
                 if src.get("INTRADAY_MACRO_POST_RELEASE_UNFREEZE_SECS") not in (None, "")
                 else DEFAULT_POST_RELEASE_UNFREEZE_SECS
             ),
-            macro_category=(
-                str(src.get("INTRADAY_MACRO_CATEGORY") or DEFAULT_MACRO_CATEGORY).strip().upper()
-                or DEFAULT_MACRO_CATEGORY
-            ),
-            macro_importance_levels=_parse_csv_upper(
-                src.get("INTRADAY_MACRO_IMPORTANCE_LEVELS"),
-                DEFAULT_MACRO_IMPORTANCE_LEVELS,
-            ),
-            unconditional_severe_catalyst_flags=_parse_csv_upper(
-                src.get("INTRADAY_SEVERE_CATALYST_FLAGS"),
-                DEFAULT_UNCONDITIONAL_SEVERE_FLAGS,
-            ),
-            conditional_severe_catalyst_flags=_parse_csv_upper(
-                src.get("INTRADAY_CONDITIONAL_CATALYST_FLAGS"),
-                DEFAULT_CONDITIONAL_SEVERE_FLAGS,
-            ),
-            explicit_severe_catalyst_flags=_parse_csv_upper(
-                src.get("INTRADAY_EXPLICIT_SEVERE_FLAGS"),
-                DEFAULT_EXPLICIT_SEVERE_FLAGS,
-            ),
-            regulatory_severe_keywords=_parse_csv_lower(
-                src.get("INTRADAY_REGULATORY_SEVERE_KEYWORDS"),
-                DEFAULT_REGULATORY_SEVERE_KEYWORDS,
-            ),
-            explicit_severity_levels=_parse_csv_upper(
-                src.get("INTRADAY_EXPLICIT_SEVERE_LEVELS"),
-                DEFAULT_EXPLICIT_SEVERITY_LEVELS,
-            ),
+            macro_category=str(src.get("INTRADAY_MACRO_CATEGORY") or DEFAULT_MACRO_CATEGORY).strip().upper() or DEFAULT_MACRO_CATEGORY,
+            macro_importance_levels=_parse_csv_upper(src.get("INTRADAY_MACRO_IMPORTANCE_LEVELS"), DEFAULT_MACRO_IMPORTANCE_LEVELS),
+            unconditional_severe_catalyst_flags=_parse_csv_upper(src.get("INTRADAY_SEVERE_CATALYST_FLAGS"), DEFAULT_UNCONDITIONAL_SEVERE_FLAGS),
+            conditional_severe_catalyst_flags=_parse_csv_upper(src.get("INTRADAY_CONDITIONAL_CATALYST_FLAGS"), DEFAULT_CONDITIONAL_SEVERE_FLAGS),
+            explicit_severe_catalyst_flags=_parse_csv_upper(src.get("INTRADAY_EXPLICIT_SEVERE_FLAGS"), DEFAULT_EXPLICIT_SEVERE_FLAGS),
+            regulatory_severe_keywords=_parse_csv_lower(src.get("INTRADAY_REGULATORY_SEVERE_KEYWORDS"), DEFAULT_REGULATORY_SEVERE_KEYWORDS),
+            explicit_severity_levels=_parse_csv_upper(src.get("INTRADAY_EXPLICIT_SEVERE_LEVELS"), DEFAULT_EXPLICIT_SEVERITY_LEVELS),
         )
 
 
@@ -639,22 +566,14 @@ class MacroCalendarWindowScheduler:
 
     def __init__(
         self,
-        *,
         config: IntradayDefenseConfig,
         freeze_coordinator: FreezeReasonCoordinator,
-        alert_emitter: Callable[..., Any] | None = None,
-        http_get: Callable[[str, float], Any] | None = None,
-        now_fn: Callable[[], float] = time.time,
-        timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
+        *,
+        dsn: str | None = None,
     ) -> None:
         self._config = config
         self._freeze_coordinator = freeze_coordinator
-        self._alert_emitter = alert_emitter
-        self._http_get = http_get or _default_calendar_http_get
-        self._now_fn = now_fn
-        self._timer_factory = timer_factory or (
-            lambda delay, fn: self._build_daemon_timer(delay, fn)
-        )
+        self._dsn = str(dsn or "").strip() or None
         self._lock = threading.RLock()
         self._timers: List[Any] = []
         self._active_event_reasons: Dict[str, str] = {}
@@ -764,7 +683,7 @@ class MacroCalendarWindowScheduler:
 
     def _fetch_and_parse_events(self, td: date) -> List[MacroCalendarEvent]:
         url = self._build_events_url(td)
-        payload = self._http_get(url, float(self._config.calendar_timeout_secs))
+        payload = _default_calendar_http_get(url, float(self._config.calendar_timeout_secs))
         raw_events: Any
         if isinstance(payload, Mapping):
             if "error" in payload and "events" not in payload:
@@ -818,20 +737,20 @@ class MacroCalendarWindowScheduler:
             str(exc),
             REASON_MACRO_CALENDAR_UNAVAILABLE,
         )
-        if self._alert_emitter is not None:
-            self._alert_emitter(
-                event_type=ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE,
-                title=f"Macro Calendar Unavailable ({td.isoformat()}) — ENTRY_FREEZE Latched",
-                body=f"Failed fetching :8012 macro calendar events for {td.isoformat()}: {exc}",
-                payload={
-                    "trading_date": td.isoformat(),
-                    "calendar_service_url": self._config.calendar_service_url,
-                    "error": str(exc),
-                    "freeze_reason": REASON_MACRO_CALENDAR_UNAVAILABLE,
-                },
-                dedup_key=f"{ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE}:{td.isoformat()}",
-                source=SOURCE_MACRO_CALENDAR,
-            )
+        emit_intraday_critical_alert(
+            self._dsn,
+            event_type=ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE,
+            title=f"Macro Calendar Unavailable ({td.isoformat()}) — ENTRY_FREEZE Latched",
+            body=f"Failed fetching :8012 macro calendar events for {td.isoformat()}: {exc}",
+            payload={
+                "trading_date": td.isoformat(),
+                "calendar_service_url": self._config.calendar_service_url,
+                "error": str(exc),
+                "freeze_reason": REASON_MACRO_CALENDAR_UNAVAILABLE,
+            },
+            dedup_key=f"{ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE}:{td.isoformat()}",
+            source=SOURCE_MACRO_CALENDAR,
+        )
 
     def refresh_for_date(self, trading_date: date | str) -> List[MacroCalendarEvent]:
         """Queries `:8012` once for `trading_date` and schedules exact wall-clock timers atomically."""
@@ -851,7 +770,7 @@ class MacroCalendarWindowScheduler:
             self._handle_calendar_unavailable(td, exc)
             return []
 
-        now_ts = float(self._now_fn())
+        now_ts = time.time()
         pre_secs = float(self._config.pre_release_freeze_secs)
         post_secs = float(self._config.post_release_unfreeze_secs)
 
@@ -916,11 +835,9 @@ class MacroCalendarWindowScheduler:
             self._freeze_coordinator.reconcile_backend_reasons(updated_by=SOURCE_MACRO_CALENDAR)
 
             for delay_secs, cb in timers_to_schedule:
-                timer = self._timer_factory(delay_secs, cb)
+                timer = self._build_daemon_timer(delay_secs, cb)
                 self._timers.append(timer)
-                start_fn = getattr(timer, "start", None)
-                if callable(start_fn):
-                    start_fn()
+                timer.start()
 
             self._macro_windows_loaded = True
             self._scheduled_events = tuple(events)
@@ -1063,21 +980,10 @@ class IntradayCatalystDefenseConsumer:
         self._held_position_lookup = eff_deps.held_position_lookup
         self._exit_executor = eff_deps.exit_executor
         self._dsn = str(dsn or "").strip() or None
-        self._alert_emitter = eff_deps.alert_emitter or self._default_alert_emitter
-        self._health_http_get = eff_deps.health_http_get or _default_calendar_http_get
-        self._kafka_liveness_check_fn = eff_deps.kafka_liveness_check_fn
-        self._now_fn = eff_deps.now_fn if eff_deps.now_fn is not None else time.time
-        self._consumer_factory = eff_deps.consumer_factory or _default_kafka_consumer_factory
-        self._message_iterator_factory = eff_deps.message_iterator_factory
 
         self._freeze_coordinator = FreezeReasonCoordinator(freeze_port)
         self._macro_scheduler = MacroCalendarWindowScheduler(
-            config=self._config,
-            freeze_coordinator=self._freeze_coordinator,
-            alert_emitter=self._alert_emitter,
-            http_get=eff_deps.calendar_http_get,
-            now_fn=self._now_fn,
-            timer_factory=eff_deps.timer_factory,
+            self._config, self._freeze_coordinator, dsn=self._dsn,
         )
         self._classifier = IntradayCatalystClassifier(self._config)
 
@@ -1106,26 +1012,6 @@ class IntradayCatalystDefenseConsumer:
     def is_stopped(self) -> bool:
         with self._lock:
             return self._stopped
-
-    def _default_alert_emitter(
-        self,
-        *,
-        event_type: str,
-        title: str,
-        body: str,
-        payload: Mapping[str, Any],
-        dedup_key: str,
-        source: str = SOURCE_INTRADAY_DEFENSE,
-    ) -> bool:
-        return emit_intraday_critical_alert(
-            self._dsn,
-            event_type=event_type,
-            title=title,
-            body=body,
-            payload=payload,
-            dedup_key=dedup_key,
-            source=source,
-        )
 
     @property
     def config(self) -> IntradayDefenseConfig:
@@ -1269,8 +1155,8 @@ class IntradayCatalystDefenseConsumer:
                     if news_id
                     else f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{uuid.uuid4().hex[:12]}"
                 )
-                self._alert_emitter(
-                    event_type=ALERT_EVENT_CATALYST_EXIT_TRIGGERED,
+                emit_intraday_critical_alert(
+                    self._dsn, event_type=ALERT_EVENT_CATALYST_EXIT_TRIGGERED,
                     title=f"Intraday Catalyst Exit Triggered for {sym} ({severe_tag})",
                     body=(
                         f"Real-time catalyst {severe_tag} triggered immediate exit-only liquidation "
@@ -1343,7 +1229,8 @@ class IntradayCatalystDefenseConsumer:
                     REASON_NEWS_CONSUMER_DEGRADED,
                     updated_by=SOURCE_INTRADAY_DEFENSE,
                 )
-                self._alert_emitter(
+                emit_intraday_critical_alert(
+                    self._dsn,
                     event_type=ALERT_EVENT_NEWS_CONSUMER_DEGRADED,
                     title=f"Intraday News Consumer Degraded ({self._config.kafka_topic})",
                     body=f"Fatal Kafka news stream failure; latching ENTRY_FREEZE while keeping EXIT unblocked: {exc}",
@@ -1370,24 +1257,7 @@ class IntradayCatalystDefenseConsumer:
             except Exception:
                 pass
 
-    def _run_injected_iterator(self) -> None:
-        assert self._message_iterator_factory is not None
-        iterator = self._message_iterator_factory()
-        self._mark_kafka_connected()
-        for msg in iterator:
-            if self._stop_event.is_set():
-                break
-            self.process_news_payload(msg)
-        # Keep connection reported online until stop() if injected finite iterator completed cleanly.
-        while not self._stop_event.is_set():
-            if self._stop_event.wait(timeout=1.0):
-                break
-
     def _check_kafka_liveness(self, consumer: Any) -> None:
-        if self._kafka_liveness_check_fn is not None:
-            if not bool(self._kafka_liveness_check_fn(consumer)):
-                raise ConnectionError("Kafka news consumer liveness check failed")
-            return
         # In kafka-python-ng, `bootstrap-0` is intentionally closed once cluster metadata resolves
         # and real broker/coordinator sockets (`node_id=1`, `coordinator-1`) take over; checking
         # `bootstrap_connected()` alone false-positives every health interval on healthy sessions.
@@ -1417,7 +1287,7 @@ class IntradayCatalystDefenseConsumer:
         if not url:
             return None
         try:
-            payload = self._health_http_get(
+            payload = _default_calendar_http_get(
                 url, float(self._config.news_feeder_health_timeout_secs)
             )
             if isinstance(payload, Mapping) and payload.get("status") == "degraded":
@@ -1454,7 +1324,8 @@ class IntradayCatalystDefenseConsumer:
                     REASON_NEWS_FEEDER_UNAVAILABLE,
                     updated_by=SOURCE_INTRADAY_DEFENSE,
                 )
-                self._alert_emitter(
+                emit_intraday_critical_alert(
+                    self._dsn,
                     event_type=ALERT_EVENT_NEWS_FEEDER_UNAVAILABLE,
                     title="Standalone news-feeder Unavailable — ENTRY_FREEZE Latched",
                     body=f"news-feeder /healthz failed ({url}): {exc}",
@@ -1465,10 +1336,10 @@ class IntradayCatalystDefenseConsumer:
             return False
 
     def _run_kafka_consumer(self) -> None:
-        consumer = self._consumer_factory(self._config)
+        consumer = _default_kafka_consumer_factory(self._config)
         with self._lock:
             self._active_consumer = consumer
-        last_kafka_check = float(self._now_fn())
+        last_kafka_check = time.time()
         last_feeder_check = last_kafka_check
         try:
             self._mark_kafka_connected()
@@ -1485,7 +1356,7 @@ class IntradayCatalystDefenseConsumer:
                                 if self._stop_event.is_set():
                                     break
                                 self.process_news_payload(rec)
-                    now_ts = float(self._now_fn())
+                    now_ts = time.time()
                     if (now_ts - last_kafka_check) >= float(
                         self._config.kafka_health_check_interval_secs
                     ):
@@ -1515,10 +1386,7 @@ class IntradayCatalystDefenseConsumer:
         try:
             while not self._stop_event.is_set():
                 try:
-                    if self._message_iterator_factory is not None:
-                        self._run_injected_iterator()
-                    else:
-                        self._run_kafka_consumer()
+                    self._run_kafka_consumer()
                     backoff = float(self._config.kafka_reconnect_initial_backoff_secs)
                 except Exception as exc:
                     if self._stop_event.is_set():
@@ -1552,13 +1420,8 @@ class IntradayCatalystDefenseConsumer:
         if self._config.news_feeder_health_url:
             self.check_news_feeder_health_once()
 
-        has_kafka_source = (
-            self._message_iterator_factory is not None or bool(self._config.kafka_brokers)
-        )
-        if not has_kafka_source:
-            logger.info(
-                "IntradayCatalystDefenseConsumer started without KAFKA_BROKERS; Kafka news stream disabled"
-            )
+        if not self._config.kafka_brokers:
+            logger.info("IntradayCatalystDefenseConsumer started without KAFKA_BROKERS; Kafka news stream disabled")
             self._startup_settled_event.set()
             return
 
@@ -1622,9 +1485,7 @@ class IntradayCatalystDefenseConsumer:
             exits_triggered = self._exits_triggered
             errors_count = self._errors_count + self._macro_scheduler.errors_count
             last_error = self._last_error or self._macro_scheduler.last_error
-            kafka_configured = bool(
-                self._config.kafka_brokers or self._message_iterator_factory is not None
-            )
+            kafka_configured = bool(self._config.kafka_brokers)
             online = bool(
                 self._config.enabled
                 and running
@@ -1651,19 +1512,11 @@ class IntradayCatalystDefenseConsumer:
 
 
 __all__ = [
-    "ALERT_EVENT_CATALYST_EXIT_TRIGGERED",
-    "ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE",
-    "ALERT_EVENT_NEWS_CONSUMER_DEGRADED",
-    "ALERT_EVENT_NEWS_FEEDER_UNAVAILABLE",
-    "REASON_MACRO_CALENDAR_UNAVAILABLE",
-    "REASON_MACRO_PRE_RELEASE_PREFIX",
-    "REASON_NEWS_CONSUMER_DEGRADED",
-    "REASON_NEWS_FEEDER_UNAVAILABLE",
-    "FreezeReasonCoordinator",
-    "IntradayCatalystClassifier",
-    "IntradayCatalystDefenseConsumer",
-    "IntradayDefenseConfig",
-    "MacroCalendarEvent",
-    "MacroCalendarWindowScheduler",
+    "ALERT_EVENT_CATALYST_EXIT_TRIGGERED", "ALERT_EVENT_MACRO_CALENDAR_UNAVAILABLE",
+    "ALERT_EVENT_NEWS_CONSUMER_DEGRADED", "ALERT_EVENT_NEWS_FEEDER_UNAVAILABLE",
+    "REASON_MACRO_CALENDAR_UNAVAILABLE", "REASON_MACRO_PRE_RELEASE_PREFIX",
+    "REASON_NEWS_CONSUMER_DEGRADED", "REASON_NEWS_FEEDER_UNAVAILABLE",
+    "FreezeReasonCoordinator", "IntradayCatalystClassifier", "IntradayCatalystDefenseConsumer",
+    "IntradayDefenseConfig", "MacroCalendarEvent", "MacroCalendarWindowScheduler",
     "emit_intraday_critical_alert",
 ]

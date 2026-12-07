@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,7 +20,6 @@ if TYPE_CHECKING:
 
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
-    from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayDefenseConfig
 
 
 from nautilus_trader._libnautilus.quant_execution import canonical_exit_intent_tags
@@ -293,19 +291,11 @@ class PlanGateBackend(FreezeControlPort, Protocol):
 
 @dataclass(frozen=True, slots=True)
 class IntradayDefenseDeps:
-    """Optional collaborator dependencies for `IntradayCatalystDefenseConsumer`."""
+    """`IntradayCatalystDefenseConsumer` runtime boundary dependencies (zero test hooks)."""
 
     strategy_lookup: Callable[[str], object] | None = None
     held_position_lookup: Callable[[str, object], Decimal] | None = None
     exit_executor: Callable[[object, str], str | None] | None = None
-    alert_emitter: Callable[..., object] | None = None
-    calendar_http_get: Callable[[str, float], object] | None = None
-    health_http_get: Callable[[str, float], object] | None = None
-    kafka_liveness_check_fn: Callable[[object], bool] | None = None
-    timer_factory: Callable[[float, Callable[[], None]], object] | None = None
-    consumer_factory: Callable[[IntradayDefenseConfig], object] | None = None
-    message_iterator_factory: Callable[[], Iterator[object]] | None = None
-    now_fn: Callable[[], float] | None = None
 
 
 class DeferredPlanGateFreezeAdapter(FreezeControlPort):

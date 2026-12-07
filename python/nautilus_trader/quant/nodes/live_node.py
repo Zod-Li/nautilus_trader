@@ -1950,12 +1950,6 @@ def build_intraday_catalyst_defense_for_bundle(
     reconciler: DailyPlanReconciler | None = None,
     dsn: str | None = None,
     config: IntradayDefenseConfig | None = None,
-    calendar_http_get: Callable[[str, float], Any] | None = None,
-    consumer_factory: Callable[[IntradayDefenseConfig], Any] | None = None,
-    message_iterator_factory: Callable[[], Any] | None = None,
-    alert_emitter: Callable[..., Any] | None = None,
-    now_fn: Callable[[], float] | None = None,
-    timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
 ) -> IntradayCatalystDefenseConsumer:
     """
     Wires `IntradayCatalystDefenseConsumer` & `MacroCalendarWindowScheduler` to a `LiveNode` bundle.
@@ -2137,12 +2131,6 @@ def build_intraday_catalyst_defense_for_bundle(
             strategy_lookup=_lookup_strategy,
             held_position_lookup=_lookup_held_position_qty,
             exit_executor=_trigger_exit_on_owner_thread,
-            calendar_http_get=calendar_http_get,
-            consumer_factory=consumer_factory,
-            message_iterator_factory=message_iterator_factory,
-            alert_emitter=alert_emitter,
-            timer_factory=timer_factory,
-            now_fn=now_fn,
         ),
     )
 
