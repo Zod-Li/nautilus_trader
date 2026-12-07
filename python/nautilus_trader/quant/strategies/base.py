@@ -473,8 +473,8 @@ class BaseArchetypeStrategy(Strategy):
             host=self, governance=self._governance
         )
         self._stop_manager: ProtectiveStopLifecycleManager = ProtectiveStopLifecycleManager(host=self, governance=self._governance, safe_exit=self._safe_exit_machine)
-        if self._stop_price is not None:
-            self._stop_manager.registry.confirmed_stop_price = self._stop_price
+        if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
+            self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._reentry_lifecycle_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy(getattr(config, "reentry_lifecycle_policy", ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED))
 
@@ -850,7 +850,7 @@ class BaseArchetypeStrategy(Strategy):
 
     @property
     def protective_stop_order_ids(self) -> List[str]:
-        return list(self._protective_stop_order_ids)
+        return list(self._stop_manager.registry.stop_order_ids_audit)
 
     def bind_telemetry_actor(self, telemetry_actor: Any) -> None:
         """Optionally binds a `PostgresTelemetryActor` reference for direct safe-exit / resize coordination."""
@@ -1305,7 +1305,7 @@ class BaseArchetypeStrategy(Strategy):
         clean_cid = str(cid or "").strip()
         if not clean_cid:
             return ("", Decimal(0))
-        cached = self._lookup_order_in_cache(self._stop_orders_by_cid.get(clean_cid) or clean_cid)
+        cached = self._lookup_order_in_cache(self._stop_manager.registry.stop_order_for(clean_cid) or clean_cid)
         if cached is None:
             return ("FILLED", Decimal(0)) if clean_cid in self._filled_order_ids else ("", Decimal(0))
         status_str = self._normalized_order_status(cached)
@@ -1332,24 +1332,24 @@ class BaseArchetypeStrategy(Strategy):
         clean_cid = str(cid or "").strip()
         if not clean_cid:
             return
-        order_obj = self._stop_orders_by_cid.get(clean_cid) or ClientOrderId(clean_cid)
+        order_obj = self._stop_manager.registry.stop_order_for(clean_cid) or ClientOrderId(clean_cid)
         self._cancel_single_order_safely(order_obj)
 
     def remove_tracked_stop(self, cid: str, instrument_id: InstrumentId) -> None:
         """`SafeExitHostPort`: remove `cid` from internal protective stop ledgers."""
         clean_cid = str(cid or "").strip()
         if clean_cid:
-            self._remove_tracked_stop_cid(clean_cid, instrument_id)
+            self._stop_manager.registry.remove_tracked_stop(clean_cid, instrument_id, self)
 
     def get_stop_order_qty(self, cid: str) -> Decimal:
         """`SafeExitHostPort`: return tracked protective stop quantity for `cid`."""
         clean_cid = str(cid or "").strip()
         if not clean_cid:
             return Decimal(0)
-        qty_dec = self._stop_qty_by_cid.get(clean_cid, Decimal(0))
+        qty_dec = self._stop_manager.registry.stop_qty_for(clean_cid)
         if qty_dec > Decimal(0):
             return qty_dec
-        cached = self._stop_orders_by_cid.get(clean_cid) or self._lookup_order_in_cache(clean_cid)
+        cached = self._stop_manager.registry.stop_order_for(clean_cid) or self._lookup_order_in_cache(clean_cid)
         return _to_decimal(getattr(cached, "quantity", 0), "0") if cached is not None else Decimal(0)
 
     def enter_exit_only_mode(self) -> None:
@@ -1391,10 +1391,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def clear_pending_entry_stops_for(self, instrument_id: InstrumentId) -> None:
         """`SafeExitHostPort`: drop staged entry stop specs for `instrument_id`."""
-        inst_key = str(instrument_id)
-        for p_cid, p_spec in list(self._pending_protective_stops.items()):
-            if str(p_spec.get("instrument_id")) == inst_key:
-                self._pending_protective_stops.pop(p_cid, None)
+        self._stop_manager.registry.clear_pending_entry_stops_for(instrument_id)
 
     def primary_instrument_id(self) -> InstrumentId:
         """`ProtectiveStopHostPort`: return primary configured instrument ID."""
@@ -1972,72 +1969,10 @@ class BaseArchetypeStrategy(Strategy):
         return self._ensure_protective_stop_coverage_on_start()
 
     def _ensure_protective_stop_coverage_on_start(self) -> str | None:
-        if (
-            not self._is_owner_thread()
-            or self._thesis_invalidated
-            or self._pending_thesis_exit
-        ):
-            return None
-        target_inst = self._archetype_config.instrument_id
-        signed_pos = self._open_position_signed_qty(target_inst)
-        if signed_pos == Decimal(0):
-            return None
-        abs_pos = abs(signed_pos)
-        sym = self._symbol_from_instrument_id(target_inst)
-        open_stops = self._get_open_protective_stop_orders(target_inst)
-        if open_stops:
-            adopted = open_stops[0]
-            cid = str(getattr(adopted, "client_order_id", "") or "")
-            venue_oid = str(getattr(adopted, "venue_order_id", "") or "") or None
-            stop_px = float(self._stop_price_by_cid.get(cid) or self._stop_price or 0.0)
-            if stop_px > 0.0:
-                self._sync_plan_gate_stop_price(
-                    stop_px,
-                    instrument_id=target_inst,
-                    covered_qty=abs_pos,
-                )
-                self._register_carry_over_oco(sym, abs_pos, stop_px, venue_oid or cid or None)
-            return cid
-        if not self._should_submit_protective_stop() or not self._is_trader_registered():
-            return None
-        eff_stop = self._current_tightest_stop_price()
-        if (eff_stop is None or eff_stop <= Decimal(0)) and self._risk_envelope is not None:
-            eff_stop = self._risk_envelope.initial_stop_price
-        if eff_stop is None or eff_stop <= Decimal(0):
-            return None
-        entry_side = OrderSide.BUY if signed_pos > Decimal(0) else OrderSide.SELL
-        is_long_pos = signed_pos > Decimal(0)
-        breached, eff_market_px = self._check_protective_stop_already_breached(
-            target_inst,
-            float(eff_stop),
-            is_long=is_long_pos,
-        )
-        if breached:
-            return self._submit_breached_stop_immediate_exit(
-                inst_id=target_inst,
-                is_long=is_long_pos,
-                quantity=abs_pos,
-                reference_price=eff_market_px,
-                reason_tag="CARRY_OVER_STOP_BREACHED_IMMEDIATE_EXIT",
-            )
-        qty_obj = self._format_quantity(abs_pos, target_inst)
-        new_cid = self._create_and_submit_protective_stop(
-            instrument_id=target_inst,
-            entry_side=entry_side,
-            quantity=qty_obj,
-            stop_loss_price=float(eff_stop),
-            parent_entry_cid=f"carry-over-{sym}",
-        )
-        if new_cid:
-            self._register_carry_over_oco(sym, abs_pos, float(eff_stop), new_cid)
-        elif pos_qty_fallback := (abs_pos if abs_pos > Decimal(0) else None):
-            self._fail_closed_unprotected_position(
-                target_inst=target_inst,
-                cid=None,
-                reason=f"CARRY_OVER_PROTECTIVE_STOP_SUBMISSION_FAILED:{sym}",
-                pos_qty=pos_qty_fallback,
-            )
-        return new_cid
+        cid = self._stop_manager.ensure_coverage_on_start(self._archetype_config.instrument_id)
+        if cid:
+            self._sync_trailing_from_confirmed_stop()
+        return cid
 
     def on_stop(self) -> None:
         if self._is_owner_thread():
@@ -2082,24 +2017,12 @@ class BaseArchetypeStrategy(Strategy):
         parent_reset = getattr(super(), "on_reset", None)
         if callable(parent_reset):
             parent_reset()
-        self._deferred_protective_stop_groups.clear()
-        self._deferred_protective_stop_by_cid.clear()
-        self._deferred_protective_stop_submission = None
-        self._pending_protective_stop_sync = None
-        self._clear_pending_stop_timers()
-        self._active_protective_stops_by_inst.clear()
-        self._stop_orders_by_cid.clear()
-        self._stop_qty_by_cid.clear()
-        self._stop_price_by_cid.clear()
-        self._unconfirmed_stop_cids.clear()
-        self._stop_submitted_bar_seq_by_cid.clear()
+        self._stop_manager.reset_all()
         self._active_entry_orders_by_inst.clear()
-        self._pending_protective_stops.clear()
         self._safe_exit_machine.reset_all()
         self._tracked_signed_qty_by_inst.clear()
         self._entry_filled_qty = 0.0
         self._trailing_stop_price = None
-        self._stop_price = None
         self._peak_favorable_price = None
         self._armed_entry_signal = None
         self._pending_thesis_exit = False
@@ -2122,6 +2045,7 @@ class BaseArchetypeStrategy(Strategy):
                 except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
                     logger.debug("Dispose timer cancel skipped (%s): %s", alert_name, exc)
             self._safe_exit_machine.reset_all()
+            self._stop_manager.reset_all()
             self._cached_order_factory = None
             self._cached_clock = None
             self.bind_telemetry_actor(None)
@@ -2501,10 +2425,7 @@ class BaseArchetypeStrategy(Strategy):
 
         open_stops = self._get_open_protective_stop_orders(target_inst)
         open_stop_prices = [
-            float(
-                self._stop_price_by_cid.get(str(getattr(s, "client_order_id", "") or ""), 0.0)
-                or 0.0
-            )
+            float(self._stop_manager.registry.stop_price_for(str(getattr(s, "client_order_id", "") or "")) or 0.0)
             for s in open_stops
         ]
         pos_open_stop_prices = [p for p in open_stop_prices if p > 0.0]
@@ -2512,12 +2433,13 @@ class BaseArchetypeStrategy(Strategy):
 
         if signed_pos > Decimal(0):
             active_venue_stop = max(pos_open_stop_prices) if pos_open_stop_prices else 0.0
+            conf_px = self._stop_manager.confirmed_stop_price
             active_stop = float(
                 self._trailing_stop_price
                 or active_venue_stop
                 or (
-                    self._stop_price
-                    if self._stop_price is not None and 0.0 < float(self._stop_price) < close_px
+                    conf_px
+                    if conf_px is not None and 0.0 < float(conf_px) < close_px
                     else 0.0
                 )
                 or 0.0
@@ -2575,12 +2497,13 @@ class BaseArchetypeStrategy(Strategy):
                     self._trailing_stop_price = cand_q
         else:
             active_venue_stop = min(pos_open_stop_prices) if pos_open_stop_prices else 0.0
+            conf_px = self._stop_manager.confirmed_stop_price
             active_stop = float(
                 self._trailing_stop_price
                 or active_venue_stop
                 or (
-                    self._stop_price
-                    if self._stop_price is not None and float(self._stop_price) > close_px
+                    conf_px
+                    if conf_px is not None and float(conf_px) > close_px
                     else 0.0
                 )
                 or 0.0
@@ -3623,161 +3546,20 @@ class BaseArchetypeStrategy(Strategy):
     def _is_protective_stop_order(
         self, order: Any, active_set: set[str] | None = None
     ) -> bool:
-        cid = str(getattr(order, "client_order_id", "") or "")
-        if active_set and cid in active_set:
-            return True
-        if cid.startswith("prot_"):
-            return True
-        if self._protective_stop_order_id is not None and cid == str(
-            getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id)
-        ):
-            return True
-        tags_raw = getattr(order, "tags", None) or []
-        tags_upper = {str(t).strip().upper() for t in tags_raw}
-        if "PROTECTIVE_STOP" in tags_upper or "STOP_LOSS" in tags_upper:
-            return True
-        exec_params = getattr(order, "exec_algorithm_params", None) or {}
-        intent = str(exec_params.get("intent", "") or "").strip().upper()
-        if intent in ("STOP", "STOP_LOSS", "PROTECTIVE_STOP", "OCO_STOP"):
-            return True
-        order_type_str = str(getattr(order, "order_type", "") or "").upper()
-        if "STOP" in order_type_str:
-            if bool(getattr(order, "is_reduce_only", False)):
-                return True
-            order_side_str = str(
-                getattr(order, "side", getattr(order, "order_side", "")) or ""
-            ).upper()
-            order_inst = (
-                getattr(order, "instrument_id", None)
-                or self._archetype_config.instrument_id
-            )
-            pos_signed = self._open_position_signed_qty(order_inst)
-            if pos_signed > Decimal(0) and "SELL" in order_side_str:
-                return True
-            if pos_signed < Decimal(0) and "BUY" in order_side_str:
-                return True
-            plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
-            if plan_side == PlanSide.LONG and "SELL" in order_side_str:
-                return True
-            if plan_side == PlanSide.SHORT and "BUY" in order_side_str:
-                return True
-        return False
+        _ = active_set
+        return self._stop_manager.is_protective_stop_order(order)
 
     def _get_open_protective_stop_orders(
         self, instrument_id: InstrumentId | None = None
     ) -> List[Any]:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        active_cids = list(self._active_protective_stops_by_inst.get(inst_key, []))
-        if (
-            instrument_id is None
-            or str(instrument_id) == str(self._archetype_config.instrument_id)
-        ) and self._protective_stop_order_id is not None:
-            primary_stop_cid = str(
-                getattr(
-                    self._protective_stop_order_id,
-                    "value",
-                    self._protective_stop_order_id,
-                )
-                or ""
+        stops = list(
+            self._stop_manager.get_open_protective_stop_orders(
+                instrument_id or self._archetype_config.instrument_id
             )
-            if primary_stop_cid and primary_stop_cid not in active_cids:
-                active_cids.append(primary_stop_cid)
-        active_set = set(active_cids)
-        open_orders: List[Any] = []
-        inflight_orders: List[Any] = []
-        if self._is_owner_thread():
-            try:
-                open_orders = list(self.cache.orders_open(instrument_id=target_inst) or [])
-            except Exception:
-                open_orders = []
-            try:
-                inflight_orders = list(
-                    self.cache.orders_inflight(instrument_id=target_inst) or []
-                )
-            except Exception:
-                inflight_orders = []
-
-        seen_cids: set[str] = set()
-        result: List[Any] = []
-        for order in open_orders + inflight_orders:
-            cid = str(getattr(order, "client_order_id", "") or "")
-            if not cid or cid in seen_cids or cid in self._canceled_order_ids_audit:
-                continue
-            status_str = self._normalized_order_status(order)
-            if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"):
-                continue
-            if self._is_protective_stop_order(order, active_set):
-                seen_cids.add(cid)
-                result.append(order)
-                self._stop_orders_by_cid[cid] = order
-                tracked_list = self._active_protective_stops_by_inst.setdefault(
-                    inst_key, []
-                )
-                if cid not in tracked_list:
-                    tracked_list.append(cid)
-                raw_trig = getattr(order, "trigger_price", None)
-                trig_px = self._extract_price_float(raw_trig)
-                if trig_px > 0.0:
-                    self._stop_price_by_cid[cid] = trig_px
-                    if self._stop_price is None or self._stop_price <= 0.0:
-                        self._stop_price = trig_px
-                    plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
-                    if self._trailing_stop_price is not None and self._trailing_stop_price > 0.0:
-                        if (plan_side == PlanSide.LONG and trig_px > self._trailing_stop_price) or (plan_side == PlanSide.SHORT and trig_px < self._trailing_stop_price):
-                            self._trailing_stop_price = trig_px
-                            self._stop_price = trig_px
-                    else:
-                        self._trailing_stop_price = trig_px
-                raw_leaves = getattr(order, "leaves_qty", None) or getattr(order, "quantity", None)
-                if raw_leaves is not None and cid not in self._stop_qty_by_cid:
-                    qty_dec = _to_decimal(
-                        raw_leaves.as_decimal()
-                        if hasattr(raw_leaves, "as_decimal")
-                        else raw_leaves,
-                        "0",
-                    )
-                    if qty_dec > Decimal(0):
-                        self._stop_qty_by_cid[cid] = qty_dec
-                        if self._protective_stop_qty <= 0.0:
-                            self._protective_stop_qty = float(qty_dec)
-                if self._protective_stop_order_id is None:
-                    self._protective_stop_order_id = getattr(
-                        order, "client_order_id", ClientOrderId(cid)
-                    )
-
-        for cid in active_cids:
-            if cid in seen_cids or cid in self._canceled_order_ids_audit:
-                continue
-            cached_order = self._lookup_order_in_cache(
-                self._stop_orders_by_cid.get(cid) or cid
-            )
-            order_obj = cached_order if cached_order is not None else self._stop_orders_by_cid.get(cid)
-            if order_obj is None:
-                continue
-            status_str = self._normalized_order_status(order_obj)
-            if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"):
-                continue
-            if cached_order is not None and (open_orders or inflight_orders):
-                # Already checked live open/inflight sets above
-                continue
-            seen_cids.add(cid)
-            result.append(order_obj)
-
-        return result
-
-    def _invalidate_oco_emergency(
-        self, *, sym: str, cid: str, reason: str, alert_event_type: str,
-    ) -> None:
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and hasattr(actor, "oco_monitor"):
-            try:
-                actor.oco_monitor.invalidate_protective_order(symbol=sym, broker_order_id=cid, reason=reason)
-            except Exception as exc:
-                logger.error("Emergency OCO invalidation failed for %s (%s): %s", sym, cid, exc)
-                self._latch_strategy_entry_freeze(
-                    symbol=sym, reason=f"EMERGENCY_OCO_INVALIDATE_FAILED:{sym}:{cid}:{exc}", alert_event_type=alert_event_type,
-                )
+        )
+        if stops:
+            self._sync_trailing_from_confirmed_stop()
+        return stops
 
     def _on_cancel_failure_freeze(self, ctx: CancelFailureContext) -> None:
         self._latch_strategy_entry_freeze(
@@ -3799,12 +3581,12 @@ class BaseArchetypeStrategy(Strategy):
         outcome = self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_READY)
         if outcome in (CancelDispatchOutcome.ALREADY_TERMINAL, CancelDispatchOutcome.FAILED_FROZEN):
             return
-        tracked_ord = self._submitted_orders_by_cid.get(cid_str) or self._stop_orders_by_cid.get(cid_str)
+        tracked_ord = self._submitted_orders_by_cid.get(cid_str) or self._stop_manager.registry.stop_order_for(cid_str)
         if self._is_trader_registered() and cid_str:
             try:
                 cached_ord = self.cache.order(ClientOrderId(cid_str))
                 if cached_ord is not None and self._normalized_order_status(cached_ord) == "INITIALIZED" and (
-                    cid_str in self._stop_orders_by_cid or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
+                    self._stop_manager.is_tracked_stop(cid_str) or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
                 ):
                     return
             except (AttributeError, KeyError, RuntimeError) as exc:
@@ -3843,40 +3625,7 @@ class BaseArchetypeStrategy(Strategy):
     def _remove_tracked_stop_cid(
         self, cid: str, instrument_id: InstrumentId | None = None
     ) -> None:
-        self._stop_orders_by_cid.pop(cid, None)
-        self._stop_qty_by_cid.pop(cid, None)
-        self._stop_price_by_cid.pop(cid, None)
-        self._unconfirmed_stop_cids.discard(cid)
-        self._stop_submitted_bar_seq_by_cid.pop(cid, None)
-        if self._protective_stop_order_id is not None and cid == str(
-            getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id)
-        ):
-            self._protective_stop_order_id = None
-            self._protective_stop_qty = 0.0
-        affected_primary = False
-        primary_inst = self._archetype_config.instrument_id
-        primary_key = str(primary_inst)
-        if instrument_id is not None:
-            inst_key = str(instrument_id)
-            cids = self._active_protective_stops_by_inst.get(inst_key)
-            if cids and cid in cids:
-                cids.remove(cid)
-            if inst_key == primary_key:
-                affected_primary = True
-        else:
-            for inst_key, cids in list(self._active_protective_stops_by_inst.items()):
-                if cid in cids:
-                    cids.remove(cid)
-                    if inst_key == primary_key:
-                        affected_primary = True
-        if (
-            affected_primary
-            and not self._active_protective_stops_by_inst.get(primary_key)
-            and self._open_position_signed_qty(primary_inst) == Decimal(0)
-        ):
-            self._stop_price = None
-            self._trailing_stop_price = None
-
+        self._stop_manager.registry.remove_tracked_stop(cid, instrument_id, self)
     def _build_protective_stop_order(
         self,
         *,
@@ -4642,21 +4391,9 @@ class BaseArchetypeStrategy(Strategy):
     def _cancel_protective_stops_for(
         self, instrument_id: InstrumentId | None = None
     ) -> None:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        for pending_cid, spec in list(self._pending_protective_stops.items()):
-            if str(spec.get("instrument_id")) == inst_key:
-                self._pending_protective_stops.pop(pending_cid, None)
-
-        open_stops = self._get_open_protective_stop_orders(target_inst)
-        tracked_cids = list(self._active_protective_stops_by_inst.pop(inst_key, []))
-        for tracked_cid in tracked_cids:
-            self._remove_tracked_stop_cid(tracked_cid, target_inst)
-        for stop_order in open_stops:
-            old_cid = str(getattr(stop_order, "client_order_id", "") or "")
-            if old_cid:
-                self._remove_tracked_stop_cid(old_cid, target_inst)
-            self._cancel_single_order_safely(stop_order)
+        self._stop_manager.cancel_all_for_instrument(
+            instrument_id or self._archetype_config.instrument_id
+        )
 
     def on_order_accepted(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
