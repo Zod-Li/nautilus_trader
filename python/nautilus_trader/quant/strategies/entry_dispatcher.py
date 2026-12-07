@@ -301,29 +301,41 @@ class PlanGatedEntryDispatcher:
     def _sanitize(self, r: em.PlanGatedEntryRequest, inst: InstrumentId) -> em.PlanGatedEntryRequest | None:
         if (ref := _pos(r.reference_price)) is None:
             return None
-        af = float(r.atr)
+        try:
+            af = float(r.atr)
+        except (TypeError, ValueError):
+            return None
         return replace(r, reference_price=ref, atr=(af if math.isfinite(af) and af >= 0.0 else 0.0), limit_price=_pos(r.limit_price), instrument_id=inst, stop_loss_price=_pos(r.stop_loss_price), tags=tuple(r.tags))
 
-    def _dispatch_limit(self, cr: em.PlanGatedEntryRequest, atr: float, spx: float | None, q_dec: Decimal) -> str:
+    def _build_spec(self, cr: em.PlanGatedEntryRequest, atr: float, spx: float | None, q_dec: Decimal) -> em.LimitEntryBuildSpec | None:
         p, sc = self._h.entry_policy(), self._h.stop_ratchet_config()
         inst = cr.instrument_id or p.instrument_id
         ctx = em.EntryCollarContext(policy=p, stop_cfg=sc, tick_size=self._h.resolve_tick_size(inst), eff_atr=atr)
         if (lim := em.resolve_collared_entry_limit_price(cr.order_side, cr.reference_price, cr.limit_price, ctx)) <= 0.0:
-            return ""
+            return None
         qo, lo = self._h.format_quantity(q_dec, inst), self._h.format_price(lim, inst)
         tq = Decimal(str(qo.as_decimal())) if hasattr(qo, "as_decimal") else q_dec
         lpx = float(lo.as_double()) if hasattr(lo, "as_double") else lim
-        sreq = sc.stop_policy == _REQ
-        spec = em.LimitEntryBuildSpec(instrument_id=inst, order_side=cr.order_side, quantity=tq, limit_price=lpx, tags=cr.tags, exec_algorithm_id=_algo_id(p), exec_algorithm_params=self._exec_params(cr, str(lo), atr, spx), stop_loss_price=spx if sreq else None)
-        init_pos = abs(self._h.open_position_signed_qty(inst))
-        return self._finalize(spec, self._h.submit_limit_entry(spec), tq, init_pos)
+        stop_px = spx if sc.stop_policy == _REQ else None
+        return em.LimitEntryBuildSpec(instrument_id=inst, order_side=cr.order_side, quantity=tq, limit_price=lpx, tags=cr.tags, exec_algorithm_id=_algo_id(p), exec_algorithm_params=self._exec_params(cr, str(lo), atr, spx), stop_loss_price=stop_px)
+
+    def build_limit_entry_spec(self, request: em.PlanGatedEntryRequest) -> em.LimitEntryBuildSpec | None:
+        """Sanitize, clamp, and build collared `LimitEntryBuildSpec`."""
+        inst = request.instrument_id or self._h.entry_policy().instrument_id
+        if (cr := self._sanitize(request, inst)) is None:
+            return None
+        atr, spx, q_dec = self._resolve_atr_stop(cr, inst)
+        if self._h.stop_ratchet_config().stop_policy == _REQ and (spx is None or spx <= 0.0):
+            log.error("Refusing unprotected entry for %s: stop=%r", inst, spx)
+            return None
+        return self._build_spec(cr, atr, spx, q_dec)
 
     def _blocked(self, inst: InstrumentId) -> bool:
         return self._h.is_warmup_or_halted_or_frozen(inst) or self.is_entry_past_valid_until() or self._h.is_same_bar_stop_exit_blocked(self._fw.last_bar_ts_ns)
 
     def submit_plan_gated_entry(self, request: em.PlanGatedEntryRequest) -> str:
         """Sanitize, delay or risk-clamp entry request and submit collared limit order."""
-        p, sc = self._h.entry_policy(), self._h.stop_ratchet_config()
+        p = self._h.entry_policy()
         inst = request.instrument_id or p.instrument_id
         if (cr := self._sanitize(request, inst)) is None or self._blocked(inst):
             return ""
@@ -331,11 +343,10 @@ class PlanGatedEntryDispatcher:
             due = self._h.post_warmup_bar_seq() + p.execution_delay_bars
             self._queue.append(em.DelayedOrderItem(due_bar_seq=due, kind=em.DelayedOrderKind.ENTRY, entry_req=cr))
             return f"DELAYED-ENTRY-{due}"
-        atr, spx, q_dec = self._resolve_atr_stop(cr, inst)
-        if sc.stop_policy == _REQ and (spx is None or spx <= 0.0):
-            log.error("Refusing unprotected entry for %s: stop=%r", inst, spx)
+        if (spec := self.build_limit_entry_spec(cr)) is None:
             return ""
-        return self._dispatch_limit(cr, atr, spx, q_dec)
+        init_pos = abs(self._h.open_position_signed_qty(spec.instrument_id))
+        return self._finalize(spec, self._h.submit_limit_entry(spec), spec.quantity, init_pos)
 
     def _fb_ref(self, r: em.PlanGatedEntryRequest) -> float | None:
         if (ref := _pos(r.reference_price)) is not None:

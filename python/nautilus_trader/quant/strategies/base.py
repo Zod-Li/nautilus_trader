@@ -52,7 +52,6 @@ from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.contracts.models import TriggerPolicy
-from nautilus_trader.quant.contracts.models import default_limit_collar_for_archetype
 from nautilus_trader.quant.contracts.models import quantize_price_rule_612
 from nautilus_trader.quant.contracts.models import rule_612_tick_size
 from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
@@ -84,7 +83,6 @@ from nautilus_trader.quant.strategies.entry_models import InstrumentScope
 from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
 from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
 from nautilus_trader.quant.strategies.entry_models import PlanGatedEntryRequest
-from nautilus_trader.quant.strategies.entry_models import clamp_entry_stop_and_qty
 from nautilus_trader.quant.strategies.entry_models import format_entry_stop_price
 from nautilus_trader.quant.strategies.entry_models import resolve_collared_entry_limit_price
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
@@ -3985,174 +3983,21 @@ class BaseArchetypeStrategy(Strategy):
                 }
             )
             return f"DELAYED-ENTRY-{self._post_warmup_bar_seq + delay_bars}"
-        raw_qty_val = (
-            quantity if quantity is not None else self._archetype_config.trade_qty
-        )
-        if self._has_explicit_plan_atr():
-            eff_daily_atr = self._resolve_daily_atr_14(reference_price)
-        elif float(atr) > 0.0:
-            eff_daily_atr = float(atr)
-        elif bool(self._archetype_config.use_limit_orders):
-            eff_daily_atr = self._resolve_daily_atr_14(reference_price)
-        else:
-            eff_daily_atr = 0.0
-        if (
-            stop_loss_price is None
-            and self._should_submit_protective_stop()
-            and self._risk_envelope is not None
-            and self._risk_envelope.initial_stop_price > Decimal(0)
-        ):
-            atr_mult = float(
-                _to_decimal(
-                    getattr(self._archetype_config, "atr_stop_multiplier", None),
-                    "2.0",
-                )
-            )
-            derived_stop = self._resolve_protective_stop_price(
-                reference_price=reference_price,
-                raw_stop_price=None,
-                side=order_side,
-                raw_stop_distance=(eff_daily_atr * atr_mult if eff_daily_atr > 0.0 else None),
-                instrument_id=target_inst,
-            )
-            if math.isfinite(derived_stop) and derived_stop > 0.0:
-                stop_loss_price = float(derived_stop)
-        raw_qty_dec = _to_decimal(raw_qty_val, "0")
-        atr_mult_dec = _to_decimal(
-            getattr(self._archetype_config, "atr_stop_multiplier", None),
-            "2.0",
-        )
-        prev_stop_px = stop_loss_price
-        stop_loss_price, raw_qty_val = clamp_entry_stop_and_qty(
+        spec = self._entry_dispatcher.build_limit_entry_spec(
             PlanGatedEntryRequest(
                 order_side=order_side,
-                reference_price=reference_price,
-                atr=eff_daily_atr,
+                reference_price=ref_val,
+                atr=float(atr),
                 limit_price=limit_price,
-                quantity=raw_qty_dec,
+                quantity=quantity,
                 instrument_id=target_inst,
                 stop_loss_price=stop_loss_price,
                 tags=tuple(tags or ()),
-            ),
-            raw_qty_dec,
-            self._risk_envelope,
-            atr_mult_dec,
-        )
-        if stop_loss_price is not None and prev_stop_px is not None and stop_loss_price != prev_stop_px:
-            self._ratchet.tighten_stop_if_active(
-                float(stop_loss_price),
-                PlanSide.LONG if order_side == OrderSide.BUY else PlanSide.SHORT,
             )
-        qty_obj = self._format_quantity(
-            raw_qty_val,
-            target_inst,
         )
-        use_atr_collar = eff_daily_atr > 0.0
-        eff_limit = self._resolve_entry_limit_price(
-            order_side=order_side,
-            reference_price=reference_price,
-            atr=eff_daily_atr if use_atr_collar else 0.0,
-            limit_price=limit_price,
-            instrument_id=target_inst,
-        )
-        if eff_limit <= 0.0:
+        if spec is None:
             return ""
-        limit_px_obj = self._format_price(eff_limit, target_inst)
-        env = self._risk_envelope or getattr(
-            self._archetype_config, "_plan_risk_envelope", None
-        )
-        collar = (
-            env.collar
-            if env is not None and getattr(env, "collar", None) is not None
-            else default_limit_collar_for_archetype(self._archetype_config.ARCHETYPE_ID)
-        )
-        exec_spec = self._resolve_execution_spec()
-        signal_ts_ns = max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
-        if signal_ts_ns <= 0 and self._is_owner_thread():
-            try:
-                clk = getattr(self, "clock", None) or self._cached_clock
-                if clk is not None and hasattr(clk, "timestamp_ns"):
-                    signal_ts_ns = int(clk.timestamp_ns() or 0)
-            except Exception:
-                signal_ts_ns = 0
-
-        twap_horizon = getattr(exec_spec, "twap_horizon_secs", 900) or 900.0
-        twap_interval = getattr(exec_spec, "twap_interval_secs", 60) or 60.0
-        exec_params: Dict[str, str] = {
-            "intent": "ENTRY",
-            "reference_price": f"{reference_price:.6f}",
-            "worst_limit_price": str(limit_px_obj),
-            "limit_collar_pct": str(collar.limit_collar_pct),
-            "limit_collar_atr": str(collar.limit_collar_atr),
-            "exec_algorithm": exec_spec.exec_algorithm.value,
-            "trigger_policy": exec_spec.trigger_policy.value,
-            "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
-            "horizon_secs": str(float(twap_horizon)),
-            "interval_secs": str(float(twap_interval)),
-        }
-        if use_atr_collar:
-            exec_params["daily_atr_14"] = f"{eff_daily_atr:.6f}"
-            exec_params["atr"] = f"{eff_daily_atr:.6f}"
-        if signal_ts_ns > 0:
-            exec_params["signal_ts_ns"] = str(signal_ts_ns)
-        if signal_ts_ns > 100_000_000_000_000_000:
-            exec_params["evaluation_ts"] = datetime.fromtimestamp(
-                signal_ts_ns / 1e9, tz=UTC
-            ).isoformat()
-        if stop_loss_price is not None:
-            exec_params["stop_loss_price"] = f"{float(stop_loss_price):.6f}"
-        active_item_id: str | None = getattr(self._archetype_config, "_plan_item_id", None)
-        active_plan_id: str | None = getattr(self._archetype_config, "_plan_id", None)
-        gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(
-            self._symbol_from_instrument_id(target_inst)
-        )
-        if gov_item_id:
-            active_item_id = gov_item_id
-        if gov_plan_id:
-            active_plan_id = gov_plan_id
-        if active_item_id:
-            exec_params["item_id"] = str(active_item_id)
-        if active_plan_id:
-            exec_params["plan_id"] = str(active_plan_id)
-
-        if self._should_submit_protective_stop() and (
-            stop_loss_price is None
-            or not math.isfinite(float(stop_loss_price))
-            or float(stop_loss_price) <= 0.0
-        ):
-            logger.error(
-                "Refusing unprotected entry order for %s: missing/non-positive protective stop_loss_price=%r",
-                target_inst,
-                stop_loss_price,
-            )
-            return ""
-        eff_exec_algo_id = (
-            COLLARED_TWAP_EXEC_ALGORITHM_ID
-            if exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP
-            and self._archetype_config.exec_algorithm_id is not None
-            else (
-                None
-                if exec_spec.exec_algorithm == ExecAlgorithm.DIRECT_COLLARED_LIMIT
-                else self._archetype_config.exec_algorithm_id
-            )
-        )
-        target_qty_dec = (
-            Decimal(str(qty_obj.as_decimal()))
-            if hasattr(qty_obj, "as_decimal")
-            else _to_decimal(qty_obj, "0")
-        )
-        limit_px_f = float(limit_px_obj.as_double()) if hasattr(limit_px_obj, "as_double") else eff_limit
-        stop_req = self._should_submit_protective_stop()
-        spec = LimitEntryBuildSpec(
-            instrument_id=target_inst,
-            order_side=order_side,
-            quantity=target_qty_dec,
-            limit_price=limit_px_f,
-            tags=tuple(tags or ()),
-            exec_algorithm_id=eff_exec_algo_id,
-            exec_algorithm_params=exec_params,
-            stop_loss_price=float(stop_loss_price) if (stop_req and stop_loss_price is not None) else None,
-        )
+        target_qty_dec = spec.quantity
         outcome = self.submit_limit_entry(spec)
         cid = outcome.client_order_id or ""
         if outcome.status is EntrySubmissionStatus.REJECTED_OR_FAILED or not cid:
