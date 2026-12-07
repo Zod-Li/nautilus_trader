@@ -410,7 +410,7 @@ class PendingStopModify:
 
 @dataclass(frozen=True, slots=True)
 class StopModifyAckCommand:
-    """提交至 `PendingStopModifyTracker.commit_broker_ack` 的 Broker 更新事件值对象。"""
+    """提交至 `ProtectiveStopRegistry.commit_broker_ack` 的 Broker 更新事件值对象。"""
 
     client_order_id: str
     confirmed_qty: Decimal | None
@@ -441,7 +441,7 @@ class StopModifyAckCommand:
 
 @dataclass(frozen=True, slots=True)
 class StopModifyAckResult:
-    """`PendingStopModifyTracker.commit_broker_ack` 返回的强类型核销结果。"""
+    """`ProtectiveStopRegistry.commit_broker_ack` 返回的强类型核销结果。"""
 
     outcome: StopModifyAckOutcome
     client_order_id: str

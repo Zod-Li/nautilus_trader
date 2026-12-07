@@ -84,7 +84,6 @@ from nautilus_trader.quant.strategies.safe_exit_machine import StopEventDisposit
 from nautilus_trader.quant.strategies.safe_exit_machine import StrategyExitUrgency
 from nautilus_trader.quant.strategies.safe_exit_machine import TwoPhaseSafeExitMachine
 from nautilus_trader.quant.strategies.safe_exit_machine import normalize_external_order_claims
-from nautilus_trader.quant.strategies.stop_modify_ack import PendingStopModifyTracker
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
@@ -382,11 +381,6 @@ class BaseArchetypeStrategy(Strategy):
         self._bar_ts_ns_window: List[int] = []
         self._trailing_stop_price: float | None = None
         self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._protective_stop_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._pending_protective_stops: Dict[str, Dict[str, Any]] = {}
-        self._active_protective_stops_by_inst: Dict[str, List[str]] = {}
-        self._stop_orders_by_cid: Dict[str, Any] = {}
-        self._stop_qty_by_cid: Dict[str, Decimal] = {}
         self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
         self._telemetry_actor_ref: Any | None = None
         self._last_bar_ts_ns: int = 0
@@ -442,27 +436,9 @@ class BaseArchetypeStrategy(Strategy):
         self._denied_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._rejected_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._protective_stop_order_id: str | None = None
-        self._protective_stop_qty: float = 0.0
-        self._stop_price: float | None = (
-            float(self._risk_envelope.initial_stop_price)
-            if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0)
-            else None
-        )
         self._entry_filled_qty: float = 0.0
-        self._pending_protective_stop_sync: Tuple[float, float] | None = None
-        self._deferred_protective_stop_submission: Tuple[float, float] | None = None
-        self._deferred_protective_stop_by_cid: Dict[str, Dict[str, Any]] = {}
-        self._deferred_protective_stop_groups: Dict[str, Dict[str, Any]] = {}
-        self._replaced_protective_stop_cids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._instrument_halted: bool = False
         self._halted_by_inst: Dict[str, bool] = {}
-        self._accepted_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._unconfirmed_stop_cids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._stop_submitted_bar_seq_by_cid: Dict[str, int] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
-        self._venue_order_id_by_cid: Dict[str, Any] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
-        self._stop_price_by_cid: Dict[str, float] = {}
-        self._pending_stop_modify_tracker = PendingStopModifyTracker()
         self._governance: StrategyGovernancePort = UnboundGovernanceAdapter(
             cache_flag_writer=self._write_safe_exit_cache_flag
         )
