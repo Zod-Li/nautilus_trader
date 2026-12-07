@@ -6,6 +6,7 @@ import logging
 from collections.abc import Sequence
 from decimal import Decimal
 
+from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
@@ -327,6 +328,245 @@ class ProtectiveStopLifecycleManager:
             return ex_cid
         eff_px = target_px if target_px > 0.0 else ex_px
         return self._dispatch_single_stop_update(ex_stop, spec.instrument_id, desired, eff_px, spec.parent_entry_cid)
+
+    def on_order_accepted(self, event: object) -> None:
+        if not (cid := _m.event_cid(event)):
+            return
+        self._registry.record_order_accepted(cid)
+        self._registry.record_venue_order_id(cid, _m.extract_event_field(event, "venue_order_id", None))
+        if not self._registry.is_tracked_stop(cid):
+            return
+        order_obj, inst_id = self._inst_for_cid(cid)
+        if (target := self._registry.resolve_resync_target(inst_id, cid, 0.0, self._host)) is not None and order_obj is not None:
+            self.apply_atomic_modify(order_obj, target[0], target[1], inst_id)
+
+    def on_order_updated(self, event: object) -> None:
+        cid = _m.event_cid(event)
+        pending_ack = self._registry.pending_modify_for(cid) if cid else None
+        if not cid or (not self._registry.is_tracked_stop(cid) and pending_ack is None):
+            return
+        self._registry.record_venue_order_id(cid, _m.extract_event_field(event, "venue_order_id", None))
+        res = self._registry.commit_broker_ack(_m.build_stop_modify_ack_command(cid, event))
+        if pending_ack is not None and res.outcome == _m.StopModifyAckOutcome.STALE_OR_IGNORED:
+            return
+        if res.timeout_timer_name:
+            self._host.cancel_ack_timeout(res.timeout_timer_name)
+        order_obj, target_inst = self._inst_for_cid(cid)
+        if res.instrument_id:
+            target_inst = InstrumentId.from_str(res.instrument_id)
+        self._commit_updated_stop(target_inst, cid, order_obj, (res.committed_qty, res.committed_stop_price, res.outcome))
+
+    def _commit_updated_stop(self, target_inst: InstrumentId, cid: str, order_obj: object | None, ack_info: tuple[Decimal, Decimal, _m.StopModifyAckOutcome]) -> None:
+        conf_qty, conf_px_dec, outcome = ack_info
+        self._registry.apply_confirmed_update(cid, conf_qty, conf_px_dec)
+        eff_qty = self._registry.stop_qty_for(cid) or conf_qty
+        eff_px = self._registry.stop_price_for(cid) or float(self._registry.confirmed_stop_price or conf_px_dec or 0.0)
+        if conf_px_dec > Decimal(0):
+            self._governance.update_stop_tca_trigger(cid, conf_px_dec)
+        if self._safe_exit.is_pending_stop_cid(cid):
+            self._host.dispatch_cancel_order(order_obj if order_obj is not None else ClientOrderId(cid))
+            return
+        self._finish_updated_stop(target_inst, cid, order_obj, (eff_qty, eff_px, outcome))
+
+    def _finish_updated_stop(self, target_inst: InstrumentId, cid: str, order_obj: object | None, committed: tuple[Decimal, float, _m.StopModifyAckOutcome]) -> None:
+        conf_qty, conf_px, outcome = committed
+        if order_obj is not None and self._registry.is_order_unconfirmed_submitted(order_obj, self._host):
+            if outcome == _m.StopModifyAckOutcome.COMMITTED_PENDING_MODIFY and self._registry.pending_stop_sync is None:
+                self._sync_oco_active(target_inst, cid, conf_qty, conf_px)
+            elif conf_px > 0.0 and conf_qty > Decimal(0):
+                self._governance.update_stop_price(_m.normalize_symbol(target_inst), Decimal(f"{conf_px:.4f}"))
+            return
+        target = self._registry.resolve_resync_target(target_inst, cid, conf_px, self._host)
+        if target is not None and order_obj is not None:
+            self.apply_atomic_modify(order_obj, target[0], target[1], target_inst)
+        else:
+            self._sync_oco_active(target_inst, cid, conf_qty, conf_px)
+
+    def _apply_rollback(self, rb: _m.StopModifyRollbackResult) -> tuple[bool, float]:
+        if rb.timeout_timer_name:
+            self._host.cancel_ack_timeout(rb.timeout_timer_name)
+        if not rb.had_pending:
+            return False, 0.0
+        has_prior, attempted_px = self._registry.apply_rollback_baseline(rb.client_order_id, rb)
+        if has_prior:
+            self._governance.update_stop_tca_trigger(rb.client_order_id, rb.restored_stop_price)
+            inst = InstrumentId.from_str(rb.instrument_id) if rb.instrument_id else self._host.primary_instrument_id()
+            self._sync_oco_active(inst, rb.client_order_id, rb.restored_qty or self._registry.stop_qty_for(rb.client_order_id), float(rb.restored_stop_price))
+        return has_prior, attempted_px
+
+    def on_stop_modify_ack_timeout(self, event_or_timer_name: object) -> None:
+        timer_name = event_or_timer_name if isinstance(event_or_timer_name, str) else str(_m.extract_event_field(event_or_timer_name, "name", "") or "")
+        if not (rb := self._registry.rollback_on_timeout(timer_name)).had_pending:
+            return
+        self._apply_rollback(rb)
+        logger.warning("Stop modify ACK timeout (%s) for %s; rolled back to prior baseline", timer_name, rb.client_order_id)
+        inst = InstrumentId.from_str(rb.instrument_id) if rb.instrument_id else self._host.primary_instrument_id()
+        signed_pos = self._host.open_position_signed_qty(inst)
+        live_px = float(rb.restored_stop_price) if rb.restored_stop_price > Decimal(0) else float(self._registry.confirmed_stop_price or 0.0)
+        breached, latest_px = self._check_breach(inst, live_px, self._disp(inst))
+        if signed_pos != Decimal(0) and breached:
+            self._trigger_fail_closed_exit(inst, f"STOP_MODIFY_ACK_TIMEOUT_BREACHED:{rb.client_order_id}", abs(signed_pos), latest_px, rb.client_order_id)
+
+    def _live_reject_prices(self, cid: str, has_prior: bool, attempted_px: float, disp: _m.StopSideDisposition) -> tuple[float, float]:
+        live_px = float(self._registry.confirmed_stop_price or self._registry.stop_price_for(cid) or 0.0)
+        if not has_prior:
+            live_px = _m.tighten_stop_price(live_px, self._host.trailing_stop_price(), disp)
+        live_px = live_px if live_px > 0.0 else float(self._host.plan_initial_stop_price() or 0.0)
+        target_px = _m.tighten_stop_price(attempted_px if attempted_px > 0.0 else live_px, self._host.trailing_stop_price(), disp)
+        return live_px, target_px
+
+    def _handle_live_modify_rejection(self, cid: str, order_obj: object | None, target_inst: InstrumentId, rb_info: tuple[bool, float], reason_l: str) -> None:
+        pos_f = self._host.current_position_qty(target_inst)
+        target_qty = pos_f or float(self._registry.stop_qty_for(cid) or self._registry.primary_stop_qty)
+        disp = self._disp(target_inst)
+        live_px, target_px = self._live_reject_prices(cid, rb_info[0], rb_info[1], disp)
+        if target_qty <= 0.0 or live_px <= 0.0:
+            return
+        sym, qty_dec = _m.normalize_symbol(target_inst), Decimal(f"{target_qty:.6f}")
+        latest_px, fmt_live = self._host.resolve_latest_market_price(target_inst), _m.extract_price_float(self._host.format_price(live_px, target_inst))
+        if (pos_f > 0.0 or self._host.open_position_signed_qty(target_inst) != Decimal(0)) and _m.is_modify_rejection_breached(reason_l, fmt_live, latest_px, disp):
+            self._fail_closed_or_alert_oco(target_inst, cid, qty_dec, latest_px or target_px, ("PROTECTIVE_STOP_MODIFY_BREACHED_FAIL_CLOSED", f"EMERGENCY_EXIT_FAILED_ON_STOP_MODIFY_REJECT:{cid}:{reason_l}"))
+            return
+        self._notify_leg(_m.StopReplacementNotice(sym, cid, f"deferred-replace-{cid}", qty_dec, Decimal(f"{live_px:.4f}"), _m.OcoStopLegStatus.REPLACING))
+        self._registry.register_single_deferred_replace(cid, target_inst, target_qty, target_px)
+        self._host.dispatch_cancel_order(order_obj or ClientOrderId(cid))
+
+    def on_order_modify_rejected(self, event: object) -> None:
+        if not (cid := _m.event_cid(event)) or not self._registry.is_tracked_stop(cid) or self._host.is_order_filled(cid):
+            return
+        order_obj, target_inst = self._inst_for_cid(cid)
+        if order_obj is not None and _m.normalize_order_status(order_obj) == "FILLED":
+            return
+        rb_info = self._apply_rollback(self._registry.rollback_on_rejection(cid))
+        if self._safe_exit.is_pending_stop_cid(cid):
+            self._host.dispatch_cancel_order(order_obj or ClientOrderId(cid))
+            return
+        self._handle_live_modify_rejection(cid, order_obj, target_inst, rb_info, str(_m.extract_event_field(event, "reason", "") or "").lower())
+
+    def _consume_and_replace_deferred(self, cid: str, meta: _m.DeferredReplaceGroup | None, fallback: tuple[float, float] | None, prefix: str) -> None:
+        if (consumed := self._registry.consume_deferred_event(cid, meta, fallback, self._host)) is None:
+            return
+        target_inst, _, target_px, parent_cid = consumed
+        pos_f = self._host.current_position_qty(target_inst)
+        if pos_f <= 0.0 or target_px <= 0.0 or self.get_open_protective_stop_orders(target_inst):
+            return
+        breached, eff_mkt = self._check_breach(target_inst, target_px, self._disp(target_inst))
+        qty_dec = Decimal(f"{pos_f:.6f}")
+        if breached:
+            self._fail_closed_or_alert_oco(target_inst, "", qty_dec, eff_mkt, ("DEFERRED_STOP_BREACHED_IMMEDIATE_EXIT", "DEFERRED_STOP_BREACHED_EXIT_SUPPRESSED"))
+            return
+        self._submit_or_fail_closed(target_inst, qty_dec, target_px, parent_cid, (f"{prefix}:{cid}", cid or f"deferred-replace-{_m.normalize_symbol(target_inst)}"))
+
+    def _is_unexpected_stop_cancel(self, cid: str, inst: InstrumentId, is_def: bool) -> bool:
+        if not cid or is_def or self._safe_exit.is_pending_stop_cid(cid) or not self._registry.is_tracked_stop(cid):
+            return False
+        if not self._registry.consume_replaced_cid(cid):
+            return True
+        pos_flat = self._host.open_position_signed_qty(inst) == Decimal(0) and self._host.entry_filled_qty(inst) <= Decimal(0)
+        return not pos_flat and not any(_m.order_cid(s) != cid for s in self.get_open_protective_stop_orders(inst))
+
+    def on_order_canceled(self, event: object) -> None:
+        cid = _m.event_cid(event)
+        meta, fallback = self._registry.pop_deferred_for_cid(cid)
+        is_def = meta is not None or (fallback is not None and self._registry.is_tracked_stop(cid))
+        _, inst = self._inst_for_cid(cid)
+        if self._is_unexpected_stop_cancel(cid, inst, is_def):
+            self.on_order_terminal_failure(event, "CANCELED")
+        else:
+            self._registry.remove_tracked_stop(cid, inst, self._host)
+        if is_def:
+            self._consume_and_replace_deferred(cid, meta, fallback, "DEFERRED_STOP_REPLACE_SUBMISSION_FAILED")
+
+    def _apply_cancel_reject(self, cid: str, order_obj: object | None, kind: _m.CancelRejectionKind, def_ctx: tuple[_m.DeferredReplaceGroup | None, tuple[float, float] | None]) -> None:
+        meta, fallback = def_ctx
+        target_inst = meta.instrument_id if meta is not None else self._host.primary_instrument_id()
+        if kind is _m.CancelRejectionKind.ALREADY_GONE:
+            self._registry.mark_cid_gone(cid)
+            self._registry.remove_tracked_stop(cid, target_inst, self._host)
+            self._consume_and_replace_deferred(cid, meta, fallback, "DEFERRED_STOP_CANCEL_REJECTED_REPLACE_FAILED")
+        elif kind is _m.CancelRejectionKind.LIVE_OR_TRANSIENT:
+            self._registry.discard_deferred_group_for(target_inst, meta, cid)
+            self._recover_live_stop_after_cancel_reject(cid, target_inst, order_obj, float(fallback[1] if fallback else meta.target_stop_px))
+
+    def on_order_cancel_rejected(self, event: object) -> None:
+        if not (cid := _m.event_cid(event)):
+            return
+        order_obj, _ = self._inst_for_cid(cid)
+        eff_status = "FILLED" if self._host.is_order_filled(cid) else _m.normalize_order_status(order_obj)
+        kind = _m.classify_cancel_rejection_status(eff_status, str(_m.extract_event_field(event, "reason", "") or "").lower())
+        if kind is _m.CancelRejectionKind.FILLED:
+            return
+        meta, fallback = self._registry.pop_deferred_for_cid(cid)
+        if meta is None and (fallback is None or not self._registry.is_tracked_stop(cid)):
+            return
+        self._apply_cancel_reject(cid, order_obj, kind, (meta, fallback))
+
+    def _recover_live_stop_after_cancel_reject(self, cid: str, target_inst: InstrumentId, order_obj: object | None, target_px: float) -> None:
+        pos_f = self._host.current_position_qty(target_inst)
+        ex_qty, ex_px = self._registry.restore_live_stop(str(target_inst), cid, order_obj, pos_f, target_px)
+        if ex_qty > Decimal(0) and ex_px > 0.0:
+            self._notify_leg(_m.StopReplacementNotice(_m.normalize_symbol(target_inst), cid, cid, ex_qty, Decimal(f"{ex_px:.4f}"), _m.OcoStopLegStatus.ACTIVE))
+        if pos_f <= 0.0 or target_px <= 0.0 or not _m.resync_needed(pos_f, float(ex_qty), target_px, ex_px, float(self._host.resolve_tick_size(target_inst))):
+            return
+        if order_obj is not None and not self._registry.is_order_unconfirmed_submitted(order_obj, self._host):
+            if self.apply_atomic_modify(order_obj, Decimal(f"{pos_f:.6f}"), target_px, target_inst) in (_m.ModifyDispatchStatus.DISPATCHED, _m.ModifyDispatchStatus.UNCHANGED_NOOP):
+                return
+        self._registry.set_pending_stop_sync(pos_f, target_px)
+
+    def on_order_terminal_failure(self, event: object, status_str: str) -> None:
+        if not (cid := _m.event_cid(event)) or not self._registry.is_tracked_stop(cid):
+            return
+        _, target_inst = self._inst_for_cid(cid)
+        self._registry.remove_tracked_stop(cid, target_inst, self._host)
+        pos_qty = self._host.current_position_qty(target_inst)
+        if pos_qty <= 0.0 and self._host.entry_filled_qty(target_inst) <= Decimal(0):
+            return
+        reason_msg = str(_m.extract_event_field(event, "reason", "UNKNOWN") or "UNKNOWN")
+        qty_dec = Decimal(f"{pos_qty:.6f}") if pos_qty > 0.0 else self._host.entry_filled_qty(target_inst)
+        st = status_str.upper()
+        self._fail_closed_or_alert_oco(target_inst, cid, qty_dec, 0.0, (f"PROTECTIVE_STOP_{st}_FAIL_CLOSED", f"EMERGENCY_EXIT_FAILED_ON_STOP_{st}:{cid}:{reason_msg}"))
+
+    def _record_tracked_stop_fill(self, cid: str, fill_qty: Decimal, completeness: _m.FillCompleteness) -> None:
+        order_obj, target_inst = self._inst_for_cid(cid)
+        stop_total = self._registry.stop_qty_for(cid) or _m.order_qty_or_default(order_obj, Decimal(0))
+        if completeness is _m.FillCompleteness.FULL and (stop_total <= Decimal(0) or fill_qty >= stop_total):
+            self._registry.remove_tracked_stop(cid, target_inst, self._host)
+        else:
+            self._registry.set_stop_qty_for(cid, _m.remaining_stop_qty(order_obj, stop_total, fill_qty))
+
+    def on_stop_filled(self, cid: str, fill_qty: Decimal, completeness: _m.FillCompleteness, event_ts_ns: int) -> bool:
+        _ = event_ts_ns
+        is_tracked = self._registry.is_tracked_stop(cid)
+        meta, fallback = self._registry.pop_deferred_for_cid(cid)
+        if not is_tracked and meta is None:
+            return False
+        if is_tracked:
+            self._record_tracked_stop_fill(cid, fill_qty, completeness)
+        if meta is not None or (is_tracked and fallback is not None):
+            self._consume_and_replace_deferred(cid, meta, fallback, "DEFERRED_STOP_FILL_REPLACE_FAILED")
+        return True
+
+    def on_exit_residual_uncovered(self, instrument_id: InstrumentId, rem_signed: Decimal, fill_px: float | None, fill_ts_ns: int | None) -> None:
+        if rem_signed == Decimal(0) or not self._host.should_submit_protective_stop():
+            return
+        rem_abs = abs(rem_signed)
+        if self._registry.active_covered_qty(str(instrument_id)) >= rem_abs:
+            return
+        disp = _m.stop_disposition_from_side(rem_signed, self._host.plan_side())
+        stop_px = _m.tighten_stop_price(float(self.current_tightest_stop_price(instrument_id) or self._registry.confirmed_stop_price or 0.0), self._host.trailing_stop_price(), disp)
+        if stop_px <= 0.0:
+            return
+        breached, eff_mkt = self._check_breach(instrument_id, stop_px, disp, (fill_px, fill_ts_ns))
+        if breached:
+            self._fail_closed_or_alert_oco(instrument_id, "", rem_abs, eff_mkt, ("RESIDUAL_STOP_BREACHED_IMMEDIATE_EXIT", "RESIDUAL_STOP_BREACHED_EXIT_SUPPRESSED"))
+        else:
+            self._submit_new_stop(instrument_id, disp, rem_abs, stop_px, f"residual-{_m.normalize_symbol(instrument_id)}")
+
+    def cancel_all_for_instrument(self, instrument_id: InstrumentId) -> None:
+        open_stops = self.get_open_protective_stop_orders(instrument_id)
+        self._registry.clear_instrument_stops(instrument_id, open_stops, self._host)
+        for stop_order in open_stops:
+            self._host.dispatch_cancel_order(stop_order)
 
 
 __all__ = ["ProtectiveStopLifecycleManager"]
