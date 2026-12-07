@@ -525,6 +525,138 @@ def _collect_plan_sync_deltas(
     return deltas
 
 
+def _persist_monotonic_latch_sql(cur: Any, reason_to_persist: str) -> None:
+    latch_source = "nautilus:plan_gate:monotonic_latch"
+    cur.execute(
+        "INSERT INTO system_flags (flag, active, reason, set_by, updated_at) "
+        "VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW()) ON CONFLICT (flag) DO UPDATE SET "
+        "active = TRUE, reason = EXCLUDED.reason, set_by = EXCLUDED.set_by, updated_at = NOW()",
+        (reason_to_persist, latch_source),
+    )
+    cur.execute(
+        "INSERT INTO system_flag_events (flag, active, reason, set_by, ts) "
+        "VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW())",
+        (reason_to_persist, latch_source),
+    )
+    cur.execute(
+        "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
+        "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', "
+        "%s, %s::jsonb, %s, 'PENDING')",
+        (
+            latch_source,
+            reason_to_persist,
+            json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_to_persist}),
+            f"plan_gate_latch:{reason_to_persist[:64]}",
+        ),
+    )
+
+
+def _query_locked_plan_rows(cur: Any, market: str, trading_date: date | None) -> list[Any]:
+    date_filter = "p.trading_date = %s AND " if trading_date is not None else ""
+    date_order = "" if trading_date is not None else "p.trading_date DESC, "
+    query_params = ((trading_date,) if trading_date is not None else ()) + (market, market)
+    if trading_date is not None:
+        cur.execute(
+            "SELECT UPPER(i.symbol) AS symbol, ARRAY_AGG(DISTINCT i.strategy_id ORDER BY i.strategy_id) AS strategy_ids "
+            "FROM trading_plan_items i JOIN trading_plans p ON p.plan_id = i.plan_id "
+            "WHERE p.trading_date = %s AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
+            "AND p.status = 'LOCKED' AND i.status NOT IN ('CANCELLED', 'EXPIRED', 'CLOSED') "
+            "GROUP BY UPPER(i.symbol) HAVING COUNT(DISTINCT i.strategy_id) > 1",
+            query_params,
+        )
+        conflicts = cur.fetchall() or []
+        if conflicts:
+            raise PlanContractValidationError(
+                f"Multiple active strategies for {conflicts[0]['symbol']}: {conflicts[0]['strategy_ids']}"
+            )
+    cur.execute(
+        f"SELECT DISTINCT ON (i.symbol) i.* FROM trading_plan_items i "
+        f"JOIN trading_plans p ON p.plan_id = i.plan_id "
+        f"WHERE {date_filter}(p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
+        f"AND p.status = 'LOCKED' ORDER BY i.symbol, {date_order}"
+        f"CASE WHEN i.status IN ('ARMED', 'TRIGGERED', 'PARTIALLY_FILLED', 'FILLED') THEN 0 ELSE 1 END ASC, "
+        f"p.locked_at DESC NULLS LAST, i.updated_at DESC, i.item_id DESC",
+        query_params,
+    )
+    return cur.fetchall() or []
+
+
+def _merge_runtime_envelope(db_item: PlanItemContract, runtime_item: PlanItemContract) -> Any:
+    db_stop = db_item.risk_envelope.initial_stop_price
+    rt_stop = runtime_item.risk_envelope.initial_stop_price
+    if db_item.risk_envelope.side == PlanSide.LONG or db_stop <= Decimal(0) or rt_stop <= Decimal(0):
+        merged_stop = max(db_stop, rt_stop)
+    else:
+        merged_stop = min(db_stop, rt_stop)
+    merged_cap = min(db_item.risk_envelope.approved_qty_cap, runtime_item.risk_envelope.approved_qty_cap)
+    env = db_item.risk_envelope
+    if merged_stop != db_stop or merged_cap != env.approved_qty_cap:
+        return replace(env, initial_stop_price=merged_stop, approved_qty_cap=merged_cap)
+    return env
+
+
+def _merge_runtime_without_db(
+    runtime_tuple: tuple[PlanItemContract, Decimal | None],
+    prior_res: Decimal,
+    released_cap: Decimal | None,
+    effective_preserve: bool,
+) -> tuple[PlanItemContract, bool]:
+    runtime_item, runtime_reserved = runtime_tuple
+    if effective_preserve and runtime_reserved is not None:
+        eff_res = max(prior_res, runtime_reserved)
+    elif runtime_reserved is not None:
+        eff_res = runtime_reserved
+    else:
+        eff_res = max(prior_res, runtime_item.filled_qty)
+    if released_cap is not None:
+        eff_res = min(eff_res, released_cap)
+    status = "ARMED" if eff_res == Decimal(0) and str(runtime_item.status) == "TRIGGERED" else runtime_item.status
+    return replace(runtime_item, filled_qty=eff_res, status=status), bool(effective_preserve and released_cap is None)
+
+
+def _merge_runtime_with_db(
+    norm_sym: str,
+    runtime_tuple: tuple[PlanItemContract, Decimal | None],
+    db_item: PlanItemContract,
+    ctx: tuple[Decimal, Decimal | None, bool],
+    runtime_map: dict[str, tuple[PlanItemContract, Decimal | None]],
+) -> tuple[PlanItemContract, bool]:
+    runtime_item, runtime_reserved = runtime_tuple
+    prior_res, released_cap, effective_preserve = ctx
+    merged_env = _merge_runtime_envelope(db_item, runtime_item)
+    rt_res = Decimal(0) if runtime_reserved is None else runtime_reserved
+    eff_res = max(prior_res, db_item.filled_qty, rt_res) if effective_preserve else max(db_item.filled_qty, rt_res)
+    if released_cap is not None:
+        eff_res = min(eff_res, released_cap)
+    rt_status = str(runtime_item.status or "").strip().upper()
+    if rt_status in ("EXPIRED", "CANCELLED", "CLOSED"):
+        merged_status = rt_status
+    elif eff_res == Decimal(0) and str(db_item.status) == "TRIGGERED":
+        merged_status = "ARMED"
+    else:
+        merged_status = db_item.status
+    overlaid = replace(db_item, risk_envelope=merged_env, filled_qty=eff_res, status=merged_status)
+    runtime_map[norm_sym] = (overlaid, eff_res)
+    return overlaid, bool(effective_preserve and released_cap is None)
+
+
+def _tighten_item_stop_from_oco(cur_item: PlanItemContract, cov_stop: Decimal) -> PlanItemContract | None:
+    cur_stop = cur_item.risk_envelope.initial_stop_price
+    if cur_item.risk_envelope.side == PlanSide.LONG or cur_stop <= Decimal(0):
+        tighter = max(cur_stop, cov_stop) if cur_item.risk_envelope.side == PlanSide.LONG else cov_stop
+    else:
+        tighter = min(cur_stop, cov_stop)
+    if tighter == cur_stop:
+        return None
+    tp_px = cur_item.risk_envelope.take_profit_price
+    if tp_px is not None and (
+        (cur_item.risk_envelope.side == PlanSide.LONG and tp_px <= tighter)
+        or (cur_item.risk_envelope.side == PlanSide.SHORT and tp_px >= tighter)
+    ):
+        tp_px = None
+    return replace(cur_item, risk_envelope=replace(cur_item.risk_envelope, initial_stop_price=tighter, take_profit_price=tp_px))
+
+
 class PostgresPlanGateBackend:
     """In-memory O(1) Rust `PlanGate` backend synchronized with PostgreSQL via `LISTEN/NOTIFY` and async write-behind persistence."""
 
@@ -1570,30 +1702,7 @@ class PostgresPlanGateBackend:
                     )
 
                     if need_persist_latch:
-                        latch_source = "nautilus:plan_gate:monotonic_latch"
-                        cur.execute(
-                            "INSERT INTO system_flags (flag, active, reason, set_by, updated_at) "
-                            "VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW()) "
-                            "ON CONFLICT (flag) DO UPDATE SET active = TRUE, reason = EXCLUDED.reason, "
-                            "set_by = EXCLUDED.set_by, updated_at = NOW()",
-                            (reason_to_persist, latch_source),
-                        )
-                        cur.execute(
-                            "INSERT INTO system_flag_events (flag, active, reason, set_by, ts) "
-                            "VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW())",
-                            (reason_to_persist, latch_source),
-                        )
-                        cur.execute(
-                            "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-                            "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', "
-                            "%s, %s::jsonb, %s, 'PENDING')",
-                            (
-                                latch_source,
-                                reason_to_persist,
-                                json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_to_persist}),
-                                f"plan_gate_latch:{reason_to_persist[:64]}",
-                            ),
-                        )
+                        _persist_monotonic_latch_sql(cur, reason_to_persist)
                         with self._freeze_lock:
                             if self._monotonic_freeze_latched:
                                 self._db_freeze_persisted = True
@@ -1607,36 +1716,7 @@ class PostgresPlanGateBackend:
                         else:
                             self._clear_backend_unavailable()
 
-                    date_filter = "p.trading_date = %s AND " if self._trading_date is not None else ""
-                    date_order = "" if self._trading_date is not None else "p.trading_date DESC, "
-                    query_params = (
-                        ((self._trading_date,) if self._trading_date is not None else ())
-                        + (self._market, self._market)
-                    )
-                    if self._trading_date is not None:
-                        cur.execute(
-                            "SELECT UPPER(i.symbol) AS symbol, ARRAY_AGG(DISTINCT i.strategy_id ORDER BY i.strategy_id) AS strategy_ids "
-                            "FROM trading_plan_items i JOIN trading_plans p ON p.plan_id = i.plan_id "
-                            "WHERE p.trading_date = %s AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
-                            "AND p.status = 'LOCKED' AND i.status NOT IN ('CANCELLED', 'EXPIRED', 'CLOSED') "
-                            "GROUP BY UPPER(i.symbol) HAVING COUNT(DISTINCT i.strategy_id) > 1",
-                            query_params,
-                        )
-                        conflicts = cur.fetchall() or []
-                        if conflicts:
-                            raise PlanContractValidationError(
-                                f"Multiple active strategies for {conflicts[0]['symbol']}: {conflicts[0]['strategy_ids']}"
-                            )
-                    cur.execute(
-                        f"SELECT DISTINCT ON (i.symbol) i.* FROM trading_plan_items i "
-                        f"JOIN trading_plans p ON p.plan_id = i.plan_id "
-                        f"WHERE {date_filter}(p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
-                        f"AND p.status = 'LOCKED' ORDER BY i.symbol, {date_order}"
-                        f"CASE WHEN i.status IN ('ARMED', 'TRIGGERED', 'PARTIALLY_FILLED', 'FILLED') THEN 0 ELSE 1 END ASC, "
-                        f"p.locked_at DESC NULLS LAST, i.updated_at DESC, i.item_id DESC",
-                        query_params,
-                    )
-                    rows = cur.fetchall() or []
+                    rows = _query_locked_plan_rows(cur, self._market, self._trading_date)
                     with self._sync_lock:
                         prior_items_snapshot = dict(self._items_by_symbol)
                         late_pending = self._drain_rust_mutations(1024)
@@ -1726,92 +1806,16 @@ class PostgresPlanGateBackend:
                                 )
 
                         final_upserts: Dict[str, Tuple[PlanItemContract, bool]] = {}
-                        for norm_sym, (runtime_item, runtime_reserved) in list(
-                            self._runtime_items_by_symbol.items()
-                        ):
-                            prior_res = prev_reserved.get(norm_sym, Decimal(0))
-                            released_cap = self._released_cap_by_symbol.get(norm_sym)
+                        for norm_sym, rt_tuple in list(self._runtime_items_by_symbol.items()):
+                            ctx = (prev_res_val := prev_reserved.get(norm_sym, Decimal(0)), self._released_cap_by_symbol.get(norm_sym), effective_preserve)
                             if norm_sym in loaded_by_symbol:
                                 db_item, _ = loaded_by_symbol.pop(norm_sym)
-                                db_stop = db_item.risk_envelope.initial_stop_price
-                                rt_stop = runtime_item.risk_envelope.initial_stop_price
-                                if db_item.risk_envelope.side == PlanSide.LONG:
-                                    merged_stop = max(db_stop, rt_stop)
-                                elif db_stop > Decimal(0) and rt_stop > Decimal(0):
-                                    merged_stop = min(db_stop, rt_stop)
-                                else:
-                                    merged_stop = max(db_stop, rt_stop)
-                                merged_qty_cap = min(
-                                    db_item.risk_envelope.approved_qty_cap,
-                                    runtime_item.risk_envelope.approved_qty_cap,
-                                )
-                                merged_env = (
-                                    replace(
-                                        db_item.risk_envelope,
-                                        initial_stop_price=merged_stop,
-                                        approved_qty_cap=merged_qty_cap,
-                                    )
-                                    if (
-                                        merged_stop != db_stop
-                                        or merged_qty_cap
-                                        != db_item.risk_envelope.approved_qty_cap
-                                    )
-                                    else db_item.risk_envelope
-                                )
-                                rt_res = (
-                                    runtime_reserved
-                                    if runtime_reserved is not None
-                                    else Decimal(0)
-                                )
-                                effective_res = (
-                                    max(prior_res, db_item.filled_qty, rt_res)
-                                    if effective_preserve
-                                    else max(db_item.filled_qty, rt_res)
-                                )
-                                if released_cap is not None:
-                                    effective_res = min(effective_res, released_cap)
-                                rt_status = str(runtime_item.status or "").strip().upper()
-                                if rt_status in ("EXPIRED", "CANCELLED", "CLOSED"):
-                                    merged_status = rt_status
-                                elif effective_res == Decimal(0) and str(db_item.status) == "TRIGGERED":
-                                    merged_status = "ARMED"
-                                else:
-                                    merged_status = db_item.status
-                                overlaid_item = replace(
-                                    db_item,
-                                    risk_envelope=merged_env,
-                                    filled_qty=effective_res,
-                                    status=merged_status,
-                                )
-                                self._runtime_items_by_symbol[norm_sym] = (
-                                    overlaid_item,
-                                    effective_res,
+                                final_upserts[norm_sym] = _merge_runtime_with_db(
+                                    norm_sym, rt_tuple, db_item, ctx, self._runtime_items_by_symbol
                                 )
                             else:
-                                effective_res = (
-                                    max(prior_res, runtime_reserved)
-                                    if (effective_preserve and runtime_reserved is not None)
-                                    else (
-                                        runtime_reserved
-                                        if runtime_reserved is not None
-                                        else max(prior_res, runtime_item.filled_qty)
-                                    )
-                                )
-                                if released_cap is not None:
-                                    effective_res = min(effective_res, released_cap)
-                                merged_status = (
-                                    "ARMED"
-                                    if effective_res == Decimal(0)
-                                    and str(runtime_item.status) == "TRIGGERED"
-                                    else runtime_item.status
-                                )
-                                overlaid_item = replace(
-                                    runtime_item,
-                                    filled_qty=effective_res,
-                                    status=merged_status,
-                                )
-                            overlay_preserve = bool(effective_preserve and released_cap is None)
-                            final_upserts[norm_sym] = (overlaid_item, overlay_preserve)
+                                _ = prev_res_val
+                                final_upserts[norm_sym] = _merge_runtime_without_db(rt_tuple, ctx[0], ctx[1], ctx[2])
 
                         for norm_sym, (plan_item, item_preserve) in loaded_by_symbol.items():
                             final_upserts[norm_sym] = (plan_item, item_preserve)
@@ -1850,13 +1854,7 @@ class PostgresPlanGateBackend:
                                     cov = get_cov(sym_k)
                                     cov_stop = getattr(cov, "stop_price", Decimal(0))
                                     if cov is not None and isinstance(cov_stop, Decimal) and cov_stop > Decimal(0):
-                                        cur_stop = cur_item.risk_envelope.initial_stop_price
-                                        tighter_stop = max(cur_stop, cov_stop) if cur_item.risk_envelope.side == PlanSide.LONG else (min(cur_stop, cov_stop) if cur_stop > Decimal(0) else cov_stop)
-                                        if tighter_stop != cur_stop:
-                                            tp_px = cur_item.risk_envelope.take_profit_price
-                                            if tp_px is not None and ((cur_item.risk_envelope.side == PlanSide.LONG and tp_px <= tighter_stop) or (cur_item.risk_envelope.side == PlanSide.SHORT and tp_px >= tighter_stop)):
-                                                tp_px = None
-                                            updated_item = replace(cur_item, risk_envelope=replace(cur_item.risk_envelope, initial_stop_price=tighter_stop, take_profit_price=tp_px))
+                                        if (updated_item := _tighten_item_stop_from_oco(cur_item, cov_stop)) is not None:
                                             self._items_by_symbol[sym_k] = updated_item
                                             if sym_k in self._runtime_items_by_symbol:
                                                 self._runtime_items_by_symbol[sym_k] = (updated_item, self._runtime_items_by_symbol[sym_k][1])
