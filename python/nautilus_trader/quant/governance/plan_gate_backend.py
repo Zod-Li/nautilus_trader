@@ -100,41 +100,20 @@ class PlanGateOrderRequest:
     cache_filled_entry_qty: Decimal = Decimal(0)
 
     def to_rust_request(
-        self,
-        stop_floor_policy: RustStopFloorPolicy = RustStopFloorPolicy.StrictPlanInitialStop,
+        self, stop_floor_policy: RustStopFloorPolicy = RustStopFloorPolicy.StrictPlanInitialStop
     ) -> RustPlanGateOrderRequest:
-        eval_ts = (
-            self.evaluation_ts
-            if self.evaluation_ts.tzinfo is not None
-            else self.evaluation_ts.replace(tzinfo=UTC)
-        )
-        eval_ns = int(eval_ts.timestamp() * 1_000_000_000)
+        eval_ts = self.evaluation_ts if self.evaluation_ts.tzinfo is not None else self.evaluation_ts.replace(tzinfo=UTC)
         return RustPlanGateOrderRequest(
-            client_order_id=self.client_order_id,
-            strategy_id=self.strategy_id,
-            instrument_id=self.instrument_id,
-            symbol=self.symbol,
-            venue=self.venue,
-            order_side=str(self.order_side),
-            order_type=str(self.order_type),
-            quantity=str(self.quantity),
-            is_reduce_only=bool(self.is_reduce_only),
-            evaluation_ts_ns=eval_ns,
-            evaluation_ts_iso=eval_ts.isoformat(),
+            client_order_id=self.client_order_id, strategy_id=self.strategy_id, instrument_id=self.instrument_id,
+            symbol=self.symbol, venue=self.venue, order_side=str(self.order_side), order_type=str(self.order_type),
+            quantity=str(self.quantity), is_reduce_only=bool(self.is_reduce_only),
+            evaluation_ts_ns=int(eval_ts.timestamp() * 1_000_000_000), evaluation_ts_iso=eval_ts.isoformat(),
             limit_price=str(self.limit_price) if self.limit_price is not None else None,
-            reference_price=(
-                str(self.reference_price) if self.reference_price is not None else None
-            ),
+            reference_price=str(self.reference_price) if self.reference_price is not None else None,
             atr=str(self.atr) if self.atr is not None else None,
-            collar_market_order=bool(self.collar_market_order),
-            is_exit_intent=bool(self.is_exit_intent),
-            cache_open_entry_qty=str(self.cache_open_entry_qty),
-            cache_filled_entry_qty=str(self.cache_filled_entry_qty),
-            stop_loss_price=(
-                str(self.stop_loss_price)
-                if self.stop_loss_price is not None
-                else None
-            ),
+            collar_market_order=bool(self.collar_market_order), is_exit_intent=bool(self.is_exit_intent),
+            cache_open_entry_qty=str(self.cache_open_entry_qty), cache_filled_entry_qty=str(self.cache_filled_entry_qty),
+            stop_loss_price=str(self.stop_loss_price) if self.stop_loss_price is not None else None,
         ).with_stop_floor_policy(stop_floor_policy)
 
 
@@ -150,55 +129,30 @@ class PlanGateDecision:
     plan_id: UUID | None = None
 
     @classmethod
-    def from_rust_decision(cls, decision: RustPlanGateDecision) -> PlanGateDecision:
+    def from_rust_decision(cls, d: RustPlanGateDecision) -> PlanGateDecision:
         return cls(
-            allowed=bool(decision.allowed),
-            reason=decision.reason,
-            is_exit_bypass=bool(decision.is_exit_bypass),
-            derived_limit_price=(
-                Decimal(decision.derived_limit_price)
-                if decision.derived_limit_price is not None
-                else None
-            ),
-            item_id=UUID(decision.item_id) if decision.item_id is not None else None,
-            plan_id=UUID(decision.plan_id) if decision.plan_id is not None else None,
+            allowed=bool(d.allowed), reason=d.reason, is_exit_bypass=bool(d.is_exit_bypass),
+            derived_limit_price=Decimal(d.derived_limit_price) if d.derived_limit_price is not None else None,
+            item_id=UUID(d.item_id) if d.item_id is not None else None,
+            plan_id=UUID(d.plan_id) if d.plan_id is not None else None,
         )
 
 
 def _plan_item_to_rust_envelope(item: PlanItemContract) -> RustPlanItemEnvelope:
-    valid_until = (
-        item.risk_envelope.valid_until
-        if item.risk_envelope.valid_until.tzinfo is not None
-        else item.risk_envelope.valid_until.replace(tzinfo=UTC)
-    )
-    eff_daily_atr = (
-        item.daily_atr_14
-        if item.daily_atr_14 is not None and item.daily_atr_14 > Decimal(0)
-        else (
-            item.risk_envelope.daily_atr_14
-            if item.risk_envelope.daily_atr_14 is not None
-            and item.risk_envelope.daily_atr_14 > Decimal(0)
-            else None
-        )
-    )
+    env = item.risk_envelope
+    vu = env.valid_until if env.valid_until.tzinfo is not None else env.valid_until.replace(tzinfo=UTC)
+    item_atr = item.daily_atr_14 if item.daily_atr_14 is not None and item.daily_atr_14 > Decimal(0) else None
+    env_atr = env.daily_atr_14 if env.daily_atr_14 is not None and env.daily_atr_14 > Decimal(0) else None
+    eff_daily_atr = item_atr or env_atr
     return RustPlanItemEnvelope(
-        item_id=str(item.item_id),
-        plan_id=str(item.plan_id),
-        symbol=item.symbol,
-        side=item.risk_envelope.side.value,
-        status=item.status,
-        target_qty=str(item.risk_envelope.target_qty),
-        approved_qty_cap=str(item.risk_envelope.approved_qty_cap),
-        target_notional_usd=str(item.risk_envelope.target_notional_usd),
-        filled_qty=str(item.filled_qty),
-        valid_until_ns=int(valid_until.timestamp() * 1_000_000_000),
-        valid_until_iso=valid_until.isoformat(),
-        limit_collar_pct=str(item.risk_envelope.collar.limit_collar_pct),
-        limit_collar_atr=str(item.risk_envelope.collar.limit_collar_atr),
-        initial_stop_price=str(item.risk_envelope.initial_stop_price),
-        max_risk_budget_usd=str(item.risk_envelope.max_risk_budget_usd),
+        item_id=str(item.item_id), plan_id=str(item.plan_id), symbol=item.symbol, side=env.side.value,
+        status=item.status, target_qty=str(env.target_qty), approved_qty_cap=str(env.approved_qty_cap),
+        target_notional_usd=str(env.target_notional_usd), filled_qty=str(item.filled_qty),
+        valid_until_ns=int(vu.timestamp() * 1_000_000_000), valid_until_iso=vu.isoformat(),
+        limit_collar_pct=str(env.collar.limit_collar_pct), limit_collar_atr=str(env.collar.limit_collar_atr),
+        initial_stop_price=str(env.initial_stop_price), max_risk_budget_usd=str(env.max_risk_budget_usd),
         daily_atr_14=str(eff_daily_atr) if eff_daily_atr is not None else None,
-    ).with_quote_stale_ns(item.risk_envelope.quote_stale_ns)
+    ).with_quote_stale_ns(env.quote_stale_ns)
 
 
 class ReentryPolicy(str, Enum):
@@ -259,25 +213,17 @@ class PlanGateMutationRecord:
     @classmethod
     def from_rust_payload(cls, raw: Mapping[str, object]) -> PlanGateMutationRecord:
         """Parses and validates a PyO3 mutation mapping into `PlanGateMutationRecord`."""
-        kind = PlanGateMutationKind(_str_val(raw, "kind"))
-        freeze_state = FreezeState.FROZEN if bool(raw.get("active", True)) else FreezeState.UNFROZEN
         return cls(
-            kind=kind,
-            symbol=_str_val(raw, "symbol"),
-            client_order_id=_str_val(raw, "client_order_id"),
-            strategy_id=_str_val(raw, "strategy_id"),
-            instrument_id=_str_val(raw, "instrument_id"),
-            order_side=_str_val(raw, "order_side"),
-            quantity=_dec_val(raw, "quantity"),
-            new_reserved_qty=_dec_val(raw, "new_reserved_qty"),
-            added_notional_usd=_dec_val(raw, "added_notional_usd"),
+            kind=PlanGateMutationKind(_str_val(raw, "kind")),
+            symbol=_str_val(raw, "symbol"), client_order_id=_str_val(raw, "client_order_id"),
+            strategy_id=_str_val(raw, "strategy_id"), instrument_id=_str_val(raw, "instrument_id"),
+            order_side=_str_val(raw, "order_side"), quantity=_dec_val(raw, "quantity"),
+            new_reserved_qty=_dec_val(raw, "new_reserved_qty"), added_notional_usd=_dec_val(raw, "added_notional_usd"),
             released_notional_usd=_dec_val(raw, "released_notional_usd"),
             new_reserved_notional_usd=_dec_val(raw, "new_reserved_notional_usd"),
-            item_id=_opt_str(raw, "item_id"),
-            plan_id=_opt_str(raw, "plan_id"),
-            reason=_str_val(raw, "reason"),
-            severity=_str_val(raw, "severity", "WARN"),
-            freeze_state=freeze_state,
+            item_id=_opt_str(raw, "item_id"), plan_id=_opt_str(raw, "plan_id"),
+            reason=_str_val(raw, "reason"), severity=_str_val(raw, "severity", "WARN"),
+            freeze_state=FreezeState.FROZEN if bool(raw.get("active", True)) else FreezeState.UNFROZEN,
             updated_by=_str_val(raw, "updated_by", "nautilus:plan_gate"),
             alert_event_type=_str_val(raw, "alert_event_type", "PLAN_GATE_ENTRY_FREEZE"),
         )
@@ -499,16 +445,12 @@ def _is_plan_item_delta(prev: PlanItemContract | None, item: PlanItemContract) -
 
 
 def _collect_plan_sync_deltas(
-    prior_items: Mapping[str, PlanItemContract],
-    current_items: Mapping[str, PlanItemContract],
+    prior_items: Mapping[str, PlanItemContract], current_items: Mapping[str, PlanItemContract]
 ) -> List[PlanItemSyncDelta]:
     deltas = [
         PlanItemSyncDelta(
-            symbol=sym,
-            item_id=str(item.item_id),
-            status=str(item.status),
-            current_stop_price=item.risk_envelope.initial_stop_price,
-            approved_qty_cap=item.risk_envelope.approved_qty_cap,
+            symbol=sym, item_id=str(item.item_id), status=str(item.status),
+            current_stop_price=item.risk_envelope.initial_stop_price, approved_qty_cap=item.risk_envelope.approved_qty_cap,
         )
         for sym, item in current_items.items()
         if _is_plan_item_delta(prior_items.get(sym), item)
@@ -517,11 +459,8 @@ def _collect_plan_sync_deltas(
         if sym not in current_items and str(prev.status or "").upper() not in ("CANCELLED", "EXPIRED", "CLOSED"):
             deltas.append(
                 PlanItemSyncDelta(
-                    symbol=sym,
-                    item_id=str(prev.item_id),
-                    status="CANCELLED",
-                    current_stop_price=prev.risk_envelope.initial_stop_price,
-                    approved_qty_cap=Decimal(0),
+                    symbol=sym, item_id=str(prev.item_id), status="CANCELLED",
+                    current_stop_price=prev.risk_envelope.initial_stop_price, approved_qty_cap=Decimal(0),
                 )
             )
     return deltas
@@ -535,21 +474,11 @@ def _persist_monotonic_latch_sql(cur: Any, reason_to_persist: str) -> None:
         "active = TRUE, reason = EXCLUDED.reason, set_by = EXCLUDED.set_by, updated_at = NOW()",
         (reason_to_persist, latch_source),
     )
-    cur.execute(
-        "INSERT INTO system_flag_events (flag, active, reason, set_by, ts) "
-        "VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW())",
-        (reason_to_persist, latch_source),
-    )
+    cur.execute("INSERT INTO system_flag_events (flag, active, reason, set_by, ts) VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW())", (reason_to_persist, latch_source))
     cur.execute(
         "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-        "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', "
-        "%s, %s::jsonb, %s, 'PENDING')",
-        (
-            latch_source,
-            reason_to_persist,
-            json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_to_persist}),
-            f"plan_gate_latch:{reason_to_persist[:64]}",
-        ),
+        "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', %s, %s::jsonb, %s, 'PENDING')",
+        (latch_source, reason_to_persist, json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_to_persist}), f"plan_gate_latch:{reason_to_persist[:64]}"),
     )
 
 
