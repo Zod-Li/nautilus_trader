@@ -1233,8 +1233,9 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
         .expect("subscribe_instrument_status");
     assert!(client.subscribed_statuses().contains(&aapl_id));
 
-    // D. Ingest real-time Kafka payloads (`ingest_kafka_payload`):
+    // D. Decode & forward real-time Kafka payloads via `CanonicalStreamDecoder` + `forward_stream_event`:
     //    1) Unsubscribed symbol (MSFT) is decoded but NOT forwarded to DataEvent channel
+    let decoder = nautilus_datainfra::CanonicalStreamDecoder::new("ALPACA", 2, 0, 1024);
     let msft_quote_json = br#"{
         "schema_version": 1,
         "symbol": "MSFT",
@@ -1248,10 +1249,17 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
         "spread_bps": 2.38,
         "provider": "alpaca_sip"
     }"#;
-    let msft_outcome = client
-        .ingest_kafka_payload(TOPIC_SIP_QUOTES, msft_quote_json, UnixNanos::default())
-        .expect("ingest unsubscribed MSFT quote");
+    let msft_outcome = decoder
+        .decode_topic_payload(TOPIC_SIP_QUOTES, msft_quote_json)
+        .expect("decode unsubscribed MSFT quote");
     assert!(matches!(msft_outcome, StreamDecodeOutcome::Emitted(_)));
+    if let StreamDecodeOutcome::Emitted(ref ev) = msft_outcome {
+        assert!(
+            !client
+                .forward_stream_event(ev)
+                .expect("forward unsubscribed MSFT quote")
+        );
+    }
 
     //    2) Subscribed AAPL 1m bar, quote, and LULD_PAUSE status ARE forwarded to DataEvent channel
     let aapl_bar_json = br#"{
@@ -1275,9 +1283,16 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
         "source_ts_ms": 1777896720000,
         "ingest_ts_ms": 1777896720050
     }"#;
-    client
-        .ingest_kafka_payload(TOPIC_SIP_BARS_1M, aapl_bar_json, UnixNanos::default())
-        .expect("ingest subscribed AAPL 1m bar");
+    if let StreamDecodeOutcome::Emitted(ref ev) = decoder
+        .decode_topic_payload(TOPIC_SIP_BARS_1M, aapl_bar_json)
+        .expect("decode subscribed AAPL 1m bar")
+    {
+        assert!(
+            client
+                .forward_stream_event(ev)
+                .expect("forward subscribed AAPL 1m bar")
+        );
+    }
 
     let aapl_quote_json = br#"{
         "schema_version": 1,
@@ -1292,9 +1307,16 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
         "spread_bps": 5.37,
         "provider": "alpaca_sip"
     }"#;
-    client
-        .ingest_kafka_payload(TOPIC_SIP_QUOTES, aapl_quote_json, UnixNanos::default())
-        .expect("ingest subscribed AAPL quote");
+    if let StreamDecodeOutcome::Emitted(ref ev) = decoder
+        .decode_topic_payload(TOPIC_SIP_QUOTES, aapl_quote_json)
+        .expect("decode subscribed AAPL quote")
+    {
+        assert!(
+            client
+                .forward_stream_event(ev)
+                .expect("forward subscribed AAPL quote")
+        );
+    }
 
     let aapl_status_json = br#"{
         "schema_version": 1,
@@ -1305,9 +1327,16 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
         "reason_code": "LULD_T5",
         "provider": "alpaca_sip"
     }"#;
-    client
-        .ingest_kafka_payload(TOPIC_SIP_STATUSES, aapl_status_json, UnixNanos::default())
-        .expect("ingest subscribed AAPL status");
+    if let StreamDecodeOutcome::Emitted(ref ev) = decoder
+        .decode_topic_payload(TOPIC_SIP_STATUSES, aapl_status_json)
+        .expect("decode subscribed AAPL status")
+    {
+        assert!(
+            client
+                .forward_stream_event(ev)
+                .expect("forward subscribed AAPL status")
+        );
+    }
 
     // E. Historical requests via `DataClient`: `request_instrument`, `request_instruments`, `request_bars`, `request_quotes`
     client

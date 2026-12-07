@@ -529,27 +529,28 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
     let cal_addr = cal_listener.local_addr().unwrap();
 
     let cal_server = tokio::spawn(async move {
-        let (mut socket, _) = cal_listener.accept().await.unwrap();
-        let req = read_http_request(&mut socket).await;
-        assert!(req.contains("/v1/calendar/session-status"));
-        write_http_response(
-            &mut socket,
-            "200 OK",
-            "application/json",
-            br#"{
-                "market": "US_EQUITY",
-                "queried_at_utc": 1778860000,
-                "trading_date": "2026-05-15",
-                "is_trading_day": true,
-                "is_rth_open": true,
-                "rth_open_utc": 1778851800,
-                "rth_close_utc": 1778864400,
-                "is_early_close": true,
-                "next_rth_open_utc": 1779111000,
-                "source": "ALPACA"
-            }"#,
-        )
-        .await;
+        while let Ok((mut socket, _)) = cal_listener.accept().await {
+            let req = read_http_request(&mut socket).await;
+            assert!(req.contains("/v1/calendar/session-status"));
+            write_http_response(
+                &mut socket,
+                "200 OK",
+                "application/json",
+                br#"{
+                    "market": "US_EQUITY",
+                    "queried_at_utc": 1778860000,
+                    "trading_date": "2026-05-15",
+                    "is_trading_day": true,
+                    "is_rth_open": true,
+                    "rth_open_utc": 1778851800,
+                    "rth_close_utc": 1778864400,
+                    "is_early_close": true,
+                    "next_rth_open_utc": 1779111000,
+                    "source": "ALPACA"
+                }"#,
+            )
+            .await;
+        }
     });
 
     let cfg = DataInfraConfig::new_checked(
@@ -584,12 +585,11 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
         Some(EventSender::from(tx)),
     )
     .unwrap()
-    .with_calendar_check_on_connect(false)
     .with_kafka_source(Arc::new(IdleKafkaSource));
     client
         .connect()
         .await
-        .expect("DataInfraDataClient connect with calendar check disabled");
+        .expect("DataInfraDataClient connect with RTH calendar check");
 
     client
         .subscribe_bars(SubscribeBars::new(
@@ -611,22 +611,21 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
         )
     };
 
+    let decoder = CanonicalStreamDecoder::new("ALPACA", 2, 0, 1024);
+    let forward_1m = |payload: String| {
+        let StreamDecodeOutcome::Emitted(ev) = decoder
+            .decode_topic_payload(TOPIC_SIP_BARS_1M, payload.as_bytes())
+            .unwrap()
+        else {
+            panic!("expected Emitted event");
+        };
+        client.forward_stream_event(&ev).unwrap();
+    };
+
     // 09:30 ET bar
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_778_851_800, 190.00, 191.00, 189.50, 190.50, 10_000.0).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
+    forward_1m(make_1m(1_778_851_800, 190.00, 191.00, 189.50, 190.50, 10_000.0));
     // 12:30 ET bar -> rolls over 09:30..10:30 1h bucket
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_778_862_600, 190.50, 192.00, 190.00, 191.50, 12_000.0).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
+    forward_1m(make_1m(1_778_862_600, 190.50, 192.00, 190.00, 191.50, 12_000.0));
     // Drain 09:30..10:30 1h bar
     let mut pre_close_bars = Vec::new();
     while let Ok(DataEvent::Data(Data::Bar(b))) = rx.try_recv() {
@@ -636,13 +635,7 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
     assert_eq!(pre_close_bars[0].bar_type, bar_1h);
 
     // 12:59 ET bar (close = 13:00 ET) -> flushes terminal 1h (12:30..13:00), 4h (09:30..13:00), and 1d (09:30..13:00)!
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_778_864_340, 191.50, 192.80, 191.20, 192.40, 15_000.0).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
+    forward_1m(make_1m(1_778_864_340, 191.50, 192.80, 191.20, 192.40, 15_000.0));
 
     let mut terminal_bars = Vec::new();
     while let Ok(DataEvent::Data(Data::Bar(b))) = rx.try_recv() {
@@ -665,7 +658,7 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
         );
     }
 
-    cal_server.await.unwrap();
+    cal_server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -753,7 +746,6 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
         Some(EventSender::from(tx)),
     )
     .unwrap()
-    .with_calendar_check_on_connect(false)
     .with_kafka_source(Arc::new(IdleKafkaSource));
     client.connect().await.unwrap();
 
@@ -779,31 +771,26 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
             )
         };
 
+    let decoder = CanonicalStreamDecoder::new("ALPACA", 2, 0, 1024);
+    let forward_1m = |payload: String| {
+        let StreamDecodeOutcome::Emitted(ev) = decoder
+            .decode_topic_payload(TOPIC_SIP_BARS_1M, payload.as_bytes())
+            .unwrap()
+        else {
+            panic!("expected Emitted event");
+        };
+        client.forward_stream_event(&ev)
+    };
+
     // Ingest two Day-1 1m bars before 13:00 ET close (09:30 ET and 12:00 ET) -> bucket stays open.
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_778_851_800, 190.00, 191.00, 189.50, 190.50, 10_000.0, 1).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_778_860_800, 190.50, 192.00, 190.20, 191.80, 12_000.0, 1).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
+    forward_1m(make_1m(1_778_851_800, 190.00, 191.00, 189.50, 190.50, 10_000.0, 1)).unwrap();
+    forward_1m(make_1m(1_778_860_800, 190.50, 192.00, 190.20, 191.80, 12_000.0, 1)).unwrap();
     assert!(rx.try_recv().is_err(), "Day-1 1d bar must stay open before close/rollover");
 
     // First Day-2 bar (`1_779_111_000`, 09:30 ET) triggers non-blocking async CalendarRefreshDispatcher
     // and fails closed against the stale Day-1 window; once the background refresh updates cal_gate
     // to 2026-05-18, the subsequent Day-2 1m bar (`1_779_111_060`) rolls over and emits Day-1's 13:00 ET bar.
-    let first_day2_res = client.ingest_kafka_payload(
-        TOPIC_SIP_BARS_1M,
-        make_1m(1_779_111_000, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1).as_bytes(),
-        UnixNanos::default(),
-    );
+    let first_day2_res = forward_1m(make_1m(1_779_111_000, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1));
     assert!(
         first_day2_res.is_err(),
         "initial cross-day bar must fail closed while async CalendarRefreshDispatcher refreshes"
@@ -822,13 +809,7 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_779_111_060, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
+    forward_1m(make_1m(1_779_111_060, 192.00, 193.00, 191.50, 192.50, 8_000.0, 1)).unwrap();
 
     let DataEvent::Data(Data::Bar(day1_bar)) = rx
         .try_recv()
@@ -846,11 +827,7 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
     // Late 1m revision (version=2) for Day-1 (12:00 ET) triggers async CalendarRefreshDispatcher back to
     // Day-1 (2026-05-15) without blocking the hot path; once refreshed, version=3 passes and re-emits
     // Day-1's revised 1d bar still stamped with Day-1's 13:00 ET close `ts_event`.
-    let late_probe_res = client.ingest_kafka_payload(
-        TOPIC_SIP_BARS_1M,
-        make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 14_000.0, 2).as_bytes(),
-        UnixNanos::default(),
-    );
+    let late_probe_res = forward_1m(make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 14_000.0, 2));
     assert!(
         late_probe_res.is_err(),
         "first cross-day late revision must fail closed while async CalendarRefreshDispatcher refreshes Day-1"
@@ -869,13 +846,7 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    client
-        .ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 15_000.0, 3).as_bytes(),
-            UnixNanos::default(),
-        )
-        .unwrap();
+    forward_1m(make_1m(1_778_860_800, 190.50, 193.40, 190.20, 193.10, 15_000.0, 3)).unwrap();
 
     let DataEvent::Data(Data::Bar(day1_revised)) = rx
         .try_recv()
@@ -1002,7 +973,6 @@ async fn test_c1_mid_bucket_clickhouse_1m_prewarm_sub_dollar_and_resubscribe_res
         Some(EventSender::from(tx)),
     )
     .unwrap()
-    .with_calendar_check_on_connect(false)
     .with_kafka_source(Arc::new(IdleKafkaSource));
     client.connect().await.unwrap();
 
@@ -1029,9 +999,17 @@ async fn test_c1_mid_bucket_clickhouse_1m_prewarm_sub_dollar_and_resubscribe_res
         r#"{{"schema_version":1,"symbol":"SUBD","timeframe":"1m","bar_ts":{final_min_ts},"open":1.01,"high":1.08,"low":1.00,"close":1.05,"volume":7000.0,"version":1,"is_synthetic":false,"is_correction":false,"is_suspect_spike":false,"session":"REGULAR","provider":"alpaca_sip","source_ts_ms":{0},"ingest_ts_ms":{0}}}"#,
         (final_min_ts + 60) * 1000
     );
-    client
-        .ingest_kafka_payload(TOPIC_SIP_BARS_1M, live_bar_v1.as_bytes(), UnixNanos::default())
-        .unwrap();
+    let decoder = CanonicalStreamDecoder::new("ALPACA", 2, 0, 1024);
+    let forward_subd = |cli: &DataInfraDataClient, payload: &[u8]| {
+        let StreamDecodeOutcome::Emitted(ev) = decoder
+            .decode_topic_payload(TOPIC_SIP_BARS_1M, payload)
+            .unwrap()
+        else {
+            panic!("expected Emitted event");
+        };
+        cli.forward_stream_event(&ev).unwrap();
+    };
+    forward_subd(&client, live_bar_v1.as_bytes());
 
     let DataEvent::Data(Data::Bar(bar1)) = rx
         .try_recv()
@@ -1079,9 +1057,7 @@ async fn test_c1_mid_bucket_clickhouse_1m_prewarm_sub_dollar_and_resubscribe_res
         r#"{{"schema_version":1,"symbol":"SUBD","timeframe":"1m","bar_ts":{final_min_ts},"open":0.4620,"high":0.4700,"low":0.4590,"close":0.4680,"volume":4000.0,"version":2,"is_synthetic":false,"is_correction":true,"is_suspect_spike":false,"session":"REGULAR","provider":"alpaca_sip","source_ts_ms":{0},"ingest_ts_ms":{0}}}"#,
         (final_min_ts + 60) * 1000 + 2
     );
-    client
-        .ingest_kafka_payload(TOPIC_SIP_BARS_1M, live_bar_v2.as_bytes(), UnixNanos::default())
-        .unwrap();
+    forward_subd(&client, live_bar_v2.as_bytes());
 
     let DataEvent::Data(Data::Bar(bar2)) = rx
         .try_recv()

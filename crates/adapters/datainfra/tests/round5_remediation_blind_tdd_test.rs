@@ -32,7 +32,8 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_datainfra::{
-    BarsQueryRequest, CalendarSessionGate, ClickHouseArrowTransport, DATAINFRA, DataInfraConfig,
+    BarsQueryRequest, CalendarSessionGate, CalendarSessionStatus, CalendarTransport,
+    ClickHouseArrowTransport, DATAINFRA, DEFAULT_CALENDAR_MARKET, DataInfraConfig,
     DataInfraDataClient, DataInfraResult, DataInfraTimeframe, HttpClickHouseArrowTransport,
     KafkaPayloadFrame, KafkaPayloadSource, PriceAdjustmentMode, TOPIC_SIP_BARS_1M,
     data::TracingStreamLifecycleListener, parse_datainfra_bar_type,
@@ -318,10 +319,104 @@ async fn test_round5_d4_p1_1_fetch_bars_and_request_bars_overfetch_limit_plus_2(
     srv.await.unwrap();
 }
 
+#[derive(Debug)]
+struct DynamicRthCalendarTransport;
+
+#[async_trait]
+impl CalendarTransport for DynamicRthCalendarTransport {
+    async fn fetch_session_status(
+        &self,
+        _market: &str,
+        at_ts_utc: Option<i64>,
+    ) -> DataInfraResult<CalendarSessionStatus> {
+        let ts_sec = at_ts_utc.unwrap_or_else(|| {
+            i64::try_from(ny_ns(2026, 10, 22, 9, 30, 0) / 1_000_000_000).unwrap()
+        });
+        let ny_dt = jiff::Timestamp::from_second(ts_sec)
+            .expect("valid ts")
+            .in_tz("America/New_York")
+            .expect("NY tz");
+        let date = ny_dt.date();
+        let rth_open_utc = date.at(9, 30, 0, 0).in_tz("America/New_York").unwrap().timestamp().as_second();
+        let rth_close_utc = date.at(16, 0, 0, 0).in_tz("America/New_York").unwrap().timestamp().as_second();
+        Ok(CalendarSessionStatus {
+            market: DEFAULT_CALENDAR_MARKET.to_string(),
+            queried_at_utc: rth_close_utc.saturating_sub(60),
+            trading_date: date.to_string(),
+            is_trading_day: true,
+            is_rth_open: true,
+            rth_open_utc,
+            rth_close_utc,
+            is_early_close: false,
+            next_rth_open_utc: None,
+            source: "ALPACA".to_string(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct QueuedKafkaSource {
+    tx: tokio::sync::mpsc::UnboundedSender<KafkaPayloadFrame>,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<KafkaPayloadFrame>>,
+    in_flight: std::sync::atomic::AtomicBool,
+    pushed: std::sync::atomic::AtomicUsize,
+    processed: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl QueuedKafkaSource {
+    fn new() -> Arc<Self> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(Self {
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+            pushed: std::sync::atomic::AtomicUsize::new(0),
+            processed: std::sync::atomic::AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn push_and_wait(&self, payload: Vec<u8>) {
+        let target = self.pushed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.tx
+            .send(KafkaPayloadFrame {
+                topic: TOPIC_SIP_BARS_1M.to_string(),
+                payload,
+            })
+            .expect("push frame");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while self.processed.load(std::sync::atomic::Ordering::Acquire) < target {
+                self.idle.notified().await;
+            }
+        })
+        .await
+        .expect("consumer_loop frame timeout");
+    }
+}
+
+#[async_trait]
+impl KafkaPayloadSource for QueuedKafkaSource {
+    async fn next_frame(&self) -> DataInfraResult<Option<KafkaPayloadFrame>> {
+        if self.in_flight.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.processed.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.idle.notify_waiters();
+        }
+        let mut rx = self.rx.lock().await;
+        match rx.recv().await {
+            Some(frame) => {
+                self.in_flight.store(true, std::sync::atomic::Ordering::Release);
+                Ok(Some(frame))
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_round5_d4_p1_2_no_1m_rollup_for_1w_while_allowing_intraday_and_1d() {
     // Subscribe to 15m, 1d (`step <= 86_400s`), and 1w (`W1`, `step = 604_800s > 86_400s`),
-    // then ingest `1m` Kafka bars across 15m bucket close, next trading day, and next week.
+    // then stream `1m` Kafka bars across 15m bucket close, next trading day, and next week.
     // `can_rollup_from_1m` MUST emit rolled-up `15m` and `1d` bars, and MUST NEVER roll up `1m -> 1w`.
     let cfg = DataInfraConfig::new_checked(
         "http://127.0.0.1:9",
@@ -337,20 +432,20 @@ async fn test_round5_d4_p1_2_no_1m_rollup_for_1w_while_allowing_intraday_and_1d(
 
     let transport = Arc::new(HttpClickHouseArrowTransport::new(cfg.clone()).unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    let cal_gate = CalendarSessionGate::from_config(&cfg).unwrap();
-    let mut client = DataInfraDataClient::with_transports_and_listener(
+    let cal_gate = CalendarSessionGate::new(DEFAULT_CALENDAR_MARKET, Arc::new(DynamicRthCalendarTransport));
+    let kafka_source = QueuedKafkaSource::new();
+    let mut client = DataInfraDataClient::with_transports_and_kafka_source(
         ClientId::from(DATAINFRA),
         cfg,
         transport,
         cal_gate,
+        Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>,
         Some(EventSender::from(tx)),
         Arc::new(TracingStreamLifecycleListener),
     )
-    .unwrap()
-    .with_kafka_source(Arc::new(IdleKafkaSource))
-    .with_calendar_check_on_connect(false);
+    .unwrap();
 
-    client.connect().await.expect("connect with calendar check disabled");
+    client.connect().await.expect("connect with RTH calendar check");
 
     let venue = Venue::from("ALPACA");
     let bt_15m = parse_datainfra_bar_type("AAPL", "ALPACA", "15m").unwrap();
@@ -369,36 +464,33 @@ async fn test_round5_d4_p1_2_no_1m_rollup_for_1w_while_allowing_intraday_and_1d(
         ))
         .expect("subscribe 15m, 1d, 1w");
 
-    let send_1m = |cli: &mut DataInfraDataClient, bar_ts_sec: i64, close: f64| {
+    let send_1m = |src: Arc<QueuedKafkaSource>, bar_ts_sec: i64, close: f64| async move {
         let payload = format!(
             r#"{{"schema_version":1,"symbol":"AAPL","timeframe":"1m","bar_ts":{bar_ts_sec},"open":{close},"high":{high},"low":{low},"close":{close},"volume":1000.0,"vwap":{close},"trade_count":10,"version":1,"is_synthetic":false,"is_correction":false,"is_suspect_spike":false,"session":"REGULAR","provider":"alpaca_sip","source_ts_ms":{src_ms},"ingest_ts_ms":{src_ms}}}"#,
             high = close + 0.5,
             low = close - 0.5,
             src_ms = (bar_ts_sec + 60) * 1000,
         );
-        cli.ingest_kafka_payload(
-            TOPIC_SIP_BARS_1M,
-            payload.as_bytes(),
-            UnixNanos::from(u64::try_from((bar_ts_sec + 60) * 1_000_000_000).unwrap()),
-        )
-        .expect("ingest 1m bar");
+        src.push_and_wait(payload.into_bytes()).await;
     };
 
     // Thu 2026-10-22 09:30 ET .. 09:44 ET (15 bars in the first 15m bucket)
     let thu_0930 = i64::try_from(ny_ns(2026, 10, 22, 9, 30, 0) / 1_000_000_000).unwrap();
     for m in 0..15 {
-        send_1m(&mut client, thu_0930 + m * 60, 180.0 + m as f64);
+        send_1m(Arc::clone(&kafka_source), thu_0930 + m * 60, 180.0 + m as f64).await;
     }
     // Thu 2026-10-22 09:45 ET closes the 09:30..09:45 15m bucket!
-    send_1m(&mut client, thu_0930 + 15 * 60, 196.0);
+    send_1m(Arc::clone(&kafka_source), thu_0930 + 15 * 60, 196.0).await;
 
     // Fri 2026-10-23 09:30 ET crosses into next trading day -> closes Thu 1d bucket!
     let fri_0930 = i64::try_from(ny_ns(2026, 10, 23, 9, 30, 0) / 1_000_000_000).unwrap();
-    send_1m(&mut client, fri_0930, 200.0);
+    send_1m(Arc::clone(&kafka_source), fri_0930, 200.0).await;
 
     // Mon 2026-10-26 09:30 ET crosses into next calendar week -> closes Fri 1d, MUST NOT emit 1w!
     let mon_0930 = i64::try_from(ny_ns(2026, 10, 26, 9, 30, 0) / 1_000_000_000).unwrap();
-    send_1m(&mut client, mon_0930, 205.0);
+    send_1m(Arc::clone(&kafka_source), mon_0930, 205.0).await;
+
+    client.disconnect().await.expect("disconnect");
 
     let mut emitted_types = Vec::new();
     while let Ok(evt) = rx.try_recv() {
