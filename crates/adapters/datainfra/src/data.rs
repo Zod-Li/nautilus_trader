@@ -78,8 +78,8 @@ use crate::{
     },
     stream::{
         CanonicalStreamDecoder, DEFAULT_DECODER_PRICE_PRECISION, DEFAULT_DECODER_SIZE_PRECISION,
-        DEFAULT_VERSION_TRACKER_CAPACITY, DataInfraStreamEvent, KafkaStreamSessionCoordinator,
-        StreamDecodeOutcome, StreamLifecycleListener,
+        DEFAULT_VERSION_TRACKER_CAPACITY, DataInfraStreamEvent, FaultEscalatingStreamListener,
+        KafkaStreamSessionCoordinator, StreamDecodeOutcome, StreamLifecycleListener,
     },
 };
 
@@ -427,6 +427,8 @@ impl StreamLifecycleListener for TracingStreamLifecycleListener {
     fn on_stream_reconnected(&self, endpoint: &str, attempt: u32) {
         log::info!("DataInfra Kafka stream reconnected ({endpoint}) on attempt {attempt}");
     }
+
+    fn on_stream_fault(&self, endpoint: &str, reason: &str) { log::error!("DataInfra Kafka stream fault ({endpoint}): {reason}"); }
 }
 
 #[derive(Debug, Default)]
@@ -795,14 +797,9 @@ impl DataInfraDataClient {
         calendar_gate: CalendarSessionGate,
         data_sender: Option<EventSender<DataEvent>>,
     ) -> DataInfraResult<Self> {
-        Self::with_transports_and_listener(
-            client_id,
-            config,
-            clickhouse_transport,
-            calendar_gate,
-            data_sender,
-            Arc::new(TracingStreamLifecycleListener),
-        )
+        let listener: Arc<dyn StreamLifecycleListener> = config.stream_fault_callback.clone()
+            .map_or_else(|| Arc::new(TracingStreamLifecycleListener) as Arc<dyn StreamLifecycleListener>, |cb| Arc::new(FaultEscalatingStreamListener::new(cb)));
+        Self::with_transports_and_listener(client_id, config, clickhouse_transport, calendar_gate, data_sender, listener)
     }
 
     /// Creates a [`DataInfraDataClient`] with explicit transports and a custom [`StreamLifecycleListener`].
@@ -1108,7 +1105,7 @@ impl DataInfraDataClient {
                     }
                     Err(e) => {
                         empty_streak = 0;
-                        if !faulted { ctx.coordinator.notify_disconnected(&e.to_string()); faulted = true; }
+                        if !faulted { ctx.coordinator.notify_fault(&e.to_string()); faulted = true; }
                         let delay = reconnect_backoff.delay_for_attempt(reconnect_attempt);
                         reconnect_attempt = reconnect_attempt.saturating_add(1);
                         if Self::wait_for_shutdown_or_delay(&mut shutdown_rx, delay).await { break; }

@@ -38,6 +38,7 @@ use crate::{
     arrow_decoder::{
         f64_to_price, f64_to_quantity, map_trading_status_state, normalize_epoch_to_unix_nanos,
     },
+    config::StreamFaultCallback,
     error::{DataInfraError, DataInfraResult},
     mapping::{
         DataInfraTimeframe, compute_rth_bar_close_ns, parse_datainfra_bar_type,
@@ -414,6 +415,39 @@ pub trait StreamLifecycleListener: Send + Sync + std::fmt::Debug {
 
     /// Invoked when the Kafka/stream consumer successfully recovers connectivity after a disconnect.
     fn on_stream_reconnected(&self, endpoint: &str, attempt: u32);
+
+    /// Invoked on unexpected runtime transport faults (distinct from graceful client disconnect/reset).
+    fn on_stream_fault(&self, endpoint: &str, reason: &str);
+}
+
+/// [`StreamLifecycleListener`] forwarding unexpected transport faults without blocking Tokio I/O.
+#[derive(Debug, Clone)]
+pub struct FaultEscalatingStreamListener {
+    fault_callback: StreamFaultCallback,
+}
+
+impl FaultEscalatingStreamListener {
+    /// Creates a new [`FaultEscalatingStreamListener`] backed by `fault_callback`.
+    #[must_use]
+    pub fn new(fault_callback: StreamFaultCallback) -> Self {
+        Self { fault_callback }
+    }
+}
+
+impl StreamLifecycleListener for FaultEscalatingStreamListener {
+    fn on_stream_connected(&self, endpoint: &str) { log::info!("DataInfra Kafka stream connected: {endpoint}"); }
+    fn on_stream_disconnected(&self, endpoint: &str, reason: &str) { log::warn!("DataInfra Kafka stream disconnected ({endpoint}): {reason}"); }
+    fn on_stream_reconnected(&self, endpoint: &str, attempt: u32) { log::info!("DataInfra Kafka stream reconnected ({endpoint}) on attempt {attempt}"); }
+    fn on_stream_fault(&self, endpoint: &str, reason: &str) {
+        log::error!("DataInfra Kafka stream fault ({endpoint}): {reason}");
+        let cb = self.fault_callback.clone();
+        let (ep, rsn) = (endpoint.to_string(), reason.to_string());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || (cb.0)(&ep, &rsn));
+        } else {
+            std::thread::spawn(move || (cb.0)(&ep, &rsn));
+        }
+    }
 }
 
 /// Single-responsibility collaborator tracking the highest processed `version` per
@@ -756,6 +790,12 @@ impl KafkaStreamSessionCoordinator {
         *is_conn = false;
         *attempts = attempts.saturating_add(1);
         self.listener.on_stream_disconnected(&self.endpoint, reason);
+    }
+
+    /// Marks the stream session disconnected on transport error and escalates `on_stream_fault`.
+    pub fn notify_fault(&self, reason: &str) {
+        self.notify_disconnected(reason);
+        self.listener.on_stream_fault(&self.endpoint, reason);
     }
 
     /// Returns whether the stream session is currently marked connected.

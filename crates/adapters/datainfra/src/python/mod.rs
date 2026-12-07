@@ -20,7 +20,7 @@
     reason = "errors documented on underlying Rust methods"
 )]
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory};
 use nautilus_core::{
@@ -43,7 +43,7 @@ use crate::{
     calendar::CalendarSessionGate,
     catalog::{DataInfraCatalog, block_on_catalog_future},
     clickhouse::{BarsQueryRequest, QuotesQueryRequest, StatusesQueryRequest},
-    config::DataInfraConfig,
+    config::{DataInfraConfig, StreamFaultCallback},
     data::DATAINFRA,
     factories::DataInfraDataClientFactory,
     instrument::DataInfraEquityMetadata,
@@ -120,6 +120,67 @@ impl DataInfraConfig {
 
     fn __repr__(&self) -> String {
         format!("{self:?}")
+    }
+
+    #[getter]
+    fn clickhouse_url(&self) -> &str { &self.clickhouse_url }
+    #[setter]
+    fn set_clickhouse_url(&mut self, v: String) { self.clickhouse_url = v; }
+    #[getter]
+    fn clickhouse_database(&self) -> &str { &self.clickhouse_database }
+    #[setter]
+    fn set_clickhouse_database(&mut self, v: String) { self.clickhouse_database = v; }
+    #[getter]
+    fn request_timeout_ms(&self) -> u64 { self.request_timeout_ms }
+    #[setter]
+    fn set_request_timeout_ms(&mut self, v: u64) { self.request_timeout_ms = v; }
+    #[getter]
+    fn max_retries(&self) -> u32 { self.max_retries }
+    #[setter]
+    fn set_max_retries(&mut self, v: u32) { self.max_retries = v; }
+    #[getter]
+    fn kafka_brokers(&self) -> Vec<String> { self.kafka_brokers.clone() }
+    #[setter]
+    fn set_kafka_brokers(&mut self, v: Vec<String>) { self.kafka_brokers = v; }
+    #[getter]
+    fn kafka_group_id(&self) -> &str { &self.kafka_group_id }
+    #[setter]
+    fn set_kafka_group_id(&mut self, v: String) { self.kafka_group_id = v; }
+    #[getter]
+    fn calendar_service_url(&self) -> &str { &self.calendar_service_url }
+    #[setter]
+    fn set_calendar_service_url(&mut self, v: String) { self.calendar_service_url = v; }
+    #[getter]
+    fn default_venue(&self) -> &str { &self.default_venue }
+    #[setter]
+    fn set_default_venue(&mut self, v: String) { self.default_venue = v; }
+
+    /// Registers (or clears with `None`) a Python callable `(endpoint: str, reason: str) -> None`
+    /// invoked asynchronously on real stream faults.
+    #[pyo3(name = "set_stream_fault_callback")]
+    fn py_set_stream_fault_callback(
+        &mut self,
+        py: Python<'_>,
+        callback: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
+        let wrapped = match callback {
+            None => None,
+            Some(cb) => {
+                if !cb.bind(py).is_callable() {
+                    return Err(to_pyvalue_err("stream_fault_callback must be callable"));
+                }
+                Some(StreamFaultCallback(Arc::new(move |endpoint, reason| {
+                    let (ep, rsn) = (endpoint.to_string(), reason.to_string());
+                    Python::attach(|py| {
+                        if let Err(err) = cb.call1(py, (ep, rsn)) {
+                            log::error!("DataInfra stream_fault_callback raised exception: {err}");
+                        }
+                    });
+                })))
+            }
+        };
+        self.stream_fault_callback = wrapped;
+        Ok(())
     }
 }
 

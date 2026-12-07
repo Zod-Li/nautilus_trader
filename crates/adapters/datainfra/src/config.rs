@@ -15,10 +15,22 @@
 
 //! Strongly typed, fail-closed configuration for `DataInfra` (ClickHouse, Kafka, Calendar Service).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{DataInfraError, DataInfraResult};
+
+/// Thread-safe callback type invoked on unexpected Kafka stream transport faults.
+#[derive(Clone)]
+pub struct StreamFaultCallback(pub Arc<dyn Fn(&str, &str) + Send + Sync>);
+
+impl std::fmt::Debug for StreamFaultCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamFaultCallback(<fn>)")
+    }
+}
 
 /// Minimum allowed HTTP request timeout in milliseconds.
 pub const MIN_REQUEST_TIMEOUT_MS: u64 = 100;
@@ -31,14 +43,12 @@ pub const MAX_ALLOWED_RETRIES: u32 = 10;
 /// - ClickHouse (`ArrowStream` / Parquet north-bound query plane)
 /// - Kafka (`sip-feeder` canonical real-time bars, quotes, and trading statuses)
 /// - `calendar-service` (`:8012` session schedule and DST boundaries)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.datainfra",
-        from_py_object,
-        get_all,
-        set_all
+        from_py_object
     )
 )]
 pub struct DataInfraConfig {
@@ -58,7 +68,25 @@ pub struct DataInfraConfig {
     pub calendar_service_url: String,
     /// Default venue code assigned when mapping unqualified US equity symbols.
     pub default_venue: String,
+    /// Optional non-blocking runtime transport fault callback `(endpoint, reason)`.
+    #[serde(skip)]
+    pub stream_fault_callback: Option<StreamFaultCallback>,
 }
+
+impl PartialEq for DataInfraConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.clickhouse_url == other.clickhouse_url
+            && self.clickhouse_database == other.clickhouse_database
+            && self.request_timeout_ms == other.request_timeout_ms
+            && self.max_retries == other.max_retries
+            && self.kafka_brokers == other.kafka_brokers
+            && self.kafka_group_id == other.kafka_group_id
+            && self.calendar_service_url == other.calendar_service_url
+            && self.default_venue == other.default_venue
+    }
+}
+
+impl Eq for DataInfraConfig {}
 
 impl Default for DataInfraConfig {
     fn default() -> Self {
@@ -71,6 +99,7 @@ impl Default for DataInfraConfig {
             kafka_group_id: "nautilus-datainfra-live".to_string(),
             calendar_service_url: "http://127.0.0.1:8012".to_string(),
             default_venue: "XNAS".to_string(),
+            stream_fault_callback: None,
         }
     }
 }
@@ -102,9 +131,17 @@ impl DataInfraConfig {
             kafka_group_id: kafka_group_id.into(),
             calendar_service_url: calendar_service_url.into(),
             default_venue: default_venue.into(),
+            stream_fault_callback: None,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Pure Rust builder attaching an optional non-blocking transport fault handler.
+    #[must_use]
+    pub fn with_stream_fault_callback(mut self, callback: Option<StreamFaultCallback>) -> Self {
+        self.stream_fault_callback = callback;
+        self
     }
 
     /// Validates all fields of [`DataInfraConfig`] against fail-closed invariants.
