@@ -44,9 +44,6 @@ from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PendingStopModify
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
-from nautilus_trader.quant.contracts.execution_seams import SafeExitCancelContext
-from nautilus_trader.quant.contracts.execution_seams import SafeExitCancelDecision
-from nautilus_trader.quant.contracts.execution_seams import SafeExitCancelDisposition
 from nautilus_trader.quant.contracts.execution_seams import StopModifyAckOutcome
 from nautilus_trader.quant.contracts.execution_seams import StopModifyAckResult
 from nautilus_trader.quant.contracts.execution_seams import StopModifyRollbackResult
@@ -78,8 +75,11 @@ from nautilus_trader.quant.governance.tca_context import capture_top_of_book
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
 from nautilus_trader.quant.strategies.safe_exit_coordinator import normalize_external_order_claims
 from nautilus_trader.quant.strategies.safe_exit_coordinator import notify_oco_fail_closed
+from nautilus_trader.quant.strategies.safe_exit_machine import ExitOrderCompletionState
 from nautilus_trader.quant.strategies.safe_exit_machine import MarketExitOrderRequest
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
+from nautilus_trader.quant.strategies.safe_exit_machine import StopEventDisposition
+from nautilus_trader.quant.strategies.safe_exit_machine import StrategyExitUrgency
 from nautilus_trader.quant.strategies.safe_exit_machine import TwoPhaseSafeExitMachine
 from nautilus_trader.quant.strategies.stop_modify_ack import PendingStopModifyTracker
 from nautilus_trader.quant.strategies.stop_modify_ack import SafeExitCancelRejectionPolicy
@@ -5292,120 +5292,8 @@ class BaseArchetypeStrategy(Strategy):
             if leaves_obj is not None
             else None
         )
-        for inst_key, active_exit_cid in list(self._active_exit_orders_by_inst.items()):
-            if active_exit_cid == cid:
-                target_inst = InstrumentId.from_str(inst_key)
-                sym = self._symbol_from_instrument_id(target_inst)
-                rem_signed = self._open_position_signed_qty(target_inst)
-                cached_exit = self._lookup_order_in_cache(cid)
-                cached_closed = bool(getattr(cached_exit, "is_closed", False)) if cached_exit is not None else False
-                cached_leaves_raw = getattr(cached_exit, "leaves_qty", None) if cached_exit is not None else None
-                if cached_leaves_raw is not None:
-                    cached_leaves = _to_decimal(
-                        cached_leaves_raw.as_decimal()
-                        if hasattr(cached_leaves_raw, "as_decimal")
-                        else cached_leaves_raw,
-                        "0",
-                    )
-                elif cached_exit is not None and getattr(cached_exit, "quantity", None) is not None:
-                    ex_qty_raw = getattr(cached_exit, "quantity", 0)
-                    ex_fill_raw = getattr(cached_exit, "filled_qty", 0)
-                    ex_qty_dec = _to_decimal(
-                        ex_qty_raw.as_decimal() if hasattr(ex_qty_raw, "as_decimal") else ex_qty_raw,
-                        "0",
-                    )
-                    ex_fill_dec = _to_decimal(
-                        ex_fill_raw.as_decimal() if hasattr(ex_fill_raw, "as_decimal") else ex_fill_raw,
-                        "0",
-                    )
-                    cached_leaves = max(Decimal(0), ex_qty_dec - ex_fill_dec)
-                else:
-                    cached_leaves = None
-                exit_order_closed = (
-                    (leaves_dec is not None and leaves_dec <= Decimal(0))
-                    or cached_closed
-                    or (cached_leaves is not None and cached_leaves <= Decimal(0))
-                )
-                if rem_signed == Decimal(0):
-                    self._active_exit_orders_by_inst.pop(inst_key, None)
-                    self._exit_retry_count_by_inst.pop(inst_key, None)
-                    self._notify_safe_exit_end(sym)
-                elif exit_order_closed:
-                    self._active_exit_orders_by_inst.pop(inst_key, None)
-                    self._notify_safe_exit_end(sym)
-                    if self._thesis_invalidated or self._exit_only_mode:
-                        retry_cnt = self._exit_retry_count_by_inst.get(inst_key, 0)
-                        if retry_cnt < 3:
-                            self._exit_retry_count_by_inst[inst_key] = retry_cnt + 1
-                            self._submit_exit(
-                                reason="RESIDUAL_POSITION_FAIL_CLOSED_EXIT",
-                                quantity=abs(rem_signed),
-                                instrument_id=target_inst,
-                            )
-                    elif self._should_submit_protective_stop():
-                        rem_abs = abs(rem_signed)
-                        active_stop_cids = list(
-                            self._active_protective_stops_by_inst.get(inst_key, [])
-                        )
-                        covered_dec = sum(
-                            (
-                                self._stop_qty_by_cid.get(sc, Decimal(0))
-                                for sc in active_stop_cids
-                            ),
-                            Decimal(0),
-                        )
-                        if covered_dec < rem_abs:
-                            tightest = self._current_tightest_stop_price(target_inst)
-                            stop_px = float(tightest) if tightest is not None and tightest > Decimal(0) else float(self._stop_price or 0.0)
-                            if self._trailing_stop_price is not None and float(self._trailing_stop_price) > 0.0:
-                                if rem_signed > Decimal(0):
-                                    stop_px = max(stop_px, float(self._trailing_stop_price))
-                                elif stop_px <= 0.0:
-                                    stop_px = float(self._trailing_stop_price)
-                                else:
-                                    stop_px = min(stop_px, float(self._trailing_stop_price))
-                            if stop_px > 0.0:
-                                entry_side = self._infer_entry_side_for_position(rem_signed)
-                                is_long_rem = entry_side == OrderSide.BUY
-                                ev_fill_px = self._extract_price_float(
-                                    self._event_get(event, "last_px", None)
-                                )
-                                ev_fill_ts_ns = int(
-                                    self._event_get(event, "ts_event", None)
-                                    or self._event_get(event, "ts_init", None)
-                                    or 0
-                                )
-                                breached, eff_market_px = self._check_protective_stop_already_breached(
-                                    target_inst,
-                                    stop_px,
-                                    is_long=is_long_rem,
-                                    fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
-                                    fill_ts_ns=ev_fill_ts_ns if ev_fill_ts_ns > 0 else None,
-                                )
-                                if breached:
-                                    self._submit_breached_stop_immediate_exit(
-                                        inst_id=target_inst,
-                                        is_long=is_long_rem,
-                                        quantity=rem_abs,
-                                        reference_price=eff_market_px,
-                                        reason_tag="RESIDUAL_STOP_BREACHED_IMMEDIATE_EXIT",
-                                    )
-                                else:
-                                    stop_qty_obj = self._format_quantity(float(rem_abs), target_inst)
-                                    rep_stop = self._build_protective_stop_order(
-                                        instrument_id=target_inst,
-                                        entry_side=entry_side,
-                                        quantity=stop_qty_obj,
-                                        stop_loss_price=stop_px,
-                                        parent_entry_cid=f"residual-{cid}",
-                                    )
-                                    if rep_stop is not None:
-                                        self._register_and_submit_protective_stop_order(
-                                            rep_stop,
-                                            target_inst,
-                                            stop_qty_obj,
-                                            stop_loss_price=stop_px,
-                                        )
+        if self._safe_exit_machine.is_active_exit_cid(cid):
+            self._handle_active_exit_fill(cid, event, leaves_dec)
 
         # 3. Position-driven protective stop synchronization for entry partial/full fills
         lookup_cid = cid
@@ -5600,13 +5488,13 @@ class BaseArchetypeStrategy(Strategy):
             if "-E" in cid:
                 self._pending_protective_stops.pop(base_cid, None)
         self._remove_tracked_stop_cid(cid)
-        self._advance_pending_safe_exit_for_stop_event(cid, stop_filled=False)
-        self._handle_exit_order_failure(cid, status_str)
+        self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_CANCELED_OR_GONE)
+        self._safe_exit_machine.on_exit_order_terminal_failure(cid, status_str)
         if (
             not parent_still_open
             and not was_protective_stop
             and norm_status in ("CANCELED", "EXPIRED", "DENIED", "REJECTED")
-            and cid not in self._active_exit_orders_by_inst.values()
+            and not self._safe_exit_machine.is_active_exit_cid(cid)
         ):
             t_meta = self._order_side_by_cid.get(cid) or self._order_side_by_cid.get(base_cid)
             term_inst = (
@@ -5690,14 +5578,14 @@ class BaseArchetypeStrategy(Strategy):
                     reason,
                     oco_exc,
                 )
-        self._notify_safe_exit_begin(sym)
+        self._governance.begin_safe_exit(sym)
         exit_cid = self._submit_exit(
             reason=reason,
             reference_price=float(reference_price or 0.0),
             instrument_id=inst,
         )
-        if not exit_cid and str(inst) not in self._pending_safe_exits:
-            self._notify_safe_exit_end(sym)
+        if not exit_cid and not self._safe_exit_machine.is_active_for(inst):
+            self._governance.end_safe_exit(sym)
         return exit_cid
 
     def _handle_protective_stop_terminal_failure(self, event: Any, status_str: str) -> None:
@@ -5727,13 +5615,13 @@ class BaseArchetypeStrategy(Strategy):
                     reason_msg,
                 )
                 self._cancel_open_entry_orders_for_symbol(target_inst)
-                self._notify_safe_exit_begin(sym)
+                self._governance.begin_safe_exit(sym)
                 exit_cid = self._submit_exit(
                     reason=f"PROTECTIVE_STOP_{norm_status}_FAIL_CLOSED",
                     instrument_id=target_inst,
                 )
-                if not exit_cid and str(target_inst) not in self._pending_safe_exits:
-                    self._notify_safe_exit_end(sym)
+                if not exit_cid and not self._safe_exit_machine.is_active_for(target_inst):
+                    self._governance.end_safe_exit(sym)
                     self._invalidate_oco_emergency(
                         sym=sym,
                         cid=cid,
@@ -5757,10 +5645,7 @@ class BaseArchetypeStrategy(Strategy):
             deferred_tuple is not None
             and (not cid or cid == primary_stop_cid or cid in self._stop_orders_by_cid or any(cid in cids for cids in self._active_protective_stops_by_inst.values()))
         )
-        is_pending_safe_exit_stop = bool(cid) and any(
-            cid in spec.get("pending_stop_cids", set())
-            for spec in self._pending_safe_exits.values()
-        )
+        is_pending_safe_exit_stop = self._safe_exit_machine.is_pending_stop_cid(cid)
         is_replaced_stop_cancel = False
         if cid and cid in self._replaced_protective_stop_cids:
             self._replaced_protective_stop_cids.discard(cid)
@@ -5806,53 +5691,74 @@ class BaseArchetypeStrategy(Strategy):
                     fail_reason_prefix="DEFERRED_STOP_REPLACE_SUBMISSION_FAILED",
                 )
 
-    def _escalate_safe_exit_cancel_exhausted(
-        self, *, spec: Dict[str, Any], context: SafeExitCancelContext, decision: SafeExitCancelDecision,
-    ) -> None:
-        self._exit_only_mode = True
-        freeze_reason = decision.freeze_reason or f"SAFE_EXIT_CANCEL_REJECTED:{context.stop_cid}"
-        self._latch_strategy_entry_freeze(
-            symbol=context.symbol, reason=freeze_reason, alert_event_type=decision.alert_event_type or "SAFE_EXIT_CANCEL_REJECTED_EXHAUSTED",
-        )
-        notify_oco_fail_closed(
-            self._resolve_telemetry_actor(), symbol=context.symbol, broker_order_id=context.stop_cid,
-            pos_qty=max(context.open_position_qty, _to_decimal(spec.get("quantity"), "0")), reason=freeze_reason,
-        )
-        self._cancel_safe_exit_ttl_timer(context.instrument_id)
-        self._pending_safe_exits.pop(context.instrument_id, None)
-        self._notify_safe_exit_end(context.symbol)
-        if context.open_stop_count == 0 and context.open_position_qty > Decimal(0):
-            spec["submitted_exit_cid"] = self._execute_exit_order_submission(
-                instrument_id=spec["instrument_id"], exit_side=spec["exit_side"], quantity=context.open_position_qty,
-                reference_price=spec["reference_price"], reason_tag=f"{spec['reason_tag']}_CANCEL_REJECT_FORCE_EXIT", signal_tags=spec.get("signal_tags"),
-            )
+    def _is_exit_order_closed(self, cid: str, leaves_dec: Decimal | None) -> bool:
+        if leaves_dec is not None and leaves_dec <= Decimal(0):
+            return True
+        cached = self._lookup_order_in_cache(cid)
+        if cached is None:
+            return False
+        if getattr(cached, "is_closed", False):
+            return True
+        raw_leaves = getattr(cached, "leaves_qty", None)
+        if raw_leaves is not None:
+            return _to_decimal(raw_leaves.as_decimal() if hasattr(raw_leaves, "as_decimal") else raw_leaves, "0") <= Decimal(0)
+        if getattr(cached, "quantity", None) is not None:
+            ex_qty = _to_decimal(getattr(cached, "quantity", 0), "0")
+            ex_fill = _to_decimal(getattr(cached, "filled_qty", 0), "0")
+            return max(Decimal(0), ex_qty - ex_fill) <= Decimal(0)
+        return False
 
-    def _apply_safe_exit_cancel_decision(
-        self,
-        *,
-        spec: Dict[str, Any],
-        existing_stop: Any,
-        context: SafeExitCancelContext,
-        decision: SafeExitCancelDecision,
-    ) -> None:
-        disp = decision.disposition
-        if disp in (SafeExitCancelDisposition.ADVANCE_STOP_FILLED, SafeExitCancelDisposition.ADVANCE_STOP_ALREADY_GONE):
-            self._safe_exit_cancel_policy.reset_symbol(context.symbol)
-            stopped_fill = disp is SafeExitCancelDisposition.ADVANCE_STOP_FILLED
-            fill_qty = _to_decimal(getattr(existing_stop, "filled_qty", 0), "0") if (stopped_fill and existing_stop is not None) else Decimal(0)
-            self._advance_pending_safe_exit_for_stop_event(context.stop_cid, stop_filled=stopped_fill, stop_fill_qty_dec=fill_qty)
+    def _resolve_residual_stop_price(self, target_inst: InstrumentId, rem_signed: Decimal) -> float:
+        tightest = self._current_tightest_stop_price(target_inst)
+        stop_px = float(tightest) if tightest is not None and tightest > Decimal(0) else float(self._stop_price or 0.0)
+        if self._trailing_stop_price is not None and float(self._trailing_stop_price) > 0.0:
+            t_px = float(self._trailing_stop_price)
+            return max(stop_px, t_px) if rem_signed > Decimal(0) else (t_px if stop_px <= 0.0 else min(stop_px, t_px))
+        return stop_px
+
+    def _cover_residual_after_normal_exit(self, cid: str, target_inst: InstrumentId, rem_signed: Decimal, event: Any) -> None:
+        rem_abs = abs(rem_signed)
+        active_cids = list(self._active_protective_stops_by_inst.get(str(target_inst), []))
+        if sum((self._stop_qty_by_cid.get(sc, Decimal(0)) for sc in active_cids), Decimal(0)) >= rem_abs:
             return
-        if disp is SafeExitCancelDisposition.AWAIT_PENDING_REPLACE:
+        stop_px = self._resolve_residual_stop_price(target_inst, rem_signed)
+        if stop_px <= 0.0:
             return
-        if disp is SafeExitCancelDisposition.RETRY_CANCEL_PRESERVE_INTENT:
-            spec["cancel_retry_count"] = decision.next_retry_count
-            logger.warning(
-                "Safe-exit stop cancel rejected for %s (%s, retry=%d); preserving intent",
-                context.symbol, context.stop_cid, decision.next_retry_count,
-            )
-            self._cancel_single_order_safely(existing_stop if existing_stop is not None else ClientOrderId(context.stop_cid))
+        entry_side = self._infer_entry_side_for_position(rem_signed)
+        is_long_rem = entry_side == OrderSide.BUY
+        ev_fill_px = self._extract_price_float(self._event_get(event, "last_px", None))
+        ev_fill_ts = int(self._event_get(event, "ts_event", None) or self._event_get(event, "ts_init", None) or 0)
+        breached, eff_px = self._check_protective_stop_already_breached(
+            target_inst, stop_px, is_long=is_long_rem,
+            fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
+            fill_ts_ns=ev_fill_ts if ev_fill_ts > 0 else None,
+        )
+        if breached:
+            self._submit_breached_stop_immediate_exit(inst_id=target_inst, is_long=is_long_rem, quantity=rem_abs, reference_price=eff_px, reason_tag="RESIDUAL_STOP_BREACHED_IMMEDIATE_EXIT")
             return
-        self._escalate_safe_exit_cancel_exhausted(spec=spec, context=context, decision=decision)
+        stop_qty_obj = self._format_quantity(float(rem_abs), target_inst)
+        rep_stop = self._build_protective_stop_order(instrument_id=target_inst, entry_side=entry_side, quantity=stop_qty_obj, stop_loss_price=stop_px, parent_entry_cid=f"residual-{cid}")
+        if rep_stop is not None:
+            self._register_and_submit_protective_stop_order(rep_stop, target_inst, stop_qty_obj, stop_loss_price=stop_px)
+
+    def _find_active_exit_inst(self, cid: str) -> InstrumentId | None:
+        for inst_key, active_cid in self._active_exit_orders_by_inst.items():
+            if active_cid == cid:
+                return InstrumentId.from_str(inst_key)
+        return None
+
+    def _handle_active_exit_fill(self, cid: str, event: Any, leaves_dec: Decimal | None) -> None:
+        matched_inst = self._find_active_exit_inst(cid)
+        if matched_inst is None:
+            return
+        exit_closed = self._is_exit_order_closed(cid, leaves_dec)
+        completion = ExitOrderCompletionState.CLOSED_OR_EXHAUSTED if exit_closed else ExitOrderCompletionState.OPEN_PARTIAL
+        urgency = StrategyExitUrgency.FAIL_CLOSED_FORCED if (self._thesis_invalidated or self._exit_only_mode) else StrategyExitUrgency.NORMAL
+        self._safe_exit_machine.on_exit_order_fill(cid, completion, urgency)
+        if urgency is StrategyExitUrgency.NORMAL and exit_closed and self._should_submit_protective_stop():
+            rem_signed = self._open_position_signed_qty(matched_inst)
+            if rem_signed != Decimal(0):
+                self._cover_residual_after_normal_exit(cid, matched_inst, rem_signed, event)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
@@ -5867,25 +5773,9 @@ class BaseArchetypeStrategy(Strategy):
             self._normalized_order_status(existing_stop) if existing_stop is not None else ""
         )
         effective_status = "FILLED" if cid in self._filled_order_ids else cached_status
-        for inst_key, spec in list(self._pending_safe_exits.items()):
-            pending_cids: set[str] = spec.get("pending_stop_cids", set())
-            if cid not in pending_cids:
-                continue
-            target_inst: InstrumentId = spec["instrument_id"]
-            ctx = SafeExitCancelContext(
-                symbol=spec["symbol"],
-                instrument_id=inst_key,
-                stop_cid=cid,
-                cached_status=effective_status,
-                venue_reason=reason_str,
-                open_stop_count=len(self._get_open_protective_stop_orders(target_inst)),
-                open_position_qty=abs(self._open_position_signed_qty(target_inst)),
-                prior_retry_count=int(spec.get("cancel_retry_count", 0) or 0),
-            )
-            decision = self._safe_exit_cancel_policy.evaluate(ctx)
-            self._apply_safe_exit_cancel_decision(
-                spec=spec, existing_stop=existing_stop, context=ctx, decision=decision,
-            )
+        if self._safe_exit_machine.is_pending_stop_cid(cid):
+            fill_qty = _to_decimal(getattr(existing_stop, "filled_qty", 0), "0") if existing_stop is not None else Decimal(0)
+            self._safe_exit_machine.on_stop_cancel_rejected(cid, reason_str, effective_status, fill_qty)
             return
 
         reason_lower = reason_str.lower()
@@ -6005,10 +5895,7 @@ class BaseArchetypeStrategy(Strategy):
     def on_order_expired(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         self._cancel_tracker.mark_terminal_canceled(cid)
-        is_pending_safe_exit_stop = bool(cid) and any(
-            cid in spec.get("pending_stop_cids", set())
-            for spec in self._pending_safe_exits.values()
-        )
+        is_pending_safe_exit_stop = self._safe_exit_machine.is_pending_stop_cid(cid)
         if is_pending_safe_exit_stop:
             self._on_order_terminal(event, "EXPIRED")
             return
