@@ -20,7 +20,7 @@
     reason = "errors documented on underlying Rust methods"
 )]
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use ahash::AHashMap;
 use futures_util::future::join_all;
@@ -44,12 +44,14 @@ use crate::{
         credential::AlpacaCredential,
         enums::AlpacaEnvironment,
     },
-    config::AlpacaConfig,
+    config::{AlpacaConfig, AlpacaWsFaultCallback},
     error::AlpacaError,
     execution::block_on_alpaca_future,
     factories::AlpacaExecutionClientFactory,
-    http::{AlpacaHttpClient, parse_equity_instrument_with_ref_price},
+    http::{AlpacaAssetResponse, AlpacaHttpClient, parse_equity_instrument_with_ref_price},
 };
+
+const FINRA_PDT_EQUITY_FLOOR_USD: i64 = 25_000;
 
 #[expect(clippy::needless_pass_by_value)]
 fn extract_alpaca_exec_factory(
@@ -192,6 +194,33 @@ impl AlpacaConfig {
         self.validate().map_err(to_pyvalue_err)
     }
 
+    /// Registers (or clears with `None`) a Python callable `(fault_kind: str, reason: str) -> None`
+    /// invoked asynchronously on `on_ws_auth_failed`, `on_ws_disconnected`, or `on_ws_reconnecting`.
+    #[pyo3(name = "set_ws_fault_callback", signature = (callback = None))]
+    fn py_set_ws_fault_callback(
+        &mut self,
+        py: Python<'_>,
+        callback: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
+        self.ws_fault_callback = match callback {
+            None => None,
+            Some(cb) => {
+                if !cb.bind(py).is_callable() {
+                    return Err(to_pyvalue_err("ws_fault_callback must be callable"));
+                }
+                Some(AlpacaWsFaultCallback(Arc::new(move |fault_kind, reason| {
+                    let (kind, detail) = (fault_kind.to_string(), reason.to_string());
+                    Python::attach(|py| {
+                        if let Err(err) = cb.call1(py, (kind, detail)) {
+                            log::error!("Alpaca ws_fault_callback raised exception: {err}");
+                        }
+                    });
+                })))
+            }
+        };
+        Ok(())
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "AlpacaExecClientConfig(environment='{}', venue='{}', http_base_url='{}', ws_url='{}', api_key_id='{}')",
@@ -237,6 +266,132 @@ fn parse_alpaca_environment(raw: &str) -> PyResult<AlpacaEnvironment> {
     }
 }
 
+/// Read-only Alpaca `/v2/account` PDT and equity snapshot for startup and plan-rollover guard hydration.
+#[derive(Debug, Clone)]
+#[pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)]
+pub struct AlpacaPdtAccountSnapshot {
+    #[pyo3(get)]
+    pub pattern_day_trader: bool,
+    #[pyo3(get)]
+    pub daytrade_count: u32,
+    #[pyo3(get)]
+    pub equity_usd: String,
+    #[pyo3(get)]
+    pub equity_above_pdt_floor: bool,
+}
+
+#[pymethods]
+impl AlpacaPdtAccountSnapshot {
+    fn __repr__(&self) -> String {
+        format!(
+            "AlpacaPdtAccountSnapshot(pattern_day_trader={}, daytrade_count={}, equity_usd='{}', equity_above_pdt_floor={})",
+            self.pattern_day_trader,
+            self.daytrade_count,
+            self.equity_usd,
+            self.equity_above_pdt_floor,
+        )
+    }
+}
+
+/// Read-only Alpaca `/v2/assets/{symbol}` catalog snapshot carrying both the Nautilus `Equity`
+/// instrument and real broker borrowability/shortability flags.
+#[derive(Debug)]
+#[pyclass(module = "nautilus_trader.adapters.alpaca")]
+pub struct AlpacaAssetCatalogEntry {
+    #[pyo3(get)]
+    pub symbol: String,
+    #[pyo3(get)]
+    pub tradable: bool,
+    #[pyo3(get)]
+    pub marginable: bool,
+    #[pyo3(get)]
+    pub shortable: bool,
+    #[pyo3(get)]
+    pub easy_to_borrow: bool,
+    #[pyo3(get)]
+    pub fractionable: bool,
+    #[pyo3(get)]
+    pub min_order_size: String,
+    #[pyo3(get)]
+    pub price_increment: Option<String>,
+    instrument: Py<PyAny>,
+}
+
+#[pymethods]
+impl AlpacaAssetCatalogEntry {
+    #[getter]
+    fn instrument(&self, py: Python<'_>) -> Py<PyAny> {
+        self.instrument.clone_ref(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AlpacaAssetCatalogEntry(symbol='{}', tradable={}, shortable={}, easy_to_borrow={})",
+            self.symbol, self.tradable, self.shortable, self.easy_to_borrow,
+        )
+    }
+}
+
+fn parse_ref_prices_dict(
+    ref_prices: Option<Bound<'_, PyDict>>,
+) -> PyResult<AHashMap<String, Decimal>> {
+    let mut parsed: AHashMap<String, Decimal> = AHashMap::new();
+    let Some(dict) = ref_prices else {
+        return Ok(parsed);
+    };
+    for (k, v) in dict.iter() {
+        let sym_key = k.extract::<String>()?.trim().to_ascii_uppercase();
+        if sym_key.is_empty() {
+            return Err(to_pyvalue_err("ref_prices contains an empty symbol key"));
+        }
+        let val_obj = v.str()?;
+        let val_str = val_obj.to_str()?.trim();
+        let px = Decimal::from_str(val_str).map_err(|e| {
+            to_pyvalue_err(format!("Invalid ref_price for '{sym_key}' ('{val_str}'): {e}"))
+        })?;
+        if px <= Decimal::ZERO {
+            return Err(to_pyvalue_err(format!(
+                "ref_price for '{sym_key}' must be > 0, got {px}"
+            )));
+        }
+        parsed.insert(sym_key, px);
+    }
+    Ok(parsed)
+}
+
+fn normalize_symbols(symbols: &[String]) -> PyResult<Vec<String>> {
+    let mut norm_symbols = Vec::with_capacity(symbols.len());
+    for raw_sym in symbols {
+        let norm = raw_sym.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            return Err(to_pyvalue_err("symbols contains an empty symbol"));
+        }
+        norm_symbols.push(norm);
+    }
+    Ok(norm_symbols)
+}
+
+fn fetch_alpaca_assets_by_symbols(
+    py: Python<'_>,
+    config: AlpacaConfig,
+    norm_symbols: &[String],
+) -> PyResult<(String, Vec<AlpacaAssetResponse>)> {
+    config.validate().map_err(to_pyvalue_err)?;
+    let venue_str = config.venue.clone();
+    let http_client = AlpacaHttpClient::new(config).map_err(alpaca_err_to_py)?;
+    let results = py.detach(|| {
+        block_on_alpaca_future(async {
+            let futs = norm_symbols.iter().map(|sym| http_client.get_asset(sym));
+            join_all(futs).await
+        })
+    });
+    let assets = results
+        .into_iter()
+        .map(|res| res.map_err(alpaca_err_to_py))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((venue_str, assets))
+}
+
 /// Concurrently fetches Alpaca `/v2/assets/{symbol}` metadata and converts each symbol into a
 /// Nautilus `Equity` instrument with Reg NMS Rule 612 tick precision (`< $1.00 => 0.0001`,
 /// `>= $1.00 => 0.01`) and whole-share `lot_size = 1` / `size_precision = 0`.
@@ -276,39 +431,11 @@ fn py_load_alpaca_equity_instruments(
     rate_limit_per_sec: u32,
     ts_init: Option<u64>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let mut parsed_ref_prices: AHashMap<String, Decimal> = AHashMap::new();
-    if let Some(dict) = ref_prices {
-        for (k, v) in dict.iter() {
-            let sym_key = k.extract::<String>()?.trim().to_ascii_uppercase();
-            if sym_key.is_empty() {
-                return Err(to_pyvalue_err("ref_prices contains an empty symbol key"));
-            }
-            let val_obj = v.str()?;
-            let val_str = val_obj.to_str()?.trim();
-            let px = Decimal::from_str(val_str).map_err(|e| {
-                to_pyvalue_err(format!("Invalid ref_price for '{sym_key}' ('{val_str}'): {e}"))
-            })?;
-            if px <= Decimal::ZERO {
-                return Err(to_pyvalue_err(format!(
-                    "ref_price for '{sym_key}' must be > 0, got {px}"
-                )));
-            }
-            parsed_ref_prices.insert(sym_key, px);
-        }
-    }
-
+    let parsed_ref_prices = parse_ref_prices_dict(ref_prices)?;
     if symbols.is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut norm_symbols = Vec::with_capacity(symbols.len());
-    for raw_sym in &symbols {
-        let norm = raw_sym.trim().to_ascii_uppercase();
-        if norm.is_empty() {
-            return Err(to_pyvalue_err("symbols contains an empty symbol"));
-        }
-        norm_symbols.push(norm);
-    }
+    let norm_symbols = normalize_symbols(&symbols)?;
 
     let effective_config = if let Some(mut cfg) = config {
         if let Some(url) = http_base_url {
@@ -328,7 +455,6 @@ fn py_load_alpaca_equity_instruments(
                 ));
             }
         }
-        cfg.validate().map_err(to_pyvalue_err)?;
         cfg
     } else {
         let env = parse_alpaca_environment(environment)?;
@@ -342,12 +468,11 @@ fn py_load_alpaca_equity_instruments(
             }
         };
         let http_url = http_base_url.unwrap_or_else(|| env.default_http_url().to_string());
-        let websocket_url = env.default_ws_url().to_string();
         let venue_val = venue.unwrap_or_else(|| ALPACA_VENUE.to_string());
         AlpacaConfig::new_checked(
             env,
             http_url,
-            websocket_url,
+            env.default_ws_url().to_string(),
             credential,
             timeout_secs,
             max_retries,
@@ -359,27 +484,15 @@ fn py_load_alpaca_equity_instruments(
         .map_err(to_pyvalue_err)?
     };
 
-    let venue_str = effective_config.venue.clone();
-    let http_client = AlpacaHttpClient::new(effective_config).map_err(alpaca_err_to_py)?;
-    let symbols_for_fetch = norm_symbols.clone();
-
-    let asset_results = py.detach(|| {
-        block_on_alpaca_future(async move {
-            let futs = symbols_for_fetch
-                .iter()
-                .map(|sym| http_client.get_asset(sym));
-            join_all(futs).await
-        })
-    });
-
+    let (venue_str, assets) =
+        fetch_alpaca_assets_by_symbols(py, effective_config, &norm_symbols)?;
     let ts_init_ns = ts_init.map_or_else(
         || get_atomic_clock_realtime().get_time_ns(),
         UnixNanos::from,
     );
 
     let mut instruments = Vec::with_capacity(norm_symbols.len());
-    for (sym, asset_res) in norm_symbols.iter().zip(asset_results) {
-        let asset = asset_res.map_err(alpaca_err_to_py)?;
+    for (sym, asset) in norm_symbols.iter().zip(assets) {
         let ref_px = parsed_ref_prices.get(sym).copied();
         let inst = parse_equity_instrument_with_ref_price(&asset, &venue_str, ts_init_ns, ref_px)
             .map_err(alpaca_err_to_py)?;
@@ -387,6 +500,76 @@ fn py_load_alpaca_equity_instruments(
     }
 
     Ok(instruments)
+}
+
+/// Concurrently fetches Alpaca `/v2/assets/{symbol}` metadata and converts each symbol into an
+/// `AlpacaAssetCatalogEntry` carrying both the Nautilus `Equity` instrument and real borrowability flags.
+#[pyfunction]
+#[pyo3(
+    name = "load_alpaca_asset_catalog_entries",
+    signature = (symbols, config, ref_prices = None, ts_init = None)
+)]
+fn py_load_alpaca_asset_catalog_entries(
+    py: Python<'_>,
+    symbols: Vec<String>,
+    config: AlpacaConfig,
+    ref_prices: Option<Bound<'_, PyDict>>,
+    ts_init: Option<u64>,
+) -> PyResult<Vec<AlpacaAssetCatalogEntry>> {
+    config.validate().map_err(to_pyvalue_err)?;
+    let parsed_ref_prices = parse_ref_prices_dict(ref_prices)?;
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let norm_symbols = normalize_symbols(&symbols)?;
+    let (venue_str, assets) = fetch_alpaca_assets_by_symbols(py, config, &norm_symbols)?;
+    let ts_init_ns = ts_init.map_or_else(
+        || get_atomic_clock_realtime().get_time_ns(),
+        UnixNanos::from,
+    );
+
+    let mut entries = Vec::with_capacity(norm_symbols.len());
+    for (sym, asset) in norm_symbols.iter().zip(assets) {
+        let ref_px = parsed_ref_prices.get(sym).copied();
+        let inst = parse_equity_instrument_with_ref_price(&asset, &venue_str, ts_init_ns, ref_px)
+            .map_err(alpaca_err_to_py)?;
+        let inst_py = instrument_any_to_pyobject(py, inst)?;
+        entries.push(AlpacaAssetCatalogEntry {
+            symbol: asset.symbol,
+            tradable: asset.tradable,
+            marginable: asset.marginable,
+            shortable: asset.shortable,
+            easy_to_borrow: asset.easy_to_borrow,
+            fractionable: asset.fractionable,
+            min_order_size: asset
+                .min_order_size
+                .map_or_else(|| "1".to_string(), |d| d.to_string()),
+            price_increment: asset.price_increment.map(|d| d.to_string()),
+            instrument: inst_py,
+        });
+    }
+    Ok(entries)
+}
+
+/// Fetches `/v2/account` synchronously via `block_on_alpaca_future` (with GIL released via `py.detach`)
+/// and returns an `AlpacaPdtAccountSnapshot` for startup and plan-rollover PDT guard hydration.
+#[pyfunction]
+#[pyo3(name = "fetch_alpaca_pdt_account_state", signature = (config))]
+fn py_fetch_alpaca_pdt_account_state(
+    py: Python<'_>,
+    config: AlpacaConfig,
+) -> PyResult<AlpacaPdtAccountSnapshot> {
+    config.validate().map_err(to_pyvalue_err)?;
+    let http_client = AlpacaHttpClient::new(config).map_err(alpaca_err_to_py)?;
+    let account = py
+        .detach(|| block_on_alpaca_future(async { http_client.get_account().await }))
+        .map_err(alpaca_err_to_py)?;
+    Ok(AlpacaPdtAccountSnapshot {
+        pattern_day_trader: account.pattern_day_trader,
+        daytrade_count: account.daytrade_count,
+        equity_usd: account.equity.to_string(),
+        equity_above_pdt_floor: account.equity >= Decimal::from(FINRA_PDT_EQUITY_FLOOR_USD),
+    })
 }
 
 /// Exposed through `nautilus_trader._libnautilus.alpaca` and `nautilus_trader.adapters.alpaca`.
@@ -400,7 +583,11 @@ pub fn alpaca(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ALPACA_LIVE_WS_URL", ALPACA_LIVE_WS_URL)?;
     m.add_class::<AlpacaConfig>()?;
     m.add_class::<AlpacaExecutionClientFactory>()?;
+    m.add_class::<AlpacaPdtAccountSnapshot>()?;
+    m.add_class::<AlpacaAssetCatalogEntry>()?;
     m.add_function(wrap_pyfunction!(py_load_alpaca_equity_instruments, m)?)?;
+    m.add_function(wrap_pyfunction!(py_load_alpaca_asset_catalog_entries, m)?)?;
+    m.add_function(wrap_pyfunction!(py_fetch_alpaca_pdt_account_state, m)?)?;
 
     let registry = get_global_pyo3_registry();
 
