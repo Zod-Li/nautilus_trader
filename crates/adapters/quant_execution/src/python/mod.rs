@@ -23,7 +23,10 @@ use rust_decimal::Decimal;
 use crate::{
     engine::RustPlanGateEngine,
     guards::{PdtAccountGuardState, SecurityBorrowEligibility},
-    models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope},
+    models::{
+        CANONICAL_EXIT_INTENTS, CANONICAL_EXIT_TAGS, DEFAULT_QUOTE_STALE_SECS,
+        RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
+    },
 };
 
 fn parse_dec(raw: &str, field_name: &str) -> PyResult<Decimal> {
@@ -98,6 +101,7 @@ impl RustPlanItemEnvelope {
             initial_stop_price: parse_dec(initial_stop_price, "initial_stop_price")?,
             max_risk_budget_usd: parse_dec(max_risk_budget_usd, "max_risk_budget_usd")?,
             daily_atr_14: parse_opt_dec(daily_atr_14, "daily_atr_14")?,
+            quote_stale_ns: 0,
         })
     }
 
@@ -129,6 +133,16 @@ impl RustPlanItemEnvelope {
     #[getter]
     fn daily_atr_14(&self) -> Option<String> {
         self.daily_atr_14.map(|d| d.to_string())
+    }
+
+    #[getter]
+    fn quote_stale_ns(&self) -> u64 {
+        self.quote_stale_ns
+    }
+
+    #[pyo3(name = "with_quote_stale_ns")]
+    fn py_with_quote_stale_ns(&self, quote_stale_ns: u64) -> Self {
+        self.clone().with_quote_stale_ns(quote_stale_ns)
     }
 }
 
@@ -198,7 +212,18 @@ impl RustPlanGateOrderRequest {
             cache_open_entry_qty: parse_dec(cache_open_entry_qty, "cache_open_entry_qty")?,
             cache_filled_entry_qty: parse_dec(cache_filled_entry_qty, "cache_filled_entry_qty")?,
             stop_loss_price: parse_opt_dec(stop_loss_price, "stop_loss_price")?,
+            stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
         })
+    }
+
+    #[getter]
+    fn stop_floor_policy(&self) -> RustStopFloorPolicy {
+        self.stop_floor_policy
+    }
+
+    #[pyo3(name = "with_stop_floor_policy")]
+    fn py_with_stop_floor_policy(&self, policy: RustStopFloorPolicy) -> Self {
+        self.clone().with_stop_floor_policy(policy)
     }
 }
 
@@ -390,6 +415,27 @@ impl RustPlanGateEngine {
     }
 }
 
+/// Returns canonical exit `intent` strings shared with Python execution layers.
+#[pyfunction]
+#[must_use]
+pub fn canonical_exit_intent_tags() -> Vec<&'static str> {
+    CANONICAL_EXIT_INTENTS.to_vec()
+}
+
+/// Returns canonical exit order `tags` shared with Python execution layers.
+#[pyfunction]
+#[must_use]
+pub fn canonical_exit_order_tags() -> Vec<&'static str> {
+    CANONICAL_EXIT_TAGS.to_vec()
+}
+
+/// Returns the canonical default L1 quote staleness ceiling in seconds (`15`).
+#[pyfunction]
+#[must_use]
+pub const fn default_quote_stale_secs() -> u64 {
+    DEFAULT_QUOTE_STALE_SECS
+}
+
 /// Exposed through `nautilus_trader._libnautilus.quant_execution`.
 #[pymodule]
 pub fn quant_execution(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -397,5 +443,9 @@ pub fn quant_execution(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustPlanGateOrderRequest>()?;
     m.add_class::<RustPlanGateDecision>()?;
     m.add_class::<RustPlanGateEngine>()?;
+    m.add_class::<RustStopFloorPolicy>()?;
+    m.add_function(wrap_pyfunction!(canonical_exit_intent_tags, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_exit_order_tags, m)?)?;
+    m.add_function(wrap_pyfunction!(default_quote_stale_secs, m)?)?;
     Ok(())
 }

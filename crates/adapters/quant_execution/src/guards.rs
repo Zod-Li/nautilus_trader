@@ -13,6 +13,8 @@ use ahash::AHashMap;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
+use crate::models::RustStopFloorPolicy;
+
 /// Canonical directional side for a `PlanGate` item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanSide {
@@ -158,6 +160,81 @@ pub(crate) fn check_entry_risk_budget(input: EntryRiskBudgetInput) -> Result<(),
         return Err(format!(
             "RISK_BUDGET_EXCEEDED: single-trade risk (|{budget_ref_price} - {stop_px}| * {} = {trade_risk_usd}) exceeds max_risk_budget_usd ({})",
             input.projected_total_qty, input.max_risk_budget_usd
+        ));
+    }
+    Ok(())
+}
+
+/// Inputs for validating an entry order's protective stop-loss price against plan bounds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StopLossCheckInput<'a> {
+    pub side: &'a str,
+    pub stop_px: Decimal,
+    pub entry_ref_price: Decimal,
+    pub implied_plan_ref_price: Decimal,
+    pub initial_stop_price: Decimal,
+    pub policy: RustStopFloorPolicy,
+}
+
+fn effective_long_stop_floor(input: StopLossCheckInput<'_>) -> Decimal {
+    if input.policy == RustStopFloorPolicy::CollarTranslatedDistance
+        && input.implied_plan_ref_price > input.initial_stop_price
+        && input.entry_ref_price > Decimal::ZERO
+        && input.entry_ref_price <= input.initial_stop_price
+    {
+        let max_plan_stop_dist = input.implied_plan_ref_price - input.initial_stop_price;
+        return (input.entry_ref_price - max_plan_stop_dist).max(Decimal::new(1, 2));
+    }
+    input.initial_stop_price
+}
+
+fn effective_short_stop_ceiling(input: StopLossCheckInput<'_>) -> Decimal {
+    if input.policy == RustStopFloorPolicy::CollarTranslatedDistance
+        && input.implied_plan_ref_price > Decimal::ZERO
+        && input.implied_plan_ref_price < input.initial_stop_price
+        && input.entry_ref_price >= input.initial_stop_price
+    {
+        let max_plan_stop_dist = input.initial_stop_price - input.implied_plan_ref_price;
+        return input.entry_ref_price + max_plan_stop_dist;
+    }
+    input.initial_stop_price
+}
+
+/// Validates protective stop-loss ordering and floor/ceiling policy for an entry or modify.
+pub(crate) fn validate_entry_stop_loss_price(input: StopLossCheckInput<'_>) -> Result<(), String> {
+    if input.stop_px <= Decimal::ZERO {
+        return Err(format!(
+            "INVALID_STOP_LOSS_PRICE: stop_loss_price ({}) must be > 0",
+            input.stop_px
+        ));
+    }
+    if PlanSide::from_str_insensitive(input.side) == Some(PlanSide::Long) {
+        if input.stop_px >= input.entry_ref_price {
+            return Err(format!(
+                "INVALID_STOP_LOSS_PRICE: LONG stop_loss_price ({}) must be < entry_ref_price ({})",
+                input.stop_px, input.entry_ref_price
+            ));
+        }
+        let effective_stop_floor = effective_long_stop_floor(input);
+        if input.initial_stop_price > Decimal::ZERO && input.stop_px < effective_stop_floor {
+            return Err(format!(
+                "STOP_LOSS_FLOOR_VIOLATION (STOP_LOSS_BELOW_PLAN_FLOOR): LONG stop_loss_price ({}) < initial_stop_price ({effective_stop_floor})",
+                input.stop_px
+            ));
+        }
+        return Ok(());
+    }
+    if input.stop_px <= input.entry_ref_price {
+        return Err(format!(
+            "INVALID_STOP_LOSS_PRICE: SHORT stop_loss_price ({}) must be > entry_ref_price ({})",
+            input.stop_px, input.entry_ref_price
+        ));
+    }
+    let effective_stop_ceiling = effective_short_stop_ceiling(input);
+    if input.initial_stop_price > Decimal::ZERO && input.stop_px > effective_stop_ceiling {
+        return Err(format!(
+            "STOP_LOSS_FLOOR_VIOLATION (STOP_LOSS_ABOVE_PLAN_CEILING): SHORT stop_loss_price ({}) > initial_stop_price ({effective_stop_ceiling})",
+            input.stop_px
         ));
     }
     Ok(())

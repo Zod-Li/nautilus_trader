@@ -30,7 +30,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     engine::RustPlanGateEngine,
-    models::{RustPlanGateOrderRequest, RustPlanItemEnvelope},
+    models::{RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy},
 };
 
 const EXIT_INTENT_PARAM_KEYS: [&str; 3] = ["intent", "order_intent", "position_intent"];
@@ -1192,7 +1192,7 @@ fn build_gate_request(
         is_exit_intent: is_verified_exit,
         cache_open_entry_qty,
         cache_filled_entry_qty,
-        stop_loss_price,
+        stop_loss_price, stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
     }
 }
 

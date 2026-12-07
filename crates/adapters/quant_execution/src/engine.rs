@@ -18,10 +18,12 @@ use serde_json::json;
 
 use crate::{
     guards::{
-        EntryRiskBudgetInput, PdtAccountGuardState, SecurityBorrowEligibility,
-        check_entry_risk_budget, check_optional_entry_guards,
+        EntryRiskBudgetInput, PdtAccountGuardState, SecurityBorrowEligibility, StopLossCheckInput,
+        check_entry_risk_budget, check_optional_entry_guards, validate_entry_stop_loss_price,
     },
-    models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope},
+    models::{
+        RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
+    },
 };
 
 const ADMISSIBLE_STATUSES: [&str; 3] = ["ARMED", "TRIGGERED", "PARTIALLY_FILLED"];
@@ -450,62 +452,6 @@ impl RustPlanGateEngine {
         Ok(decisions)
     }
 
-    fn validate_entry_stop_loss_price(
-        side: &str,
-        stop_px: Decimal,
-        entry_ref_price: Decimal,
-        implied_plan_ref_price: Decimal,
-        initial_stop_price: Decimal,
-    ) -> Result<(), String> {
-        if stop_px <= Decimal::ZERO {
-            return Err(format!(
-                "INVALID_STOP_LOSS_PRICE: stop_loss_price ({stop_px}) must be > 0"
-            ));
-        }
-        if side.eq_ignore_ascii_case("LONG") {
-            if stop_px >= entry_ref_price {
-                return Err(format!(
-                    "INVALID_STOP_LOSS_PRICE: LONG stop_loss_price ({stop_px}) must be < entry_ref_price ({entry_ref_price})"
-                ));
-            }
-            let effective_stop_floor = if implied_plan_ref_price > initial_stop_price
-                && entry_ref_price > Decimal::ZERO
-                && entry_ref_price <= initial_stop_price
-            {
-                let max_plan_stop_dist = implied_plan_ref_price - initial_stop_price;
-                (entry_ref_price - max_plan_stop_dist).max(Decimal::new(1, 2))
-            } else {
-                initial_stop_price
-            };
-            if initial_stop_price > Decimal::ZERO && stop_px < effective_stop_floor {
-                return Err(format!(
-                    "STOP_LOSS_FLOOR_VIOLATION (STOP_LOSS_BELOW_PLAN_FLOOR): LONG stop_loss_price ({stop_px}) < initial_stop_price ({effective_stop_floor})"
-                ));
-            }
-        } else {
-            if stop_px <= entry_ref_price {
-                return Err(format!(
-                    "INVALID_STOP_LOSS_PRICE: SHORT stop_loss_price ({stop_px}) must be > entry_ref_price ({entry_ref_price})"
-                ));
-            }
-            let effective_stop_ceiling = if implied_plan_ref_price > Decimal::ZERO
-                && implied_plan_ref_price < initial_stop_price
-                && entry_ref_price >= initial_stop_price
-            {
-                let max_plan_stop_dist = initial_stop_price - implied_plan_ref_price;
-                entry_ref_price + max_plan_stop_dist
-            } else {
-                initial_stop_price
-            };
-            if initial_stop_price > Decimal::ZERO && stop_px > effective_stop_ceiling {
-                return Err(format!(
-                    "STOP_LOSS_FLOOR_VIOLATION (STOP_LOSS_ABOVE_PLAN_CEILING): SHORT stop_loss_price ({stop_px}) > initial_stop_price ({effective_stop_ceiling})"
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// Validates an entry order modification (`!is_reduce_only`), denying any upward quantity
     /// modification (`ENTRY_UPWARD_MODIFY_PROHIBITED`), freeze/outage/expiration states, and
     /// any limit/trigger/stop-loss/budget violation.
@@ -641,13 +587,11 @@ impl RustPlanGateEngine {
             .filter(|px| *px > Decimal::ZERO)
             .unwrap_or(ref_price);
         if let Some(stop_px) = stop_loss_price {
-            Self::validate_entry_stop_loss_price(
-                &plan_item.side,
-                stop_px,
-                entry_ref_price,
-                implied_plan_ref_price,
-                plan_item.initial_stop_price,
-            )?;
+            validate_entry_stop_loss_price(StopLossCheckInput {
+                side: &plan_item.side, stop_px, entry_ref_price, implied_plan_ref_price,
+                initial_stop_price: plan_item.initial_stop_price,
+                policy: RustStopFloorPolicy::StrictPlanInitialStop,
+            })?;
         }
 
         let eff_stop_px = stop_loss_price.or_else(|| {
@@ -868,13 +812,11 @@ impl RustPlanGateEngine {
         };
 
         if let Some(stop_px) = request.stop_loss_price {
-            Self::validate_entry_stop_loss_price(
-                &plan_item.side,
-                stop_px,
-                entry_ref_price,
-                implied_plan_ref_price,
-                plan_item.initial_stop_price,
-            )
+            validate_entry_stop_loss_price(StopLossCheckInput {
+                side: &plan_item.side, stop_px, entry_ref_price, implied_plan_ref_price,
+                initial_stop_price: plan_item.initial_stop_price,
+                policy: request.stop_floor_policy,
+            })
             .map_err(|reason| (reason, "WARN", item_id_opt.clone(), plan_id_opt.clone()))?;
         }
 
@@ -1243,6 +1185,7 @@ mod tests {
             initial_stop_price: dec!(95.00),
             max_risk_budget_usd: dec!(500.00),
             daily_atr_14: None,
+            quote_stale_ns: 0,
         }
     }
 
@@ -1267,6 +1210,7 @@ mod tests {
             cache_open_entry_qty: dec!(0),
             cache_filled_entry_qty: dec!(0),
             stop_loss_price: Some(dec!(96.00)),
+            stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
         }
     }
 
@@ -1315,9 +1259,22 @@ mod tests {
         // implied_plan_ref_price = 10000 / 100 = 100.00, initial_stop_price = 95.00 => max_plan_stop_dist = 5.00
         engine.upsert_plan_item(sample_envelope(), false);
 
-        // 1. Entry below implied_plan_ref_price (e.g. earlier backtest bar at 80.00):
+        // 0. Default StrictPlanInitialStop rejects stop 76.00 < plan_item.initial_stop_price 95.00 even when ref=80.00
+        let mut req_strict_reject = sample_request(dec!(20));
+        req_strict_reject.reference_price = Some(dec!(80.00));
+        req_strict_reject.limit_price = Some(dec!(80.20));
+        req_strict_reject.stop_loss_price = Some(dec!(76.00));
+        let d_strict_reject = engine.evaluate_and_reserve(&req_strict_reject);
+        assert!(!d_strict_reject.allowed);
+        assert!(d_strict_reject
+            .reason
+            .unwrap_or_default()
+            .contains("STOP_LOSS_BELOW_PLAN_FLOOR"));
+
+        // 1. Entry below implied_plan_ref_price (e.g. earlier backtest bar at 80.00) with CollarTranslatedDistance:
         // effective_stop_floor = max(0.01, 80.00 - 5.00) = 75.00
         let mut req_below_ok = sample_request(dec!(20));
+        req_below_ok.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
         req_below_ok.reference_price = Some(dec!(80.00));
         req_below_ok.limit_price = Some(dec!(80.20));
         req_below_ok.stop_loss_price = Some(dec!(76.00));
@@ -1331,6 +1288,7 @@ mod tests {
         // 2. Entry at 80.00 with stop_loss_price = 74.50 (< 75.00 effective_stop_floor) must be denied
         let mut req_below_bad = sample_request(dec!(20));
         req_below_bad.client_order_id = "O-2".to_string();
+        req_below_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
         req_below_bad.reference_price = Some(dec!(80.00));
         req_below_bad.limit_price = Some(dec!(80.20));
         req_below_bad.stop_loss_price = Some(dec!(74.50));
@@ -1344,6 +1302,7 @@ mod tests {
         // effective_stop_floor remains strictly plan_item.initial_stop_price (95.00)
         let mut req_above_bad = sample_request(dec!(20));
         req_above_bad.client_order_id = "O-3".to_string();
+        req_above_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
         req_above_bad.reference_price = Some(dec!(100.20));
         req_above_bad.limit_price = Some(dec!(100.40));
         req_above_bad.stop_loss_price = Some(dec!(94.80));
@@ -1363,9 +1322,23 @@ mod tests {
         env.initial_stop_price = dec!(105.00);
         engine.upsert_plan_item(env, false);
 
-        // 1. Entry above implied_plan_ref_price (120.00 > 100.00):
+        // 0. Default StrictPlanInitialStop rejects SHORT stop 124.00 > plan_item.initial_stop_price 105.00
+        let mut req_strict_reject = sample_request(dec!(20));
+        req_strict_reject.order_side = "SELL".to_string();
+        req_strict_reject.reference_price = Some(dec!(120.00));
+        req_strict_reject.limit_price = Some(dec!(119.80));
+        req_strict_reject.stop_loss_price = Some(dec!(124.00));
+        let d_strict_reject = engine.evaluate_and_reserve(&req_strict_reject);
+        assert!(!d_strict_reject.allowed);
+        assert!(d_strict_reject
+            .reason
+            .unwrap_or_default()
+            .contains("STOP_LOSS_ABOVE_PLAN_CEILING"));
+
+        // 1. Entry above implied_plan_ref_price (120.00 > 100.00) with CollarTranslatedDistance:
         // effective_stop_ceiling = 120.00 + 5.00 = 125.00
         let mut req_above_ok = sample_request(dec!(20));
+        req_above_ok.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
         req_above_ok.order_side = "SELL".to_string();
         req_above_ok.reference_price = Some(dec!(120.00));
         req_above_ok.limit_price = Some(dec!(119.80));
@@ -1380,6 +1353,7 @@ mod tests {
         // 2. Entry at 120.00 with stop_loss_price = 125.50 (> 125.00 effective_stop_ceiling) must be denied
         let mut req_above_bad = sample_request(dec!(20));
         req_above_bad.client_order_id = "O-2".to_string();
+        req_above_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
         req_above_bad.order_side = "SELL".to_string();
         req_above_bad.reference_price = Some(dec!(120.00));
         req_above_bad.limit_price = Some(dec!(119.80));
@@ -1394,6 +1368,7 @@ mod tests {
         // effective_stop_ceiling remains strictly plan_item.initial_stop_price (105.00)
         let mut req_below_bad = sample_request(dec!(20));
         req_below_bad.client_order_id = "O-3".to_string();
+        req_below_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
         req_below_bad.order_side = "SELL".to_string();
         req_below_bad.reference_price = Some(dec!(99.80));
         req_below_bad.limit_price = Some(dec!(99.60));
