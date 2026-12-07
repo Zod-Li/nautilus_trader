@@ -600,7 +600,7 @@ class ProtectiveOcoMonitor:
         if not norm_sym or stop_price <= Decimal(0):
             return
         cov = self._coverage_by_symbol.get(norm_sym)
-        if cov is None or cov.stop_price == stop_price:
+        if cov is None or cov.status == "MISSING" or cov.covered_qty <= Decimal(0) or cov.stop_price == stop_price:
             return
         self.register_protective_order(
             symbol=norm_sym, covered_qty=cov.covered_qty, stop_price=stop_price,
