@@ -1336,32 +1336,6 @@ class PostgresPlanGateBackend:
             )
             self._pg_sync.start()
 
-    def _enqueue_writer_mutations(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
-        if self._pg_sync is None:
-            return
-        self._pg_sync.enqueue_mutations(
-            [m if isinstance(m, PlanGateMutationRecord) else PlanGateMutationRecord.from_rust_payload(m) for m in mutations]
-        )
-
-    def _on_async_write_failure(self, reason: str) -> None:
-        with self._freeze_lock:
-            self._freeze_epoch += 1
-            self._monotonic_freeze_latched = True
-            self._monotonic_freeze_reason = str(reason or "ASYNC_DB_WRITER_FAILURE")
-            self._db_freeze_persisted = False
-            self._rust_engine.set_entry_freeze(True, self._monotonic_freeze_reason)
-
-    def _on_async_freeze_persisted(self, active: bool) -> None:
-        with self._freeze_lock:
-            if active and self._monotonic_freeze_latched:
-                self._db_freeze_persisted = True
-            elif not active:
-                self._pg_entry_freeze_active = False
-
-    @property
-    def dsn(self) -> str:
-        return self._dsn
-
     @property
     def trading_date(self) -> date | None:
         return self._trading_date
@@ -1793,14 +1767,6 @@ class PostgresPlanGateBackend:
         else:
             self._rust_engine.set_entry_freeze(False, unfreeze_reason)
 
-    def _latch_writer_failure_unlocked(self) -> None:
-        self._freeze_epoch += 1
-        self._monotonic_freeze_latched = True
-        self._db_freeze_persisted = False
-        self._rust_engine.set_entry_freeze(
-            True, self._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
-        )
-
     def set_config_freeze(self, reason: str | None) -> None:
         """Updates config-driven `ENTRY_FREEZE` in Rust memory without mutating PG `system_flags`."""
         clean_reason = str(reason).strip() if reason is not None else ""
@@ -1864,76 +1830,6 @@ class PostgresPlanGateBackend:
             self.close()
         except Exception as exc:
             logger.debug("Plan gate cleanup in __del__ skipped: %s", exc)
-
-    def _read_external_freeze_guard(self) -> str:
-        guard_fn = self._external_freeze_guard_fn
-        if not callable(guard_fn):
-            return ""
-        try:
-            return str(guard_fn() or "").strip()
-        except Exception:
-            return ""
-
-    def _latch_or_clear_monotonic_freeze(
-        self, freeze_epoch_before: int, can_clear_before_query: bool
-    ) -> Tuple[bool, str]:
-        pg_sync = self._pg_sync
-        can_clear = (
-            self._freeze_epoch == freeze_epoch_before
-            and can_clear_before_query
-            and self._db_freeze_persisted
-            and (pg_sync is None or pg_sync.writer_is_idle_clean())
-        )
-        if can_clear:
-            self._freeze_epoch += 1
-            self._monotonic_freeze_latched = False
-            self._monotonic_freeze_reason = ""
-            self._db_freeze_persisted = False
-            self._sync_rust_freeze_unlocked()
-            return False, ""
-        reason_to_keep = self._monotonic_freeze_reason or "ENTRY_FREEZE"
-        self._rust_engine.set_entry_freeze(True, reason_to_keep)
-        if not self._db_freeze_persisted:
-            return True, reason_to_keep
-        return False, ""
-
-    def _latch_from_sync_unlocked(
-        self, db_freeze_active: bool, db_freeze_reason: str, guard_reason: str
-    ) -> Tuple[bool, str]:
-        effective_reason, missing_parts = _merge_freeze_reasons(
-            db_freeze_active, db_freeze_reason, guard_reason, self._monotonic_freeze_reason
-        )
-        self._monotonic_freeze_latched = True
-        self._monotonic_freeze_reason = effective_reason
-        self._db_freeze_persisted = bool(db_freeze_active and not missing_parts)
-        self._rust_engine.set_entry_freeze(True, effective_reason)
-        if (not db_freeze_active) or bool(missing_parts):
-            return True, effective_reason
-        return False, ""
-
-    def _dispatch_plan_sync_deltas(self, prior_items: Mapping[str, PlanItemContract]) -> None:
-        with self._sync_lock:
-            listeners = list(self._plan_sync_listeners)
-            current_items = dict(self._items_by_symbol)
-        if not listeners:
-            return
-        for delta in _collect_plan_sync_deltas(prior_items, current_items):
-            for listener in listeners:
-                try:
-                    listener.on_plan_item_sync_delta(delta)
-                except Exception as exc:
-                    logger.error("PlanSyncListener failed for %s: %s", delta.symbol, exc)
-
-    def sync_from_db(
-        self,
-        *,
-        policy: PlanSyncReservationPolicy = PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION,
-    ) -> None:
-        """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
-        pg_sync = self._pg_sync
-        if not self._persist_to_db or pg_sync is None:
-            return
-        pg_sync.sync_from_db(policy=policy)
 
     def _eligible_reanchor_symbol(self, request: PlanGateOrderRequest) -> str:
         if not (self._allow_multi_cycle_reentry and not self._persist_to_db):
@@ -2089,3 +1985,107 @@ class PostgresPlanGateBackend:
                 status=reverted_status,
             )
             self._rust_engine.drain_pending_mutations(64)
+
+    @property
+    def dsn(self) -> str:
+        return self._dsn
+
+    def _enqueue_writer_mutations(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
+        if self._pg_sync is None:
+            return
+        self._pg_sync.enqueue_mutations(
+            [m if isinstance(m, PlanGateMutationRecord) else PlanGateMutationRecord.from_rust_payload(m) for m in mutations]
+        )
+
+    def _on_async_write_failure(self, reason: str) -> None:
+        with self._freeze_lock:
+            self._freeze_epoch += 1
+            self._monotonic_freeze_latched = True
+            self._monotonic_freeze_reason = str(reason or "ASYNC_DB_WRITER_FAILURE")
+            self._db_freeze_persisted = False
+            self._rust_engine.set_entry_freeze(True, self._monotonic_freeze_reason)
+
+    def _on_async_freeze_persisted(self, active: bool) -> None:
+        with self._freeze_lock:
+            if active and self._monotonic_freeze_latched:
+                self._db_freeze_persisted = True
+            elif not active:
+                self._pg_entry_freeze_active = False
+
+    def _latch_writer_failure_unlocked(self) -> None:
+        self._freeze_epoch += 1
+        self._monotonic_freeze_latched = True
+        self._db_freeze_persisted = False
+        self._rust_engine.set_entry_freeze(
+            True, self._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
+        )
+
+    def _read_external_freeze_guard(self) -> str:
+        guard_fn = self._external_freeze_guard_fn
+        if not callable(guard_fn):
+            return ""
+        try:
+            return str(guard_fn() or "").strip()
+        except Exception:
+            return ""
+
+    def _latch_or_clear_monotonic_freeze(
+        self, freeze_epoch_before: int, can_clear_before_query: bool
+    ) -> Tuple[bool, str]:
+        pg_sync = self._pg_sync
+        can_clear = (
+            self._freeze_epoch == freeze_epoch_before
+            and can_clear_before_query
+            and self._db_freeze_persisted
+            and (pg_sync is None or pg_sync.writer_is_idle_clean())
+        )
+        if can_clear:
+            self._freeze_epoch += 1
+            self._monotonic_freeze_latched = False
+            self._monotonic_freeze_reason = ""
+            self._db_freeze_persisted = False
+            self._sync_rust_freeze_unlocked()
+            return False, ""
+        reason_to_keep = self._monotonic_freeze_reason or "ENTRY_FREEZE"
+        self._rust_engine.set_entry_freeze(True, reason_to_keep)
+        if not self._db_freeze_persisted:
+            return True, reason_to_keep
+        return False, ""
+
+    def _latch_from_sync_unlocked(
+        self, db_freeze_active: bool, db_freeze_reason: str, guard_reason: str
+    ) -> Tuple[bool, str]:
+        effective_reason, missing_parts = _merge_freeze_reasons(
+            db_freeze_active, db_freeze_reason, guard_reason, self._monotonic_freeze_reason
+        )
+        self._monotonic_freeze_latched = True
+        self._monotonic_freeze_reason = effective_reason
+        self._db_freeze_persisted = bool(db_freeze_active and not missing_parts)
+        self._rust_engine.set_entry_freeze(True, effective_reason)
+        if (not db_freeze_active) or bool(missing_parts):
+            return True, effective_reason
+        return False, ""
+
+    def _dispatch_plan_sync_deltas(self, prior_items: Mapping[str, PlanItemContract]) -> None:
+        with self._sync_lock:
+            listeners = list(self._plan_sync_listeners)
+            current_items = dict(self._items_by_symbol)
+        if not listeners:
+            return
+        for delta in _collect_plan_sync_deltas(prior_items, current_items):
+            for listener in listeners:
+                try:
+                    listener.on_plan_item_sync_delta(delta)
+                except Exception as exc:
+                    logger.error("PlanSyncListener failed for %s: %s", delta.symbol, exc)
+
+    def sync_from_db(
+        self,
+        *,
+        policy: PlanSyncReservationPolicy = PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION,
+    ) -> None:
+        """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
+        pg_sync = self._pg_sync
+        if not self._persist_to_db or pg_sync is None:
+            return
+        pg_sync.sync_from_db(policy=policy)
