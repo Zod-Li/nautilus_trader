@@ -82,7 +82,7 @@ from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDic
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
 from nautilus_trader.quant.governance.execution_event_bus import ExecutionEvent
-from nautilus_trader.quant.governance.execution_event_bus import ExecutionEventPublisher
+from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionEventPublisher
 from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
@@ -1126,7 +1126,7 @@ class PostgresTelemetryActor(DataActor):
         plan_gate_backend: Any | None = None,
         plan_repo: PlanContractRepository | None = None,
         cancel_symbol_entries_callback: Callable[[str], Any] | None = None,
-        execution_publisher: ExecutionEventPublisher | None = None,
+        execution_publisher: KafkaExecutionEventPublisher | None = None,
         tca_registry: OrderTcaContextRegistry | None = None,
     ) -> PostgresTelemetryActor:
         _ = (
@@ -1147,7 +1147,7 @@ class PostgresTelemetryActor(DataActor):
         plan_gate_backend: Any | None = None,
         plan_repo: PlanContractRepository | None = None,
         cancel_symbol_entries_callback: Callable[[str], Any] | None = None,
-        execution_publisher: ExecutionEventPublisher | None = None,
+        execution_publisher: KafkaExecutionEventPublisher | None = None,
         tca_registry: OrderTcaContextRegistry | None = None,
     ) -> None:
         effective_config = config or PostgresTelemetryActorConfig()
@@ -1227,7 +1227,7 @@ class PostgresTelemetryActor(DataActor):
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
         if execution_publisher is not None:
-            self._execution_publisher: ExecutionEventPublisher | None = (
+            self._execution_publisher: KafkaExecutionEventPublisher | None = (
                 execution_publisher
             )
         elif self._persist_to_db:

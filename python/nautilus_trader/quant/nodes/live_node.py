@@ -1572,8 +1572,8 @@ class NautilusLiveNodeAssembler:
         except Exception as add_exc:
             _trip_critical_freeze(pg_backend, self._dsn, "LIVE_NODE_ADD_STRATEGY_FAILED", symbol, str(add_exc))
             raise
-        if hasattr(pg_backend, "register_plan_sync_listener"):
-            pg_backend.register_plan_sync_listener(strategy)
+        if pg_backend is not None:
+            pg_backend.register_plan_sync_callback(strategy.on_plan_item_sync_delta)
 
     def build_live_node(
         self,
@@ -2392,8 +2392,8 @@ class DailyPlanReconciler:
                         handle.stop()
                     except Exception:
                         pass
-        if self._backend is not None and hasattr(self._backend, "register_plan_sync_listener"):
-            self._backend.register_plan_sync_listener(strat)
+        if self._backend is not None:
+            self._backend.register_plan_sync_callback(strat.on_plan_item_sync_delta)
 
     def _sync_owner_thread_state(self) -> None:
         dsn = getattr(self._assembler, "dsn", None)

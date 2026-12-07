@@ -49,9 +49,9 @@ from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchState
 from nautilus_trader.quant.contracts.execution_seams import FreezeState
 from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
-from nautilus_trader.quant.contracts.execution_seams import LiveStrategyPlanSyncListener
 from nautilus_trader.quant.contracts.execution_seams import PdtAccountStateUpdate
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
+from nautilus_trader.quant.contracts.execution_seams import PlanSyncCallback
 from nautilus_trader.quant.contracts.execution_seams import PlanSyncReservationPolicy
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.models import ManualPaperModeViolationError
@@ -1230,7 +1230,7 @@ class InProcessPlanGate:
         self._baseline_items_by_symbol: Dict[str, PlanItemContract] = {}
         self._runtime_items_by_symbol: Dict[str, Tuple[PlanItemContract, Decimal | None]] = {}
         self._evicted_runtime_item_ids: set[str] = set()
-        self._plan_sync_listeners: List[LiveStrategyPlanSyncListener] = []
+        self._plan_sync_callbacks: List[PlanSyncCallback] = []
         self._released_cap_by_symbol: Dict[str, Decimal] = {}
         self._reentry_cycle_counts: Dict[str, int] = {}
         self._closed_cycle_locked_symbols: set[str] = set()
@@ -1270,17 +1270,17 @@ class InProcessPlanGate:
 
     attach_oco_monitor = register_oco_monitor
 
-    def register_plan_sync_listener(self, listener: LiveStrategyPlanSyncListener) -> None:
-        """Registers a `LiveStrategyPlanSyncListener` notified on `nautilus_plan_gate_sync` deltas."""
+    def register_plan_sync_callback(self, callback: PlanSyncCallback) -> None:
+        """Registers a `PlanSyncCallback` notified on `nautilus_plan_gate_sync` deltas."""
         with self._sync_lock:
-            if listener not in self._plan_sync_listeners:
-                self._plan_sync_listeners.append(listener)
+            if callback not in self._plan_sync_callbacks:
+                self._plan_sync_callbacks.append(callback)
 
-    def unregister_plan_sync_listener(self, listener: LiveStrategyPlanSyncListener) -> None:
-        """Unregisters a previously attached `LiveStrategyPlanSyncListener`."""
+    def unregister_plan_sync_callback(self, callback: PlanSyncCallback) -> None:
+        """Unregisters a previously attached `PlanSyncCallback`."""
         with self._sync_lock:
-            if listener in self._plan_sync_listeners:
-                self._plan_sync_listeners.remove(listener)
+            if callback in self._plan_sync_callbacks:
+                self._plan_sync_callbacks.remove(callback)
 
     def set_symbol_borrow_eligibility(self, symbol: str, *, shortable: bool, easy_to_borrow: bool) -> None:
         """Configures O(1) short-borrow eligibility directly in `RustPlanGateEngine`."""
@@ -1605,8 +1605,8 @@ class InProcessPlanGate:
             except Exception as exc:
                 logger.warning("Flushing rust mutations on close failed: %s", exc)
         self._oco_monitor = None
-        if getattr(self, "_plan_sync_listeners", None):
-            self._plan_sync_listeners.clear()
+        if getattr(self, "_plan_sync_callbacks", None):
+            self._plan_sync_callbacks.clear()
 
     def __del__(self) -> None:
         try:
@@ -1914,16 +1914,16 @@ class PostgresPlanGateBackend(InProcessPlanGate):
 
     def _dispatch_plan_sync_deltas(self, prior_items: Mapping[str, PlanItemContract]) -> None:
         with self._sync_lock:
-            listeners = list(self._plan_sync_listeners)
+            callbacks = list(self._plan_sync_callbacks)
             current_items = dict(self._items_by_symbol)
-        if not listeners:
+        if not callbacks:
             return
         for delta in _collect_plan_sync_deltas(prior_items, current_items):
-            for listener in listeners:
+            for callback in callbacks:
                 try:
-                    listener.on_plan_item_sync_delta(delta)
+                    callback(delta)
                 except Exception as exc:
-                    logger.error("PlanSyncListener failed for %s: %s", delta.symbol, exc)
+                    logger.error("PlanSyncCallback failed for %s: %s", delta.symbol, exc)
 
     def sync_from_db(
         self,

@@ -19,8 +19,6 @@ if TYPE_CHECKING:
     from datetime import date
     from uuid import UUID
 
-    from quant_kernel.contracts import PortfolioState
-
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
     from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayDefenseConfig
@@ -103,13 +101,7 @@ class PlanItemSyncDelta:
     approved_qty_cap: Decimal
 
 
-@runtime_checkable
-class LiveStrategyPlanSyncListener(Protocol):
-    """Observer port receiving live `PlanItemSyncDelta` updates on mounted strategies."""
-
-    def on_plan_item_sync_delta(self, delta: PlanItemSyncDelta) -> None:
-        """Apply an incremental plan item status, stop, or cap update to the live strategy."""
-        ...
+PlanSyncCallback = Callable[[PlanItemSyncDelta], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,15 +127,6 @@ class CapitalSnapshotQuery:
 
     trading_date: date
     market: str = "US_EQUITY"
-
-
-@runtime_checkable
-class CapitalSnapshotProvider(Protocol):
-    """Port fetching the authoritative portfolio state snapshot prior to plan lock."""
-
-    def fetch_authoritative_snapshot(self, query: CapitalSnapshotQuery) -> PortfolioState:
-        """Fetch the authoritative portfolio state snapshot for `query.trading_date`."""
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +280,14 @@ class PlanGateBackend(FreezeControlPort, Protocol):
 
     def register_external_freeze_guard(self, guard_fn: Callable[[], str | None] | None) -> None:
         """Register guard callback blocking `sync_from_db()` from clearing intraday freezes."""
+        ...
+
+    def register_plan_sync_callback(self, callback: PlanSyncCallback) -> None:
+        """Register callback notified on `nautilus_plan_gate_sync` item deltas."""
+        ...
+
+    def unregister_plan_sync_callback(self, callback: PlanSyncCallback) -> None:
+        """Unregister a previously attached `PlanSyncCallback`."""
         ...
 
 
@@ -638,7 +629,6 @@ __all__ = [
     "CancelFailureCallback",
     "CancelFailureContext",
     "CancelThreadContext",
-    "CapitalSnapshotProvider",
     "CapitalSnapshotQuery",
     "DeferredPlanGateFreezeAdapter",
     "EntryGuardSink",
@@ -653,13 +643,13 @@ __all__ = [
     "IntradayDefenseDeps",
     "LifecycleFaultEvent",
     "LifecycleFaultSource",
-    "LiveStrategyPlanSyncListener",
     "McpAuthDecision",
     "McpServerSecurityConfig",
     "PdtAccountStateUpdate",
     "PendingStopModify",
     "PlanGateBackend",
     "PlanItemSyncDelta",
+    "PlanSyncCallback",
     "PlanSyncReservationPolicy",
     "ProtectiveStopConfirmState",
     "ReleaseReservationRequest",

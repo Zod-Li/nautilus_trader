@@ -63,7 +63,6 @@ from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
 from nautilus_trader.model import Bar
 from nautilus_trader.model import Equity
-from nautilus_trader.quant.contracts.execution_seams import CapitalSnapshotProvider
 from nautilus_trader.quant.contracts.execution_seams import CapitalSnapshotQuery
 from nautilus_trader.quant.contracts.execution_seams import McpServerSecurityConfig
 from nautilus_trader.quant.contracts.execution_seams import TrialCountQuery
@@ -274,8 +273,8 @@ def _audit_sizing_trace(decision: SizingDecision) -> Dict[str, Any]:
     return decision.trace.to_audit_dict() if decision.trace is not None else {}
 
 
-class HttpControlPlaneCapitalProvider(CapitalSnapshotProvider):
-    """Production `CapitalSnapshotProvider` querying `:8090/api/v1/capital/snapshot`."""
+class HttpControlPlaneCapitalProvider:
+    """Production capital snapshot client querying `:8090/api/v1/capital/snapshot`."""
 
     def __init__(
         self,
@@ -2550,7 +2549,7 @@ class NautilusMcpServer:
         return self._exposure_from_snapshot(snap)
 
     def _call_portfolio_state_provider(self, trading_date: date | None, market: str) -> Any:
-        if isinstance(self._portfolio_state_provider, CapitalSnapshotProvider):
+        if isinstance(self._portfolio_state_provider, HttpControlPlaneCapitalProvider):
             return self._portfolio_state_provider.fetch_authoritative_snapshot(
                 CapitalSnapshotQuery(trading_date=trading_date or date.today(), market=market)
             )

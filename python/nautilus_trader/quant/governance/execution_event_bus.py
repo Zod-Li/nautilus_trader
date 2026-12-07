@@ -1,4 +1,5 @@
-"""Non-blocking Kafka execution event publisher for Nautilus real-time UI streaming.
+"""
+Non-blocking Kafka execution event publisher for Nautilus real-time UI streaming.
 
 Publishes normalized execution lifecycle events (`order_submitted`, `order_accepted`,
 `order_updated`, `order_canceled`, `order_rejected`, `order_denied`, `order_expired`,
@@ -10,14 +11,17 @@ critical execution loop never blocks or raises when Kafka is unavailable.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import logging
 import os
-import queue
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Protocol
+from collections import deque
+from dataclasses import dataclass
+from dataclasses import field
+from typing import Any
+from typing import Dict
+
 
 logger = logging.getLogger(__name__)
 
@@ -72,42 +76,39 @@ class ExecutionEvent:
         ).encode("utf-8")
 
 
-class ExecutionEventPublisher(Protocol):
-    """Protocol for non-blocking execution event publishers."""
-
-    def publish(self, event: ExecutionEvent) -> bool:
-        ...
-
-    def close(self, timeout_secs: float = 2.0) -> None:
-        ...
+def _close_kafka_producer(prod: Any) -> None:
+    close_fn = getattr(prod, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        close_fn(timeout=1.0)
+    except TypeError:
+        try:
+            close_fn()
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 class KafkaExecutionEventPublisher:
-    """Async daemon-worker Kafka producer for `exec.nautilus.events`.
-
-    - `publish()` is O(1) non-blocking via bounded `queue.Queue.put_nowait`.
-    - When queue is full or Kafka is temporarily unreachable, errors are rate-logged
-      and never propagated back to `PostgresTelemetryActor` or trading strategies.
-    """
+    """Event-driven Kafka execution event publisher backed by `threading.Condition` and bounded `deque`."""
 
     def __init__(
         self,
         brokers: str,
         topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
         max_queue_size: int = 4096,
-        producer_factory: Optional[Callable[[list[str]], Any]] = None,
     ) -> None:
         raw_brokers = str(brokers or "").strip()
         self._brokers = [b.strip() for b in raw_brokers.split(",") if b.strip()]
         self._topic = str(topic or DEFAULT_EXECUTION_EVENT_TOPIC).strip() or DEFAULT_EXECUTION_EVENT_TOPIC
         self._max_queue_size = max(16, int(max_queue_size))
-        self._producer_factory = producer_factory
-        self._queue: "queue.Queue[Optional[ExecutionEvent]]" = queue.Queue(
-            maxsize=self._max_queue_size
-        )
+        self._deque: deque[ExecutionEvent] = deque()
         self._stop_event = threading.Event()
         self._closed = False
-        self._lock = threading.Lock()
+        self._in_flight = False
+        self._cond = threading.Condition()
         self._dropped_count = 0
         self._sent_count = 0
         self._error_count = 0
@@ -139,40 +140,31 @@ class KafkaExecutionEventPublisher:
             logger.warning(msg, *args)
 
     def publish(self, event: ExecutionEvent) -> bool:
-        if self._closed or self._stop_event.is_set() or event is None:
+        if event is None:
             return False
-        try:
-            self._queue.put_nowait(event)
-            return True
-        except queue.Full:
-            try:
-                _ = self._queue.get_nowait()
-                self._dropped_count += 1
-            except queue.Empty:
-                pass
-            try:
-                self._queue.put_nowait(event)
-                self._warn_rate_limited(
-                    "KafkaExecutionEventPublisher queue full (max=%d, dropped=%d); dropped oldest event",
-                    self._max_queue_size,
-                    self._dropped_count,
-                )
-                return True
-            except queue.Full:
-                self._dropped_count += 1
+        warn_dropped: int | None = None
+        with self._cond:
+            if self._closed or self._stop_event.is_set():
                 return False
-        except Exception as exc:
-            self._warn_rate_limited("KafkaExecutionEventPublisher publish failed: %s", exc)
-            return False
+            if len(self._deque) >= self._max_queue_size:
+                self._deque.popleft()
+                self._dropped_count += 1
+                warn_dropped = self._dropped_count
+            self._deque.append(event)
+            self._cond.notify()
+        if warn_dropped is not None:
+            self._warn_rate_limited(
+                "KafkaExecutionEventPublisher queue full (max=%d, dropped=%d); dropped oldest event",
+                self._max_queue_size,
+                warn_dropped,
+            )
+        return True
 
     def _ensure_producer(self) -> Any:
         if self._producer is not None:
             return self._producer
         if not self._brokers:
             return None
-        if self._producer_factory is not None:
-            self._producer = self._producer_factory(self._brokers)
-            return self._producer
         from kafka import KafkaProducer  # type: ignore[import-untyped]
 
         self._producer = KafkaProducer(
@@ -189,17 +181,7 @@ class KafkaExecutionEventPublisher:
         prod = self._producer
         self._producer = None
         if prod is not None:
-            close_fn = getattr(prod, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn(timeout=1.0)
-                except TypeError:
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
+            _close_kafka_producer(prod)
 
     def _send_one(self, event: ExecutionEvent) -> None:
         backoff_secs = 0.5
@@ -228,55 +210,72 @@ class KafkaExecutionEventPublisher:
                     return
                 backoff_secs = min(10.0, backoff_secs * 2.0)
 
+    def _next_event_or_stop(self) -> ExecutionEvent | None:
+        with self._cond:
+            while not self._deque and not self._stop_event.is_set():
+                self._cond.wait()
+            if not self._deque and self._stop_event.is_set():
+                return None
+            self._in_flight = True
+            return self._deque.popleft()
+
     def _run_loop(self) -> None:
         try:
-            while not self._stop_event.is_set() or not self._queue.empty():
+            while (item := self._next_event_or_stop()) is not None:
                 try:
-                    item = self._queue.get(timeout=0.25)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                self._send_one(item)
+                    self._send_one(item)
+                finally:
+                    with self._cond:
+                        self._in_flight = False
+                        self._cond.notify_all()
         finally:
             self._reset_producer()
 
-    def flush(self, timeout_secs: float = 2.0) -> bool:
-        deadline = time.monotonic() + max(0.1, float(timeout_secs))
-        while not self._queue.empty() and time.monotonic() < deadline:
-            time.sleep(0.01)
+    def _flush_producer(self, remaining_secs: float) -> None:
         prod = self._producer
-        if prod is not None and callable(getattr(prod, "flush", None)):
+        flush_fn = getattr(prod, "flush", None) if prod is not None else None
+        if not callable(flush_fn):
+            return
+        try:
+            flush_fn(timeout=max(0.1, remaining_secs))
+        except TypeError:
             try:
-                prod.flush(timeout=max(0.1, deadline - time.monotonic()))
-            except TypeError:
-                try:
-                    prod.flush()
-                except Exception:
-                    pass
+                flush_fn()
             except Exception:
                 pass
-        return self._queue.empty()
+        except Exception:
+            pass
+
+    def flush(self, timeout_secs: float = 2.0) -> bool:
+        deadline = time.monotonic() + max(0.1, float(timeout_secs))
+        with self._cond:
+            while self._deque or self._in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._cond.wait(timeout=remaining)
+        self._flush_producer(deadline - time.monotonic())
+        with self._cond:
+            return (not self._deque) and (not self._in_flight)
 
     def close(self, timeout_secs: float = 2.0) -> None:
-        with self._lock:
+        with self._cond:
             if self._closed:
                 return
             self._closed = True
+            self._cond.notify_all()
         self.flush(timeout_secs=min(1.0, max(0.1, float(timeout_secs) * 0.5)))
-        self._stop_event.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        with self._cond:
+            self._stop_event.set()
+            self._cond.notify_all()
         self._worker.join(timeout=max(0.2, float(timeout_secs)))
         self._reset_producer()
 
 
 def build_execution_event_publisher(
-    brokers: Optional[str] = None,
-    topic: Optional[str] = None,
-) -> Optional[KafkaExecutionEventPublisher]:
+    brokers: str | None = None,
+    topic: str | None = None,
+) -> KafkaExecutionEventPublisher | None:
     """Builds a `KafkaExecutionEventPublisher` when `brokers` is configured, else `None`."""
     resolved_brokers = str(
         brokers if brokers is not None else os.environ.get("KAFKA_BROKERS", "")
