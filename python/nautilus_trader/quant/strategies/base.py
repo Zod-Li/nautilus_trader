@@ -73,16 +73,15 @@ from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
 from nautilus_trader.quant.governance.tca_context import capture_top_of_book
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
-from nautilus_trader.quant.strategies.safe_exit_coordinator import normalize_external_order_claims
-from nautilus_trader.quant.strategies.safe_exit_coordinator import notify_oco_fail_closed
 from nautilus_trader.quant.strategies.safe_exit_machine import ExitOrderCompletionState
 from nautilus_trader.quant.strategies.safe_exit_machine import MarketExitOrderRequest
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
+from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitSpec
 from nautilus_trader.quant.strategies.safe_exit_machine import StopEventDisposition
 from nautilus_trader.quant.strategies.safe_exit_machine import StrategyExitUrgency
 from nautilus_trader.quant.strategies.safe_exit_machine import TwoPhaseSafeExitMachine
+from nautilus_trader.quant.strategies.safe_exit_machine import normalize_external_order_claims
 from nautilus_trader.quant.strategies.stop_modify_ack import PendingStopModifyTracker
-from nautilus_trader.quant.strategies.stop_modify_ack import SafeExitCancelRejectionPolicy
 from nautilus_trader.quant.strategies.stop_modify_ack import build_stop_modify_ack_command
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
@@ -388,10 +387,6 @@ class BaseArchetypeStrategy(Strategy):
         self._active_protective_stops_by_inst: Dict[str, List[str]] = {}
         self._stop_orders_by_cid: Dict[str, Any] = {}
         self._stop_qty_by_cid: Dict[str, Decimal] = {}
-        self._pending_safe_exits: Dict[str, Dict[str, Any]] = {}
-        self._safe_exit_ttl_alert_names: Dict[str, str] = {}
-        self._active_exit_orders_by_inst: Dict[str, str] = {}
-        self._exit_retry_count_by_inst: Dict[str, int] = {}
         self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
         self._telemetry_actor_ref: Any | None = None
         self._last_bar_ts_ns: int = 0
@@ -468,17 +463,23 @@ class BaseArchetypeStrategy(Strategy):
         self._venue_order_id_by_cid: Dict[str, Any] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
         self._stop_price_by_cid: Dict[str, float] = {}
         self._pending_stop_modify_tracker = PendingStopModifyTracker()
-        self._safe_exit_cancel_policy = SafeExitCancelRejectionPolicy()
-        self._init_safe_exit_subsystem()
-        self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-
-    def _init_safe_exit_subsystem(self) -> None:
         self._governance: StrategyGovernancePort = UnboundGovernanceAdapter(
             cache_flag_writer=self._write_safe_exit_cache_flag
         )
         self._safe_exit_machine: TwoPhaseSafeExitMachine = TwoPhaseSafeExitMachine(
             host=self, governance=self._governance
         )
+        self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
+
+    @property
+    def _pending_safe_exits(self) -> Mapping[str, SafeExitSpec]:
+        # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:205
+        return self._safe_exit_machine.pending_safe_exits_view
+
+    @property
+    def _active_exit_orders_by_inst(self) -> Mapping[str, str]:
+        # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:204
+        return self._safe_exit_machine.active_exit_orders_view
 
     @property
     def instrument_id(self) -> InstrumentId:
@@ -827,13 +828,12 @@ class BaseArchetypeStrategy(Strategy):
             or self._pending_cross_thread_submits
         ) and (
             self._thesis_invalidated
-            or self._active_exit_orders_by_inst
-            or self._pending_safe_exits
+            or self._safe_exit_machine.has_any_active
         ):
             sym = self._symbol_from_instrument_id(
                 self._archetype_config.instrument_id
             )
-            self._notify_safe_exit_begin(sym)
+            self._governance.begin_safe_exit(sym)
         while self._pending_cross_thread_cancels:
             order_or_cid = self._pending_cross_thread_cancels.pop(0)
             self._cancel_single_order_safely(order_or_cid)
@@ -1212,32 +1212,6 @@ class BaseArchetypeStrategy(Strategy):
             logger.error("Failed persisting safe-exit cache flag for %s: %s", norm_sym, exc)
             self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_CACHE_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
 
-    def _notify_safe_exit_begin(self, symbol: str) -> None:
-        norm_sym = str(symbol or "").strip().upper().split(".", 1)[0]
-        if not norm_sym:
-            return
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and hasattr(actor, "begin_safe_exit"):
-            try:
-                actor.begin_safe_exit(norm_sym)
-            except Exception as exc:
-                logger.error("Failed begin_safe_exit for %s: %s", norm_sym, exc)
-                self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_ACTOR_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
-        self._write_safe_exit_cache_flag(norm_sym, b"1")
-
-    def _notify_safe_exit_end(self, symbol: str) -> None:
-        norm_sym = str(symbol or "").strip().upper().split(".", 1)[0]
-        if not norm_sym:
-            return
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and hasattr(actor, "end_safe_exit"):
-            try:
-                actor.end_safe_exit(norm_sym)
-            except Exception as exc:
-                logger.error("Failed end_safe_exit for %s: %s", norm_sym, exc)
-                self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_ACTOR_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
-        self._write_safe_exit_cache_flag(norm_sym, b"0")
-
     def _infer_entry_side_for_position(self, signed_pos: Decimal) -> OrderSide:
         """Infers the original entry OrderSide from signed position quantity, falling back to plan_side when flat."""
         if signed_pos > Decimal(0):
@@ -1373,17 +1347,6 @@ class BaseArchetypeStrategy(Strategy):
         for p_cid, p_spec in list(self._pending_protective_stops.items()):
             if str(p_spec.get("instrument_id")) == inst_key:
                 self._pending_protective_stops.pop(p_cid, None)
-
-    def _cancel_safe_exit_ttl_timer(self, inst_key: str) -> None:
-        alert_name = self._safe_exit_ttl_alert_names.pop(inst_key, None)
-        if not alert_name or not self._is_owner_thread():
-            return
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is not None and hasattr(clock_obj, "cancel_timer"):
-            try:
-                clock_obj.cancel_timer(alert_name)
-            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                logger.debug("Safe-exit TTL timer cancel skipped (%s): %s", alert_name, exc)
 
     def _current_clock_ts_ns(self) -> int:
         clock_obj = self._resolve_timer_clock()
@@ -1825,10 +1788,8 @@ class BaseArchetypeStrategy(Strategy):
         self._unconfirmed_stop_cids.clear()
         self._stop_submitted_bar_seq_by_cid.clear()
         self._active_entry_orders_by_inst.clear()
-        self._active_exit_orders_by_inst.clear()
         self._pending_protective_stops.clear()
-        self._pending_safe_exits.clear()
-        self._safe_exit_cancel_policy = SafeExitCancelRejectionPolicy()
+        self._safe_exit_machine.reset_all()
         self._tracked_signed_qty_by_inst.clear()
         self._entry_filled_qty = 0.0
         self._trailing_stop_price = None
@@ -1854,15 +1815,10 @@ class BaseArchetypeStrategy(Strategy):
                     clock_obj.cancel_timer(alert_name)
                 except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
                     logger.debug("Dispose timer cancel skipped (%s): %s", alert_name, exc)
-                for safe_alert_name in list(self._safe_exit_ttl_alert_names.values()):
-                    try:
-                        clock_obj.cancel_timer(safe_alert_name)
-                    except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                        logger.debug("Dispose safe-exit timer cancel skipped (%s): %s", safe_alert_name, exc)
-            self._safe_exit_ttl_alert_names.clear()
+            self._safe_exit_machine.reset_all()
             self._cached_order_factory = None
             self._cached_clock = None
-            self._telemetry_actor_ref = None
+            self.bind_telemetry_actor(None)
             self._warmup_loader = None
 
     def on_quote(self, tick: Any) -> None:
@@ -2212,8 +2168,7 @@ class BaseArchetypeStrategy(Strategy):
             if hasattr(bar, "bar_type") and hasattr(bar.bar_type, "instrument_id")
             else self._archetype_config.instrument_id
         )
-        inst_key = str(target_inst)
-        if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
+        if self._safe_exit_machine.is_active_for(target_inst):
             return
         signed_pos = self._open_position_signed_qty(target_inst)
         if signed_pos == Decimal(0):
@@ -4054,7 +4009,6 @@ class BaseArchetypeStrategy(Strategy):
     ) -> str | None:
         """Fail-closed immediate exit when protective stop is already in-market; cancels open entries first."""
         sym = self._symbol_from_instrument_id(inst_id)
-        inst_key = str(inst_id)
         logger.warning(
             "Protective stop already breached/in-market for %s (is_long=%s, ref_px=%.4f, qty=%s, reason=%s); "
             "canceling open entries and submitting immediate fail-closed exit instead of rejected STOP_MARKET",
@@ -4065,7 +4019,7 @@ class BaseArchetypeStrategy(Strategy):
             reason_tag,
         )
         self._cancel_open_entry_orders_for_symbol(inst_id)
-        self._notify_safe_exit_begin(sym)
+        self._governance.begin_safe_exit(sym)
         exit_side = OrderSide.SELL if is_long else OrderSide.BUY
         exit_cid = self._submit_plan_gated_exit(
             exit_side=exit_side,
@@ -4076,12 +4030,8 @@ class BaseArchetypeStrategy(Strategy):
             reason=reason_tag,
             signal_tags=["STOP_LOSS", "PROTECTIVE_STOP"],
         )
-        if (
-            not exit_cid
-            and inst_key not in self._pending_safe_exits
-            and not self._active_exit_orders_by_inst.get(inst_key)
-        ):
-            self._notify_safe_exit_end(sym)
+        if not exit_cid and not self._safe_exit_machine.is_active_for(inst_id):
+            self._governance.end_safe_exit(sym)
             self._fail_closed_unprotected_position(
                 target_inst=inst_id,
                 cid=None,
@@ -4402,119 +4352,6 @@ class BaseArchetypeStrategy(Strategy):
                 self._remove_tracked_stop_cid(old_cid, target_inst)
             self._cancel_single_order_safely(stop_order)
 
-    def _advance_pending_safe_exit_for_stop_event(
-        self,
-        cid: str,
-        *,
-        stop_filled: bool = False,
-        stop_fill_qty_dec: Decimal = Decimal(0),
-    ) -> None:
-        for inst_key, spec in list(self._pending_safe_exits.items()):
-            pending_cids: set[str] = spec.get("pending_stop_cids", set())
-            if cid not in pending_cids:
-                continue
-            target_inst: InstrumentId = spec["instrument_id"]
-            sym: str = spec["symbol"]
-            if stop_filled:
-                effective_fill = (
-                    stop_fill_qty_dec
-                    if stop_fill_qty_dec > Decimal(0)
-                    else self._stop_qty_by_cid.get(
-                        cid, _to_decimal(spec.get("quantity"), "0")
-                    )
-                )
-                spec["stop_filled_qty_dec"] = (
-                    _to_decimal(spec.get("stop_filled_qty_dec"), "0") + effective_fill
-                )
-                stop_total_qty = self._stop_qty_by_cid.get(
-                    cid, _to_decimal(spec.get("initial_abs_pos_qty"), "0")
-                )
-                cached_stop = self._lookup_order_in_cache(
-                    self._stop_orders_by_cid.get(cid) or cid
-                )
-                status_str = (
-                    self._normalized_order_status(cached_stop)
-                    if cached_stop is not None
-                    else ""
-                )
-                if (
-                    stop_total_qty <= Decimal(0)
-                    or spec["stop_filled_qty_dec"] >= stop_total_qty
-                    or status_str in ("FILLED", "CANCELED", "EXPIRED", "REJECTED")
-                ):
-                    pending_cids.discard(cid)
-                    self._remove_tracked_stop_cid(cid, target_inst)
-            else:
-                pending_cids.discard(cid)
-                self._remove_tracked_stop_cid(cid, target_inst)
-
-            if pending_cids:
-                return
-
-            self._cancel_safe_exit_ttl_timer(inst_key)
-            self._pending_safe_exits.pop(inst_key, None)
-            current_abs_pos = abs(self._open_position_signed_qty(target_inst))
-            initial_abs_pos = _to_decimal(spec.get("initial_abs_pos_qty"), "0")
-            total_stop_filled = _to_decimal(spec.get("stop_filled_qty_dec"), "0")
-            had_cache_pos = bool(spec.get("had_open_position_in_cache", False))
-            requested_qty = _to_decimal(spec.get("quantity"), "0")
-
-            if total_stop_filled > Decimal(0):
-                if current_abs_pos > Decimal(0) and current_abs_pos < initial_abs_pos:
-                    remaining_qty = current_abs_pos
-                elif current_abs_pos == initial_abs_pos and initial_abs_pos > Decimal(0):
-                    remaining_qty = max(Decimal(0), initial_abs_pos - total_stop_filled)
-                elif not had_cache_pos:
-                    remaining_qty = max(Decimal(0), requested_qty - total_stop_filled)
-                else:
-                    remaining_qty = Decimal(0)
-            elif current_abs_pos > Decimal(0):
-                remaining_qty = current_abs_pos
-            elif not had_cache_pos:
-                remaining_qty = requested_qty
-            else:
-                remaining_qty = Decimal(0)
-
-            if remaining_qty <= Decimal(0):
-                self._trailing_stop_price = None
-                self._notify_safe_exit_end(sym)
-                return
-
-            exit_qty = (
-                min(requested_qty, remaining_qty)
-                if requested_qty > Decimal(0)
-                else remaining_qty
-            )
-            exit_cid = self._execute_exit_order_submission(
-                instrument_id=target_inst,
-                exit_side=spec["exit_side"],
-                quantity=exit_qty,
-                reference_price=spec["reference_price"],
-                reason_tag=spec["reason_tag"],
-                signal_tags=spec.get("signal_tags"),
-            )
-            spec["submitted_exit_cid"] = exit_cid
-            return
-
-    def _handle_exit_order_failure(self, cid: str, reason: str) -> None:
-        for inst_key, active_exit_cid in list(self._active_exit_orders_by_inst.items()):
-            if active_exit_cid != cid:
-                continue
-            self._active_exit_orders_by_inst.pop(inst_key, None)
-            target_inst = InstrumentId.from_str(inst_key)
-            sym = self._symbol_from_instrument_id(target_inst)
-            self._notify_safe_exit_end(sym)
-            signed_qty = self._open_position_signed_qty(target_inst)
-            open_stops = self._get_open_protective_stop_orders(target_inst)
-            if signed_qty != Decimal(0) and not open_stops:
-                notify_oco_fail_closed(
-                    self._resolve_telemetry_actor(),
-                    symbol=sym,
-                    broker_order_id=cid,
-                    pos_qty=abs(signed_qty),
-                    reason=f"SAFE_EXIT_ORDER_FAILED:{reason}:{cid}",
-                )
-
     def on_order_accepted(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
@@ -4653,8 +4490,7 @@ class BaseArchetypeStrategy(Strategy):
             self._lookup_order_in_cache(self._stop_orders_by_cid.get(cid) or cid)
             or self._stop_orders_by_cid.get(cid)
         )
-        safe_exit_spec = self._pending_safe_exits.get(str(target_inst))
-        if safe_exit_spec is not None and cid in safe_exit_spec.get("pending_stop_cids", set()):
+        if self._safe_exit_machine.is_pending_stop_cid(cid):
             self._cancel_single_order_safely(order_obj if order_obj is not None else ClientOrderId(cid))
             return
 
@@ -4969,8 +4805,7 @@ class BaseArchetypeStrategy(Strategy):
             self._cancel_named_timer(rb.timeout_timer_name)
         has_prior_stop_px, attempted_stop_px = self._apply_stop_rollback_baseline(cid, rb) if rb.had_pending else (False, 0.0)
 
-        safe_exit_spec = self._pending_safe_exits.get(str(target_inst))
-        if safe_exit_spec is not None and cid in safe_exit_spec.get("pending_stop_cids", set()):
+        if self._safe_exit_machine.is_pending_stop_cid(cid):
             self._cancel_single_order_safely(
                 existing_stop if existing_stop is not None else ClientOrderId(cid)
             )
@@ -5046,14 +4881,14 @@ class BaseArchetypeStrategy(Strategy):
                 reason_str,
             )
             self._cancel_open_entry_orders_for_symbol(target_inst)
-            self._notify_safe_exit_begin(sym)
+            self._governance.begin_safe_exit(sym)
             exit_cid = self._submit_exit(
                 reason="PROTECTIVE_STOP_MODIFY_BREACHED_FAIL_CLOSED",
                 reference_price=latest_px if latest_px > 0.0 else target_stop_px,
                 instrument_id=target_inst,
             )
-            if not exit_cid and str(target_inst) not in self._pending_safe_exits:
-                self._notify_safe_exit_end(sym)
+            if not exit_cid and not self._safe_exit_machine.is_active_for(target_inst):
+                self._governance.end_safe_exit(sym)
                 self._invalidate_oco_emergency(
                     sym=sym,
                     cid=cid,
@@ -5212,14 +5047,8 @@ class BaseArchetypeStrategy(Strategy):
                         self._entry_filled_qty = float(abs(next_signed))
 
         # 1. Check if this fill belongs to a pending Two-Phase Safe Exit stop order
-        for spec in list(self._pending_safe_exits.values()):
-            if cid in spec.get("pending_stop_cids", set()):
-                self._advance_pending_safe_exit_for_stop_event(
-                    cid,
-                    stop_filled=True,
-                    stop_fill_qty_dec=fill_qty_dec,
-                )
-                return
+        if self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_FILLED, fill_qty=fill_qty_dec):
+            return
 
         # 2. Check if this fill is an active protective stop or exit order completing
         for inst_key, stop_cids in list(self._active_protective_stops_by_inst.items()):
@@ -6021,7 +5850,7 @@ class BaseArchetypeStrategy(Strategy):
     ) -> str | None:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
-        if inst_key in self._pending_safe_exits or self._active_exit_orders_by_inst.get(inst_key):
+        if self._safe_exit_machine.is_active_for(target_inst):
             return None
         sym = self._symbol_from_instrument_id(target_inst)
         open_stops = self._get_open_protective_stop_orders(target_inst)
@@ -6331,7 +6160,7 @@ class BaseArchetypeStrategy(Strategy):
             self._deferred_protective_stop_groups.clear()
             self._deferred_protective_stop_by_cid.clear()
             self._clear_pending_stop_timers(str(cfg.instrument_id))
-            self._safe_exit_cancel_policy.reset_symbol(self._symbol_from_instrument_id(cfg.instrument_id))
+            self._safe_exit_machine.reset_cancel_retries(self._symbol_from_instrument_id(cfg.instrument_id))
             self._active_protective_stops_by_inst.pop(str(cfg.instrument_id), None)
 
         tightened_float = float(tightened_stop_dec)
@@ -6440,7 +6269,7 @@ class BaseArchetypeStrategy(Strategy):
         if signed_pos == Decimal(0) and not open_stops:
             return None
 
-        self._notify_safe_exit_begin(sym)
+        self._governance.begin_safe_exit(sym)
 
         eff_ref = (
             float(reference_price)
@@ -6474,11 +6303,9 @@ class BaseArchetypeStrategy(Strategy):
         if not self._thesis_invalidated:
             return False
         target_inst = self._archetype_config.instrument_id
-        inst_key = str(target_inst)
         if (
             self._pending_thesis_exit
-            and inst_key not in self._active_exit_orders_by_inst
-            and inst_key not in self._pending_safe_exits
+            and not self._safe_exit_machine.is_active_for(target_inst)
         ):
             signed_pos = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
