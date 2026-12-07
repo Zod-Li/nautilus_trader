@@ -703,6 +703,95 @@ def _parse_single_db_plan_row(
         return None
 
 
+def _admit_mirror_status(status: Any, _new_qty: Decimal) -> Any:
+    return "TRIGGERED" if str(status) == "ARMED" else status
+
+
+def _release_mirror_status(status: Any, new_qty: Decimal) -> Any:
+    return "ARMED" if new_qty == Decimal(0) and str(status) == "TRIGGERED" else status
+
+
+def _mirror_qty_across_item_maps(
+    items_map: Dict[str, PlanItemContract],
+    rt_map: Dict[str, Tuple[PlanItemContract, Decimal | None]],
+    sym: str,
+    new_qty: Decimal,
+    status_fn: Callable[[Any, Decimal], Any],
+) -> None:
+    if (cur := items_map.get(sym)) is not None:
+        items_map[sym] = replace(cur, filled_qty=new_qty, status=status_fn(cur.status, new_qty))
+    if (rt_entry := rt_map.get(sym)) is not None:
+        rt_item, _ = rt_entry
+        rt_map[sym] = (replace(rt_item, filled_qty=new_qty, status=status_fn(rt_item.status, new_qty)), new_qty)
+
+
+def _build_reconcile_reservation_mutation(
+    item: PlanItemContract, sym: str, persist_dec: Decimal
+) -> Dict[str, Any] | None:
+    if str(item.status or "").strip().upper() in ("FILLED", "EXPIRED", "CANCELLED", "CLOSED"):
+        return None
+    env = item.risk_envelope
+    ref_px = env.target_notional_usd / env.target_qty if env.target_qty > Decimal(0) else Decimal(0)
+    return {
+        "kind": "RECONCILE_RESERVATION", "item_id": str(item.item_id), "symbol": sym,
+        "new_reserved_qty": str(persist_dec), "new_reserved_notional_usd": str((ref_px * persist_dec).quantize(Decimal("0.01"))),
+    }
+
+
+def _reanchor_stop_and_take_profit(
+    orig_env: Any, orig_ref_px: Decimal, entry_ref: Decimal, new_max_budget: Decimal, req: PlanGateOrderRequest
+) -> tuple[Decimal, Decimal | None]:
+    eff_stop_dist = max(Decimal("0.01"), abs(orig_ref_px - orig_env.initial_stop_price))
+    if req.atr is not None and req.atr > Decimal(0):
+        eff_stop_dist = max(eff_stop_dist, new_max_budget / max(Decimal(1), req.quantity))
+    is_long = orig_env.side == PlanSide.LONG
+    raw_stop = (entry_ref - eff_stop_dist) if is_long else (entry_ref + eff_stop_dist)
+    new_stop = max(Decimal("0.01") if is_long else Decimal("0.02"), raw_stop.quantize(Decimal("0.01")))
+    if orig_env.take_profit_price is None:
+        return new_stop, None
+    orig_tp_dist = max(Decimal("0.01"), abs(orig_env.take_profit_price - orig_ref_px))
+    if is_long:
+        return new_stop, max(new_stop + Decimal("0.01"), (entry_ref + orig_tp_dist).quantize(Decimal("0.01")))
+    return new_stop, max(Decimal("0.01"), min(new_stop - Decimal("0.01"), (entry_ref - orig_tp_dist).quantize(Decimal("0.01"))))
+
+
+def _compute_reanchored_plan_item(
+    cur_item: PlanItemContract, orig_item: PlanItemContract, req: PlanGateOrderRequest
+) -> PlanItemContract | None:
+    entry_ref = req.reference_price or req.limit_price or Decimal(0)
+    env = orig_item.risk_envelope
+    if entry_ref <= Decimal(0) or env.target_qty <= Decimal(0):
+        return None
+    orig_ref_px = env.target_notional_usd / env.target_qty
+    cur_env = cur_item.risk_envelope
+    cur_ref_px = cur_env.target_notional_usd / cur_env.target_qty if cur_env.target_qty > Decimal(0) else orig_ref_px
+    if abs(entry_ref - orig_ref_px) <= Decimal("0.01") and abs(entry_ref - cur_ref_px) <= Decimal("0.01"):
+        return None
+    new_notional = max(Decimal("0.01"), (entry_ref * env.target_qty).quantize(Decimal("0.01")))
+    new_max_budget = max(Decimal("0.01"), min(env.max_risk_budget_usd, new_notional))
+    new_stop, new_tp = _reanchor_stop_and_take_profit(env, orig_ref_px, entry_ref, new_max_budget, req)
+    return replace(
+        cur_item, filled_qty=Decimal(0),
+        risk_envelope=replace(
+            cur_env, initial_stop_price=new_stop, take_profit_price=new_tp,
+            target_notional_usd=new_notional, max_risk_budget_usd=new_max_budget,
+        ),
+    )
+
+
+def _build_order_denied_mutation(req: PlanGateOrderRequest, dec: PlanGateDecision) -> Dict[str, Any]:
+    reason = dec.reason or "PLAN_GATE_DENIED"
+    sev = "CRITICAL" if ("ENTRY_FREEZE" in reason or "BACKEND_UNAVAILABLE" in reason) else "WARN"
+    return {
+        "kind": "ORDER_DENIED", "client_order_id": req.client_order_id, "strategy_id": req.strategy_id,
+        "instrument_id": req.instrument_id, "symbol": req.symbol,
+        "order_side": str(getattr(req.order_side, "value", req.order_side)),
+        "quantity": str(req.quantity), "reason": reason, "severity": sev,
+        "item_id": str(dec.item_id) if dec.item_id is not None else None,
+        "plan_id": str(dec.plan_id) if dec.plan_id is not None else None,
+    }
+
+
 class PostgresPlanGateSync:
     """PostgreSQL sync collaborator owning `AsyncPgWorker`, `LISTEN/NOTIFY` pipe thread, and DB queries."""
 
@@ -1351,68 +1440,31 @@ class PostgresPlanGateBackend:
                 out.append(json.loads(raw))
         return out
 
+    def _mirror_single_rust_mutation(self, mutation: Mapping[str, Any]) -> None:
+        kind = str(mutation.get("kind") or "")
+        norm_sym = str(mutation.get("symbol") or "").split(".", 1)[0].strip().upper()
+        new_res_raw = mutation.get("new_reserved_qty")
+        if not norm_sym or new_res_raw is None:
+            return
+        if kind == "ORDER_ADMITTED":
+            new_res_dec = Decimal(str(new_res_raw))
+            self._released_cap_by_symbol.pop(norm_sym, None)
+            _mirror_qty_across_item_maps(
+                self._items_by_symbol, self._runtime_items_by_symbol, norm_sym, new_res_dec, _admit_mirror_status
+            )
+        elif kind == "RELEASE_RESERVATION" and norm_sym not in self._closed_cycle_locked_symbols:
+            new_res_dec = Decimal(str(new_res_raw))
+            self._released_cap_by_symbol[norm_sym] = new_res_dec
+            _mirror_qty_across_item_maps(
+                self._items_by_symbol, self._runtime_items_by_symbol, norm_sym, new_res_dec, _release_mirror_status
+            )
+
     def _mirror_rust_mutations_to_python_items(
         self, mutations: Sequence[Mapping[str, Any]]
     ) -> None:
         with self._sync_lock:
             for mutation in mutations:
-                kind = str(mutation.get("kind") or "")
-                norm_sym = str(mutation.get("symbol") or "").split(".", 1)[0].strip().upper()
-                if not norm_sym:
-                    continue
-                if kind == "ORDER_ADMITTED":
-                    new_res_raw = mutation.get("new_reserved_qty")
-                    if new_res_raw is None:
-                        continue
-                    new_res_dec = Decimal(str(new_res_raw))
-                    self._released_cap_by_symbol.pop(norm_sym, None)
-                    if norm_sym in self._items_by_symbol:
-                        cur_item = self._items_by_symbol[norm_sym]
-                        new_status = (
-                            "TRIGGERED" if str(cur_item.status) == "ARMED" else cur_item.status
-                        )
-                        self._items_by_symbol[norm_sym] = replace(
-                            cur_item, filled_qty=new_res_dec, status=new_status
-                        )
-                    if norm_sym in self._runtime_items_by_symbol:
-                        rt_item, _ = self._runtime_items_by_symbol[norm_sym]
-                        new_status = (
-                            "TRIGGERED" if str(rt_item.status) == "ARMED" else rt_item.status
-                        )
-                        self._runtime_items_by_symbol[norm_sym] = (
-                            replace(rt_item, filled_qty=new_res_dec, status=new_status),
-                            new_res_dec,
-                        )
-                elif kind == "RELEASE_RESERVATION":
-                    new_res_raw = mutation.get("new_reserved_qty")
-                    if new_res_raw is None:
-                        continue
-                    new_res_dec = Decimal(str(new_res_raw))
-                    locked_syms: set[str] = getattr(self, "_closed_cycle_locked_symbols", set())
-                    if norm_sym in locked_syms:
-                        continue
-                    self._released_cap_by_symbol[norm_sym] = new_res_dec
-                    if norm_sym in self._items_by_symbol:
-                        cur_item = self._items_by_symbol[norm_sym]
-                        reverted_status = (
-                            "ARMED"
-                            if new_res_dec == Decimal(0) and str(cur_item.status) == "TRIGGERED"
-                            else cur_item.status
-                        )
-                        self._items_by_symbol[norm_sym] = replace(
-                            cur_item, filled_qty=new_res_dec, status=reverted_status
-                        )
-                    if norm_sym in self._runtime_items_by_symbol:
-                        rt_item, _ = self._runtime_items_by_symbol[norm_sym]
-                        reverted_status = (
-                            "ARMED"
-                            if new_res_dec == Decimal(0) and str(rt_item.status) == "TRIGGERED"
-                            else rt_item.status
-                        )
-                        self._runtime_items_by_symbol[norm_sym] = (
-                            replace(rt_item, filled_qty=new_res_dec, status=reverted_status),
-                            new_res_dec,
-                        )
+                self._mirror_single_rust_mutation(mutation)
 
     def flush_rust_mutations(self, limit: int = 256) -> int:
         """Drains pending `RustPlanGateEngine` mutations, mirrors state, and enqueues DB writes."""
@@ -1473,20 +1525,13 @@ class PostgresPlanGateBackend:
         """Sets the authoritative startup reservation watermark in `RustPlanGateEngine` (and optionally PG)."""
         norm_sym = str(symbol or "").split(".", 1)[0].strip().upper()
         qty_dec = max(Decimal(0), _to_decimal(reconciled_reserved_qty, "reconciled_reserved_qty"))
-        persist_dec = (
-            max(Decimal(0), _to_decimal(persist_filled_qty, "persist_filled_qty"))
-            if persist_filled_qty is not None
-            else qty_dec
-        )
+        persist_dec = qty_dec if persist_filled_qty is None else max(Decimal(0), _to_decimal(persist_filled_qty, "persist_filled_qty"))
         if not norm_sym or norm_sym not in self._items_by_symbol:
             return Decimal(0)
         with self._sync_lock:
             item = self._items_by_symbol[norm_sym]
             updated_item = replace(item, filled_qty=qty_dec)
-            self._rust_engine.upsert_plan_item(
-                _plan_item_to_rust_envelope(updated_item),
-                False,
-            )
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(updated_item), False)
             self._items_by_symbol[norm_sym] = updated_item
             if norm_sym in self._runtime_items_by_symbol:
                 self._runtime_items_by_symbol[norm_sym] = (updated_item, qty_dec)
@@ -1494,30 +1539,9 @@ class PostgresPlanGateBackend:
                 self._released_cap_by_symbol[norm_sym] = qty_dec
             else:
                 self._released_cap_by_symbol.pop(norm_sym, None)
-
-        if (
-            persist_db
-            and self._pg_sync is not None
-            and str(item.status or "").strip().upper()
-            not in ("FILLED", "EXPIRED", "CANCELLED", "CLOSED")
-        ):
-            ref_px = (
-                item.risk_envelope.target_notional_usd / item.risk_envelope.target_qty
-                if item.risk_envelope.target_qty > Decimal(0)
-                else Decimal(0)
-            )
-            new_notional = (ref_px * persist_dec).quantize(Decimal("0.01"))
-            self._enqueue_writer_mutations(
-                [
-                    {
-                        "kind": "RECONCILE_RESERVATION",
-                        "item_id": str(item.item_id),
-                        "symbol": norm_sym,
-                        "new_reserved_qty": str(persist_dec),
-                        "new_reserved_notional_usd": str(new_notional),
-                    }
-                ]
-            )
+        if persist_db and self._pg_sync is not None:
+            if (rec_mut := _build_reconcile_reservation_mutation(item, norm_sym, persist_dec)) is not None:
+                self._enqueue_writer_mutations([rec_mut])
         return qty_dec
 
     def mark_item_expired(self, symbol: str) -> PlanItemContract | None:
@@ -1911,202 +1935,93 @@ class PostgresPlanGateBackend:
             return
         pg_sync.sync_from_db(policy=policy)
 
+    def _eligible_reanchor_symbol(self, request: PlanGateOrderRequest) -> str:
+        if not (self._allow_multi_cycle_reentry and not self._persist_to_db):
+            return ""
+        if request.is_reduce_only or request.is_exit_intent or request.cache_open_entry_qty != Decimal(0):
+            return ""
+        norm_sym = str(request.symbol or "").strip().upper()
+        if not norm_sym or norm_sym not in self._items_by_symbol or self.reserved_qty(norm_sym) != Decimal(0):
+            return ""
+        return norm_sym
+
     def _maybe_reanchor_multi_cycle_envelope(self, request: PlanGateOrderRequest) -> None:
         """Re-anchor flat multi-day backtest envelope around current entry price while preserving risk budget."""
-        if not (self._allow_multi_cycle_reentry and not self._persist_to_db):
+        if not (norm_sym := self._eligible_reanchor_symbol(request)):
             return
-        if request.is_reduce_only or request.is_exit_intent:
-            return
-        norm_sym = str(request.symbol or "").strip().upper()
-        if (
-            not norm_sym
-            or norm_sym not in self._items_by_symbol
-            or self.reserved_qty(norm_sym) != Decimal(0)
-            or request.cache_open_entry_qty != Decimal(0)
-        ):
-            return
-        entry_ref = request.reference_price or request.limit_price or Decimal(0)
         cur_item = self._items_by_symbol[norm_sym]
         orig_item = self._baseline_items_by_symbol.get(norm_sym, cur_item)
-        if entry_ref <= Decimal(0) or orig_item.risk_envelope.target_qty <= Decimal(0):
-            return
-        orig_ref_px = (
-            orig_item.risk_envelope.target_notional_usd / orig_item.risk_envelope.target_qty
-        )
-        cur_ref_px = (
-            cur_item.risk_envelope.target_notional_usd / cur_item.risk_envelope.target_qty
-            if cur_item.risk_envelope.target_qty > Decimal(0)
-            else orig_ref_px
-        )
-        if (
-            abs(entry_ref - orig_ref_px) <= Decimal("0.01")
-            and abs(entry_ref - cur_ref_px) <= Decimal("0.01")
-        ):
-            return
-        new_notional = max(
-            Decimal("0.01"),
-            (entry_ref * orig_item.risk_envelope.target_qty).quantize(Decimal("0.01")),
-        )
-        new_max_budget = max(
-            Decimal("0.01"),
-            min(orig_item.risk_envelope.max_risk_budget_usd, new_notional),
-        )
-        orig_stop_dist = abs(orig_ref_px - orig_item.risk_envelope.initial_stop_price)
-        if request.atr is not None and request.atr > Decimal(0):
-            budget_dist = new_max_budget / max(Decimal(1), request.quantity)
-            eff_stop_dist = max(Decimal("0.01"), orig_stop_dist, budget_dist)
-        else:
-            eff_stop_dist = max(Decimal("0.01"), orig_stop_dist)
-        if orig_item.risk_envelope.side == PlanSide.LONG:
-            new_stop = max(
-                Decimal("0.01"), (entry_ref - eff_stop_dist).quantize(Decimal("0.01"))
-            )
-        else:
-            new_stop = max(
-                Decimal("0.02"), (entry_ref + eff_stop_dist).quantize(Decimal("0.01"))
-            )
-        new_tp: Decimal | None = None
-        if orig_item.risk_envelope.take_profit_price is not None:
-            orig_tp_dist = max(
-                Decimal("0.01"),
-                abs(orig_item.risk_envelope.take_profit_price - orig_ref_px),
-            )
-            if orig_item.risk_envelope.side == PlanSide.LONG:
-                new_tp = max(
-                    new_stop + Decimal("0.01"),
-                    (entry_ref + orig_tp_dist).quantize(Decimal("0.01")),
-                )
-            else:
-                new_tp = max(
-                    Decimal("0.01"),
-                    min(
-                        new_stop - Decimal("0.01"),
-                        (entry_ref - orig_tp_dist).quantize(Decimal("0.01")),
-                    ),
-                )
-        reanchored = replace(
-            cur_item,
-            filled_qty=Decimal(0),
-            risk_envelope=replace(
-                cur_item.risk_envelope,
-                initial_stop_price=new_stop,
-                take_profit_price=new_tp,
-                target_notional_usd=new_notional,
-                max_risk_budget_usd=new_max_budget,
-            ),
-        )
-        self.upsert_runtime_plan_item(
-            reanchored,
-            reserved_qty=Decimal(0),
-            preserve_higher_reservation=False,
-        )
+        if (reanchored := _compute_reanchored_plan_item(cur_item, orig_item, request)) is not None:
+            self.upsert_runtime_plan_item(reanchored, reserved_qty=Decimal(0), preserve_higher_reservation=False)
 
     def evaluate_and_reserve(self, request: PlanGateOrderRequest) -> PlanGateDecision:
         if request.is_reduce_only or request.is_exit_intent:
-            return PlanGateDecision(
-                allowed=True,
-                reason=None,
-                is_exit_bypass=True,
-            )
-
+            return PlanGateDecision(allowed=True, reason=None, is_exit_bypass=True)
         self._maybe_reanchor_multi_cycle_envelope(request)
         stop_policy = (
             RustStopFloorPolicy.CollarTranslatedDistance
             if self._allow_multi_cycle_reentry
             else RustStopFloorPolicy.StrictPlanInitialStop
         )
-        rust_decision = self._rust_engine.evaluate_and_reserve(
-            request.to_rust_request(stop_floor_policy=stop_policy)
+        decision = PlanGateDecision.from_rust_decision(
+            self._rust_engine.evaluate_and_reserve(request.to_rust_request(stop_floor_policy=stop_policy))
         )
-        decision = PlanGateDecision.from_rust_decision(rust_decision)
         pending = self._drain_rust_mutations(64)
         if pending:
             self._mirror_rust_mutations_to_python_items(pending)
         if not decision.allowed and not pending:
-            reason_str = decision.reason or "PLAN_GATE_DENIED"
-            severity = "CRITICAL" if ("ENTRY_FREEZE" in reason_str or "BACKEND_UNAVAILABLE" in reason_str) else "WARN"
-            pending.append({
-                "kind": "ORDER_DENIED", "client_order_id": request.client_order_id, "strategy_id": request.strategy_id,
-                "instrument_id": request.instrument_id, "symbol": request.symbol,
-                "order_side": str(getattr(request.order_side, "value", request.order_side)),
-                "quantity": str(request.quantity), "reason": reason_str, "severity": severity,
-                "item_id": str(decision.item_id) if decision.item_id is not None else None,
-                "plan_id": str(decision.plan_id) if decision.plan_id is not None else None,
-            })
+            pending.append(_build_order_denied_mutation(request, decision))
         if pending:
             self._alerts.extend(pending)
             self._enqueue_writer_mutations(pending)
         return decision
 
+    def _resolve_release_symbol(self, request: ReleaseReservationRequest) -> str:
+        if request.symbol:
+            return request.symbol
+        return self._symbol_by_item_id.get(str(request.item_id), "") if request.item_id is not None else ""
+
+    def _unlock_and_release_in_rust(self, resolved_symbol: str, qty_dec: Decimal) -> tuple[bool, Decimal, Decimal]:
+        was_cycle_locked = resolved_symbol in self._closed_cycle_locked_symbols
+        prior_locked_qty = Decimal(0)
+        if was_cycle_locked and resolved_symbol in self._items_by_symbol:
+            cur_item_pre = self._items_by_symbol[resolved_symbol]
+            prior_locked_qty = max(self.reserved_qty(resolved_symbol), cur_item_pre.risk_envelope.approved_qty_cap)
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(cur_item_pre), False)
+            self._rust_engine.drain_pending_mutations(64)
+        new_res = Decimal(str(self._rust_engine.release_reservation(resolved_symbol, str(qty_dec))))
+        return was_cycle_locked, prior_locked_qty, new_res
+
+    def _relock_closed_cycle_after_release(
+        self, resolved_symbol: str, prior_locked_qty: Decimal, new_res: Decimal
+    ) -> None:
+        if resolved_symbol not in self._items_by_symbol:
+            return
+        cur_item_post = self._items_by_symbol[resolved_symbol]
+        relock_qty = max(prior_locked_qty, new_res, cur_item_post.risk_envelope.approved_qty_cap)
+        self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(replace(cur_item_post, filled_qty=relock_qty)), True)
+        self._rust_engine.drain_pending_mutations(64)
+
     def release_reservation(self, request: ReleaseReservationRequest) -> None:
         """Release unfilled reserved entry capacity identified by `ReleaseReservationRequest`."""
         _ = (request.plan_id, request.reason)
-        if request.quantity is None:
-            return
-        qty_dec = _to_decimal(request.quantity, "quantity")
+        qty_dec = _to_decimal(request.quantity, "quantity") if request.quantity is not None else Decimal(0)
         if qty_dec <= Decimal(0):
             return
         pending: List[Dict[str, Any]] = []
         with self._sync_lock:
-            resolved_symbol = request.symbol
-            if not resolved_symbol and request.item_id is not None:
-                resolved_symbol = self._symbol_by_item_id.get(str(request.item_id), "")
-            if not resolved_symbol:
+            if not (resolved_symbol := self._resolve_release_symbol(request)):
                 return
-            locked_syms: set[str] = getattr(self, "_closed_cycle_locked_symbols", set())
-            was_cycle_locked = resolved_symbol in locked_syms
-            prior_locked_qty = Decimal(0)
-            if was_cycle_locked and resolved_symbol in self._items_by_symbol:
-                cur_item_pre = self._items_by_symbol[resolved_symbol]
-                prior_locked_qty = max(
-                    self.reserved_qty(resolved_symbol),
-                    cur_item_pre.risk_envelope.approved_qty_cap,
-                )
-                self._rust_engine.upsert_plan_item(
-                    _plan_item_to_rust_envelope(cur_item_pre),
-                    False,
-                )
-                self._rust_engine.drain_pending_mutations(64)
-            new_res = Decimal(
-                str(self._rust_engine.release_reservation(resolved_symbol, str(qty_dec)))
-            )
+            was_locked, prior_locked, new_res = self._unlock_and_release_in_rust(resolved_symbol, qty_dec)
             self._released_cap_by_symbol[resolved_symbol] = new_res
-            if resolved_symbol in self._items_by_symbol:
-                cur_item = self._items_by_symbol[resolved_symbol]
-                reverted_status = (
-                    "ARMED"
-                    if new_res == Decimal(0) and str(cur_item.status) == "TRIGGERED"
-                    else cur_item.status
-                )
-                self._items_by_symbol[resolved_symbol] = replace(
-                    cur_item, filled_qty=new_res, status=reverted_status
-                )
-            if resolved_symbol in self._runtime_items_by_symbol:
-                rt_item, _ = self._runtime_items_by_symbol[resolved_symbol]
-                reverted_status = (
-                    "ARMED"
-                    if new_res == Decimal(0) and str(rt_item.status) == "TRIGGERED"
-                    else rt_item.status
-                )
-                self._runtime_items_by_symbol[resolved_symbol] = (
-                    replace(rt_item, filled_qty=new_res, status=reverted_status),
-                    prior_locked_qty if was_cycle_locked else new_res,
-                )
+            _mirror_qty_across_item_maps(
+                self._items_by_symbol, self._runtime_items_by_symbol, resolved_symbol, new_res, _release_mirror_status
+            )
+            if was_locked and resolved_symbol in self._runtime_items_by_symbol:
+                self._runtime_items_by_symbol[resolved_symbol] = (self._runtime_items_by_symbol[resolved_symbol][0], prior_locked)
             pending = self._drain_rust_mutations(64)
-            if was_cycle_locked and resolved_symbol in self._items_by_symbol:
-                cur_item_post = self._items_by_symbol[resolved_symbol]
-                relock_qty = max(
-                    prior_locked_qty,
-                    new_res,
-                    cur_item_post.risk_envelope.approved_qty_cap,
-                )
-                self._rust_engine.upsert_plan_item(
-                    _plan_item_to_rust_envelope(
-                        replace(cur_item_post, filled_qty=relock_qty)
-                    ),
-                    True,
-                )
-                self._rust_engine.drain_pending_mutations(64)
+            if was_locked:
+                self._relock_closed_cycle_after_release(resolved_symbol, prior_locked, new_res)
         if pending:
             self._alerts.extend(pending)
             self._enqueue_writer_mutations(pending)
