@@ -129,12 +129,12 @@ class PlanGateDecision:
     plan_id: UUID | None = None
 
     @classmethod
-    def from_rust_decision(cls, d: RustPlanGateDecision) -> PlanGateDecision:
+    def from_rust_decision(cls, decision: RustPlanGateDecision) -> PlanGateDecision:
         return cls(
-            allowed=bool(d.allowed), reason=d.reason, is_exit_bypass=bool(d.is_exit_bypass),
-            derived_limit_price=Decimal(d.derived_limit_price) if d.derived_limit_price is not None else None,
-            item_id=UUID(d.item_id) if d.item_id is not None else None,
-            plan_id=UUID(d.plan_id) if d.plan_id is not None else None,
+            allowed=bool(decision.allowed), reason=decision.reason, is_exit_bypass=bool(decision.is_exit_bypass),
+            derived_limit_price=Decimal(decision.derived_limit_price) if decision.derived_limit_price is not None else None,
+            item_id=UUID(decision.item_id) if decision.item_id is not None else None,
+            plan_id=UUID(decision.plan_id) if decision.plan_id is not None else None,
         )
 
 
@@ -1282,40 +1282,23 @@ class InProcessPlanGate:
             if listener in self._plan_sync_listeners:
                 self._plan_sync_listeners.remove(listener)
 
-    def set_symbol_borrow_eligibility(
-        self, symbol: str, *, shortable: bool, easy_to_borrow: bool
-    ) -> None:
+    def set_symbol_borrow_eligibility(self, symbol: str, *, shortable: bool, easy_to_borrow: bool) -> None:
         """Configures O(1) short-borrow eligibility directly in `RustPlanGateEngine`."""
-        self._rust_engine.set_symbol_borrow_eligibility(
-            str(symbol or "").split(".", 1)[0].strip().upper(),
-            bool(shortable),
-            bool(easy_to_borrow),
-        )
+        norm_sym = str(symbol or "").split(".", 1)[0].strip().upper()
+        self._rust_engine.set_symbol_borrow_eligibility(norm_sym, bool(shortable), bool(easy_to_borrow))
 
     def apply_borrow_eligibility(self, update: BorrowEligibilityUpdate) -> None:
         """Applies a typed `BorrowEligibilityUpdate` via `EntryGuardSink`."""
-        self.set_symbol_borrow_eligibility(
-            update.symbol, shortable=update.shortable, easy_to_borrow=update.easy_to_borrow
-        )
+        self.set_symbol_borrow_eligibility(update.symbol, shortable=update.shortable, easy_to_borrow=update.easy_to_borrow)
 
-    def set_pdt_account_state(
-        self,
-        *,
-        is_pattern_day_trader: bool = False,
-        day_trade_count: int = 0,
-        equity_above_pdt_floor: bool = True,
-    ) -> None:
+    def set_pdt_account_state(self, *, is_pattern_day_trader: bool = False, day_trade_count: int = 0, equity_above_pdt_floor: bool = True) -> None:
         """Configures O(1) FINRA PDT round-trip guard state directly in `RustPlanGateEngine`."""
         eff_count = max(3, int(day_trade_count)) if is_pattern_day_trader else int(day_trade_count)
         self._rust_engine.set_pdt_account_state(eff_count, bool(equity_above_pdt_floor))
 
     def apply_pdt_account_state(self, update: PdtAccountStateUpdate) -> None:
         """Applies a typed `PdtAccountStateUpdate` via `EntryGuardSink`."""
-        self.set_pdt_account_state(
-            is_pattern_day_trader=update.is_pattern_day_trader,
-            day_trade_count=update.day_trade_count,
-            equity_above_pdt_floor=update.equity_above_pdt_floor,
-        )
+        self.set_pdt_account_state(is_pattern_day_trader=update.is_pattern_day_trader, day_trade_count=update.day_trade_count, equity_above_pdt_floor=update.equity_above_pdt_floor)
 
     def as_pre_trade_risk_gate(self) -> Any:
         """Returns the PyO3 `PyPreTradeRiskGateHandle` wired into Nautilus `RiskEngine::execute`."""
@@ -1366,41 +1349,19 @@ class InProcessPlanGate:
         self._on_mutations_emitted(pending)
         return len(pending)
 
-    def reconcile_terminal_order(
-        self,
-        client_order_id: str,
-        symbol: str,
-        filled_qty: Decimal | float | str,
-    ) -> Decimal:
+    def reconcile_terminal_order(self, client_order_id: str, symbol: str, filled_qty: Decimal | float | str) -> Decimal:
         """Idempotently reconciles a terminal entry order in `RustPlanGateEngine` and flushes mutations."""
         norm_sym = str(symbol or "").split(".", 1)[0].strip().upper()
         qty_dec = max(Decimal(0), _to_decimal(filled_qty, "filled_qty"))
-        updated = Decimal(
-            str(
-                self._rust_engine.reconcile_terminal_order(
-                    str(client_order_id), norm_sym, str(qty_dec)
-                )
-            )
-        )
+        updated = Decimal(str(self._rust_engine.reconcile_terminal_order(str(client_order_id), norm_sym, str(qty_dec))))
         self.flush_rust_mutations()
         return updated
 
-    def reconcile_order_updated(
-        self,
-        client_order_id: str,
-        symbol: str,
-        new_qty: Decimal | float | str,
-    ) -> Decimal:
+    def reconcile_order_updated(self, client_order_id: str, symbol: str, new_qty: Decimal | float | str) -> Decimal:
         """Reconciles a venue-confirmed order quantity reduction in `RustPlanGateEngine`."""
         norm_sym = str(symbol or "").split(".", 1)[0].strip().upper()
         qty_dec = max(Decimal(0), _to_decimal(new_qty, "new_qty"))
-        updated = Decimal(
-            str(
-                self._rust_engine.reconcile_order_updated(
-                    str(client_order_id), norm_sym, str(qty_dec)
-                )
-            )
-        )
+        updated = Decimal(str(self._rust_engine.reconcile_order_updated(str(client_order_id), norm_sym, str(qty_dec))))
         self.flush_rust_mutations()
         return updated
 
@@ -1450,22 +1411,13 @@ class InProcessPlanGate:
             if norm_sym in self._runtime_items_by_symbol:
                 _, rt_res = self._runtime_items_by_symbol[norm_sym]
                 self._runtime_items_by_symbol[norm_sym] = (expired_item, rt_res)
-            self._rust_engine.upsert_plan_item(
-                _plan_item_to_rust_envelope(expired_item),
-                True,
-            )
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(expired_item), True)
             return expired_item
 
     def upsert_plan_item(self, item: PlanItemContract) -> None:
         self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
 
-    def set_trading_date(
-        self,
-        trading_date: date,
-        *,
-        clear_runtime_items: bool = True,
-        sync: bool = True,
-    ) -> None:
+    def set_trading_date(self, trading_date: date, *, clear_runtime_items: bool = True, sync: bool = True) -> None:
         """Hot-reloads `trading_date` on `InProcessPlanGate` during daily rollover."""
         _ = sync
         self._trading_date = trading_date
@@ -1479,18 +1431,10 @@ class InProcessPlanGate:
                 self._reentry_cycle_counts.clear()
 
     def upsert_runtime_plan_item(
-        self,
-        item: PlanItemContract,
-        *,
-        reserved_qty: Decimal | None = None,
-        preserve_higher_reservation: bool = False,
+        self, item: PlanItemContract, *, reserved_qty: Decimal | None = None, preserve_higher_reservation: bool = False
     ) -> None:
         """Upserts an in-memory runtime `PlanItemContract` into `RustPlanGateEngine`."""
-        adjusted_item = (
-            replace(item, filled_qty=reserved_qty)
-            if reserved_qty is not None
-            else item
-        )
+        adjusted_item = replace(item, filled_qty=reserved_qty) if reserved_qty is not None else item
         norm_sym = adjusted_item.symbol
         with self._sync_lock:
             self._evicted_runtime_item_ids.discard(str(adjusted_item.item_id))
@@ -1540,38 +1484,23 @@ class InProcessPlanGate:
     @property
     def entry_freeze(self) -> bool:
         with self._freeze_lock:
-            return bool(
-                self._rust_engine.entry_freeze
-                or self._monotonic_freeze_latched
-                or self._config_freeze_reason
-                or self._pg_entry_freeze_active
-            )
+            return bool(self._rust_engine.entry_freeze or self._monotonic_freeze_latched or self._config_freeze_reason or self._pg_entry_freeze_active)
 
     def entry_freeze_state(self) -> FreezeStateSnapshot:
         """Aggregate Rust, monotonic, config, PG, and availability state into an immutable snapshot."""
         with self._freeze_lock:
-            rust_frozen = bool(self._rust_engine.entry_freeze)
-            rust_reason = str(self._rust_engine.entry_freeze_reason or "").strip()
-            cfg_reason = self._config_freeze_reason.strip()
-            mono_latched = bool(self._monotonic_freeze_latched)
-            mono_reason = self._monotonic_freeze_reason.strip()
-            pg_active = bool(self._pg_entry_freeze_active)
-            backend_unavail = bool(self._rust_engine.backend_unavailable)
-            unavail_reason = self._backend_unavailable_reason.strip()
+            rust_frozen, rust_reason = bool(self._rust_engine.entry_freeze), str(self._rust_engine.entry_freeze_reason or "").strip()
+            cfg_reason, mono_latched = self._config_freeze_reason.strip(), bool(self._monotonic_freeze_latched)
+            mono_reason, pg_active = self._monotonic_freeze_reason.strip(), bool(self._pg_entry_freeze_active)
+            backend_unavail, unavail_reason = bool(self._rust_engine.backend_unavailable), self._backend_unavailable_reason.strip()
         effective_frozen = any((rust_frozen, mono_latched, bool(cfg_reason), pg_active, backend_unavail))
         probe_status = BackendProbeStatus.UNAVAILABLE if backend_unavail else BackendProbeStatus.AVAILABLE
-        reason = (
-            _resolve_freeze_reason((mono_reason, cfg_reason, rust_reason, unavail_reason), pg_active, backend_unavail)
-            if effective_frozen
-            else ""
-        )
+        reason = _resolve_freeze_reason((mono_reason, cfg_reason, rust_reason, unavail_reason), pg_active, backend_unavail) if effective_frozen else ""
         return FreezeStateSnapshot(
             probe_status=probe_status,
             freeze_state=FreezeState.FROZEN if effective_frozen else FreezeState.UNFROZEN,
             reason=reason,
-            monotonic_latched=(
-                FreezeLatchState.LATCHED if mono_latched else FreezeLatchState.UNLATCHED
-            ),
+            monotonic_latched=FreezeLatchState.LATCHED if mono_latched else FreezeLatchState.UNLATCHED,
             config_reason=cfg_reason,
         )
 
@@ -1607,40 +1536,25 @@ class InProcessPlanGate:
             self._monotonic_freeze_reason = reason_str
             self._db_freeze_persisted = False
             self._rust_engine.set_entry_freeze(True, reason_str)
-        mutation = {
-            "kind": "SET_ENTRY_FREEZE",
-            "active": True,
-            "reason": reason_str,
-            "updated_by": request.updated_by,
-            "alert_event_type": request.alert_event_type,
-        }
+        mutation = {"kind": "SET_ENTRY_FREEZE", "active": True, "reason": reason_str, "updated_by": request.updated_by, "alert_event_type": request.alert_event_type}
         self._alerts.append(mutation)
         self._on_mutations_emitted([mutation])
 
     def trigger_protective_oco_freeze(self, symbol: str, reason: str) -> None:
         """Triggered by `ProtectiveOcoMonitor` when an open position loses protective stop coverage."""
         norm_sym = str(symbol or "").strip().upper()
-        self.latch_entry_freeze(
-            FreezeLatchRequest(
-                reason=str(reason or f"PROTECTIVE_OCO_BREACH for {norm_sym}"),
-                updated_by=(
-                    f"nautilus:protective_oco_monitor:{norm_sym}"
-                    if norm_sym
-                    else "nautilus:protective_oco_monitor"
-                ),
-                alert_event_type="PROTECTIVE_OCO_BREACH",
-            )
-        )
+        self.latch_entry_freeze(FreezeLatchRequest(
+            reason=str(reason or f"PROTECTIVE_OCO_BREACH for {norm_sym}"),
+            updated_by=f"nautilus:protective_oco_monitor:{norm_sym}" if norm_sym else "nautilus:protective_oco_monitor",
+            alert_event_type="PROTECTIVE_OCO_BREACH",
+        ))
 
     def clear_freeze_latch(self, request: FreezeClearRequest) -> None:
         """Explicitly clears the monotonic freeze latch in memory."""
         with self._freeze_lock:
             self._clear_freeze_state_unlocked(request.reason)
 
-    def register_external_freeze_guard(
-        self,
-        guard_fn: Callable[[], str | None] | None,
-    ) -> None:
+    def register_external_freeze_guard(self, guard_fn: Callable[[], str | None] | None) -> None:
         """Registers a callback returning an active freeze reason that `sync_from_db()` must not clear."""
         with self._freeze_lock:
             self._external_freeze_guard_fn = guard_fn
@@ -1685,10 +1599,11 @@ class InProcessPlanGate:
         """Flushes pending mutations and runs registered close callbacks."""
         if getattr(self, "_close_callbacks", None):
             _run_close_callbacks(self._close_callbacks)
-        try:
-            self.flush_rust_mutations(1024)
-        except Exception as exc:
-            logger.warning("Flushing rust mutations on close failed: %s", exc)
+        if getattr(self, "_rust_engine", None) is not None:
+            try:
+                self.flush_rust_mutations(1024)
+            except Exception as exc:
+                logger.warning("Flushing rust mutations on close failed: %s", exc)
         self._oco_monitor = None
         if getattr(self, "_plan_sync_listeners", None):
             self._plan_sync_listeners.clear()
@@ -1790,12 +1705,7 @@ class InProcessPlanGate:
             self._alerts.extend(pending)
             self._on_mutations_emitted(pending)
 
-    def release_closed_position_capacity(
-        self,
-        symbol: UUID | str = "",
-        *,
-        item_id: UUID | str | None = None,
-    ) -> None:
+    def release_closed_position_capacity(self, symbol: UUID | str = "", *, item_id: UUID | str | None = None) -> None:
         """Releases closed-cycle entry reservation in multi-cycle backtest mode; locks single-cycle quota in live mode."""
         raw_sym = str(symbol or "").strip()
         norm_sym = raw_sym.split(".", 1)[0].strip().upper()
@@ -1809,22 +1719,12 @@ class InProcessPlanGate:
                 return
             if self._reentry_policy is ReentryPolicy.SINGLE_CYCLE:
                 self._closed_cycle_locked_symbols.add(norm_sym)
-                locked_qty = max(
-                    self.reserved_qty(norm_sym),
-                    item.filled_qty,
-                    item.risk_envelope.approved_qty_cap,
-                )
-                self.upsert_runtime_plan_item(
-                    item,
-                    reserved_qty=locked_qty,
-                    preserve_higher_reservation=True,
-                )
+                locked_qty = max(self.reserved_qty(norm_sym), item.filled_qty, item.risk_envelope.approved_qty_cap)
+                self.upsert_runtime_plan_item(item, reserved_qty=locked_qty, preserve_higher_reservation=True)
                 self._items_by_symbol[norm_sym] = item
                 self._rust_engine.drain_pending_mutations(64)
                 return
-
-            cur_res = self.reserved_qty(norm_sym)
-            if cur_res > Decimal(0):
+            if (cur_res := self.reserved_qty(norm_sym)) > Decimal(0):
                 self._rust_engine.release_reservation(norm_sym, str(cur_res))
                 self._rust_engine.drain_pending_mutations(64)
             orig_baseline = self._baseline_items_by_symbol.get(norm_sym, item)
@@ -1833,23 +1733,9 @@ class InProcessPlanGate:
             next_item_id = uuid5(orig_baseline.item_id, f"reentry-cycle-{cycle_idx}")
             self._symbol_by_item_id.pop(str(item.item_id), None)
             reverted_status = "ARMED" if str(item.status) == "TRIGGERED" else item.status
-            reset_item = replace(
-                item,
-                item_id=next_item_id,
-                filled_qty=Decimal(0),
-                status=reverted_status,
-            )
-            self.upsert_runtime_plan_item(
-                reset_item,
-                reserved_qty=Decimal(0),
-                preserve_higher_reservation=False,
-            )
-            self._baseline_items_by_symbol[norm_sym] = replace(
-                orig_baseline,
-                item_id=next_item_id,
-                filled_qty=Decimal(0),
-                status=reverted_status,
-            )
+            reset_item = replace(item, item_id=next_item_id, filled_qty=Decimal(0), status=reverted_status)
+            self.upsert_runtime_plan_item(reset_item, reserved_qty=Decimal(0), preserve_higher_reservation=False)
+            self._baseline_items_by_symbol[norm_sym] = replace(orig_baseline, item_id=next_item_id, filled_qty=Decimal(0), status=reverted_status)
             self._rust_engine.drain_pending_mutations(64)
 
 
@@ -1857,13 +1743,8 @@ class PostgresPlanGateBackend(InProcessPlanGate):
     """Live PostgreSQL `PlanGate` adapter inheriting `InProcessPlanGate` and composing `PostgresPlanGateSync`."""
 
     def __init__(
-        self,
-        dsn: str | None = None,
-        trading_date: date | None = None,
-        market: str = "US_EQUITY",
-        connect_timeout_secs: int = 3,
-        *,
-        config: PlanGateConfig | None = None,
+        self, dsn: str | None = None, trading_date: date | None = None, market: str = "US_EQUITY",
+        connect_timeout_secs: int = 3, *, config: PlanGateConfig | None = None,
     ) -> None:
         base_cfg = config or PlanGateConfig(trading_date=trading_date, market=market)
         eff_cfg = replace(
@@ -1876,12 +1757,7 @@ class PostgresPlanGateBackend(InProcessPlanGate):
         super().__init__(eff_cfg)
         self._pg_sync: PostgresPlanGateSync | None = PostgresPlanGateSync(
             self,
-            PostgresPlanGateSyncConfig(
-                dsn=self._dsn,
-                market=self._market,
-                trading_date=self._trading_date,
-                connect_timeout_secs=self._connect_timeout_secs,
-            ),
+            PostgresPlanGateSyncConfig(dsn=self._dsn, market=self._market, trading_date=self._trading_date, connect_timeout_secs=self._connect_timeout_secs),
         )
         self._pg_sync.start()
 
@@ -1941,11 +1817,14 @@ class PostgresPlanGateBackend(InProcessPlanGate):
     def set_config_freeze(self, reason: str | None) -> None:
         """Updates config-driven `ENTRY_FREEZE` and re-syncs PG state when clearing in live mode."""
         clean_reason = str(reason).strip() if reason is not None else ""
-        if not clean_reason and not self._monotonic_freeze_latched and self._pg_sync is not None:
+        if not clean_reason:
             with self._freeze_lock:
-                self._config_freeze_reason = ""
-            self.sync_from_db(policy=PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION)
-            return
+                should_sync = (not self._monotonic_freeze_latched) and (self._pg_sync is not None)
+                if should_sync:
+                    self._config_freeze_reason = ""
+            if should_sync:
+                self.sync_from_db(policy=PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION)
+                return
         super().set_config_freeze(reason)
 
     def flush(self, timeout_secs: float = 5.0) -> None:
