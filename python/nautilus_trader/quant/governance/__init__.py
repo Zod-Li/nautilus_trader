@@ -17,9 +17,14 @@ from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerSnapsh
 from nautilus_trader.quant.governance.async_pg_worker import TaggedAsyncPgTask
 from nautilus_trader.quant.governance.plan_gate_backend import ADMISSIBLE_ENTRY_ITEM_STATUSES
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.plan_gate_backend import PlanGateConfig
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
+from nautilus_trader.quant.governance.plan_gate_backend import PlanGateMutationKind
+from nautilus_trader.quant.governance.plan_gate_backend import PlanGateMutationRecord
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
+from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateSyncConfig
+from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
 from nautilus_trader.quant.governance.plan_gate_backend import _AsyncPlanGateDbWorker
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
@@ -62,14 +67,19 @@ __all__ = [
     "OrderTcaContextRegistry",
     "OrderTcaRecord",
     "PlanGateBackend",
+    "PlanGateConfig",
     "PlanGateDecision",
+    "PlanGateMutationKind",
+    "PlanGateMutationRecord",
     "PlanGateOrderRequest",
     "PostgresPlanGateBackend",
+    "PostgresPlanGateSyncConfig",
     "PostgresTelemetryActor",
     "PostgresTelemetryActorConfig",
     "ProtectiveOcoMonitor",
     "ProtectiveOrderCoverage",
     "QuoteSnapshot",
+    "ReentryPolicy",
     "ReleaseReservationRequest",
     "TaggedAsyncPgTask",
     "_AsyncPlanGateDbWorker",

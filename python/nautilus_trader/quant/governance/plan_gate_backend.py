@@ -18,6 +18,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 from typing import Callable
 from typing import Dict
@@ -61,6 +62,7 @@ from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import _to_decimal
 from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_item
+from nautilus_trader.quant.governance.async_pg_worker import TaggedAsyncPgTask
 
 
 register_uuid()
@@ -197,6 +199,226 @@ def _plan_item_to_rust_envelope(item: PlanItemContract) -> RustPlanItemEnvelope:
     ).with_quote_stale_ns(item.risk_envelope.quote_stale_ns)
 
 
+class ReentryPolicy(str, Enum):
+    """Intraday same-symbol reentry policy after position close."""
+
+    SINGLE_CYCLE = "SINGLE_CYCLE"
+    MULTI_CYCLE = "MULTI_CYCLE"
+
+
+class PlanGateMutationKind(str, Enum):
+    """Typed mutation kinds drained from `RustPlanGateEngine` or control requests."""
+
+    ORDER_ADMITTED = "ORDER_ADMITTED"
+    ORDER_DENIED = "ORDER_DENIED"
+    RELEASE_RESERVATION = "RELEASE_RESERVATION"
+    RECONCILE_RESERVATION = "RECONCILE_RESERVATION"
+    SET_ENTRY_FREEZE = "SET_ENTRY_FREEZE"
+
+
+def _str_val(raw: Mapping[str, object], key: str, default: str = "") -> str:
+    val = raw.get(key)
+    return str(val) if val is not None and val != "" else default
+
+
+def _opt_str(raw: Mapping[str, object], key: str) -> str | None:
+    val = raw.get(key)
+    return str(val) if val is not None else None
+
+
+def _dec_val(raw: Mapping[str, object], key: str) -> Decimal:
+    val = raw.get(key)
+    return Decimal("0" if val is None else str(val))
+
+
+@dataclass(frozen=True, slots=True)
+class PlanGateMutationRecord:
+    """Strongly-typed immutable write-behind mutation record for PostgreSQL."""
+
+    kind: PlanGateMutationKind
+    symbol: str = ""
+    client_order_id: str = ""
+    strategy_id: str = ""
+    instrument_id: str = ""
+    order_side: str = ""
+    quantity: Decimal = Decimal(0)
+    new_reserved_qty: Decimal = Decimal(0)
+    added_notional_usd: Decimal = Decimal(0)
+    released_notional_usd: Decimal = Decimal(0)
+    new_reserved_notional_usd: Decimal = Decimal(0)
+    item_id: str | None = None
+    plan_id: str | None = None
+    reason: str = ""
+    severity: str = "WARN"
+    freeze_state: FreezeState = FreezeState.FROZEN
+    updated_by: str = "nautilus:plan_gate"
+    alert_event_type: str = "PLAN_GATE_ENTRY_FREEZE"
+
+    @classmethod
+    def from_rust_payload(cls, raw: Mapping[str, object]) -> PlanGateMutationRecord:
+        """Parses and validates a PyO3 mutation mapping into `PlanGateMutationRecord`."""
+        kind = PlanGateMutationKind(_str_val(raw, "kind"))
+        freeze_state = FreezeState.FROZEN if bool(raw.get("active", True)) else FreezeState.UNFROZEN
+        return cls(
+            kind=kind,
+            symbol=_str_val(raw, "symbol"),
+            client_order_id=_str_val(raw, "client_order_id"),
+            strategy_id=_str_val(raw, "strategy_id"),
+            instrument_id=_str_val(raw, "instrument_id"),
+            order_side=_str_val(raw, "order_side"),
+            quantity=_dec_val(raw, "quantity"),
+            new_reserved_qty=_dec_val(raw, "new_reserved_qty"),
+            added_notional_usd=_dec_val(raw, "added_notional_usd"),
+            released_notional_usd=_dec_val(raw, "released_notional_usd"),
+            new_reserved_notional_usd=_dec_val(raw, "new_reserved_notional_usd"),
+            item_id=_opt_str(raw, "item_id"),
+            plan_id=_opt_str(raw, "plan_id"),
+            reason=_str_val(raw, "reason"),
+            severity=_str_val(raw, "severity", "WARN"),
+            freeze_state=freeze_state,
+            updated_by=_str_val(raw, "updated_by", "nautilus:plan_gate"),
+            alert_event_type=_str_val(raw, "alert_event_type", "PLAN_GATE_ENTRY_FREEZE"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PlanGateConfig:
+    """Immutable configuration for in-memory `InProcessPlanGate`."""
+
+    trading_date: date | None = None
+    market: str = "US_EQUITY"
+    plan_items: tuple[PlanItemContract, ...] = ()
+    initial_freeze_reason: str = ""
+    reentry_policy: ReentryPolicy = ReentryPolicy.SINGLE_CYCLE
+
+
+@dataclass(frozen=True, slots=True)
+class PostgresPlanGateSyncConfig:
+    """Immutable PostgreSQL sync configuration for `PostgresPlanGateSync`."""
+
+    dsn: str
+    market: str = "US_EQUITY"
+    trading_date: date | None = None
+    connect_timeout_secs: int = 3
+
+
+class PlanGateMutationApplier:
+    """Translates typed `PlanGateMutationRecord` values into `TaggedAsyncPgTask` SQL writers."""
+
+    def __init__(self, market: str, trading_date: date | None = None) -> None:
+        self._market = market
+        self._state_lock = threading.Lock()
+        self._trading_date = trading_date
+
+    def set_trading_date(self, trading_date: date | None) -> None:
+        with self._state_lock:
+            self._trading_date = trading_date
+
+    def build_tagged_task(self, record: PlanGateMutationRecord) -> TaggedAsyncPgTask:
+        tag = ""
+        if record.kind is PlanGateMutationKind.SET_ENTRY_FREEZE:
+            tag = "SET_ENTRY_FREEZE_ACTIVE" if record.freeze_state is FreezeState.FROZEN else "SET_ENTRY_FREEZE_INACTIVE"
+        return TaggedAsyncPgTask(task=lambda cur, rec=record: self._apply_record(cur, rec), tag=tag)
+
+    def _apply_record(self, cur: Any, rec: PlanGateMutationRecord) -> None:
+        handlers = {
+            PlanGateMutationKind.ORDER_ADMITTED: self._apply_order_admitted,
+            PlanGateMutationKind.ORDER_DENIED: self._apply_order_denied,
+            PlanGateMutationKind.RELEASE_RESERVATION: self._apply_release_reservation,
+            PlanGateMutationKind.RECONCILE_RESERVATION: self._apply_reconcile_reservation,
+            PlanGateMutationKind.SET_ENTRY_FREEZE: self._apply_set_entry_freeze,
+        }
+        handlers[rec.kind](cur, rec)
+
+    def _apply_order_admitted(self, cur: Any, rec: PlanGateMutationRecord) -> None:
+        cur.execute(
+            "UPDATE trading_plan_items SET filled_qty = %s, reserved_notional_usd = reserved_notional_usd + %s, "
+            "status = CASE WHEN status = 'ARMED' THEN 'TRIGGERED' ELSE status END, updated_at = NOW() "
+            "WHERE item_id = %s AND status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')",
+            (rec.new_reserved_qty, rec.added_notional_usd, rec.item_id),
+        )
+        payload = json.dumps({
+            "client_order_id": rec.client_order_id, "symbol": rec.symbol,
+            "quantity": str(rec.quantity), "reserved_qty_after": str(rec.new_reserved_qty),
+        })
+        cur.execute(
+            "INSERT INTO trading_plan_events (plan_id, item_id, event_type, actor, reason, payload) "
+            "VALUES (%s, (SELECT item_id FROM trading_plan_items WHERE item_id = %s), 'ORDER_ADMITTED', %s, %s, %s::jsonb)",
+            (rec.plan_id, rec.item_id, f"nautilus:plan_gate:{rec.strategy_id}", "Pre-trade PlanGate admission passed", payload),
+        )
+
+    def _apply_order_denied(self, cur: Any, rec: PlanGateMutationRecord) -> None:
+        payload = json.dumps({
+            "client_order_id": rec.client_order_id, "strategy_id": rec.strategy_id,
+            "instrument_id": rec.instrument_id, "symbol": rec.symbol, "quantity": str(rec.quantity),
+            "reason": rec.reason, "item_id": rec.item_id, "plan_id": rec.plan_id,
+        })
+        cur.execute(
+            "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
+            "VALUES ('PLAN_GATE_ORDER_DENIED', %s, 'nautilus:plan_gate', %s, %s, %s::jsonb, %s, 'PENDING')",
+            (rec.severity, f"PlanGate denied {rec.order_side} {rec.symbol}", rec.reason or "PLAN_GATE_DENIED", payload, f"plan_gate_deny:{rec.client_order_id}"),
+        )
+        if rec.plan_id and rec.item_id:
+            cur.execute(
+                "INSERT INTO trading_plan_events (plan_id, item_id, event_type, actor, reason, payload) "
+                "VALUES (%s, (SELECT item_id FROM trading_plan_items WHERE item_id = %s), 'ORDER_DENIED', %s, %s, %s::jsonb)",
+                (rec.plan_id, rec.item_id, f"nautilus:plan_gate:{rec.strategy_id}", rec.reason or "PLAN_GATE_DENIED", payload),
+            )
+
+    def _apply_release_reservation(self, cur: Any, rec: PlanGateMutationRecord) -> None:
+        with self._state_lock:
+            td = self._trading_date
+        if rec.item_id:
+            cur.execute(
+                "UPDATE trading_plan_items SET filled_qty = %s, "
+                "reserved_notional_usd = CASE WHEN %s = 0 THEN 0 ELSE GREATEST(0, COALESCE(reserved_notional_usd, 0) - %s) END, "
+                "status = CASE WHEN (GREATEST(0, COALESCE(filled_qty, 0) - %s) = 0 OR %s = 0) AND status = 'TRIGGERED' THEN 'ARMED' ELSE status END, "
+                "updated_at = NOW() WHERE item_id = %s AND status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')",
+                (rec.new_reserved_qty, rec.new_reserved_qty, rec.released_notional_usd, rec.quantity, rec.new_reserved_qty, rec.item_id),
+            )
+        elif td is not None:
+            cur.execute(
+                "UPDATE trading_plan_items i SET filled_qty = GREATEST(0, COALESCE(i.filled_qty, 0) - %s), "
+                "reserved_notional_usd = CASE WHEN GREATEST(0, COALESCE(i.filled_qty, 0) - %s) = 0 OR %s = 0 THEN 0 "
+                "ELSE GREATEST(0, COALESCE(i.reserved_notional_usd, 0) - %s) END, "
+                "status = CASE WHEN GREATEST(0, COALESCE(i.filled_qty, 0) - %s) = 0 AND i.status = 'TRIGGERED' THEN 'ARMED' ELSE i.status END, "
+                "updated_at = NOW() FROM trading_plans p WHERE p.plan_id = i.plan_id AND p.trading_date = %s "
+                "AND p.market = %s AND p.status = 'LOCKED' AND i.symbol = %s AND i.status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')",
+                (rec.quantity, rec.quantity, rec.new_reserved_qty, rec.released_notional_usd, rec.quantity, td, self._market, rec.symbol),
+            )
+
+    def _apply_reconcile_reservation(self, cur: Any, rec: PlanGateMutationRecord) -> None:
+        if rec.item_id:
+            cur.execute(
+                "UPDATE trading_plan_items SET filled_qty = %s, reserved_notional_usd = %s, updated_at = NOW() "
+                "WHERE item_id = %s AND status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')",
+                (rec.new_reserved_qty, rec.new_reserved_notional_usd, rec.item_id),
+            )
+
+    def _apply_set_entry_freeze(self, cur: Any, rec: PlanGateMutationRecord) -> None:
+        active_val = rec.freeze_state is FreezeState.FROZEN
+        reason_val = rec.reason
+        updated_by_val = rec.updated_by or "nautilus:plan_gate"
+        alert_type = rec.alert_event_type or "PLAN_GATE_ENTRY_FREEZE"
+        cur.execute(
+            "INSERT INTO system_flags (flag, active, reason, set_by, updated_at) VALUES ('ENTRY_FREEZE', %s, %s, %s, NOW()) "
+            "ON CONFLICT (flag) DO UPDATE SET active = EXCLUDED.active, reason = EXCLUDED.reason, set_by = EXCLUDED.set_by, updated_at = NOW()",
+            (active_val, reason_val, updated_by_val),
+        )
+        cur.execute(
+            "INSERT INTO system_flag_events (flag, active, reason, set_by, ts) VALUES ('ENTRY_FREEZE', %s, %s, %s, NOW())",
+            (active_val, reason_val, updated_by_val),
+        )
+        if active_val:
+            payload = json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_val, "updated_by": updated_by_val, "event_type": alert_type})
+            cur.execute(
+                "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
+                "VALUES (%s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s, 'PENDING')",
+                (alert_type, updated_by_val, f"PlanGate ENTRY_FREEZE activated ({updated_by_val})", reason_val or "ENTRY_FREEZE activated", payload, f"plan_gate_freeze:{updated_by_val}:{reason_val[:64]}"),
+            )
+
+
+
 class _AsyncPlanGateDbWorker:
     """Dedicated background write-behind worker holding a persistent PostgreSQL connection."""
 
@@ -236,6 +458,7 @@ class _AsyncPlanGateDbWorker:
         self._consecutive_failures: int = 0
         self._next_retry_monotonic: float = 0.0
         self._queue: queue.Queue[Dict[str, Any] | None] = queue.Queue()
+        self._applier = PlanGateMutationApplier(market, trading_date)
         self._write_conn: Any | None = None
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -252,6 +475,7 @@ class _AsyncPlanGateDbWorker:
     def set_trading_date(self, trading_date: date | None) -> None:
         with self._state_lock:
             self._trading_date = trading_date
+        self._applier.set_trading_date(trading_date)
 
     @property
     def has_failed_writes(self) -> bool:
@@ -405,7 +629,7 @@ class _AsyncPlanGateDbWorker:
             conn = self._ensure_conn()
             with conn, conn.cursor() as cur:
                 for mutation in combined:
-                    self._apply_mutation(cur, mutation)
+                    self._applier.build_tagged_task(PlanGateMutationRecord.from_rust_payload(mutation)).task(cur)
             with self._state_lock:
                 self._has_failed_writes = False
                 self._in_flight_count = 0
@@ -494,230 +718,6 @@ class _AsyncPlanGateDbWorker:
                     break
         finally:
             self._close_write_conn()
-
-    def _apply_mutation(self, cur: Any, mutation: Mapping[str, Any]) -> None:
-        kind = mutation.get("kind")
-        if kind == "ORDER_ADMITTED":
-            cur.execute(
-                """
-                UPDATE trading_plan_items
-                SET filled_qty = %s,
-                    reserved_notional_usd = reserved_notional_usd + %s,
-                    status = CASE WHEN status = 'ARMED' THEN 'TRIGGERED' ELSE status END,
-                    updated_at = NOW()
-                WHERE item_id = %s
-                  AND status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')
-                """,
-                (
-                    Decimal(str(mutation["new_reserved_qty"])),
-                    Decimal(str(mutation["added_notional_usd"])),
-                    mutation["item_id"],
-                ),
-            )
-            cur.execute(
-                """
-                INSERT INTO trading_plan_events (
-                    plan_id, item_id, event_type, actor, reason, payload
-                ) VALUES (
-                    %s, (SELECT item_id FROM trading_plan_items WHERE item_id = %s), 'ORDER_ADMITTED', %s, %s, %s::jsonb
-                )
-                """,
-                (
-                    mutation["plan_id"],
-                    mutation["item_id"],
-                    f"nautilus:plan_gate:{mutation['strategy_id']}",
-                    "Pre-trade PlanGate admission passed",
-                    json.dumps(
-                        {
-                            "client_order_id": mutation["client_order_id"],
-                            "symbol": mutation["symbol"],
-                            "quantity": mutation["quantity"],
-                            "reserved_qty_after": mutation["new_reserved_qty"],
-                        }
-                    ),
-                ),
-            )
-        elif kind == "ORDER_DENIED":
-            payload_dict = {
-                "client_order_id": mutation["client_order_id"],
-                "strategy_id": mutation["strategy_id"],
-                "instrument_id": mutation["instrument_id"],
-                "symbol": mutation["symbol"],
-                "quantity": mutation["quantity"],
-                "reason": mutation["reason"],
-                "item_id": mutation.get("item_id"),
-                "plan_id": mutation.get("plan_id"),
-            }
-            cur.execute(
-                """
-                INSERT INTO alert_outbox (
-                    event_type, severity, source, title, body, payload, dedup_key, status
-                ) VALUES (
-                    'PLAN_GATE_ORDER_DENIED', %s, 'nautilus:plan_gate', %s, %s, %s::jsonb, %s, 'PENDING'
-                )
-                """,
-                (
-                    mutation["severity"],
-                    f"PlanGate denied {mutation['order_side']} {mutation['symbol']}",
-                    mutation["reason"] or "PLAN_GATE_DENIED",
-                    json.dumps(payload_dict),
-                    f"plan_gate_deny:{mutation['client_order_id']}",
-                ),
-            )
-            if mutation.get("plan_id") and mutation.get("item_id"):
-                cur.execute(
-                    """
-                    INSERT INTO trading_plan_events (
-                        plan_id, item_id, event_type, actor, reason, payload
-                    ) VALUES (
-                        %s, (SELECT item_id FROM trading_plan_items WHERE item_id = %s), 'ORDER_DENIED', %s, %s, %s::jsonb
-                    )
-                    """,
-                    (
-                        mutation["plan_id"],
-                        mutation["item_id"],
-                        f"nautilus:plan_gate:{mutation['strategy_id']}",
-                        mutation["reason"] or "PLAN_GATE_DENIED",
-                        json.dumps(payload_dict),
-                    ),
-                )
-        elif kind == "RELEASE_RESERVATION":
-            item_id = mutation.get("item_id")
-            new_reserved = Decimal(str(mutation["new_reserved_qty"]))
-            qty_dec = Decimal(str(mutation.get("quantity", "0")))
-            released_notional = Decimal(str(mutation.get("released_notional_usd", "0")))
-            if item_id:
-                cur.execute(
-                    """
-                    UPDATE trading_plan_items
-                    SET filled_qty = %s,
-                        reserved_notional_usd = CASE
-                            WHEN %s = 0 THEN 0
-                            ELSE GREATEST(0, COALESCE(reserved_notional_usd, 0) - %s)
-                        END,
-                        status = CASE
-                            WHEN (GREATEST(0, COALESCE(filled_qty, 0) - %s) = 0 OR %s = 0) AND status = 'TRIGGERED' THEN 'ARMED'
-                            ELSE status
-                        END,
-                        updated_at = NOW()
-                    WHERE item_id = %s
-                      AND status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')
-                    """,
-                    (
-                        new_reserved,
-                        new_reserved,
-                        released_notional,
-                        qty_dec,
-                        new_reserved,
-                        item_id,
-                    ),
-                )
-            elif self._trading_date is not None:
-                cur.execute(
-                    """
-                    UPDATE trading_plan_items i
-                    SET filled_qty = GREATEST(0, COALESCE(i.filled_qty, 0) - %s),
-                        reserved_notional_usd = CASE
-                            WHEN GREATEST(0, COALESCE(i.filled_qty, 0) - %s) = 0 OR %s = 0 THEN 0
-                            ELSE GREATEST(0, COALESCE(i.reserved_notional_usd, 0) - %s)
-                        END,
-                        status = CASE
-                            WHEN GREATEST(0, COALESCE(i.filled_qty, 0) - %s) = 0 AND i.status = 'TRIGGERED' THEN 'ARMED'
-                            ELSE i.status
-                        END,
-                        updated_at = NOW()
-                    FROM trading_plans p
-                    WHERE p.plan_id = i.plan_id
-                      AND p.trading_date = %s
-                      AND p.market = %s
-                      AND p.status = 'LOCKED'
-                      AND i.symbol = %s
-                      AND i.status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')
-                    """,
-                    (
-                        qty_dec,
-                        qty_dec,
-                        new_reserved,
-                        released_notional,
-                        qty_dec,
-                        self._trading_date,
-                        self._market,
-                        mutation["symbol"],
-                    ),
-                )
-        elif kind == "RECONCILE_RESERVATION":
-            item_id = mutation.get("item_id")
-            new_reserved = Decimal(str(mutation["new_reserved_qty"]))
-            new_notional = Decimal(str(mutation.get("new_reserved_notional_usd", "0")))
-            if item_id:
-                cur.execute(
-                    """
-                    UPDATE trading_plan_items
-                    SET filled_qty = %s,
-                        reserved_notional_usd = %s,
-                        updated_at = NOW()
-                    WHERE item_id = %s
-                      AND status NOT IN ('FILLED', 'EXPIRED', 'CANCELLED', 'CLOSED')
-                    """,
-                    (new_reserved, new_notional, item_id),
-                )
-        elif kind == "SET_ENTRY_FREEZE":
-            active_val = bool(mutation.get("active", True))
-            reason_val = str(mutation.get("reason") or "")
-            updated_by_val = str(mutation.get("updated_by") or "nautilus:plan_gate")
-            alert_event_type = str(
-                mutation.get("alert_event_type") or "PLAN_GATE_ENTRY_FREEZE"
-            )
-            cur.execute(
-                """
-                INSERT INTO system_flags (
-                    flag, active, reason, set_by, updated_at
-                ) VALUES (
-                    'ENTRY_FREEZE', %s, %s, %s, NOW()
-                )
-                ON CONFLICT (flag) DO UPDATE SET
-                    active = EXCLUDED.active,
-                    reason = EXCLUDED.reason,
-                    set_by = EXCLUDED.set_by,
-                    updated_at = NOW()
-                """,
-                (active_val, reason_val, updated_by_val),
-            )
-            cur.execute(
-                """
-                INSERT INTO system_flag_events (
-                    flag, active, reason, set_by, ts
-                ) VALUES (
-                    'ENTRY_FREEZE', %s, %s, %s, NOW()
-                )
-                """,
-                (active_val, reason_val, updated_by_val),
-            )
-            if active_val:
-                alert_payload = {
-                    "flag": "ENTRY_FREEZE",
-                    "active": True,
-                    "reason": reason_val,
-                    "updated_by": updated_by_val,
-                    "event_type": alert_event_type,
-                }
-                cur.execute(
-                    """
-                    INSERT INTO alert_outbox (
-                        event_type, severity, source, title, body, payload, dedup_key, status
-                    ) VALUES (
-                        %s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s, 'PENDING'
-                    )
-                    """,
-                    (
-                        alert_event_type,
-                        updated_by_val,
-                        f"PlanGate ENTRY_FREEZE activated ({updated_by_val})",
-                        reason_val or "ENTRY_FREEZE activated",
-                        json.dumps(alert_payload),
-                        f"plan_gate_freeze:{updated_by_val}:{reason_val[:64]}",
-                    ),
-                )
 
 
 def _close_attr_handles(
