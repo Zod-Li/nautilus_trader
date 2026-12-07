@@ -25,6 +25,7 @@ from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.contracts.models import TriggerPolicy
 from nautilus_trader.quant.nodes.alpha_swing_events import ALPHA_SWING_CALIBRATION_LOOKBACK_BARS_15M
 from nautilus_trader.quant.nodes.alpha_swing_events import AlphaSwingEventPlan
+from nautilus_trader.quant.nodes.alpha_swing_events import MaterializedSwingEvent
 from nautilus_trader.quant.nodes.alpha_swing_events import materialize_15m_swing_events
 from nautilus_trader.quant.nodes.alpha_swing_gates import MAX_VERIFIED_ALPHA_EXPECTANCY_PCT
 
@@ -77,9 +78,10 @@ class AlphaSwingPanelHooks:
     finalize_summary: Callable[
         [list[object], list[object], AlphaSwingEventPlan, AlphaSwingRunOptions], object,
     ]
-    event_cls: type[object]
     all_bucket_keys: tuple[tuple[str, str], ...]
     can_parallelize: bool
+    # Wave 4 cleanup: evolution_engine/ops/regime_calibration/panel_persistence.py passes event_cls=ConditionalSwingEvent.
+    event_cls: Callable[..., object] = MaterializedSwingEvent
 
 
 def build_empty_cell_audit(bar_timeframe: str, reason: str) -> dict[str, object]:
@@ -140,17 +142,30 @@ def _materialize_panels(
     return bars_15m, raw_low_15m, bars_1d
 
 
+def _project_swing_events(
+    events: Sequence[MaterializedSwingEvent], event_cls: Callable[..., object],
+) -> tuple[object, ...]:
+    if event_cls is MaterializedSwingEvent:
+        return tuple(events)
+    return tuple(
+        event_cls(
+            symbol=ev.symbol, start_ns=ev.start_ns, end_ns=ev.end_ns,
+            horizon_sessions=ev.horizon_sessions, score=ev.score,
+            benchmark_return_pct=ev.benchmark_return_pct,
+        )
+        for ev in events
+    )
+
+
 def _prepare_single_bucket_task(
-    hooks: AlphaSwingPanelHooks,
-    bucket_key: tuple[str, str],
-    event_plan: AlphaSwingEventPlan,
+    hooks: AlphaSwingPanelHooks, bucket_key: tuple[str, str], event_plan: AlphaSwingEventPlan,
     bar_bundle: tuple[dict[str, list[Bar]], dict[str, dict[object, float]], dict[str, list[Bar]]],
     options: AlphaSwingRunOptions,
 ) -> tuple[dict[str, object] | None, tuple[object, dict[str, object]] | None]:
     bars_15m, raw_low_15m, bars_1d = bar_bundle
     vb_s, lb_s = bucket_key
     daily_evs = event_plan.events_by_bucket.get((vb_s, lb_s), ())
-    cond_evs = materialize_15m_swing_events(daily_evs, bars_15m, hooks.event_cls)
+    cond_evs = _project_swing_events(materialize_15m_swing_events(daily_evs, bars_15m), hooks.event_cls)
     b_syms = sorted({ev.symbol for ev in cond_evs if ev.symbol in bars_15m})
     if not b_syms or not cond_evs:
         reason = f"EMPTY_ALPHA_SWING_EVENTS: 0 materialized 15m events in ({vb_s}, {lb_s})"
@@ -158,9 +173,7 @@ def _prepare_single_bucket_task(
         audit["archetype_id"] = StrategyArchetypeId.ALPHA_SWING_EXECUTION.value
         return None, (hooks.make_empty_result(vb_s, lb_s, audit), audit)
     payload = BucketTaskInput(
-        vol_bucket_str=vb_s,
-        liq_bucket_str=lb_s,
-        symbol_bars=_subset_mapping(bars_15m, b_syms),
+        vol_bucket_str=vb_s, liq_bucket_str=lb_s, symbol_bars=_subset_mapping(bars_15m, b_syms),
         raw_low_by_symbol_ts_ns=_subset_mapping(raw_low_15m, b_syms),
         bars_1d_by_symbol=_subset_mapping(bars_1d, b_syms) or None,
         conditional_events=tuple(cond_evs),

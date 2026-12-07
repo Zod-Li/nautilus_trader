@@ -101,6 +101,8 @@ from nautilus_trader.quant.nodes.alpha_swing_events import attach_verified_edge_
 from nautilus_trader.quant.nodes.alpha_swing_events import is_single_entry_window
 from nautilus_trader.quant.nodes.alpha_swing_events import normalize_equity_symbol
 from nautilus_trader.quant.nodes.alpha_swing_gates import AlphaSwingStressAccumulator
+from nautilus_trader.quant.nodes.alpha_swing_gates import SwingAggMetricsSummary
+from nautilus_trader.quant.nodes.alpha_swing_gates import SwingStressDecision
 from nautilus_trader.quant.nodes.alpha_swing_gates import (
     build_conditional_friction_and_delay_results,
 )
@@ -1920,6 +1922,25 @@ class StressExperimentResult:
         }
 
 
+def _to_swing_agg_summary(agg: IsomorphicBacktestMetrics) -> SwingAggMetricsSummary:
+    return SwingAggMetricsSummary(
+        net_pnl_usd=agg.net_pnl_usd, total_commissions_usd=agg.total_commissions_usd,
+        estimated_slippage_cost_usd=agg.estimated_slippage_cost_usd,
+        turnover_ratio=agg.turnover_ratio, starting_capital_usd=agg.starting_capital_usd,
+        max_single_trade_loss_usd=agg.max_single_trade_loss_usd,
+    )
+
+
+def _materialize_stress_result(
+    decision: SwingStressDecision, metrics: IsomorphicBacktestMetrics,
+) -> StressExperimentResult:
+    return StressExperimentResult(
+        experiment_name=decision.experiment_name, passed=decision.passed, metrics=metrics,
+        threshold_description=decision.threshold_description,
+        observed_value=decision.observed_value, reason=decision.reason,
+    )
+
+
 MAX_LIMIT_COLLAR_MISSED_FILL_RATE: float = 0.35
 
 
@@ -3566,91 +3587,52 @@ class StressFalsifier:
                 else f"{seed_item.symbol}+POOLED({len(items_cache)})"
             )
             baseline_agg = _build_agg_metrics(
-                sym_label=sym_label,
-                event_pnls=base_pnls,
-                event_gross_pnls=base_gross_pnls,
-                event_commissions=base_comms,
-                event_slippages=base_slips,
-                event_orders=base_orders,
-                event_fills=base_fills,
-                event_denied=base_denied,
-                event_positions=base_pos,
-                event_wins=base_wins,
-                event_losses=base_losses,
-                event_worst_loss=base_worst_loss,
-                event_traded_notional=base_notional,
-                event_admitted=base_admitted,
-                event_gate_denied=base_gate_denied,
-                event_gross_win_sum=base_gwin,
+                sym_label=sym_label, event_pnls=base_pnls, event_gross_pnls=base_gross_pnls,
+                event_commissions=base_comms, event_slippages=base_slips, event_orders=base_orders,
+                event_fills=base_fills, event_denied=base_denied, event_positions=base_pos,
+                event_wins=base_wins, event_losses=base_losses, event_worst_loss=base_worst_loss,
+                event_traded_notional=base_notional, event_admitted=base_admitted,
+                event_gate_denied=base_gate_denied, event_gross_win_sum=base_gwin,
                 event_gross_loss_sum=base_gloss,
             )
             fric_agg = _build_agg_metrics(
-                sym_label=sym_label,
-                event_pnls=fric_pnls,
-                event_gross_pnls=fric_gross_pnls,
-                event_commissions=fric_comms,
-                event_slippages=fric_slips,
-                event_orders=fric_orders,
-                event_fills=fric_fills,
-                event_denied=fric_denied,
-                event_positions=fric_pos,
-                event_wins=fric_wins,
-                event_losses=fric_losses,
-                event_worst_loss=fric_worst_loss,
-                event_traded_notional=fric_notional,
-                event_admitted=fric_admitted,
-                event_gate_denied=fric_gate_denied,
-                event_gross_win_sum=fric_gwin,
+                sym_label=sym_label, event_pnls=fric_pnls, event_gross_pnls=fric_gross_pnls,
+                event_commissions=fric_comms, event_slippages=fric_slips, event_orders=fric_orders,
+                event_fills=fric_fills, event_denied=fric_denied, event_positions=fric_pos,
+                event_wins=fric_wins, event_losses=fric_losses, event_worst_loss=fric_worst_loss,
+                event_traded_notional=fric_notional, event_admitted=fric_admitted,
+                event_gate_denied=fric_gate_denied, event_gross_win_sum=fric_gwin,
                 event_gross_loss_sum=fric_gloss,
             )
             delay_agg = _build_agg_metrics(
-                sym_label=sym_label,
-                event_pnls=delay_pnls,
-                event_gross_pnls=delay_gross_pnls,
-                event_commissions=delay_comms,
-                event_slippages=delay_slips,
-                event_orders=delay_orders,
-                event_fills=delay_fills,
-                event_denied=delay_denied,
-                event_positions=delay_pos,
-                event_wins=delay_wins,
-                event_losses=delay_losses,
-                event_worst_loss=delay_worst_loss,
-                event_traded_notional=delay_notional,
-                event_admitted=delay_admitted,
-                event_gate_denied=delay_gate_denied,
-                event_gross_win_sum=delay_gwin,
+                sym_label=sym_label, event_pnls=delay_pnls, event_gross_pnls=delay_gross_pnls,
+                event_commissions=delay_comms, event_slippages=delay_slips, event_orders=delay_orders,
+                event_fills=delay_fills, event_denied=delay_denied, event_positions=delay_pos,
+                event_wins=delay_wins, event_losses=delay_losses, event_worst_loss=delay_worst_loss,
+                event_traded_notional=delay_notional, event_admitted=delay_admitted,
+                event_gate_denied=delay_gate_denied, event_gross_win_sum=delay_gwin,
                 event_gross_loss_sum=delay_gloss,
             )
             gap_agg = _build_agg_metrics(
-                sym_label=sym_label,
-                event_pnls=gap_pnls,
-                event_gross_pnls=gap_gross_pnls,
-                event_commissions=gap_comms,
-                event_slippages=gap_slips,
-                event_orders=gap_orders,
-                event_fills=gap_fills,
-                event_denied=gap_denied,
-                event_positions=gap_pos,
-                event_wins=gap_wins,
-                event_losses=gap_losses,
-                event_worst_loss=gap_worst_loss,
-                event_traded_notional=gap_notional,
-                event_admitted=gap_admitted,
-                event_gate_denied=gap_gate_denied,
-                event_gross_win_sum=gap_gwin,
+                sym_label=sym_label, event_pnls=gap_pnls, event_gross_pnls=gap_gross_pnls,
+                event_commissions=gap_comms, event_slippages=gap_slips, event_orders=gap_orders,
+                event_fills=gap_fills, event_denied=gap_denied, event_positions=gap_pos,
+                event_wins=gap_wins, event_losses=gap_losses, event_worst_loss=gap_worst_loss,
+                event_traded_notional=gap_notional, event_admitted=gap_admitted,
+                event_gate_denied=gap_gate_denied, event_gross_win_sum=gap_gwin,
                 event_gross_loss_sum=gap_gloss,
             )
 
             eff_total_budget = max(1.0, total_budget)
             eff_single_budget = max(1.0, max_single_budget)
-            double_friction_result, signal_delay_result = build_conditional_friction_and_delay_results(
+            fric_dec, delay_dec = build_conditional_friction_and_delay_results(
                 alpha_swing_acc,
-                baseline_agg,
-                (fric_agg, delay_agg),
+                _to_swing_agg_summary(baseline_agg),
+                (_to_swing_agg_summary(fric_agg), _to_swing_agg_summary(delay_agg)),
                 (len(normalized_windows), fric_filled_events, delay_filled_events, eff_total_budget, eff_single_budget),
-                StressExperimentResult,
             )
+            double_friction_result = _materialize_stress_result(fric_dec, fric_agg)
+            signal_delay_result = _materialize_stress_result(delay_dec, delay_agg)
 
             observed_gap_loss = abs(min(0.0, gap_worst_loss))
             gap_passed = (

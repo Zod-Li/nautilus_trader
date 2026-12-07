@@ -14,7 +14,6 @@ import math
 import statistics
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from typing import Protocol
 
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
@@ -33,13 +32,27 @@ if TYPE_CHECKING:
 MAX_VERIFIED_ALPHA_EXPECTANCY_PCT: float = 0.50
 
 
-class _AggMetricsLike(Protocol):
+@dataclass(frozen=True, slots=True)
+class SwingAggMetricsSummary:
+    """Pure numeric aggregate performance projection value object for stress gates."""
+
     net_pnl_usd: float
     total_commissions_usd: float
     estimated_slippage_cost_usd: float
     turnover_ratio: float
     starting_capital_usd: float
     max_single_trade_loss_usd: float
+
+
+@dataclass(frozen=True, slots=True)
+class SwingStressDecision:
+    """Concrete conditional stress verdict value object (zero `result_cls` reflection)."""
+
+    experiment_name: str
+    passed: bool
+    threshold_description: str
+    observed_value: float
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,12 +218,10 @@ def evaluate_h0_conditional_viability(
     )
 
 
-def _build_double_friction_result[TResult](
-    fric_agg: _AggMetricsLike,
+def _build_double_friction_result(
     stats: AlphaSwingStressMetrics,
     edge_info: tuple[bool, float],
-    result_cls: type[TResult],
-) -> TResult:
+) -> SwingStressDecision:
     edge_ok, edge = edge_info
     edge_bps = edge * 10_000.0
     bench_ok, hurdle_r = _finite_benchmark_hurdle(stats.mean_benchmark_r)
@@ -242,23 +253,20 @@ def _build_double_friction_result[TResult](
     )
     obs = stats.rt_2x_friction_pct if math.isfinite(stats.rt_2x_friction_pct) else 1.0
     desc = f"rt_2x_friction_bps < {edge_bps:.1f}bps and mean_r_2x > {hurdle_r:.4f}"
-    return result_cls(  # type: ignore[call-arg]
+    return SwingStressDecision(
         experiment_name="double_friction_stress",
         passed=fric_ok,
-        metrics=fric_agg,
         threshold_description=desc,
         observed_value=obs,
         reason=reason,
     )
 
 
-def _build_signal_delay_result[TResult](
-    delay_agg: _AggMetricsLike,
+def _build_signal_delay_result(
     stats: AlphaSwingStressMetrics,
     max_missed_fill_rate: float,
     edge_info: tuple[bool, float],
-    result_cls: type[TResult],
-) -> TResult:
+) -> SwingStressDecision:
     edge_ok, edge = edge_info
     edge_bps = edge * 10_000.0
     delay_bps = (
@@ -284,10 +292,9 @@ def _build_signal_delay_result[TResult](
         f" miss={stats.delayed_miss_rate:.2%}, filled={stats.delay_filled_events}"
     )
     obs = stats.adverse_delay_drag_pct if math.isfinite(stats.adverse_delay_drag_pct) else 1.0
-    return result_cls(  # type: ignore[call-arg]
+    return SwingStressDecision(
         experiment_name="plus_one_bar_delay_stress",
         passed=delay_ok,
-        metrics=delay_agg,
         threshold_description=(
             f"delay_drag_bps < {edge_bps:.1f}bps and miss <= {max_missed_fill_rate:.2f}"
         ),
@@ -364,13 +371,12 @@ class AlphaSwingStressAccumulator:
         vals = [statistics.fmean(v) for v in by_day.values() if v]
         return float(statistics.fmean(vals)) if vals else 0.0
 
-    def build_stress_pair[TResult](
+    def build_stress_pair(
         self,
-        fric_agg: _AggMetricsLike,
-        delay_agg: _AggMetricsLike,
+        fric_agg: SwingAggMetricsSummary,
+        delay_agg: SwingAggMetricsSummary,
         counts: tuple[int, int, float],
-        result_cls: type[TResult],
-    ) -> tuple[TResult, TResult]:
+    ) -> tuple[SwingStressDecision, SwingStressDecision]:
         """Construct `ADR-0033` `double_friction_result` and `signal_delay_result`."""
         fric_filled, delay_filled, max_single_budget = counts
         comm = float(fric_agg.total_commissions_usd)
@@ -408,26 +414,23 @@ class AlphaSwingStressAccumulator:
         edge_ok = _is_valid_holdout_edge(self._verified_edge)
         edge_info = (edge_ok, float(self._verified_edge) if edge_ok else 0.0)
         return (
-            _build_double_friction_result(fric_agg, stats, edge_info, result_cls),
-            _build_signal_delay_result(
-                delay_agg, stats, self._max_missed_fill_rate, edge_info, result_cls,
-            ),
+            _build_double_friction_result(stats, edge_info),
+            _build_signal_delay_result(stats, self._max_missed_fill_rate, edge_info),
         )
 
 
-def build_conditional_friction_and_delay_results[TResult](
+def build_conditional_friction_and_delay_results(
     acc: AlphaSwingStressAccumulator | None,
-    baseline_agg: _AggMetricsLike,
-    stress_aggs: tuple[_AggMetricsLike, _AggMetricsLike],
+    baseline_agg: SwingAggMetricsSummary,
+    stress_aggs: tuple[SwingAggMetricsSummary, SwingAggMetricsSummary],
     counts: tuple[int, int, int, float, float],
-    result_cls: type[TResult],
-) -> tuple[TResult, TResult]:
+) -> tuple[SwingStressDecision, SwingStressDecision]:
     """Dispatch conditional 2x-friction & `+1 bar delay` evaluation (`ADR-0033` vs legacy)."""
     fric_agg, delay_agg = stress_aggs
     total_ev, fric_filled, delay_filled, eff_total_budget, eff_single_budget = counts
     if acc is not None:
         return acc.build_stress_pair(
-            fric_agg, delay_agg, (fric_filled, delay_filled, eff_single_budget), result_cls,
+            fric_agg, delay_agg, (fric_filled, delay_filled, eff_single_budget),
         )
     base_pnl, fric_pnl = float(baseline_agg.net_pnl_usd), float(fric_agg.net_pnl_usd)
     fric_ok = (
@@ -439,10 +442,9 @@ def build_conditional_friction_and_delay_results[TResult](
         else f"FAILED conditional 2x friction stress: net_pnl_usd={fric_pnl:.2f}"
         f" (filled_events={fric_filled})"
     )
-    double_friction = result_cls(  # type: ignore[call-arg]
+    double_friction = SwingStressDecision(
         experiment_name="double_friction_stress",
         passed=fric_ok,
-        metrics=fric_agg,
         threshold_description="conditional pooled net_pnl_usd > 0.0 under 2x fees + 2x slippage",
         observed_value=fric_pnl,
         reason=fric_reason,
@@ -461,10 +463,9 @@ def build_conditional_friction_and_delay_results[TResult](
         else f"FAILED conditional +1 bar delay stress: net_pnl_usd={delay_pnl:.2f}"
         f" (filled_events={delay_filled})"
     )
-    signal_delay = result_cls(  # type: ignore[call-arg]
+    signal_delay = SwingStressDecision(
         experiment_name="plus_one_bar_delay_stress",
         passed=delay_ok,
-        metrics=delay_agg,
         threshold_description=f"filled_events > 0 and net_pnl_usd >= {-eff_total_budget:.2f}",
         observed_value=delay_pnl,
         reason=delay_reason,

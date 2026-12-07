@@ -22,7 +22,6 @@ from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from typing import TYPE_CHECKING
-from typing import Protocol
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -81,10 +80,16 @@ _KNOWN_EQUITY_VENUES: frozenset[str] = frozenset(
 )
 
 
-class _TimedSwingEvent(Protocol):
+@dataclass(frozen=True, slots=True)
+class MaterializedSwingEvent:
+    """Immutable 15m RTH-bounded swing event value object."""
+
     symbol: str
     start_ns: int
     end_ns: int
+    horizon_sessions: int
+    score: float = 0.0
+    benchmark_return_pct: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,11 +510,10 @@ def _index_symbol_session_bounds(
     return sym_bounds
 
 
-def _resolve_single_daily_event[TEvent: _TimedSwingEvent](
+def _resolve_single_daily_event(
     ev: AlphaSwingDailyEvent,
     sym_bounds: Mapping[str, Mapping[date, tuple[int, int]]],
-    event_cls: type[TEvent],
-) -> TEvent | None:
+) -> MaterializedSwingEvent | None:
     d_map = sym_bounds.get(ev.symbol)
     if not d_map or ev.decision_date not in d_map:
         return None
@@ -520,7 +524,7 @@ def _resolve_single_daily_event[TEvent: _TimedSwingEvent](
     end_ns = d_map[max(end_dates)][1]
     if end_ns < start_ns:
         return None
-    return event_cls(  # type: ignore[call-arg]
+    return MaterializedSwingEvent(
         symbol=ev.symbol,
         start_ns=start_ns,
         end_ns=end_ns,
@@ -530,17 +534,16 @@ def _resolve_single_daily_event[TEvent: _TimedSwingEvent](
     )
 
 
-def materialize_15m_swing_events[TEvent: _TimedSwingEvent](
+def materialize_15m_swing_events(
     daily_events: Sequence[AlphaSwingDailyEvent],
     primary_bars_by_symbol: Mapping[str, Sequence[Bar]],
-    event_cls: type[TEvent],
-) -> list[TEvent]:
-    """Resolve `AlphaSwingDailyEvent` NY session dates onto exact `15m` bar bounds."""
+) -> list[MaterializedSwingEvent]:
+    """Resolve `AlphaSwingDailyEvent` NY session dates onto `MaterializedSwingEvent`."""
     sym_bounds = _index_symbol_session_bounds(primary_bars_by_symbol)
     resolved = [
         item
         for ev in daily_events
-        if (item := _resolve_single_daily_event(ev, sym_bounds, event_cls)) is not None
+        if (item := _resolve_single_daily_event(ev, sym_bounds)) is not None
     ]
     resolved.sort(key=lambda item: (item.start_ns, item.symbol))
     return resolved
@@ -578,7 +581,7 @@ def anchor_single_entry_plan_item(
 
 def resolve_event_window_plan_item(
     base_item: PlanItemContract,
-    ev: _TimedSwingEvent,
+    ev: MaterializedSwingEvent,
     arch_id: StrategyArchetypeId,
     primary_step_ns: int,
     verified_edge: float | None = None,
