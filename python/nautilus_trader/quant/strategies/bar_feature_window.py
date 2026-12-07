@@ -150,9 +150,10 @@ def _positive_finite(raw: object) -> float | None:
 
 
 def _merge_attr_raw(bar: Bar, base_hi: float, base_lo: float) -> tuple[float, float]:
-    attr_rh, attr_rl = getattr(bar, "raw_high", None), getattr(bar, "raw_low", None)
-    rh = max(base_hi, float(attr_rh)) if attr_rh is not None else base_hi
-    rl = min(base_lo, float(attr_rl)) if attr_rl is not None else base_lo
+    attr_rh = _positive_finite(getattr(bar, "raw_high", None))
+    attr_rl = _positive_finite(getattr(bar, "raw_low", None))
+    rh = max(base_hi, attr_rh) if attr_rh is not None else base_hi
+    rl = (attr_rl if base_lo <= 0.0 else min(base_lo, attr_rl)) if attr_rl is not None else base_lo
     return rh, rl
 
 
@@ -448,6 +449,7 @@ class BarFeatureWindow:
     def _primary_raw_extremes(self, bar: Bar) -> tuple[float, float]:
         fb_hi = float(bar.high.as_double()) if hasattr(bar, "high") else (float(self._highs[-1]) if self._highs else 0.0)
         fb_lo = float(bar.low.as_double()) if hasattr(bar, "low") else (float(self._lows[-1]) if self._lows else 0.0)
+        fb_hi, fb_lo = _merge_attr_raw(bar, fb_hi, fb_lo)
         hi = float(self._raw_highs[-1]) if self._raw_highs else fb_hi
         lo = float(self._raw_lows[-1]) if self._raw_lows else fb_lo
         return hi, lo

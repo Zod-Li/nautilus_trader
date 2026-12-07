@@ -9,7 +9,6 @@ import time
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
-from datetime import date
 from datetime import datetime
 from decimal import ROUND_CEILING
 from decimal import ROUND_FLOOR
@@ -25,7 +24,6 @@ from typing import Tuple
 from zoneinfo import ZoneInfo
 
 from quant_kernel.contracts import empirical_rank_quantile
-from quant_kernel.contracts import rolling_atr
 
 from nautilus_trader.common import OrderFactory
 from nautilus_trader.model import AggregationSource
@@ -70,6 +68,11 @@ from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
 from nautilus_trader.quant.governance.tca_context import capture_top_of_book
+from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
+from nautilus_trader.quant.strategies.bar_feature_window import BarFeedPhase
+from nautilus_trader.quant.strategies.bar_feature_window import BarIngestionOutcome
+from nautilus_trader.quant.strategies.bar_feature_window import BarStreamKind
+from nautilus_trader.quant.strategies.bar_feature_window import DualTrackBarExtremes
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
@@ -648,42 +651,14 @@ class BaseArchetypeStrategy(Strategy):
         self._owner_thread_id: int = threading.get_ident()
         self._archetype_config = config
         self._risk_envelope: PlanRiskEnvelope | None = getattr(config, "_plan_risk_envelope", None)
-        self._highs: List[float] = []
-        self._lows: List[float] = []
-        self._raw_highs: List[float] = []
-        self._raw_lows: List[float] = []
-        self._cleaned_bar_extremes_by_ts_ns: Dict[int, Tuple[float, float]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
-        self._raw_bar_extremes_by_ts_ns: Dict[int, Tuple[float, float]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
-        self._closes: List[float] = []
-        self._volumes: List[float] = []
-        self._bar_ts_ns_window: List[int] = []
+        self._feature_window = BarFeatureWindow(config.entry_policy, config.stop_ratchet)
         self._trailing_stop_price: float | None = None
         self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
         self._telemetry_actor_ref: Any | None = None
-        self._last_bar_ts_ns: int = 0
-        self._last_exec_bar_ts_ns: int = 0
-        self._last_exec_close: float = 0.0
-        self._last_exec_high: float = 0.0
-        self._last_exec_low: float = 0.0
         self._peak_favorable_price: float | None = None
         self._armed_entry_signal: Dict[str, Any] | None = None
-        self._avwap_session_date: date | None = None
-        self._avwap_cum_pv: float = 0.0
-        self._avwap_cum_vol: float = 0.0
-        self._rth_cum_vol_date: date | None = None
-        self._rth_cum_vol_today: float = 0.0
-        self._rth_cum_vol_history_by_tod: Dict[int, List[float]] = {}
-        self._daily_ohlc_date: date | None = None
-        self._daily_cur_high: float = 0.0
-        self._daily_cur_low: float = 0.0
-        self._daily_cur_close: float = 0.0
-        self._completed_daily_highs: List[float] = []
-        self._completed_daily_lows: List[float] = []
-        self._completed_daily_closes: List[float] = []
-        self._last_tod_volume_quantile: float | None = None
         self._in_warmup: bool = False
-        self._warmup_bar_count: int = 0
         self._warmup_loader: Callable[[], Sequence[Bar]] | None = None
         self._exit_only_mode: bool = False
         self._thesis_invalidated: bool = False
@@ -779,12 +754,56 @@ class BaseArchetypeStrategy(Strategy):
         return self._risk_envelope
 
     @property
+    def feature_window(self) -> BarFeatureWindow:
+        return self._feature_window
+
+    @property
     def is_warmed_up(self) -> bool:
-        return len(self._closes) >= self._archetype_config.lookback_window
+        return self._feature_window.is_warmed_up
 
     @property
     def warmup_bar_count(self) -> int:
-        return self._warmup_bar_count
+        return self._feature_window.warmup_bar_count
+
+    @property
+    def _closes(self) -> Sequence[float]:
+        return self._feature_window.closes
+
+    @property
+    def _highs(self) -> Sequence[float]:
+        return self._feature_window.highs
+
+    @property
+    def _lows(self) -> Sequence[float]:
+        return self._feature_window.lows
+
+    @property
+    def _volumes(self) -> Sequence[float]:
+        return self._feature_window.volumes
+
+    @property
+    def _last_tod_volume_quantile(self) -> float | None:
+        return self._feature_window.last_tod_volume_quantile
+
+    @property
+    def _last_bar_ts_ns(self) -> int:
+        return self._feature_window.last_bar_ts_ns
+
+    @property
+    def _last_exec_bar_ts_ns(self) -> int:
+        return self._feature_window.last_exec_bar_ts_ns
+
+    @property
+    def _last_exec_close(self) -> float:
+        return self._feature_window.last_exec_close
+
+    @property
+    def _last_exec_high(self) -> float:
+        return self._feature_window.last_exec_high
+
+    @property
+    def _last_exec_low(self) -> float:
+        return self._feature_window.last_exec_low
 
     @property
     def exit_only_mode(self) -> bool:
@@ -812,22 +831,15 @@ class BaseArchetypeStrategy(Strategy):
                 1 if b.bar_type == self._archetype_config.bar_type else 0,
             ),
         )
-        fed_primary = 0
+        before_warmup = self._feature_window.warmup_bar_count
         prev_warmup = self._in_warmup
         self._in_warmup = True
         try:
             for b in sorted_bars:
-                prev_last_ts = self._last_bar_ts_ns
-                prev_len = len(self._closes)
                 self.on_bar(b)
-                if b.bar_type == self._archetype_config.bar_type and (
-                    self._last_bar_ts_ns > prev_last_ts or len(self._closes) > prev_len
-                ):
-                    fed_primary += 1
-                    self._warmup_bar_count += 1
         finally:
             self._in_warmup = prev_warmup
-        return fed_primary
+        return self._feature_window.warmup_bar_count - before_warmup
 
     def on_historical_data(self, data: Any) -> None:
         """Handles historical `Bar` callbacks from `request_bars` by routing through `warmup_historical_bars`."""
@@ -838,29 +850,9 @@ class BaseArchetypeStrategy(Strategy):
 
     def reset_rolling_windows(self) -> None:
         """Clears rolling bar and indicator windows when a flat strategy is re-warmed up."""
-        self._highs.clear()
-        self._lows.clear()
-        self._raw_highs.clear()
-        self._raw_lows.clear()
-        self._closes.clear()
-        self._volumes.clear()
-        self._bar_ts_ns_window.clear()
-        self._last_bar_ts_ns = 0
-        self._last_exec_bar_ts_ns = 0
-        self._last_exec_close = 0.0
-        self._last_exec_high = 0.0
-        self._last_exec_low = 0.0
+        self._feature_window.reset()
         self._peak_favorable_price = None
         self._armed_entry_signal = None
-        self._warmup_bar_count = 0
-        self._daily_ohlc_date = None
-        self._daily_cur_high = 0.0
-        self._daily_cur_low = 0.0
-        self._daily_cur_close = 0.0
-        self._completed_daily_highs.clear()
-        self._completed_daily_lows.clear()
-        self._completed_daily_closes.clear()
-        self._last_tod_volume_quantile = None
 
     def bind_dual_track_bar_extremes(
         self,
@@ -875,21 +867,12 @@ class BaseArchetypeStrategy(Strategy):
         while stop-loss triggers inspect un-smoothed `(raw_high, raw_low)` to preserve
         1:1 backtest-to-live isomorphism with broker `STOP_MARKET` execution.
         """
-        def _normalize_dt_key(raw_key: Any) -> Any:
-            if isinstance(raw_key, tuple) and len(raw_key) == 2:
-                return (str(raw_key[0]), int(raw_key[1]))
-            return int(raw_key)
-
-        cleaned_dict: Dict[Any, Tuple[float, float]] = {}
-        if cleaned_by_ts_ns:
-            for k, v in cleaned_by_ts_ns.items():
-                cleaned_dict[_normalize_dt_key(k)] = (float(v[0]), float(v[1]))
-        raw_dict: Dict[Any, Tuple[float, float]] = {}
-        if raw_by_ts_ns:
-            for k, v in raw_by_ts_ns.items():
-                raw_dict[_normalize_dt_key(k)] = (float(v[0]), float(v[1]))
-        self._cleaned_bar_extremes_by_ts_ns = cleaned_dict
-        self._raw_bar_extremes_by_ts_ns = raw_dict
+        self._feature_window.bind_dual_track_extremes(
+            DualTrackBarExtremes(
+                cleaned_by_key=cleaned_by_ts_ns or {},
+                raw_by_key=raw_by_ts_ns or {},
+            )
+        )
 
     def _current_bar_raw_low(
         self,
@@ -1148,82 +1131,7 @@ class BaseArchetypeStrategy(Strategy):
     def _resolve_daily_atr_14(self, reference_price: float | None = None) -> float:
         """Resolves `daily_atr_14` from the locked plan contract, falling back causally only when bars are daily/weekly."""
         _ = reference_price
-        env = self._risk_envelope or getattr(
-            self._archetype_config, "_plan_risk_envelope", None
-        )
-        if env is not None and getattr(env, "daily_atr_14", None) is not None:
-            val = float(env.daily_atr_14)
-            if val > 0.0 and math.isfinite(val):
-                return val
-        cfg_atr = getattr(self._archetype_config, "_plan_daily_atr_14", None)
-        if cfg_atr is not None:
-            val = float(cfg_atr)
-            if val > 0.0 and math.isfinite(val):
-                return val
-        bar_tf = str(getattr(self._archetype_config, "bar_timeframe", "") or "").strip().lower()
-        n = len(self._closes)
-        if bar_tf in ("1d", "1w"):
-            if n >= 2:
-                slow_w = int(getattr(self._archetype_config, "slow_window", 0) or 0)
-                fast_w = int(getattr(self._archetype_config, "fast_window", 0) or 0)
-                base_w = slow_w if slow_w >= 2 else (fast_w if fast_w >= 2 else n)
-                atr_win = max(2, min(base_w, n))
-                causal_atr = rolling_atr(self._highs, self._lows, self._closes, atr_win)
-                if causal_atr > 0.0 and math.isfinite(causal_atr):
-                    return causal_atr
-            elif n == 1 and len(self._highs) >= 1 and len(self._lows) >= 1:
-                bar_range = max(0.0, float(self._highs[0]) - float(self._lows[0]))
-                if bar_range > 0.0 and math.isfinite(bar_range):
-                    return bar_range
-            return 0.0
-
-        # Priority 3a: Completed prior-day OHLC bars built causally as dates advance.
-        if len(self._completed_daily_closes) >= 2:
-            d_win = min(14, len(self._completed_daily_closes))
-            daily_causal = rolling_atr(
-                self._completed_daily_highs,
-                self._completed_daily_lows,
-                self._completed_daily_closes,
-                d_win,
-            )
-            if daily_causal > 0.0 and math.isfinite(daily_causal):
-                return daily_causal
-
-        # Priority 3b: Intraday causal ATR scaled by sqrt(RTH bars per trading day)
-        # derived strictly from bar_timeframe (e.g., for short <2-day backtests).
-        step_secs_map = {
-            "1m": 60.0,
-            "5m": 300.0,
-            "15m": 900.0,
-            "1h": 3600.0,
-            "4h": 14400.0,
-        }
-        step_secs = step_secs_map.get(bar_tf)
-        if step_secs is None or step_secs <= 0.0:
-            return 0.0
-        rth_bars_per_day = max(1.0, (6.5 * 3600.0) / step_secs)
-        scale = math.sqrt(rth_bars_per_day)
-        if n >= 3:
-            slow_w = int(getattr(self._archetype_config, "slow_window", 0) or 0)
-            fast_w = int(getattr(self._archetype_config, "fast_window", 0) or 0)
-            base_w = slow_w if slow_w >= 2 else (fast_w if fast_w >= 2 else n)
-            causal_atr = rolling_atr(
-                self._highs[:-1],
-                self._lows[:-1],
-                self._closes[:-1],
-                max(2, min(base_w, n - 1)),
-            )
-            if causal_atr > 0.0 and math.isfinite(causal_atr):
-                return causal_atr * scale
-        elif n == 2:
-            causal_atr = rolling_atr(self._highs, self._lows, self._closes, 2)
-            if causal_atr > 0.0 and math.isfinite(causal_atr):
-                return causal_atr * scale
-        elif n == 1 and len(self._highs) >= 1 and len(self._lows) >= 1:
-            bar_range = max(0.0, float(self._highs[0]) - float(self._lows[0]))
-            if bar_range > 0.0 and math.isfinite(bar_range):
-                return bar_range * scale
-        return 0.0
+        return self._feature_window.resolve_daily_atr_14()
 
     def _is_entry_past_valid_until(self, now_ts_ns: int | None = None) -> bool:
         env = self._risk_envelope or getattr(
@@ -1950,8 +1858,8 @@ class BaseArchetypeStrategy(Strategy):
         self._sync_engine_handles()
         if (
             self._warmup_loader is not None
-            and self._warmup_bar_count == 0
-            and len(self._closes) < self._archetype_config.lookback_window
+            and self._feature_window.warmup_bar_count == 0
+            and not self._feature_window.is_warmed_up
         ):
             loaded_bars = self._warmup_loader()
             if loaded_bars:
@@ -2323,27 +2231,10 @@ class BaseArchetypeStrategy(Strategy):
                 close_px,
             )
             return False
-        attr_rh = getattr(bar, "raw_high", None)
-        attr_rl = getattr(bar, "raw_low", None)
-        if attr_rh is not None:
-            rh_f = float(attr_rh)
-            if math.isfinite(rh_f) and rh_f > 0.0:
-                bar_high_val = max(bar_high_val, rh_f)
-        if attr_rl is not None:
-            rl_f = float(attr_rl)
-            if math.isfinite(rl_f) and rl_f > 0.0:
-                bar_low_val = min(bar_low_val, rl_f)
-        raw_high_px = self._current_bar_raw_high(
-            bar_high_val,
-            is_primary=is_primary_bar,
-            bar_ts_ns=bar_ts,
-            bar_type=getattr(bar, "bar_type", None),
-        )
-        raw_low_px = self._current_bar_raw_low(
-            bar_low_val,
-            is_primary=is_primary_bar,
-            bar_ts_ns=bar_ts,
-            bar_type=getattr(bar, "bar_type", None),
+        stream_kind = BarStreamKind.PRIMARY if is_primary_bar else BarStreamKind.EXECUTION
+        raw_high_px, raw_low_px = self._feature_window.current_raw_extremes(
+            bar,
+            stream_kind=stream_kind,
         )
 
         if bar_ts > 0 and self._is_owner_thread():
@@ -2460,9 +2351,7 @@ class BaseArchetypeStrategy(Strategy):
             self._avwap_cum_vol += eff_vol
 
     def _current_intraday_avwap(self) -> float:
-        if self._avwap_cum_vol > 0.0:
-            return self._avwap_cum_pv / self._avwap_cum_vol
-        return 0.0
+        return self._feature_window.current_intraday_avwap()
 
     def _update_rth_tod_volume(self, bar_ts_ns: int, vol_px: float) -> float | None:
         """Tracks rolling 20-day RTH cumulative volume at the same NY time-of-day and returns empirical quantile."""
@@ -2797,14 +2686,16 @@ class BaseArchetypeStrategy(Strategy):
         exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
         if bar.bar_type == self._archetype_config.bar_type:
             if hasattr(bar, "high") and hasattr(bar, "low") and hasattr(bar, "close"):
-                if not self._record_primary_bar(bar):
+                outcome = self._record_primary_bar(bar)
+                if outcome is not BarIngestionOutcome.APPENDED:
                     raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
                     raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
                     bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
                     if (
-                        not self._in_warmup
+                        outcome is BarIngestionOutcome.CORRECTED_EXISTING
+                        and not self._in_warmup
                         and bar_ts > 0
-                        and bar_ts == self._last_bar_ts_ns
+                        and bar_ts == self._feature_window.last_bar_ts_ns
                     ):
                         self._check_and_execute_take_profit_or_corrected_stop(
                             bar,
@@ -2812,15 +2703,6 @@ class BaseArchetypeStrategy(Strategy):
                             stop_reason_tag="CORRECTED_BAR_STOP_EXIT",
                         )
                     return
-                bar_ts = int(getattr(bar, "ts_event", 0) or getattr(bar, "ts_init", 0) or 0)
-                if exec_bar_type == self._archetype_config.bar_type:
-                    self._update_intraday_avwap(
-                        bar_ts,
-                        float(bar.high.as_double()),
-                        float(bar.low.as_double()),
-                        float(bar.close.as_double()),
-                        float(bar.volume.as_double()),
-                    )
                 if self._in_warmup:
                     self.evaluate_primary_bar(bar)
                     return
@@ -2851,38 +2733,11 @@ class BaseArchetypeStrategy(Strategy):
             return
 
         if exec_bar_type is not None and bar.bar_type == exec_bar_type:
+            if not self._feature_window.ingest_execution_bar(bar):
+                return
             raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
             raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
             bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
-            open_px = float(bar.open.as_double())
-            high_px = float(bar.high.as_double())
-            low_px = float(bar.low.as_double())
-            close_px = float(bar.close.as_double())
-            vol_px = float(bar.volume.as_double())
-            if (
-                not all(
-                    math.isfinite(p) and p > 0.0
-                    for p in (open_px, high_px, low_px, close_px)
-                )
-                or not (math.isfinite(vol_px) and vol_px >= 0.0)
-                or high_px < low_px
-            ):
-                logger.warning(
-                    "Ignoring malformed execution bar for %s: OHLC=(%s, %s, %s, %s), vol=%s",
-                    bar.bar_type,
-                    open_px,
-                    high_px,
-                    low_px,
-                    close_px,
-                    vol_px,
-                )
-                return
-            if bar_ts > 0:
-                self._last_exec_bar_ts_ns = bar_ts
-            self._last_exec_close = close_px
-            self._last_exec_high = high_px
-            self._last_exec_low = low_px
-            self._update_intraday_avwap(bar_ts, high_px, low_px, close_px, vol_px)
             if self._in_warmup:
                 return
             if self._is_owner_thread():
@@ -3047,156 +2902,17 @@ class BaseArchetypeStrategy(Strategy):
         finally:
             self._flushing_delayed_orders = prev_flushing
 
-    def _record_primary_bar(self, bar: Bar) -> bool:
+    def _record_primary_bar(self, bar: Bar) -> BarIngestionOutcome:
         self._sync_engine_handles()
         if not self._in_warmup and self._is_owner_thread():
             self._flush_cross_thread_orders()
-        raw_ts_event = int(getattr(bar, "ts_event", 0) or 0)
-        raw_ts_init = int(getattr(bar, "ts_init", 0) or 0)
-        bar_ts = raw_ts_event if raw_ts_event > 0 else raw_ts_init
-        bar_high = float(bar.high.as_double())
-        bar_low = float(bar.low.as_double())
-        dt_key = (str(bar.bar_type), bar_ts) if hasattr(bar, "bar_type") else None
-        cleaned_pair = (
-            self._cleaned_bar_extremes_by_ts_ns.get(dt_key)
-            if dt_key is not None
-            else None
-        )
-        if cleaned_pair is None:
-            cleaned_pair = self._cleaned_bar_extremes_by_ts_ns.get(bar_ts)
-        if cleaned_pair is not None:
-            cleaned_high, cleaned_low = float(cleaned_pair[0]), float(cleaned_pair[1])
-        else:
-            attr_ch = getattr(bar, "cleaned_high", None)
-            attr_cl = getattr(bar, "cleaned_low", None)
-            cleaned_high = float(attr_ch) if attr_ch is not None else bar_high
-            cleaned_low = float(attr_cl) if attr_cl is not None else bar_low
-
-        raw_pair = (
-            self._raw_bar_extremes_by_ts_ns.get(dt_key)
-            if dt_key is not None
-            else None
-        )
-        if raw_pair is None:
-            raw_pair = self._raw_bar_extremes_by_ts_ns.get(bar_ts)
-        if raw_pair is not None:
-            raw_high, raw_low = float(raw_pair[0]), float(raw_pair[1])
-        else:
-            attr_rh = getattr(bar, "raw_high", None)
-            attr_rl = getattr(bar, "raw_low", None)
-            raw_high = (
-                max(bar_high, float(attr_rh))
-                if attr_rh is not None
-                else max(bar_high, cleaned_high)
-            )
-            raw_low = (
-                min(bar_low, float(attr_rl))
-                if attr_rl is not None
-                else min(bar_low, cleaned_low)
-            )
-
-        bar_open = float(bar.open.as_double())
-        close_val = float(bar.close.as_double())
-        vol_val = float(bar.volume.as_double())
-        if (
-            not all(
-                math.isfinite(p) and p > 0.0
-                for p in (
-                    bar_open,
-                    bar_high,
-                    bar_low,
-                    close_val,
-                    cleaned_high,
-                    cleaned_low,
-                    raw_high,
-                    raw_low,
-                )
-            )
-            or not (math.isfinite(vol_val) and vol_val >= 0.0)
-            or bar_high < bar_low
-            or cleaned_high < cleaned_low
-            or raw_high < raw_low
-        ):
-            logger.warning(
-                "Ignoring malformed primary bar for %s: OHLC=(%s, %s, %s, %s), vol=%s",
-                bar.bar_type,
-                bar_open,
-                bar_high,
-                bar_low,
-                close_val,
-                vol_val,
-            )
-            return False
-
-        if bar_ts > 0 and self._last_bar_ts_ns > 0 and bar_ts <= self._last_bar_ts_ns:
-            if (
-                len(self._bar_ts_ns_window) == len(self._closes)
-                and bar_ts in self._bar_ts_ns_window
-            ):
-                rev_idx = (
-                    len(self._bar_ts_ns_window)
-                    - 1
-                    - self._bar_ts_ns_window[::-1].index(bar_ts)
-                )
-                self._highs[rev_idx] = cleaned_high
-                self._lows[rev_idx] = cleaned_low
-                self._raw_highs[rev_idx] = raw_high
-                self._raw_lows[rev_idx] = raw_low
-                self._closes[rev_idx] = close_val
-                self._volumes[rev_idx] = vol_val
-            return False
-        if bar_ts > 0:
-            self._last_bar_ts_ns = bar_ts
-            bar_ny_date = (
-                datetime.fromtimestamp(bar_ts / 1_000_000_000.0, tz=UTC)
-                .astimezone(ZoneInfo("America/New_York"))
-                .date()
-            )
-            if self._daily_ohlc_date is None:
-                self._daily_ohlc_date = bar_ny_date
-                self._daily_cur_high = cleaned_high
-                self._daily_cur_low = cleaned_low
-                self._daily_cur_close = close_val
-            elif bar_ny_date > self._daily_ohlc_date:
-                if self._daily_cur_close > 0.0:
-                    self._completed_daily_highs.append(self._daily_cur_high)
-                    self._completed_daily_lows.append(self._daily_cur_low)
-                    self._completed_daily_closes.append(self._daily_cur_close)
-                    if len(self._completed_daily_closes) > 60:
-                        del self._completed_daily_highs[:-60]
-                        del self._completed_daily_lows[:-60]
-                        del self._completed_daily_closes[:-60]
-                self._daily_ohlc_date = bar_ny_date
-                self._daily_cur_high = cleaned_high
-                self._daily_cur_low = cleaned_low
-                self._daily_cur_close = close_val
-            elif bar_ny_date == self._daily_ohlc_date:
-                self._daily_cur_high = max(self._daily_cur_high, cleaned_high)
-                self._daily_cur_low = min(self._daily_cur_low, cleaned_low)
-                self._daily_cur_close = close_val
-
-        self._highs.append(cleaned_high)
-        self._lows.append(cleaned_low)
-        self._raw_highs.append(raw_high)
-        self._raw_lows.append(raw_low)
-        self._closes.append(close_val)
-        self._volumes.append(vol_val)
-        self._bar_ts_ns_window.append(bar_ts)
-        self._last_tod_volume_quantile = self._update_rth_tod_volume(bar_ts, vol_val)
-        max_keep = max(self._archetype_config.lookback_window * 3, 120)
-        if len(self._closes) > max_keep:
-            del self._highs[:-max_keep]
-            del self._lows[:-max_keep]
-            del self._raw_highs[:-max_keep]
-            del self._raw_lows[:-max_keep]
-            del self._closes[:-max_keep]
-            del self._volumes[:-max_keep]
-            del self._bar_ts_ns_window[:-max_keep]
-        if not self._in_warmup:
+        phase = BarFeedPhase.WARMUP if self._in_warmup else BarFeedPhase.LIVE
+        outcome = self._feature_window.ingest_primary_bar(bar, feed_phase=phase)
+        if outcome is BarIngestionOutcome.APPENDED and not self._in_warmup:
             self._post_warmup_bar_seq += 1
             self._expire_stale_unfilled_entry_orders()
             self._flush_delayed_orders(bar)
-        return True
+        return outcome
 
     def _expire_stale_unfilled_entry_orders(
         self, now_ts_ns: int | None = None
@@ -4281,6 +3997,7 @@ class BaseArchetypeStrategy(Strategy):
         cfg.exec_algorithm_id = COLLARED_TWAP_EXEC_ALGORITHM_ID if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP else None
 
         self._risk_envelope = renewed_env
+        self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
         self._exit_only_mode = False
         self._thesis_invalidated = False
         self._pending_thesis_exit = False
