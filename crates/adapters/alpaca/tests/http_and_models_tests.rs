@@ -237,6 +237,13 @@ fn test_decimal_primitives_and_account_position_order_asset_parsing() {
     assert_eq!(acct_state.balances[0].total.as_decimal(), dec!(125000.75));
     assert_eq!(acct_state.balances[0].locked.as_decimal(), dec!(20000.25));
     assert_eq!(acct_state.balances[0].free.as_decimal(), dec!(105000.50));
+    let acct_info = acct_state
+        .info
+        .as_ref()
+        .expect("parse_account_state must populate AccountState.info");
+    assert_eq!(acct_info.get_bool("pattern_day_trader"), Some(false));
+    assert_eq!(acct_info.get_u64("daytrade_count"), Some(1));
+    assert_eq!(acct_info.get_str("equity"), Some("125000.75"));
 
     // 2. PositionStatusReport parsing (Long, Short, Flat)
     let account_id = AccountId::from("ALPACA-PA31415926");
@@ -1077,4 +1084,35 @@ async fn test_http_list_orders_paginated_and_list_open_orders_cursor_pagination(
     assert_eq!(open_orders.last().unwrap().id, "OPEN-ORD-511");
 
     server_handle.await.unwrap();
+}
+
+#[test]
+fn test_parse_account_state_populates_pdt_metadata_and_exact_equity_string() {
+    let ts_init = UnixNanos::from(1_700_000_000_000_000_000_u64);
+    let raw_pdt_account = r#"{
+        "id": "904837e3-3b76-47ec-b432-046db621571b",
+        "account_number": "PA77778888",
+        "status": "ACTIVE",
+        "currency": "USD",
+        "cash": "24999.50",
+        "equity": "24999.50",
+        "buying_power": "24999.50",
+        "initial_margin": "0.00",
+        "maintenance_margin": "0.00",
+        "pattern_day_trader": true,
+        "daytrade_count": 4,
+        "trading_blocked": false,
+        "account_blocked": false,
+        "created_at": "2026-01-15T14:30:00Z"
+    }"#;
+    let dto: AlpacaAccountResponse = serde_json::from_str(raw_pdt_account).unwrap();
+    let state = parse_account_state(&dto, ALPACA_VENUE, ts_init).unwrap();
+
+    let info = state
+        .info
+        .as_ref()
+        .expect("AccountState.info must be populated with PDT metadata");
+    assert_eq!(info.get_bool("pattern_day_trader"), Some(true));
+    assert_eq!(info.get_u64("daytrade_count"), Some(4));
+    assert_eq!(info.get_str("equity"), Some("24999.50"));
 }

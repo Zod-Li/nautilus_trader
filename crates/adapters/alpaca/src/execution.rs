@@ -4745,6 +4745,7 @@ mod tests {
             tracking: client.tracking.clone(),
             clock: client.clock,
             reconnecting: AtomicBool::new(false),
+            ws_fault_callback: None,
         };
 
         // Initial `on_ws_listening` without prior `on_ws_reconnecting` must not trigger reconciliation
@@ -5682,5 +5683,104 @@ mod tests {
 
         let _ = stop_tx.send(());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn test_alpaca_ws_fault_callback_dispatches_outside_tokio_runtime() {
+        use std::sync::mpsc;
+
+        let (tx, rx) = mpsc::channel::<(String, String)>();
+        let cb = crate::config::AlpacaWsFaultCallback(Arc::new(move |kind, reason| {
+            let _ = tx.send((kind.to_string(), reason.to_string()));
+        }));
+
+        cb.dispatch("ALPACA_WS_DISCONNECTED", "outside tokio runtime");
+        let (kind, reason) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected fault callback on std::thread outside Tokio runtime");
+        assert_eq!(kind, "ALPACA_WS_DISCONNECTED");
+        assert_eq!(reason, "outside tokio runtime");
+    }
+
+    #[tokio::test]
+    async fn test_alpaca_execution_ws_observer_dispatches_all_fault_kinds_nonblocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let recorded: Arc<parking_lot::Mutex<Vec<(String, String)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let recorded_cb = Arc::clone(&recorded);
+        let notify_cb = Arc::clone(&notify);
+
+        let cb = crate::config::AlpacaWsFaultCallback(Arc::new(move |kind, reason| {
+            recorded_cb.lock().push((kind.to_string(), reason.to_string()));
+            notify_cb.notify_waiters();
+        }));
+
+        let cred = AlpacaCredential::new_checked("PKTEST1234567890", "SKTEST9876543210").unwrap();
+        let cfg = AlpacaConfig::new_checked(
+            AlpacaEnvironment::Paper,
+            format!("http://{addr}"),
+            format!("ws://{addr}/v2/test"),
+            cred,
+            5,
+            1,
+            50,
+            200,
+            20,
+            ALPACA_VENUE,
+        )
+        .unwrap()
+        .with_ws_fault_callback(Some(cb));
+        assert!(cfg.ws_fault_callback.is_some());
+
+        let observer = {
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let (client, _rx) = build_test_client(&format!("http://{addr}"), cache);
+            AlpacaExecutionWsObserver {
+                http_client: Arc::clone(&client.http_client),
+                emitter: client.emitter.clone(),
+                tracking: client.tracking.clone(),
+                clock: client.clock,
+                reconnecting: AtomicBool::new(false),
+                ws_fault_callback: cfg.ws_fault_callback.clone(),
+            }
+        };
+
+        observer.on_ws_reconnecting(2);
+        observer.on_ws_auth_failed("invalid credentials");
+        observer.on_ws_disconnected("stream closed unexpectedly");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if recorded.lock().len() >= 3 {
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for non-blocking AlpacaWsFaultCallback dispatches");
+
+        let mut events = recorded.lock().clone();
+        events.sort();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    "ALPACA_WS_AUTH_FAILED".to_string(),
+                    "invalid credentials".to_string()
+                ),
+                (
+                    "ALPACA_WS_DISCONNECTED".to_string(),
+                    "stream closed unexpectedly".to_string()
+                ),
+                (
+                    "ALPACA_WS_RECONNECTING".to_string(),
+                    "Alpaca trade_updates reconnecting attempt 2".to_string()
+                ),
+            ]
+        );
     }
 }

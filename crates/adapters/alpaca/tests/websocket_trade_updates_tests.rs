@@ -69,6 +69,7 @@ struct RecordingLifecycleObserver {
     listening_streams: Mutex<Vec<Vec<String>>>,
     reconnect_attempts: Mutex<Vec<u32>>,
     auth_failures: Mutex<Vec<String>>,
+    disconnected_reasons: Mutex<Vec<String>>,
 }
 
 impl AlpacaWsLifecycleObserver for RecordingLifecycleObserver {
@@ -86,6 +87,10 @@ impl AlpacaWsLifecycleObserver for RecordingLifecycleObserver {
 
     fn on_ws_auth_failed(&self, reason: &str) {
         self.auth_failures.lock().push(reason.to_string());
+    }
+
+    fn on_ws_disconnected(&self, reason: &str) {
+        self.disconnected_reasons.lock().push(reason.to_string());
     }
 }
 
@@ -1081,6 +1086,10 @@ async fn test_ws_client_fail_closed_on_unauthorized_handshake() {
         *observer.auth_failures.lock(),
         vec!["invalid api credentials".to_string()]
     );
+    assert!(
+        observer.disconnected_reasons.lock().is_empty(),
+        "auth rejection must not trigger on_ws_disconnected"
+    );
     let _ = server_task.await;
 }
 
@@ -1248,6 +1257,141 @@ async fn test_ws_client_automatic_reconnect_resubscribes_and_resumes_stream() {
             .all_topics()
             .contains(&TRADE_UPDATES_STREAM.to_string())
     );
+
+    client.disconnect().await;
+    assert!(
+        observer.disconnected_reasons.lock().is_empty(),
+        "graceful disconnect() must not trigger on_ws_disconnected"
+    );
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn test_ws_client_unexpected_stream_exit_notifies_disconnected_and_fault_callback() {
+    use nautilus_alpaca::config::AlpacaWsFaultCallback;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local WS listener");
+    let addr = listener.local_addr().expect("local addr");
+    let ws_url = format!("ws://{addr}/v2/test");
+
+    let (send_trigger_tx, send_trigger_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let (tcp_stream, _) = listener.accept().await.expect("accept ws client");
+        let mut ws = accept_async(tcp_stream).await.expect("ws handshake");
+
+        let _auth_msg = ws.next().await;
+        ws.send(WsMessage::Text(
+            r#"{"stream":"authorization","data":{"status":"authorized","action":"authenticate"}}"#
+                .into(),
+        ))
+        .await
+        .expect("send authorized");
+
+        let _listen_msg = ws.next().await;
+        ws.send(WsMessage::Text(
+            r#"{"stream":"listening","data":{"streams":["trade_updates"]}}"#.into(),
+        ))
+        .await
+        .expect("send listening");
+
+        let _ = send_trigger_rx.await;
+        let ev = build_trade_update_json(
+            "new",
+            "v-drop-1",
+            "c-drop-1",
+            "AAPL",
+            "new",
+            "10",
+            "0",
+            None,
+            None,
+            None,
+            Some("0"),
+            None,
+        );
+        let _ = ws.send(WsMessage::Text(ev.into())).await;
+    });
+
+    #[derive(Debug)]
+    struct FaultForwardingObserver {
+        disconnected: Mutex<Vec<String>>,
+        notify: Arc<tokio::sync::Notify>,
+        cb: AlpacaWsFaultCallback,
+    }
+
+    impl AlpacaWsLifecycleObserver for FaultForwardingObserver {
+        fn on_ws_authenticated(&self) {}
+        fn on_ws_listening(&self, _streams: &[String]) {}
+        fn on_ws_reconnecting(&self, reconnect_count: u32) {
+            self.cb.dispatch(
+                "ALPACA_WS_RECONNECTING",
+                &format!("reconnect attempt {reconnect_count}"),
+            );
+        }
+        fn on_ws_auth_failed(&self, reason: &str) {
+            self.cb.dispatch("ALPACA_WS_AUTH_FAILED", reason);
+        }
+        fn on_ws_disconnected(&self, reason: &str) {
+            self.disconnected.lock().push(reason.to_string());
+            self.cb.dispatch("ALPACA_WS_DISCONNECTED", reason);
+            self.notify.notify_waiters();
+        }
+    }
+
+    let fault_events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fault_notify = Arc::new(tokio::sync::Notify::new());
+    let fault_events_cb = Arc::clone(&fault_events);
+    let fault_notify_cb = Arc::clone(&fault_notify);
+    let ws_fault_cb = AlpacaWsFaultCallback(Arc::new(move |kind, reason| {
+        fault_events_cb
+            .lock()
+            .push((kind.to_string(), reason.to_string()));
+        fault_notify_cb.notify_waiters();
+    }));
+
+    let obs = Arc::new(FaultForwardingObserver {
+        disconnected: Mutex::new(Vec::new()),
+        notify: Arc::clone(&fault_notify),
+        cb: ws_fault_cb.clone(),
+    });
+    let obs_dyn: Arc<dyn AlpacaWsLifecycleObserver> = obs.clone();
+    let config = make_ws_test_config(&ws_url).with_ws_fault_callback(Some(ws_fault_cb));
+    let mut client = AlpacaWsClient::new(
+        config,
+        AccountId::new("ALPACA-PA999"),
+        2,
+        0,
+        Some(obs_dyn),
+    )
+    .expect("create AlpacaWsClient");
+
+    let rx = client.connect().await.expect("connect AlpacaWsClient");
+    assert_eq!(client.session_state(), AlpacaWsSessionState::Listening);
+
+    // Drop the downstream receiver and trigger one more event so the reader loop terminates
+    // unexpectedly (`!graceful_disconnect && !auth_rejected`).
+    drop(rx);
+    let _ = send_trigger_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !fault_events.lock().is_empty() && !obs.disconnected.lock().is_empty() {
+                break;
+            }
+            fault_notify.notified().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for unexpected disconnect callback");
+
+    assert_eq!(client.session_state(), AlpacaWsSessionState::Disconnected);
+    assert_eq!(obs.disconnected.lock().len(), 1);
+    let events = fault_events.lock().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, "ALPACA_WS_DISCONNECTED");
+    assert!(events[0].1.contains("closed unexpectedly"));
 
     client.disconnect().await;
     let _ = server_task.await;
