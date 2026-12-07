@@ -4574,284 +4574,170 @@ class BaseArchetypeStrategy(Strategy):
     def on_order_modify_rejected(self, event: Any) -> None:
         self._stop_manager.on_order_modify_rejected(event)
 
-    def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        if not cid:
-            return
-        event_id = self._event_get(event, "event_id", None) or self._event_get(event, "id", None)
-        trade_id = self._event_get(event, "trade_id", None)
-        trade_id_str = (
-            str(trade_id).strip()
-            if trade_id is not None and str(trade_id).strip()
-            else ""
-        )
-        event_id_str = (
-            str(event_id).strip()
-            if event_id is not None and str(event_id).strip()
-            else ""
-        )
-        if trade_id_str:
-            fill_key: str | None = f"trade:{cid}:{trade_id_str}"
-        elif event_id_str:
-            fill_key = f"id:{event_id_str}"
-        else:
-            ev_ts_ns = int(self._event_get(event, "ts_event", 0) or 0)
-            if ev_ts_ns > 0:
-                ev_qty_s = str(self._event_get(event, "last_qty", "") or "")
-                ev_px_s = str(self._event_get(event, "last_px", "") or "")
-                fill_key = f"ts:{cid}:{ev_ts_ns}:{ev_qty_s}:{ev_px_s}"
-            else:
-                fill_key = None
-        if fill_key is not None:
-            if fill_key in self._processed_fill_keys:
-                return
-            self._processed_fill_keys.add(fill_key)
+    @staticmethod
+    def _build_fill_dedup_key(cid: str, event_id: Any, trade_id: Any, ts_ctx: tuple[int, str, str]) -> str | None:
+        trade_str = str(trade_id).strip() if trade_id is not None else ""
+        if trade_str:
+            return f"trade:{cid}:{trade_str}"
+        ev_str = str(event_id).strip() if event_id is not None else ""
+        if ev_str:
+            return f"id:{ev_str}"
+        ev_ts_ns, ev_qty_s, ev_px_s = ts_ctx
+        return f"ts:{cid}:{ev_ts_ns}:{ev_qty_s}:{ev_px_s}" if ev_ts_ns > 0 else None
 
+    def _deduplicate_fill_event(self, cid: str, event: Any) -> bool:
+        ev_id = self._event_get(event, "event_id", None) or self._event_get(event, "id", None)
+        ts_ctx = (
+            int(self._event_get(event, "ts_event", 0) or 0),
+            str(self._event_get(event, "last_qty", "") or ""),
+            str(self._event_get(event, "last_px", "") or ""),
+        )
+        fill_key = self._build_fill_dedup_key(cid, ev_id, self._event_get(event, "trade_id", None), ts_ctx)
+        if fill_key is None:
+            return False
+        if fill_key in self._processed_fill_keys:
+            return True
+        self._processed_fill_keys.add(fill_key)
+        return False
+
+    @staticmethod
+    def _is_cached_order_fully_filled(cached: Any) -> bool:
+        if bool(getattr(cached, "is_closed", False)):
+            return True
+        co_qty = _to_decimal(getattr(cached, "quantity", None), "0")
+        if co_qty <= Decimal(0):
+            return False
+        co_filled = _to_decimal(getattr(cached, "filled_qty", None), "0")
+        raw_leaves = getattr(cached, "leaves_qty", None)
+        co_leaves = _to_decimal(raw_leaves.as_decimal() if hasattr(raw_leaves, "as_decimal") else raw_leaves, "1") if raw_leaves is not None else max(Decimal(0), co_qty - co_filled)
+        return co_leaves <= Decimal(0) or co_filled >= co_qty
+
+    def _resolve_fill_completeness(self, cid: str, event: Any, is_partial_call: bool) -> tuple[FillCompleteness, Decimal | None]:
         leaves_obj = getattr(event, "leaves_qty", None)
-        leaves_dec = (
-            _to_decimal(
-                leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj,
-                "0",
-            )
-            if leaves_obj is not None
-            else None
-        )
-        cached_order_for_fill = self._lookup_order_in_cache(cid)
-        is_explicit_partial = (
-            _is_partial_call
-            or bool(self._event_get(event, "is_partial", False))
-            or str(self._event_get(event, "status", "") or "").strip().upper()
-            == "PARTIALLY_FILLED"
-        )
+        leaves_dec = _to_decimal(leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj, "0") if leaves_obj is not None else None
         if leaves_dec is not None:
-            is_fully_filled = leaves_dec <= Decimal(0)
-        elif cached_order_for_fill is not None:
-            co_qty = _to_decimal(getattr(cached_order_for_fill, "quantity", None), "0")
-            co_filled = _to_decimal(getattr(cached_order_for_fill, "filled_qty", None), "0")
-            co_leaves_raw = getattr(cached_order_for_fill, "leaves_qty", None)
-            co_leaves = (
-                _to_decimal(
-                    co_leaves_raw.as_decimal()
-                    if hasattr(co_leaves_raw, "as_decimal")
-                    else co_leaves_raw,
-                    "1",
-                )
-                if co_leaves_raw is not None
-                else max(Decimal(0), co_qty - co_filled)
-            )
-            is_fully_filled = bool(getattr(cached_order_for_fill, "is_closed", False)) or (
-                co_qty > Decimal(0) and (co_leaves <= Decimal(0) or co_filled >= co_qty)
-            )
-        elif is_explicit_partial:
-            is_fully_filled = False
+            is_full = leaves_dec <= Decimal(0)
+        elif (cached := self._lookup_order_in_cache(cid)) is not None:
+            is_full = self._is_cached_order_fully_filled(cached)
         else:
-            is_fully_filled = True
-        if is_fully_filled:
+            ev_status = str(self._event_get(event, "status", "") or "").strip().upper()
+            is_full = not (is_partial_call or bool(self._event_get(event, "is_partial", False)) or ev_status == "PARTIALLY_FILLED")
+        if is_full:
             self._filled_order_ids.add(cid)
+        return (FillCompleteness.FULL if is_full else FillCompleteness.PARTIAL), leaves_dec
 
-        last_qty = self._event_get(event, "last_qty", None)
-        if last_qty is None:
-            last_qty = self._event_get(event, "fill_qty", None) or self._event_get(
-                event, "quantity", None
-            )
-        fill_qty_dec = Decimal(0)
-        if last_qty is not None:
-            try:
-                fill_qty_dec = Decimal(str(last_qty.as_decimal()))
-            except Exception:
-                fill_qty_dec = _to_decimal(last_qty, "0")
+    def _resolve_fill_meta(self, cid: str, event: Any) -> tuple[str, OrderSide | None]:
+        tracked = self._order_side_by_cid.get(cid)
+        if tracked is None and "-E" in cid:
+            tracked = self._order_side_by_cid.get(cid.rsplit("-E", 1)[0])
+        if tracked is not None:
+            return tracked
+        ev_inst = self._event_get(event, "instrument_id", None) or self._archetype_config.instrument_id
+        ev_side_u = str(self._event_get(event, "order_side", "") or "").upper()
+        t_side = OrderSide.BUY if "BUY" in ev_side_u else (OrderSide.SELL if "SELL" in ev_side_u else None)
+        return str(ev_inst), t_side
 
-        if fill_qty_dec > Decimal(0):
-            tracked_meta = self._order_side_by_cid.get(cid)
-            if tracked_meta is None and "-E" in cid:
-                tracked_meta = self._order_side_by_cid.get(cid.rsplit("-E", 1)[0])
-            if tracked_meta is not None:
-                t_inst_key, t_side = tracked_meta
-            else:
-                ev_inst = self._event_get(event, "instrument_id", None) or self._archetype_config.instrument_id
-                t_inst_key = str(ev_inst)
-                ev_side = self._event_get(event, "order_side", None)
-                t_side = (
-                    OrderSide.BUY
-                    if "BUY" in str(ev_side or "").upper()
-                    else (
-                        OrderSide.SELL
-                        if "SELL" in str(ev_side or "").upper()
-                        else None
-                    )
-                )
-            if t_side is not None:
-                prev_signed = self._tracked_signed_qty_by_inst.get(t_inst_key, Decimal(0))
-                next_signed = (
-                    prev_signed + fill_qty_dec
-                    if t_side == OrderSide.BUY
-                    else prev_signed - fill_qty_dec
-                )
-                if next_signed == Decimal(0):
-                    self._tracked_signed_qty_by_inst.pop(t_inst_key, None)
-                    if t_inst_key == str(self._archetype_config.instrument_id):
-                        self._entry_filled_qty = 0.0
-                else:
-                    self._tracked_signed_qty_by_inst[t_inst_key] = next_signed
-                    if t_inst_key == str(self._archetype_config.instrument_id):
-                        self._entry_filled_qty = float(abs(next_signed))
+    def _apply_fill_position_delta(self, cid: str, event: Any) -> Decimal:
+        last_qty = self._event_get(event, "last_qty", None) or self._event_get(event, "fill_qty", None) or self._event_get(event, "quantity", None)
+        fill_qty_dec = _to_decimal(last_qty.as_decimal() if hasattr(last_qty, "as_decimal") else last_qty, "0")
+        if fill_qty_dec <= Decimal(0):
+            return fill_qty_dec
+        t_inst_key, t_side = self._resolve_fill_meta(cid, event)
+        if t_side is None:
+            return fill_qty_dec
+        prev_signed = self._tracked_signed_qty_by_inst.get(t_inst_key, Decimal(0))
+        next_signed = (prev_signed + fill_qty_dec) if t_side == OrderSide.BUY else (prev_signed - fill_qty_dec)
+        is_primary = t_inst_key == str(self._archetype_config.instrument_id)
+        if next_signed == Decimal(0):
+            self._tracked_signed_qty_by_inst.pop(t_inst_key, None)
+            if is_primary:
+                self._entry_filled_qty = 0.0
+        else:
+            self._tracked_signed_qty_by_inst[t_inst_key] = next_signed
+            if is_primary:
+                self._entry_filled_qty = float(abs(next_signed))
+        return fill_qty_dec
 
-        # 1. Check if this fill belongs to a pending Two-Phase Safe Exit stop order
-        if self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_FILLED, fill_qty=fill_qty_dec):
-            return
+    def _clear_flat_stop_fill_state(self, inst_key: str) -> None:
+        self._trailing_stop_price = None
+        self._peak_favorable_price = None
+        if inst_key == str(self._archetype_config.instrument_id):
+            self._tracked_signed_qty_by_inst.pop(inst_key, None)
+            self._entry_filled_qty = 0.0
+        if hasattr(self, "_anchor_target"):
+            self._anchor_target = None
+        if hasattr(self, "_entry_reference_price"):
+            self._entry_reference_price = None
 
-        # 2. Check if this fill is an active protective stop or exit order completing
-        for inst_key, stop_cids in list(self._active_protective_stops_by_inst.items()):
-            if cid in stop_cids:
-                ev_ts = int(getattr(event, "ts_event", 0) or getattr(event, "ts_init", 0) or 0)
-                self._last_stop_exit_ts_ns = max(self._last_stop_exit_ts_ns, ev_ts, self._last_bar_ts_ns)
-                stop_total = self._stop_qty_by_cid.get(cid, Decimal(0))
-                if stop_total <= Decimal(0) and cached_order_for_fill is not None:
-                    stop_total = _to_decimal(getattr(cached_order_for_fill, "quantity", None), "0")
-                stop_is_terminal = (
-                    is_fully_filled
-                    and (leaves_dec is None or leaves_dec <= Decimal(0))
-                    and (stop_total <= Decimal(0) or fill_qty_dec >= stop_total)
-                )
-                if stop_is_terminal:
-                    target_stop_inst = InstrumentId.from_str(inst_key)
-                    self._remove_tracked_stop_cid(cid, target_stop_inst)
-                    if abs(self._open_position_signed_qty(target_stop_inst)) <= Decimal(0):
-                        self._trailing_stop_price = None
-                        self._stop_price = None
-                        self._peak_favorable_price = None
-                        if inst_key == str(self._archetype_config.instrument_id):
-                            self._tracked_signed_qty_by_inst.pop(inst_key, None)
-                            self._entry_filled_qty = 0.0
-                        if hasattr(self, "_anchor_target"):
-                            self._anchor_target = None
-                        if hasattr(self, "_entry_reference_price"):
-                            self._entry_reference_price = None
-                elif leaves_dec is not None and leaves_dec > Decimal(0):
-                    self._stop_qty_by_cid[cid] = leaves_dec
-                elif stop_total > Decimal(0):
-                    self._stop_qty_by_cid[cid] = max(
-                        Decimal(0), stop_total - fill_qty_dec
-                    )
-
-        if cid and cid in self._deferred_protective_stop_by_cid:
-            def_fill_meta = self._deferred_protective_stop_by_cid.pop(cid, None)
-            consumed = self._consume_deferred_protective_stop_event(
-                cid=cid,
-                deferred_meta=def_fill_meta,
-                deferred_tuple=self._deferred_protective_stop_submission,
-            )
-            if consumed is not None:
-                t_inst, _t_qty, t_stop_px, p_entry_cid = consumed
-                if self._current_position_qty(t_inst) > 0.0 and not self._get_open_protective_stop_orders(t_inst):
-                    ev_def_fill_px = self._extract_price_float(
-                        self._event_get(event, "last_px", None)
-                    )
-                    ev_def_ts_ns = int(
-                        self._event_get(event, "ts_event", None)
-                        or self._event_get(event, "ts_init", None)
-                        or 0
-                    )
-                    self._submit_deferred_replacement_stop(
-                        target_inst=t_inst,
-                        trigger_cid=cid,
-                        target_stop_px=t_stop_px,
-                        parent_entry_cid=p_entry_cid,
-                        fail_reason_prefix="DEFERRED_STOP_FILL_REPLACE_FAILED",
-                        fill_price=ev_def_fill_px if ev_def_fill_px > 0.0 else None,
-                        fill_ts_ns=ev_def_ts_ns if ev_def_ts_ns > 0 else None,
-                    )
-
-        leaves_obj = getattr(event, "leaves_qty", None)
-        leaves_dec = (
-            _to_decimal(
-                leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj,
-                "0",
-            )
-            if leaves_obj is not None
-            else None
-        )
+    def _route_fill_to_exit_or_stop(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> bool:
+        if self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_FILLED, fill_qty=fill_qty):
+            return True
+        ev_ts = int(self._event_get(event, "ts_event", 0) or self._event_get(event, "ts_init", 0) or 0)
+        was_tracked = self._stop_manager.is_tracked_stop(cid)
+        self._stop_manager.on_stop_filled(cid, fill_qty, completeness, ev_ts)
+        if was_tracked:
+            self._last_stop_exit_ts_ns = max(self._last_stop_exit_ts_ns, ev_ts, self._last_bar_ts_ns)
+            if not self._stop_manager.is_tracked_stop(cid):
+                inst_key, _ = self._resolve_fill_meta(cid, event)
+                if abs(self._open_position_signed_qty(InstrumentId.from_str(inst_key))) <= Decimal(0):
+                    self._clear_flat_stop_fill_state(inst_key)
         if self._safe_exit_machine.is_active_exit_cid(cid):
             self._handle_active_exit_fill(cid, event, leaves_dec)
+        return False
 
-        # 3. Position-driven protective stop synchronization for entry partial/full fills
-        lookup_cid = cid
-        if "-E" in cid:
-            lookup_cid = cid.rsplit("-E", 1)[0]
-        spec = self._pending_protective_stops.get(cid)
-        if spec is None and "-E" in cid:
-            spec = self._pending_protective_stops.get(lookup_cid)
-        target_qty_dec = (
-            _to_decimal(spec.get("target_qty_dec"), "0")
-            if spec is not None
-            else Decimal(0)
-        )
-        prev_covered_dec = (
-            _to_decimal(spec.get("covered_qty_dec"), "0")
-            if spec is not None
-            else Decimal(0)
-        )
-        projected_covered_dec = prev_covered_dec + max(Decimal(0), fill_qty_dec)
-        if spec is not None and target_qty_dec > Decimal(0):
-            projected_covered_dec = min(target_qty_dec, projected_covered_dec)
+    def _is_entry_order_fill_complete(self, e_spec: Dict[str, Any], spec_obj: Any, cids: tuple[str, str], leaves_dec: Decimal | None) -> bool:
+        cid, lookup_cid = cids
+        eff_target = spec_obj.target_qty_dec if spec_obj is not None else _to_decimal(e_spec.get("target_qty_dec"), "0")
+        if eff_target > Decimal(0):
+            eff_cov = min(eff_target, spec_obj.covered_qty_dec + _to_decimal(e_spec.get("last_delta"), "0")) if spec_obj is not None else _to_decimal(e_spec.get("filled_qty_dec"), "0")
+            return eff_cov >= eff_target
+        if cid == lookup_cid:
+            return leaves_dec is not None and leaves_dec <= Decimal(0)
+        parent_order = self._lookup_order_in_cache(lookup_cid)
+        return parent_order is not None and _to_decimal(getattr(parent_order, "leaves_qty", None), "0") <= Decimal(0)
 
-        for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
+    def _update_active_entry_fill_progress(self, cid: str, lookup_cid: str, fill_qty: Decimal, leaves_dec: Decimal | None) -> None:
+        found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
+        spec_obj = found[1] if found is not None else None
+        delta = max(Decimal(0), fill_qty)
+        for e_key, e_spec in list(self._active_entry_orders_by_inst.items()):
             if e_spec.get("cid") not in (cid, lookup_cid):
                 continue
-            prev_e_filled = _to_decimal(e_spec.get("filled_qty_dec"), "0")
-            new_e_filled = prev_e_filled + max(Decimal(0), fill_qty_dec)
-            e_spec["filled_qty_dec"] = new_e_filled
-            e_target_dec = _to_decimal(e_spec.get("target_qty_dec"), "0")
-            eff_target_dec = target_qty_dec if target_qty_dec > Decimal(0) else e_target_dec
-            eff_covered_dec = projected_covered_dec if spec is not None else new_e_filled
-            if eff_target_dec > Decimal(0):
-                entry_complete = eff_covered_dec >= eff_target_dec
-            elif cid == lookup_cid:
-                entry_complete = leaves_dec is not None and leaves_dec <= Decimal(0)
-            else:
-                parent_order = self._lookup_order_in_cache(lookup_cid)
-                parent_leaves = (
-                    _to_decimal(getattr(parent_order, "leaves_qty", None), "0")
-                    if parent_order is not None
-                    else Decimal(0)
-                )
-                entry_complete = parent_order is not None and parent_leaves <= Decimal(0)
-            if entry_complete:
-                self._active_entry_orders_by_inst.pop(e_inst_key, None)
-        if spec is not None and self._should_submit_protective_stop():
-            target_qty_dec = _to_decimal(spec.get("target_qty_dec"), "0")
-            prev_covered_dec = _to_decimal(spec.get("covered_qty_dec"), "0")
-            if fill_qty_dec <= Decimal(0):
-                fill_qty_dec = max(target_qty_dec - prev_covered_dec, target_qty_dec)
-            new_covered_dec = prev_covered_dec + max(Decimal(0), fill_qty_dec)
-            if target_qty_dec > Decimal(0):
-                new_covered_dec = min(target_qty_dec, new_covered_dec)
-            delta_qty_dec = max(Decimal(0), new_covered_dec - prev_covered_dec)
-            if delta_qty_dec > Decimal(0) or target_qty_dec <= Decimal(0):
-                self._entry_filled_qty = float(
-                    new_covered_dec if new_covered_dec > Decimal(0) else target_qty_dec
-                )
-                ev_fill_px = self._extract_price_float(self._event_get(event, "last_px", None))
-                ev_entry_ts_ns = int(
-                    self._event_get(event, "ts_event", None)
-                    or self._event_get(event, "ts_init", None)
-                    or 0
-                )
-                synced_stop_cid = self._sync_protective_stop_for_entry_fill(
-                    spec=spec,
-                    new_covered_dec=new_covered_dec
-                    if new_covered_dec > Decimal(0)
-                    else target_qty_dec,
-                    fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
-                    fill_ts_ns=ev_entry_ts_ns if ev_entry_ts_ns > 0 else None,
-                )
-                if synced_stop_cid is not None:
-                    spec["covered_qty_dec"] = new_covered_dec
-                    if target_qty_dec <= Decimal(0) or new_covered_dec >= target_qty_dec:
-                        self._pending_protective_stops.pop(lookup_cid, None)
-            elif target_qty_dec > Decimal(0) and new_covered_dec >= target_qty_dec:
-                if self._active_protective_stops_by_inst.get(str(spec["instrument_id"])):
-                    self._pending_protective_stops.pop(lookup_cid, None)
+            e_spec["filled_qty_dec"] = _to_decimal(e_spec.get("filled_qty_dec"), "0") + delta
+            e_spec["last_delta"] = delta
+            if self._is_entry_order_fill_complete(e_spec, spec_obj, (cid, lookup_cid), leaves_dec):
+                self._active_entry_orders_by_inst.pop(e_key, None)
+
+    def _extract_event_price_and_ts(self, event: Any) -> tuple[float | None, int | None]:
+        px = self._extract_price_float(self._event_get(event, "last_px", None))
+        ts_raw = self._event_get(event, "ts_event", None)
+        ts = int((ts_raw if ts_raw is not None else self._event_get(event, "ts_init", None)) or 0)
+        return (px if px > 0.0 else None), (ts if ts > 0 else None)
+
+    def _route_fill_to_entry_sync(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> None:
+        lookup_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
+        self._update_active_entry_fill_progress(cid, lookup_cid, fill_qty, leaves_dec)
+        found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
+        if found is None or not self._should_submit_protective_stop():
+            return
+        spec = found[1]
+        eff_fill = fill_qty if fill_qty > Decimal(0) else max(spec.target_qty_dec - spec.covered_qty_dec, spec.target_qty_dec)
+        projected = spec.covered_qty_dec + max(Decimal(0), eff_fill)
+        new_cov = min(spec.target_qty_dec, projected) if spec.target_qty_dec > Decimal(0) else projected
+        if new_cov > spec.covered_qty_dec or spec.target_qty_dec <= Decimal(0):
+            self._entry_filled_qty = max(self._entry_filled_qty, float(new_cov if new_cov > Decimal(0) else spec.target_qty_dec))
+        ev_fill_px, ev_ts = self._extract_event_price_and_ts(event)
+        self._stop_manager.on_entry_fill(EntryFillStopSyncRequest(fill_cid=cid, fill_qty=eff_fill, fill_price=ev_fill_px, fill_ts_ns=ev_ts, completeness=completeness))
+
+    def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
+        if not cid or self._deduplicate_fill_event(cid, event):
+            return
+        completeness, leaves_dec = self._resolve_fill_completeness(cid, event, _is_partial_call)
+        fill_qty = self._apply_fill_position_delta(cid, event)
+        if self._route_fill_to_exit_or_stop(cid, fill_qty, completeness, leaves_dec, event):
+            return
+        self._route_fill_to_entry_sync(cid, fill_qty, completeness, leaves_dec, event)
 
     def on_order_partially_filled(self, event: Any) -> None:
         self.on_order_filled(event, _is_partial_call=True)
