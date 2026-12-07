@@ -126,11 +126,11 @@ class ProtectiveStopLifecycleManager:
 
     def _record_stop_submission_tca(self, inst: InstrumentId, cid: str, receipt: _m.StopOrderSubmitReceipt) -> None:
         sym, px_dec = _m.normalize_symbol(inst), receipt.formatted_stop_price
-        plan_id, item_id = self._governance.lookup_plan_ids(sym)
-        params = getattr(receipt.order, "exec_algorithm_params", None) if receipt.order is not None else None
+        gov_plan, gov_item = self._governance.lookup_plan_ids(sym)
+        params = getattr(receipt.order, "exec_algorithm_params", None)
         if isinstance(params, Mapping):
-            plan_id, item_id = plan_id or params.get("plan_id"), item_id or params.get("item_id")
-        self._governance.record_stop_tca(_m.StopTcaRecordRequest(client_order_id=cid, instrument_id=str(inst), qty=receipt.formatted_qty, stop_price=px_dec if px_dec > Decimal(0) else None, plan_id=plan_id, plan_item_id=item_id, signal_ts_ns=self._host.current_clock_ns()))
+            gov_plan, gov_item = (params.get("plan_id") or gov_plan), (params.get("plan_item_id") or params.get("item_id") or gov_item)
+        self._governance.record_stop_tca(_m.StopTcaRecordRequest(client_order_id=cid, instrument_id=str(inst), qty=receipt.formatted_qty, stop_price=px_dec if px_dec > Decimal(0) else None, plan_id=gov_plan, plan_item_id=gov_item, signal_ts_ns=self._host.current_clock_ns()))
         if px_dec > Decimal(0):
             self._governance.update_stop_price(sym, px_dec)
 

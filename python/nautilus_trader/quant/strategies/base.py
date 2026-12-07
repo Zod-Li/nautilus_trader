@@ -1533,6 +1533,8 @@ class BaseArchetypeStrategy(Strategy):
             exec_algorithm_params=self._build_stop_market_params(spec),
             tags=list(spec.tags or ("PROTECTIVE_STOP", "STOP_LOSS")),
         )
+        if stop_order is None:
+            return None
         stop_cid = str(stop_order.client_order_id)
         qty_dec = Decimal(str(qty_obj.as_decimal())) if hasattr(qty_obj, "as_decimal") else _to_decimal(qty_obj, "0")
         px_dec = Decimal(str(trig_px.as_decimal())) if hasattr(trig_px, "as_decimal") else _to_decimal(trig_px, "0")
