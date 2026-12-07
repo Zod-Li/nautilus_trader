@@ -28,6 +28,8 @@ from quant_kernel.contracts import Envelope
 from quant_kernel.contracts import SystemConfig
 from quant_kernel.contracts import load_envelope
 
+from nautilus_trader.quant.contracts.execution_seams import DEFAULT_QUOTE_STALE_SECS
+
 
 NY_SESSION_TZ = ZoneInfo("America/New_York")
 
@@ -344,55 +346,35 @@ class ExecutionSpec:
     bar_timeframe: str = "15m"
     twap_horizon_secs: float = 900.0
     twap_interval_secs: float = 60.0
+    quote_stale_secs: float = DEFAULT_QUOTE_STALE_SECS
 
     def __post_init__(self) -> None:
-        raw_tp = (
-            self.trigger_policy.value
-            if isinstance(self.trigger_policy, TriggerPolicy)
-            else str(self.trigger_policy or TriggerPolicy.FIRST_WINDOW_IMMEDIATE.value)
-        )
-        try:
-            norm_tp = TriggerPolicy(raw_tp.strip().upper())
-        except ValueError as exc:
-            raise PlanContractValidationError(
-                f"Invalid trigger_policy {self.trigger_policy!r}"
-            ) from exc
-        object.__setattr__(self, "trigger_policy", norm_tp)
-
-        raw_ea = (
-            self.exec_algorithm.value
-            if isinstance(self.exec_algorithm, ExecAlgorithm)
-            else str(self.exec_algorithm or ExecAlgorithm.COLLARED_TWAP.value)
-        )
-        try:
-            norm_ea = ExecAlgorithm(raw_ea.strip().upper())
-        except ValueError as exc:
-            raise PlanContractValidationError(
-                f"Invalid exec_algorithm {self.exec_algorithm!r}"
-            ) from exc
-        object.__setattr__(self, "exec_algorithm", norm_ea)
+        for attr, enum_cls, default_enum in (
+            ("trigger_policy", TriggerPolicy, TriggerPolicy.FIRST_WINDOW_IMMEDIATE),
+            ("exec_algorithm", ExecAlgorithm, ExecAlgorithm.COLLARED_TWAP),
+        ):
+            val = getattr(self, attr)
+            raw = val.value if isinstance(val, enum_cls) else str(val or default_enum.value)
+            try:
+                object.__setattr__(self, attr, enum_cls(raw.strip().upper()))
+            except ValueError as exc:
+                raise PlanContractValidationError(f"Invalid {attr} {val!r}") from exc
 
         if self.window_quantile is not None and str(self.window_quantile).strip() != "":
             wq = _to_decimal(self.window_quantile, "window_quantile")
             if not (Decimal(0) < wq < Decimal(1)):
-                raise PlanContractValidationError(
-                    f"window_quantile ({wq}) must be in (0, 1)"
-                )
+                raise PlanContractValidationError(f"window_quantile ({wq}) must be in (0, 1)")
             object.__setattr__(self, "window_quantile", wq)
         else:
             object.__setattr__(self, "window_quantile", None)
 
         tf = str(self.bar_timeframe or "15m").strip()
         if tf not in SUPPORTED_TIMEFRAMES:
-            raise PlanContractValidationError(
-                f"ExecutionSpec.bar_timeframe '{tf}' not in {SUPPORTED_TIMEFRAMES}"
-            )
+            raise PlanContractValidationError(f"ExecutionSpec.bar_timeframe '{tf}' not in {SUPPORTED_TIMEFRAMES}")
         object.__setattr__(self, "bar_timeframe", tf)
 
-        for field_name, raw_val in (
-            ("twap_horizon_secs", self.twap_horizon_secs),
-            ("twap_interval_secs", self.twap_interval_secs),
-        ):
+        for field_name in ("twap_horizon_secs", "twap_interval_secs", "quote_stale_secs"):
+            raw_val = getattr(self, field_name)
             if isinstance(raw_val, bool) or raw_val is None:
                 raise PlanContractValidationError(f"{field_name} must be a finite float > 0, got {raw_val!r}")
             try:
@@ -407,12 +389,11 @@ class ExecutionSpec:
         return {
             "trigger_policy": self.trigger_policy.value,
             "exec_algorithm": self.exec_algorithm.value,
-            "window_quantile": (
-                float(self.window_quantile) if self.window_quantile is not None else None
-            ),
+            "window_quantile": float(self.window_quantile) if self.window_quantile is not None else None,
             "bar_timeframe": self.bar_timeframe,
             "twap_horizon_secs": float(self.twap_horizon_secs),
             "twap_interval_secs": float(self.twap_interval_secs),
+            "quote_stale_secs": float(self.quote_stale_secs),
         }
 
     @classmethod
@@ -428,23 +409,17 @@ class ExecutionSpec:
             raise PlanContractValidationError("ExecutionSpec data must be a mapping")
         if not data:
             return cls(bar_timeframe=default_bar_timeframe)
-        raw_tp = data.get("trigger_policy") or TriggerPolicy.FIRST_WINDOW_IMMEDIATE.value
-        raw_ea = data.get("exec_algorithm") or ExecAlgorithm.COLLARED_TWAP.value
-        raw_wq = data.get("window_quantile")
-        raw_tf = data.get("bar_timeframe") or default_bar_timeframe
-        raw_horizon = data.get("twap_horizon_secs")
-        raw_interval = data.get("twap_interval_secs")
+        opts = {
+            k: data[k]
+            for k in ("twap_horizon_secs", "twap_interval_secs", "quote_stale_secs")
+            if data.get(k) is not None
+        }
         return cls(
-            trigger_policy=TriggerPolicy(str(raw_tp).strip().upper()),
-            exec_algorithm=ExecAlgorithm(str(raw_ea).strip().upper()),
-            window_quantile=(
-                _to_decimal(raw_wq, "window_quantile")
-                if raw_wq is not None and str(raw_wq).strip() != ""
-                else None
-            ),
-            bar_timeframe=str(raw_tf).strip(),
-            twap_horizon_secs=900.0 if raw_horizon is None else raw_horizon,
-            twap_interval_secs=60.0 if raw_interval is None else raw_interval,
+            trigger_policy=data.get("trigger_policy") or TriggerPolicy.FIRST_WINDOW_IMMEDIATE,
+            exec_algorithm=data.get("exec_algorithm") or ExecAlgorithm.COLLARED_TWAP,
+            window_quantile=data.get("window_quantile"),
+            bar_timeframe=str(data.get("bar_timeframe") or default_bar_timeframe).strip(),
+            **opts,
         )
 
 
@@ -759,6 +734,14 @@ class PlanRiskEnvelope:
         if "limit_collar_atr" in self.__dict__:
             return _to_decimal(self.__dict__["limit_collar_atr"], "limit_collar_atr")
         return self.collar.limit_collar_atr if self.collar is not None else Decimal(0)
+
+    @property
+    def quote_stale_secs(self) -> float:
+        return float(self.execution_spec.quote_stale_secs)
+
+    @property
+    def quote_stale_ns(self) -> int:
+        return max(1, int(round(self.execution_spec.quote_stale_secs * 1_000_000_000)))
 
     def validate_intrinsic(self) -> None:
         if self.target_qty <= Decimal(0):

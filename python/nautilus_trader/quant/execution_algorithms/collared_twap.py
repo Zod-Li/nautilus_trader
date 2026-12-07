@@ -39,6 +39,9 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
+from nautilus_trader.quant.contracts.execution_seams import DEFAULT_QUOTE_STALE_SECS
+from nautilus_trader.quant.contracts.execution_seams import EXIT_INTENT_TAGS
+from nautilus_trader.quant.contracts.execution_seams import EXIT_ORDER_TAGS
 from nautilus_trader.quant.contracts.models import ExecAlgorithm
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import quantize_price_rule_612
@@ -52,7 +55,6 @@ from nautilus_trader.trading import ExecutionAlgorithmConfig
 logger = logging.getLogger(__name__)
 
 COLLARED_TWAP_EXEC_ALGORITHM_ID = ExecAlgorithmId("COLLARED_TWAP")
-DEFAULT_QUOTE_STALE_SECS: float = 15.0
 
 
 def _to_dec(value: Any, default: str = "0") -> Decimal:
@@ -107,17 +109,11 @@ def _is_entry_order_for_cancel(order: Any) -> bool:
         intent = str(
             exec_params.get("intent") or exec_params.get("action") or ""
         ).strip().upper()
-        if intent in ("EXIT", "FLATTEN", "CLOSE", "PROTECTIVE_STOP", "STOP_LOSS"):
+        if intent in EXIT_INTENT_TAGS:
             return False
     tags = getattr(order, "tags", None) or ()
     for tag in tags:
-        if str(tag).strip().upper() in (
-            "EXIT",
-            "FLATTEN",
-            "CLOSE",
-            "PROTECTIVE_STOP",
-            "STOP_LOSS",
-        ):
+        if str(tag).strip().upper() in EXIT_ORDER_TAGS:
             return False
     return True
 

@@ -38,16 +38,21 @@ from nautilus_trader._libnautilus.quant_execution import RustPlanGateDecision
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateEngine
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateOrderRequest
 from nautilus_trader._libnautilus.quant_execution import RustPlanItemEnvelope
+from nautilus_trader._libnautilus.quant_execution import RustStopFloorPolicy
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderType
 from nautilus_trader.quant.contracts.execution_seams import DEFAULT_MAX_BUFFERED_ALERTS
+from nautilus_trader.quant.contracts.execution_seams import EXIT_INTENT_TAGS
+from nautilus_trader.quant.contracts.execution_seams import EXIT_ORDER_TAGS
 from nautilus_trader.quant.contracts.execution_seams import BackendProbeStatus
+from nautilus_trader.quant.contracts.execution_seams import BorrowEligibilityUpdate
 from nautilus_trader.quant.contracts.execution_seams import FreezeClearRequest
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchState
 from nautilus_trader.quant.contracts.execution_seams import FreezeState
 from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import LiveStrategyPlanSyncListener
+from nautilus_trader.quant.contracts.execution_seams import PdtAccountStateUpdate
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.models import ManualPaperModeViolationError
@@ -63,21 +68,8 @@ register_uuid()
 logger = logging.getLogger(__name__)
 
 ADMISSIBLE_ENTRY_ITEM_STATUSES = ("ARMED", "TRIGGERED", "PARTIALLY_FILLED")
-EXIT_INTENT_TAGS = frozenset(
-    {
-        "EXIT",
-        "STOP_LOSS",
-        "TAKE_PROFIT",
-        "PROTECTIVE_OCO",
-        "PROTECTIVE_STOP",
-        "STOP",
-        "OCO_STOP",
-        "REDUCE_ONLY",
-        "THESIS_INVALIDATED_EXIT",
-        "CARRY_OVER_EXIT",
-    }
-)
 NOTIFY_CHANNEL = "nautilus_plan_gate_sync"
+_ = (EXIT_INTENT_TAGS, EXIT_ORDER_TAGS)
 
 
 @dataclass(frozen=True)
@@ -99,27 +91,20 @@ class PlanGateOrderRequest:
     stop_loss_price: Decimal | None = None
     atr: Decimal | None = None
     collar_market_order: bool = True
-    allow_uncollared_market_order: bool = False
     is_exit_intent: bool = False
     cache_open_entry_qty: Decimal = Decimal(0)
     cache_filled_entry_qty: Decimal = Decimal(0)
 
-    def to_rust_request(self) -> RustPlanGateOrderRequest:
+    def to_rust_request(
+        self,
+        stop_floor_policy: RustStopFloorPolicy = RustStopFloorPolicy.StrictPlanInitialStop,
+    ) -> RustPlanGateOrderRequest:
         eval_ts = (
             self.evaluation_ts
             if self.evaluation_ts.tzinfo is not None
             else self.evaluation_ts.replace(tzinfo=UTC)
         )
         eval_ns = int(eval_ts.timestamp() * 1_000_000_000)
-        effective_order_type = (
-            "UNCOLLARED_ALLOWED"
-            if (
-                self.allow_uncollared_market_order
-                and not self.collar_market_order
-                and self.limit_price is None
-            )
-            else str(self.order_type)
-        )
         return RustPlanGateOrderRequest(
             client_order_id=self.client_order_id,
             strategy_id=self.strategy_id,
@@ -127,7 +112,7 @@ class PlanGateOrderRequest:
             symbol=self.symbol,
             venue=self.venue,
             order_side=str(self.order_side),
-            order_type=effective_order_type,
+            order_type=str(self.order_type),
             quantity=str(self.quantity),
             is_reduce_only=bool(self.is_reduce_only),
             evaluation_ts_ns=eval_ns,
@@ -146,7 +131,7 @@ class PlanGateOrderRequest:
                 if self.stop_loss_price is not None
                 else None
             ),
-        )
+        ).with_stop_floor_policy(stop_floor_policy)
 
 
 @dataclass(frozen=True)
@@ -209,7 +194,7 @@ def _plan_item_to_rust_envelope(item: PlanItemContract) -> RustPlanItemEnvelope:
         initial_stop_price=str(item.risk_envelope.initial_stop_price),
         max_risk_budget_usd=str(item.risk_envelope.max_risk_budget_usd),
         daily_atr_14=str(eff_daily_atr) if eff_daily_atr is not None else None,
-    )
+    ).with_quote_stale_ns(item.risk_envelope.quote_stale_ns)
 
 
 class _AsyncPlanGateDbWorker:
@@ -972,10 +957,18 @@ class PostgresPlanGateBackend:
     def set_symbol_borrow_eligibility(
         self, symbol: str, *, shortable: bool, easy_to_borrow: bool
     ) -> None:
-        """Configures optional O(1) short-borrow eligibility in `RustPlanGateEngine` when supported."""
-        fn = getattr(self._rust_engine, "set_symbol_borrow_eligibility", None)
-        if callable(fn):
-            fn(str(symbol or "").split(".", 1)[0].strip().upper(), bool(shortable), bool(easy_to_borrow))
+        """Configures O(1) short-borrow eligibility directly in `RustPlanGateEngine`."""
+        self._rust_engine.set_symbol_borrow_eligibility(
+            str(symbol or "").split(".", 1)[0].strip().upper(),
+            bool(shortable),
+            bool(easy_to_borrow),
+        )
+
+    def apply_borrow_eligibility(self, update: BorrowEligibilityUpdate) -> None:
+        """Applies a typed `BorrowEligibilityUpdate` via `EntryGuardSink`."""
+        self.set_symbol_borrow_eligibility(
+            update.symbol, shortable=update.shortable, easy_to_borrow=update.easy_to_borrow
+        )
 
     def set_pdt_account_state(
         self,
@@ -984,11 +977,17 @@ class PostgresPlanGateBackend:
         day_trade_count: int = 0,
         equity_above_pdt_floor: bool = True,
     ) -> None:
-        """Configures optional O(1) PDT round-trip guard state in `RustPlanGateEngine` when supported."""
-        fn = getattr(self._rust_engine, "set_pdt_account_state", None)
-        if callable(fn):
-            eff_count = max(3, int(day_trade_count)) if is_pattern_day_trader else int(day_trade_count)
-            fn(eff_count, bool(equity_above_pdt_floor))
+        """Configures O(1) FINRA PDT round-trip guard state directly in `RustPlanGateEngine`."""
+        eff_count = max(3, int(day_trade_count)) if is_pattern_day_trader else int(day_trade_count)
+        self._rust_engine.set_pdt_account_state(eff_count, bool(equity_above_pdt_floor))
+
+    def apply_pdt_account_state(self, update: PdtAccountStateUpdate) -> None:
+        """Applies a typed `PdtAccountStateUpdate` via `EntryGuardSink`."""
+        self.set_pdt_account_state(
+            is_pattern_day_trader=update.is_pattern_day_trader,
+            day_trade_count=update.day_trade_count,
+            equity_above_pdt_floor=update.equity_above_pdt_floor,
+        )
 
     def as_pre_trade_risk_gate(self) -> Any:
         """Returns the PyO3 `PyPreTradeRiskGateHandle` wired into Nautilus `RiskEngine::execute`."""
@@ -2227,24 +2226,15 @@ class PostgresPlanGateBackend:
             )
 
         self._maybe_reanchor_multi_cycle_envelope(request)
-        norm_sym = str(request.symbol or "").strip().upper()
-        req_for_rust = request
-        override_stop_reason: str | None = None
-        if not self._allow_multi_cycle_reentry and request.stop_loss_price is not None and norm_sym in self._items_by_symbol:
-            cur_item = self._items_by_symbol[norm_sym]
-            init_stop = cur_item.risk_envelope.initial_stop_price
-            entry_ref = request.limit_price or request.reference_price or Decimal(0)
-            if init_stop > Decimal(0) and entry_ref > Decimal(0) and request.stop_loss_price > Decimal(0):
-                if cur_item.risk_envelope.side == PlanSide.LONG and entry_ref > init_stop and request.stop_loss_price < entry_ref and request.stop_loss_price < init_stop:
-                    req_for_rust = replace(request, stop_loss_price=Decimal("0.0001"))
-                    override_stop_reason = f"STOP_LOSS_FLOOR_VIOLATION (STOP_LOSS_BELOW_PLAN_FLOOR): LONG stop_loss_price ({request.stop_loss_price}) < effective_stop_floor ({init_stop}, plan initial_stop={init_stop})"
-                elif cur_item.risk_envelope.side == PlanSide.SHORT and entry_ref < init_stop and request.stop_loss_price > entry_ref and request.stop_loss_price > init_stop:
-                    req_for_rust = replace(request, stop_loss_price=init_stop + entry_ref + Decimal(1000000))
-                    override_stop_reason = f"STOP_LOSS_FLOOR_VIOLATION (STOP_LOSS_ABOVE_PLAN_CEILING): SHORT stop_loss_price ({request.stop_loss_price}) > effective_stop_ceiling ({init_stop}, plan initial_stop={init_stop})"
-        rust_decision = self._rust_engine.evaluate_and_reserve(req_for_rust.to_rust_request())
+        stop_policy = (
+            RustStopFloorPolicy.CollarTranslatedDistance
+            if self._allow_multi_cycle_reentry
+            else RustStopFloorPolicy.StrictPlanInitialStop
+        )
+        rust_decision = self._rust_engine.evaluate_and_reserve(
+            request.to_rust_request(stop_floor_policy=stop_policy)
+        )
         decision = PlanGateDecision.from_rust_decision(rust_decision)
-        if not decision.allowed and override_stop_reason is not None and decision.reason is not None and "STOP_LOSS_FLOOR_VIOLATION" in decision.reason:
-            decision = replace(decision, reason=override_stop_reason)
         pending = self._drain_rust_mutations(64)
         if pending:
             self._mirror_rust_mutations_to_python_items(pending)

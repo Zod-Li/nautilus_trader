@@ -26,6 +26,16 @@ if TYPE_CHECKING:
     from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayDefenseConfig
 
 
+from nautilus_trader._libnautilus.quant_execution import canonical_exit_intent_tags
+from nautilus_trader._libnautilus.quant_execution import canonical_exit_order_tags
+from nautilus_trader._libnautilus.quant_execution import default_quote_stale_secs
+
+
+EXIT_INTENT_TAGS: frozenset[str] = frozenset(canonical_exit_intent_tags())
+EXIT_ORDER_TAGS: frozenset[str] = frozenset(canonical_exit_order_tags())
+DEFAULT_QUOTE_STALE_SECS: float = float(default_quote_stale_secs())
+
+
 class CancelDispatchOutcome(str, Enum):
     """Outcome of a safe live cancel-order dispatch attempt."""
 
@@ -524,12 +534,106 @@ class SafeExitCancelDecision:
     alert_event_type: str | None
 
 
+class LifecycleFaultSource(str, Enum):
+    """触发生产 ENTRY_FREEZE 的底层适配器故障源枚举。"""
+
+    DATAINFRA_KAFKA_STREAM = "DATAINFRA_KAFKA_STREAM"
+    ALPACA_WS_AUTH_FAILED = "ALPACA_WS_AUTH_FAILED"
+    ALPACA_WS_DISCONNECTED = "ALPACA_WS_DISCONNECTED"
+    ALPACA_WS_RECONNECTING = "ALPACA_WS_RECONNECTING"
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleFaultEvent:
+    """不可变底层传输故障事件，由 Rust 监听器通过非阻塞桥投递至 PlanGate 冻结门禁。"""
+
+    source: LifecycleFaultSource
+    endpoint: str
+    reason: str
+    alert_event_type: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "source", LifecycleFaultSource(self.source))
+        for field_name in ("endpoint", "reason", "alert_event_type"):
+            text = str(getattr(self, field_name) or "").strip()
+            if not text:
+                raise ValueError(f"LifecycleFaultEvent.{field_name} must be non-empty")
+            object.__setattr__(self, field_name, text)
+
+
+@dataclass(frozen=True, slots=True)
+class BorrowEligibilityUpdate:
+    """不可变标的可借券状态更新，替代裸 bool/dict 参数注入 RustPlanGateEngine。"""
+
+    symbol: str
+    shortable: bool
+    easy_to_borrow: bool
+    source: str
+
+    def __post_init__(self) -> None:
+        sym = str(self.symbol or "").split(".", 1)[0].strip().upper()
+        src = str(self.source or "").strip()
+        if not sym:
+            raise ValueError("BorrowEligibilityUpdate.symbol must be non-empty")
+        if not src:
+            raise ValueError("BorrowEligibilityUpdate.source must be non-empty")
+        object.__setattr__(self, "symbol", sym)
+        object.__setattr__(self, "shortable", bool(self.shortable))
+        object.__setattr__(self, "easy_to_borrow", bool(self.easy_to_borrow))
+        object.__setattr__(self, "source", src)
+
+
+@dataclass(frozen=True, slots=True)
+class PdtAccountStateUpdate:
+    """不可变账户 PDT 守卫状态更新，替代裸整型与布尔参数透传。"""
+
+    is_pattern_day_trader: bool
+    day_trade_count: int
+    equity_above_pdt_floor: bool
+    equity_usd: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.day_trade_count, bool):
+            raise ValueError("PdtAccountStateUpdate.day_trade_count must be an int >= 0")
+        count = int(self.day_trade_count)
+        if count < 0:
+            raise ValueError(f"PdtAccountStateUpdate.day_trade_count must be >= 0, got {count}")
+        object.__setattr__(self, "is_pattern_day_trader", bool(self.is_pattern_day_trader))
+        object.__setattr__(self, "day_trade_count", count)
+        object.__setattr__(self, "equity_above_pdt_floor", bool(self.equity_above_pdt_floor))
+        if self.equity_usd is not None:
+            try:
+                eq_dec = Decimal(str(self.equity_usd))
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise ValueError(f"PdtAccountStateUpdate.equity_usd invalid: {self.equity_usd!r}") from exc
+            if not eq_dec.is_finite():
+                raise ValueError("PdtAccountStateUpdate.equity_usd must be finite")
+            object.__setattr__(self, "equity_usd", eq_dec)
+
+
+@runtime_checkable
+class EntryGuardSink(Protocol):
+    """`PostgresPlanGateBackend` 对外提供的借券与 PDT Guard 强类型注入 Seam。"""
+
+    def apply_borrow_eligibility(self, update: BorrowEligibilityUpdate) -> None:
+        """Apply single-symbol short-borrowability state to the O(1) Rust engine."""
+        ...
+
+    def apply_pdt_account_state(self, update: PdtAccountStateUpdate) -> None:
+        """Apply FINRA PDT day-trade guard state to the O(1) Rust engine."""
+        ...
+
+
 __all__ = [
     "DEFAULT_MAX_BUFFERED_ALERTS",
     "DEFAULT_MAX_SAFE_EXIT_CANCEL_RETRIES",
+    "DEFAULT_QUOTE_STALE_SECS",
     "DEFAULT_STOP_MODIFY_ACK_TIMEOUT_SECS",
     "DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE",
+    "EXIT_INTENT_TAGS",
+    "EXIT_ORDER_TAGS",
     "BackendProbeStatus",
+    "BorrowEligibilityUpdate",
     "CancelDispatchOutcome",
     "CancelFailureCallback",
     "CancelFailureContext",
@@ -537,6 +641,7 @@ __all__ = [
     "CapitalSnapshotProvider",
     "CapitalSnapshotQuery",
     "DeferredPlanGateFreezeAdapter",
+    "EntryGuardSink",
     "FreezeClearRequest",
     "FreezeControlPort",
     "FreezeLatchRequest",
@@ -546,9 +651,12 @@ __all__ = [
     "HeldSessionHydrator",
     "HeldSessionQuery",
     "IntradayDefenseDeps",
+    "LifecycleFaultEvent",
+    "LifecycleFaultSource",
     "LiveStrategyPlanSyncListener",
     "McpAuthDecision",
     "McpServerSecurityConfig",
+    "PdtAccountStateUpdate",
     "PendingStopModify",
     "PlanGateBackend",
     "PlanItemSyncDelta",
