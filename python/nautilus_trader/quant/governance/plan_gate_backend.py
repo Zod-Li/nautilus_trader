@@ -657,6 +657,50 @@ def _tighten_item_stop_from_oco(cur_item: PlanItemContract, cov_stop: Decimal) -
     return replace(cur_item, risk_envelope=replace(cur_item.risk_envelope, initial_stop_price=tighter, take_profit_price=tp_px))
 
 
+def _trigger_oco_hydrate(oco: Any, known_symbols: set[str]) -> None:
+    refresh_fn = getattr(oco, "refresh_coverage_from_db", None) or getattr(oco, "_hydrate_coverage_from_db", None)
+    if callable(refresh_fn):
+        refresh_fn()
+        return
+    refresh_sym_fn = getattr(oco, "refresh_symbol_coverage_from_db", None)
+    if callable(refresh_sym_fn):
+        for sym_k in list(known_symbols):
+            refresh_sym_fn(sym_k)
+
+
+def _parse_single_db_plan_row(
+    row: Mapping[str, Any],
+    prev_reserved: Mapping[str, Decimal],
+    evicted_ids: set[str],
+    released_map: Mapping[str, Decimal],
+    effective_preserve: bool,
+) -> tuple[str, PlanItemContract, bool] | tuple[str, str] | None:
+    try:
+        plan_item = PlanItemContract.from_db_row(row)
+        assert_paper_mode_for_manual_item(
+            plan_item.sizing_trace.get("origin"), symbol=plan_item.symbol, item_id=plan_item.item_id
+        )
+        norm_sym = plan_item.symbol
+        if str(plan_item.item_id) in evicted_ids:
+            return None
+        released_cap = released_map.get(norm_sym)
+        if released_cap is not None:
+            capped_qty = min(plan_item.filled_qty, released_cap)
+            capped_status = "ARMED" if capped_qty == Decimal(0) and str(plan_item.status) == "TRIGGERED" else plan_item.status
+            return norm_sym, replace(plan_item, filled_qty=capped_qty, status=capped_status), False
+        if effective_preserve:
+            prior_res = prev_reserved.get(norm_sym, Decimal(0))
+            if prior_res > plan_item.filled_qty:
+                plan_item = replace(plan_item, filled_qty=prior_res)
+            return norm_sym, plan_item, True
+        return norm_sym, plan_item, False
+    except ManualPaperModeViolationError as paper_exc:
+        return "__PAPER_BREACH__", str(paper_exc)
+    except Exception as item_exc:
+        logger.warning("Skipping invalid PlanItemContract row: %s", item_exc)
+        return None
+
+
 class PostgresPlanGateBackend:
     """In-memory O(1) Rust `PlanGate` backend synchronized with PostgreSQL via `LISTEN/NOTIFY` and async write-behind persistence."""
 
@@ -1645,228 +1689,174 @@ class PostgresPlanGateBackend:
                 except Exception as exc:
                     logger.error("PlanSyncListener failed for %s: %s", delta.symbol, exc)
 
+    def _flush_and_connect_for_sync(self) -> Any | None:
+        self.flush_rust_mutations(1024)
+        if self._writer_has_pending_or_failed() and self._async_writer is not None:
+            self._async_writer.flush(timeout_secs=min(float(self._connect_timeout_secs), 1.0))
+        conn = self._query_conn
+        if conn is not None and getattr(conn, "closed", 1) == 0:
+            return conn
+        try:
+            conn = psycopg2.connect(
+                self._dsn,
+                cursor_factory=RealDictCursor,
+                connect_timeout=self._connect_timeout_secs,
+            )
+            conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+            self._query_conn = conn
+            return conn
+        except Exception as exc:
+            self._rust_engine.set_backend_unavailable(True, f"PostgreSQL connection failed ({exc})")
+            return None
+
+    def _sync_flag_and_persist_latch(
+        self, cur: Any, freeze_epoch_before: int, can_clear_before: bool
+    ) -> None:
+        cur.execute("SELECT active, reason FROM system_flags WHERE flag = 'ENTRY_FREEZE'")
+        flag_row = cur.fetchone()
+        db_active = bool(flag_row["active"]) if flag_row else False
+        db_reason = str(flag_row["reason"] or "") if flag_row else ""
+        need_latch, reason_to_persist = self._apply_freeze_sync_state(
+            db_active, db_reason, freeze_epoch_before, can_clear_before
+        )
+        if need_latch:
+            _persist_monotonic_latch_sql(cur, reason_to_persist)
+            with self._freeze_lock:
+                if self._monotonic_freeze_latched:
+                    self._db_freeze_persisted = True
+        with self._freeze_lock:
+            if self._async_writer is not None and self._async_writer.snapshot().has_failed_writes:
+                unavail_msg = self._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
+                self._rust_engine.set_backend_unavailable(True, f"ENTRY_FREEZE_ACTIVE: {unavail_msg}")
+            else:
+                self._clear_backend_unavailable()
+
+    def _snapshot_prev_reserved(self, rows: Sequence[Any]) -> dict[str, Decimal]:
+        syms = set(self._known_symbols) | set(self._runtime_items_by_symbol)
+        for row in rows:
+            row_sym = str(row.get("symbol") or "").strip().upper()
+            if row_sym:
+                syms.add(row_sym)
+        return {sym: Decimal(self._rust_engine.reserved_qty(sym)) for sym in syms}
+
+    def _collect_loaded_db_items(
+        self, rows: Sequence[Any], prev_res: Mapping[str, Decimal], eff_preserve: bool
+    ) -> dict[str, tuple[PlanItemContract, bool]]:
+        loaded: dict[str, tuple[PlanItemContract, bool]] = {}
+        for row in rows:
+            parsed = _parse_single_db_plan_row(
+                row, prev_res, self._evicted_runtime_item_ids, self._released_cap_by_symbol, eff_preserve
+            )
+            if parsed is None:
+                continue
+            if len(parsed) == 2 and parsed[0] == "__PAPER_BREACH__":
+                logger.critical("Fail-closed PAPER isolation breach in PlanGate.sync_from_db: %s", parsed[1])
+                self.latch_entry_freeze(
+                    FreezeLatchRequest(
+                        reason=parsed[1],
+                        updated_by="nautilus:plan_gate:paper_isolation",
+                        alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
+                    )
+                )
+                self._rust_engine.set_backend_unavailable(True, parsed[1])
+                continue
+            if len(parsed) == 3:
+                loaded[parsed[0]] = (parsed[1], parsed[2])
+        return loaded
+
+    def _commit_rust_upserts(
+        self, final_upserts: Mapping[str, tuple[PlanItemContract, bool]], prior_known: set[str]
+    ) -> None:
+        for norm_sym, (final_item, final_preserve) in final_upserts.items():
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(final_item), final_preserve)
+            if final_preserve:
+                rust_res = Decimal(self._rust_engine.reserved_qty(norm_sym))
+                if rust_res > final_item.filled_qty:
+                    final_item = replace(final_item, filled_qty=rust_res)
+                    if norm_sym in self._runtime_items_by_symbol:
+                        self._runtime_items_by_symbol[norm_sym] = (final_item, rust_res)
+            self._known_symbols.add(norm_sym)
+            self._symbol_by_item_id[str(final_item.item_id)] = norm_sym
+            self._items_by_symbol[norm_sym] = final_item
+        for stale_sym in prior_known - self._known_symbols:
+            self._rust_engine.remove_plan_item(stale_sym)
+
+    def _apply_synced_plan_rows(self, rows: Sequence[Any], effective_preserve: bool) -> dict[str, PlanItemContract]:
+        with self._sync_lock:
+            prior_items = dict(self._items_by_symbol)
+            if late_pending := self._drain_rust_mutations(1024):
+                self._mirror_rust_mutations_to_python_items(late_pending)
+                self._alerts.extend(late_pending)
+                self._enqueue_writer_mutations(late_pending)
+            with self._freeze_lock:
+                eff_preserve = bool(
+                    effective_preserve or late_pending or self._monotonic_freeze_latched or self._writer_has_pending_or_failed()
+                )
+            prev_res = self._snapshot_prev_reserved(rows) if eff_preserve else {}
+            prior_known = set(self._known_symbols)
+            self._known_symbols.clear()
+            self._symbol_by_item_id.clear()
+            self._items_by_symbol.clear()
+            loaded = self._collect_loaded_db_items(rows, prev_res, eff_preserve)
+            final_upserts: dict[str, tuple[PlanItemContract, bool]] = {}
+            for sym, rt_tuple in list(self._runtime_items_by_symbol.items()):
+                ctx = (prev_res.get(sym, Decimal(0)), self._released_cap_by_symbol.get(sym), eff_preserve)
+                if sym in loaded:
+                    db_item, _ = loaded.pop(sym)
+                    final_upserts[sym] = _merge_runtime_with_db(sym, rt_tuple, db_item, ctx, self._runtime_items_by_symbol)
+                else:
+                    final_upserts[sym] = _merge_runtime_without_db(rt_tuple, ctx[0], ctx[1], ctx[2])
+            final_upserts.update(loaded)
+            self._commit_rust_upserts(final_upserts, prior_known)
+            return prior_items
+
+    def _apply_oco_coverage_tightening(self, get_cov: Any) -> None:
+        for sym_k, cur_item in list(self._items_by_symbol.items()):
+            cov = get_cov(sym_k)
+            cov_stop = getattr(cov, "stop_price", Decimal(0))
+            if cov is None or not isinstance(cov_stop, Decimal) or cov_stop <= Decimal(0):
+                continue
+            if (updated := _tighten_item_stop_from_oco(cur_item, cov_stop)) is None:
+                continue
+            self._items_by_symbol[sym_k] = updated
+            if sym_k in self._runtime_items_by_symbol:
+                self._runtime_items_by_symbol[sym_k] = (updated, self._runtime_items_by_symbol[sym_k][1])
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(updated), True)
+
+    def _refresh_oco_monitor_on_sync(self) -> None:
+        if self._oco_monitor is None:
+            return
+        try:
+            _trigger_oco_hydrate(self._oco_monitor, self._known_symbols)
+            if callable(get_cov := getattr(self._oco_monitor, "get_coverage", None)):
+                self._apply_oco_coverage_tightening(get_cov)
+        except Exception as oco_exc:
+            logger.error("Failed to refresh ProtectiveOcoMonitor during sync_from_db: %s", oco_exc, exc_info=True)
+            raise
+
     def sync_from_db(self, preserve_higher_reservation: bool = True) -> None:
         """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
         if not self._persist_to_db or self._async_writer is None:
             return
         with self._db_query_lock:
-            self.flush_rust_mutations(1024)
-            if self._writer_has_pending_or_failed():
-                self._async_writer.flush(
-                    timeout_secs=min(float(self._connect_timeout_secs), 1.0)
-                )
-
-            conn = self._query_conn
-            if conn is None or getattr(conn, "closed", 1) != 0:
-                try:
-                    conn = psycopg2.connect(
-                        self._dsn,
-                        cursor_factory=RealDictCursor,
-                        connect_timeout=self._connect_timeout_secs,
-                    )
-                    conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-                    self._query_conn = conn
-                except Exception as exc:
-                    self._rust_engine.set_backend_unavailable(
-                        True, f"PostgreSQL connection failed ({exc})"
-                    )
-                    return
-
+            conn = self._flush_and_connect_for_sync()
+            if conn is None:
+                return
             with self._freeze_lock:
                 freeze_epoch_before = self._freeze_epoch
                 effective_preserve = bool(
-                    preserve_higher_reservation
-                    or self._monotonic_freeze_latched
-                    or self._writer_has_pending_or_failed()
+                    preserve_higher_reservation or self._monotonic_freeze_latched or self._writer_has_pending_or_failed()
                 )
-                can_clear_before_query = self._db_freeze_persisted and self._writer_is_idle_clean()
-
+                can_clear_before = self._db_freeze_persisted and self._writer_is_idle_clean()
             try:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT active, reason
-                        FROM system_flags
-                        WHERE flag = 'ENTRY_FREEZE'
-                        """
-                    )
-                    flag_row = cur.fetchone()
-                    db_freeze_active = bool(flag_row["active"]) if flag_row else False
-                    db_freeze_reason = str(flag_row["reason"] or "") if flag_row else ""
-
-                    need_persist_latch, reason_to_persist = self._apply_freeze_sync_state(
-                        db_freeze_active,
-                        db_freeze_reason,
-                        freeze_epoch_before,
-                        can_clear_before_query,
-                    )
-
-                    if need_persist_latch:
-                        _persist_monotonic_latch_sql(cur, reason_to_persist)
-                        with self._freeze_lock:
-                            if self._monotonic_freeze_latched:
-                                self._db_freeze_persisted = True
-
-                    with self._freeze_lock:
-                        if self._async_writer.snapshot().has_failed_writes:
-                            self._rust_engine.set_backend_unavailable(
-                                True,
-                                f"ENTRY_FREEZE_ACTIVE: {self._monotonic_freeze_reason or 'ASYNC_DB_WRITER_FAILURE'}",
-                            )
-                        else:
-                            self._clear_backend_unavailable()
-
+                    self._sync_flag_and_persist_latch(cur, freeze_epoch_before, can_clear_before)
                     rows = _query_locked_plan_rows(cur, self._market, self._trading_date)
-                    with self._sync_lock:
-                        prior_items_snapshot = dict(self._items_by_symbol)
-                        late_pending = self._drain_rust_mutations(1024)
-                        if late_pending:
-                            self._mirror_rust_mutations_to_python_items(late_pending)
-                            self._alerts.extend(late_pending)
-                            self._enqueue_writer_mutations(late_pending)
-                        with self._freeze_lock:
-                            effective_preserve = bool(
-                                effective_preserve
-                                or bool(late_pending)
-                                or self._monotonic_freeze_latched
-                                or self._writer_has_pending_or_failed()
-                            )
-                        prev_reserved: Dict[str, Decimal] = {}
-                        if effective_preserve:
-                            syms_to_check = set(self._known_symbols) | set(self._runtime_items_by_symbol)
-                            for row in rows:
-                                row_sym = str(row.get("symbol") or "").strip().upper()
-                                if row_sym:
-                                    syms_to_check.add(row_sym)
-                            prev_reserved = {
-                                sym: Decimal(self._rust_engine.reserved_qty(sym)) for sym in syms_to_check
-                            }
-                        prior_known_symbols = set(self._known_symbols)
-                        self._known_symbols.clear()
-                        self._symbol_by_item_id.clear()
-                        self._items_by_symbol.clear()
-                        loaded_by_symbol: Dict[str, Tuple[PlanItemContract, bool]] = {}
-                        for row in rows:
-                            try:
-                                plan_item = PlanItemContract.from_db_row(row)
-                                assert_paper_mode_for_manual_item(
-                                    plan_item.sizing_trace.get("origin"),
-                                    symbol=plan_item.symbol,
-                                    item_id=plan_item.item_id,
-                                )
-                                norm_sym = plan_item.symbol
-                                if str(plan_item.item_id) in self._evicted_runtime_item_ids:
-                                    continue
-                                released_cap = self._released_cap_by_symbol.get(norm_sym)
-                                if released_cap is not None:
-                                    capped_qty = min(plan_item.filled_qty, released_cap)
-                                    capped_status = (
-                                        "ARMED"
-                                        if capped_qty == Decimal(0)
-                                        and str(plan_item.status) == "TRIGGERED"
-                                        else plan_item.status
-                                    )
-                                    plan_item = replace(
-                                        plan_item,
-                                        filled_qty=capped_qty,
-                                        status=capped_status,
-                                    )
-                                    item_preserve = False
-                                elif effective_preserve:
-                                    prior_reserved = prev_reserved.get(
-                                        norm_sym, Decimal(0)
-                                    )
-                                    if prior_reserved > plan_item.filled_qty:
-                                        plan_item = replace(
-                                            plan_item,
-                                            filled_qty=prior_reserved,
-                                        )
-                                    item_preserve = True
-                                else:
-                                    item_preserve = False
-                                loaded_by_symbol[norm_sym] = (plan_item, item_preserve)
-                            except ManualPaperModeViolationError as paper_exc:
-                                logger.critical(
-                                    "Fail-closed PAPER isolation breach in PlanGate.sync_from_db: %s",
-                                    paper_exc,
-                                )
-                                self.latch_entry_freeze(
-                                    FreezeLatchRequest(
-                                        reason=str(paper_exc),
-                                        updated_by="nautilus:plan_gate:paper_isolation",
-                                        alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
-                                    )
-                                )
-                                self._rust_engine.set_backend_unavailable(
-                                    True, str(paper_exc)
-                                )
-                            except Exception as item_exc:
-                                logger.warning(
-                                    "Skipping invalid PlanItemContract row: %s", item_exc
-                                )
-
-                        final_upserts: Dict[str, Tuple[PlanItemContract, bool]] = {}
-                        for norm_sym, rt_tuple in list(self._runtime_items_by_symbol.items()):
-                            ctx = (prev_res_val := prev_reserved.get(norm_sym, Decimal(0)), self._released_cap_by_symbol.get(norm_sym), effective_preserve)
-                            if norm_sym in loaded_by_symbol:
-                                db_item, _ = loaded_by_symbol.pop(norm_sym)
-                                final_upserts[norm_sym] = _merge_runtime_with_db(
-                                    norm_sym, rt_tuple, db_item, ctx, self._runtime_items_by_symbol
-                                )
-                            else:
-                                _ = prev_res_val
-                                final_upserts[norm_sym] = _merge_runtime_without_db(rt_tuple, ctx[0], ctx[1], ctx[2])
-
-                        for norm_sym, (plan_item, item_preserve) in loaded_by_symbol.items():
-                            final_upserts[norm_sym] = (plan_item, item_preserve)
-
-                        for norm_sym, (final_item, final_preserve) in final_upserts.items():
-                            self._rust_engine.upsert_plan_item(
-                                _plan_item_to_rust_envelope(final_item),
-                                final_preserve,
-                            )
-                            if final_preserve:
-                                rust_res = Decimal(self._rust_engine.reserved_qty(norm_sym))
-                                if rust_res > final_item.filled_qty:
-                                    final_item = replace(final_item, filled_qty=rust_res)
-                                    if norm_sym in self._runtime_items_by_symbol:
-                                        self._runtime_items_by_symbol[norm_sym] = (
-                                            final_item,
-                                            rust_res,
-                                        )
-                            self._known_symbols.add(norm_sym)
-                            self._symbol_by_item_id[str(final_item.item_id)] = norm_sym
-                            self._items_by_symbol[norm_sym] = final_item
-
-                        for stale_sym in prior_known_symbols - self._known_symbols:
-                            self._rust_engine.remove_plan_item(stale_sym)
-
-                    if self._oco_monitor is not None:
-                        try:
-                            refresh_fn = getattr(self._oco_monitor, "refresh_coverage_from_db", None) or getattr(self._oco_monitor, "_hydrate_coverage_from_db", None)
-                            if callable(refresh_fn):
-                                refresh_fn()
-                            elif callable(refresh_sym_fn := getattr(self._oco_monitor, "refresh_symbol_coverage_from_db", None)):
-                                for sym_k in list(self._known_symbols):
-                                    refresh_sym_fn(sym_k)
-                            if callable(get_cov := getattr(self._oco_monitor, "get_coverage", None)):
-                                for sym_k, cur_item in list(self._items_by_symbol.items()):
-                                    cov = get_cov(sym_k)
-                                    cov_stop = getattr(cov, "stop_price", Decimal(0))
-                                    if cov is not None and isinstance(cov_stop, Decimal) and cov_stop > Decimal(0):
-                                        if (updated_item := _tighten_item_stop_from_oco(cur_item, cov_stop)) is not None:
-                                            self._items_by_symbol[sym_k] = updated_item
-                                            if sym_k in self._runtime_items_by_symbol:
-                                                self._runtime_items_by_symbol[sym_k] = (updated_item, self._runtime_items_by_symbol[sym_k][1])
-                                            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(updated_item), True)
-                        except Exception as oco_exc:
-                            logger.error("Failed to refresh ProtectiveOcoMonitor during sync_from_db: %s", oco_exc, exc_info=True)
-                            raise
-                    self._dispatch_plan_sync_deltas(prior_items_snapshot)
+                    prior_items = self._apply_synced_plan_rows(rows, effective_preserve)
+                    self._refresh_oco_monitor_on_sync()
+                    self._dispatch_plan_sync_deltas(prior_items)
             except Exception as exc:
-                self._rust_engine.set_backend_unavailable(
-                    True, f"PostgreSQL sync failed ({exc})"
-                )
+                self._rust_engine.set_backend_unavailable(True, f"PostgreSQL sync failed ({exc})")
 
     def _maybe_reanchor_multi_cycle_envelope(self, request: PlanGateOrderRequest) -> None:
         """Re-anchor flat multi-day backtest envelope around current entry price while preserving risk budget."""
