@@ -665,7 +665,6 @@ class BaseArchetypeStrategy(Strategy):
         self._feature_window = BarFeatureWindow(config.entry_policy, config.stop_ratchet)
         self._ratchet = ChandelierTrailingRatchet(self)
         self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._active_entry_orders_by_inst: Dict[str, Dict[str, Any]] = {}
         self._telemetry_actor_ref: Any | None = None
         self._armed_entry_signal: Dict[str, Any] | None = None
         self._in_warmup: bool = False
@@ -691,8 +690,6 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_reentrant_orders: List[Any] = []
         self._pending_reentrant_cancels: List[Any] = []
         self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
-        self._delayed_order_queue: List[Dict[str, Any]] = []
-        self._flushing_delayed_orders = False
         self._cached_order_factory: OrderFactory | None = None
         self._cached_clock: Any | None = None
         self._cached_trader_registered, self._standalone_order_seq = False, 0
@@ -728,6 +725,13 @@ class BaseArchetypeStrategy(Strategy):
     def _active_exit_orders_by_inst(self) -> Mapping[str, str]:
         # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:204
         return self._safe_exit_machine.active_exit_orders_view
+
+    @property
+    def _delayed_order_queue(self) -> tuple[Mapping[str, str], ...]:
+        # W2-05 cleanup: retained read-only view for alpha_swing_execution.py:200 until Slice 5I
+        if self._entry_dispatcher.has_pending_delayed_exit(self._archetype_config.instrument_id):
+            return ({"action": "exit"},)
+        return ()
 
     @property
     def instrument_id(self) -> InstrumentId:
@@ -1119,35 +1123,8 @@ class BaseArchetypeStrategy(Strategy):
     def _cancel_open_entry_orders_for_symbol(
         self, instrument_id: InstrumentId | None = None
     ) -> None:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        sym = self._symbol_from_instrument_id(target_inst)
         self._armed_entry_signal = None
-        self._delayed_order_queue = [
-            item
-            for item in self._delayed_order_queue
-            if item.get("action") != "entry"
-        ]
-        tracked = self._active_entry_orders_by_inst.pop(inst_key, None)
-        if tracked is not None and tracked.get("order") is not None:
-            self._cancel_single_order_safely(tracked["order"])
-        if self._is_owner_thread():
-            try:
-                open_orders = list(self.cache.orders_open(instrument_id=target_inst) or [])
-                inflight_orders = list(self.cache.orders_inflight(instrument_id=target_inst) or [])
-            except Exception:
-                open_orders = []
-                inflight_orders = []
-            for order in open_orders + inflight_orders:
-                if bool(getattr(order, "is_reduce_only", False)):
-                    continue
-                if self._is_protective_stop_order(order):
-                    continue
-                cid = str(getattr(order, "client_order_id", "") or "")
-                if cid and cid not in self._canceled_order_ids_audit:
-                    self._cancel_single_order_safely(order)
-        if sym:
-            self._governance.cancel_symbol_entries(sym)
+        self._entry_dispatcher.cancel_open_entries(instrument_id or self._archetype_config.instrument_id)
 
     def _symbol_from_instrument_id(
         self, instrument_id: InstrumentId | None = None
@@ -2310,7 +2287,7 @@ class BaseArchetypeStrategy(Strategy):
         if callable(parent_reset):
             parent_reset()
         self._stop_manager.reset_all()
-        self._active_entry_orders_by_inst.clear()
+        self._entry_dispatcher.reset_all()
         self._safe_exit_machine.reset_all()
         self._tracked_signed_qty_by_inst.clear()
         self._entry_filled_qty = 0.0
@@ -2760,63 +2737,9 @@ class BaseArchetypeStrategy(Strategy):
         return resolve_collared_entry_limit_price(order_side, reference_price, limit_price, ctx)
 
     def _flush_delayed_orders(self, current_bar: Bar) -> None:
-        if not self._delayed_order_queue or self._in_warmup:
+        if self._in_warmup:
             return
-        due = [
-            item
-            for item in self._delayed_order_queue
-            if int(item.get("due_bar_seq", 0)) <= self._post_warmup_bar_seq
-        ]
-        if not due:
-            return
-        self._delayed_order_queue = [
-            item
-            for item in self._delayed_order_queue
-            if int(item.get("due_bar_seq", 0)) > self._post_warmup_bar_seq
-        ]
-        prev_flushing = self._flushing_delayed_orders
-        self._flushing_delayed_orders = True
-        try:
-            for item in due:
-                action = item.get("action")
-                kwargs = dict(item.get("kwargs", {}))
-                target_inst = kwargs.get("instrument_id") or self._archetype_config.instrument_id
-                cur_px = float(current_bar.close.as_double())
-                if action == "entry":
-                    bar_ts_cur = int(
-                        getattr(current_bar, "ts_event", 0)
-                        or getattr(current_bar, "ts_init", 0)
-                        or 0
-                    )
-                    if self._is_entry_past_valid_until(bar_ts_cur):
-                        continue
-                    orig_ref = float(kwargs.get("reference_price") or cur_px)
-                    orig_stop = kwargs.get("stop_loss_price")
-                    if cur_px > 0.0:
-                        kwargs["reference_price"] = cur_px
-                        kwargs["limit_price"] = cur_px
-                        if orig_stop is not None and float(orig_stop) > 0.0:
-                            stop_dist = abs(orig_ref - float(orig_stop))
-                            order_side = kwargs.get("order_side", OrderSide.BUY)
-                            is_buy = "BUY" in str(order_side).upper()
-                            raw_stop = (
-                                max(0.01, cur_px - stop_dist)
-                                if is_buy
-                                else cur_px + stop_dist
-                            )
-                            kwargs["stop_loss_price"] = self._resolve_entry_stop_price(
-                                cur_px,
-                                raw_stop,
-                                quantity=kwargs.get("quantity"),
-                                instrument_id=target_inst,
-                            )
-                    self._submit_plan_gated_entry(**kwargs)
-                elif action == "exit":
-                    if cur_px > 0.0:
-                        kwargs["reference_price"] = cur_px
-                    self._submit_plan_gated_exit(**kwargs)
-        finally:
-            self._flushing_delayed_orders = prev_flushing
+        self._entry_dispatcher.flush_delayed_orders(current_bar)
 
     def _record_primary_bar(self, bar: Bar) -> BarIngestionOutcome:
         self._sync_engine_handles()
@@ -2833,80 +2756,7 @@ class BaseArchetypeStrategy(Strategy):
     def _expire_stale_unfilled_entry_orders(
         self, now_ts_ns: int | None = None
     ) -> None:
-        if not self._active_entry_orders_by_inst:
-            return
-        valid_until_ns: int | None = None
-        if (
-            self._risk_envelope is not None
-            and getattr(self._risk_envelope, "valid_until", None) is not None
-        ):
-            vu = self._risk_envelope.valid_until
-            if isinstance(vu, datetime):
-                vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=UTC)
-                valid_until_ns = int(vu_utc.timestamp() * 1_000_000_000)
-            elif isinstance(vu, (int, float)):
-                valid_until_ns = int(vu)
-        eff_now_ns = (
-            int(now_ts_ns)
-            if now_ts_ns is not None and int(now_ts_ns) > 0
-            else max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
-        )
-
-        for inst_key, entry_spec in list(self._active_entry_orders_by_inst.items()):
-            if entry_spec.get("canceling"):
-                continue
-            order_obj = entry_spec.get("order")
-            cid = str(entry_spec.get("cid", "") or "")
-            if self._is_trader_registered() and cid:
-                try:
-                    cached = self.cache.order(
-                        getattr(order_obj, "client_order_id", cid)
-                    )
-                    if cached is not None:
-                        order_obj = cached
-                except (AttributeError, KeyError, RuntimeError) as exc:
-                    logger.debug("Entry order cache lookup skipped (%s): %s", cid, exc)
-            if order_obj is None:
-                self._active_entry_orders_by_inst.pop(inst_key, None)
-                continue
-            status_str = self._normalized_order_status(order_obj)
-            if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"):
-                self._active_entry_orders_by_inst.pop(inst_key, None)
-                continue
-
-            raw_leaves = getattr(order_obj, "leaves_qty", None)
-            total_qty_dec = _to_decimal(getattr(order_obj, "quantity", 0), "0")
-            filled_qty_dec = _to_decimal(getattr(order_obj, "filled_qty", 0), "0")
-            if raw_leaves is not None:
-                leaves_qty_dec = _to_decimal(
-                    raw_leaves.as_decimal()
-                    if hasattr(raw_leaves, "as_decimal")
-                    else raw_leaves,
-                    "0",
-                )
-            elif total_qty_dec > Decimal(0):
-                leaves_qty_dec = max(Decimal(0), total_qty_dec - filled_qty_dec)
-            else:
-                leaves_qty_dec = Decimal(0)
-
-            if leaves_qty_dec <= Decimal(0) and (
-                raw_leaves is not None
-                or total_qty_dec > Decimal(0)
-                or filled_qty_dec > Decimal(0)
-            ):
-                self._active_entry_orders_by_inst.pop(inst_key, None)
-                continue
-
-            expired_by_valid_until = (
-                valid_until_ns is not None
-                and valid_until_ns > 0
-                and eff_now_ns > valid_until_ns
-            )
-            if not expired_by_valid_until:
-                continue
-
-            target_inst = entry_spec.get("instrument_id") or self._archetype_config.instrument_id
-            self._cancel_open_entry_orders_for_symbol(target_inst)
+        self._entry_dispatcher.expire_stale_entries(now_ts_ns)
 
     def _open_position_signed_qty(
         self, instrument_id: InstrumentId | None = None
@@ -2945,42 +2795,9 @@ class BaseArchetypeStrategy(Strategy):
     def _has_inflight_or_open_entry_order(
         self, instrument_id: InstrumentId | None = None
     ) -> bool:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        for item in self._delayed_order_queue:
-            if item.get("action") == "entry":
-                queued_inst = (
-                    item.get("kwargs", {}).get("instrument_id")
-                    or self._archetype_config.instrument_id
-                )
-                if str(queued_inst) == inst_key:
-                    return True
-        tracked_entry = self._active_entry_orders_by_inst.get(inst_key)
-        if tracked_entry is not None:
-            order_obj = tracked_entry.get("order")
-            status_str = (
-                self._normalized_order_status(order_obj)
-                if order_obj is not None
-                else ""
-            )
-            if status_str not in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"):
-                return True
-            self._active_entry_orders_by_inst.pop(inst_key, None)
-        if not self._is_owner_thread():
-            return False
-        try:
-            open_orders = self.cache.orders_open(instrument_id=target_inst)
-            inflight_orders = self.cache.orders_inflight(instrument_id=target_inst)
-        except Exception:
-            open_orders = []
-            inflight_orders = []
-        for order in list(open_orders or []) + list(inflight_orders or []):
-            cid = str(getattr(order, "client_order_id", "") or "")
-            if cid in self._canceled_order_ids_audit or self._is_order_denied_or_rejected(cid):
-                continue
-            if not bool(getattr(order, "is_reduce_only", False)):
-                return True
-        return False
+        return self._entry_dispatcher.has_inflight_or_open_entry(
+            instrument_id or self._archetype_config.instrument_id
+        )
 
     def _format_quantity(
         self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None
@@ -3362,29 +3179,6 @@ class BaseArchetypeStrategy(Strategy):
             self._handle_active_exit_fill(cid, event, leaves_dec)
         return False
 
-    def _is_entry_order_fill_complete(self, e_spec: Dict[str, Any], spec_obj: Any, cids: tuple[str, str], leaves_dec: Decimal | None) -> bool:
-        cid, lookup_cid = cids
-        eff_target = spec_obj.target_qty_dec if spec_obj is not None else _to_decimal(e_spec.get("target_qty_dec"), "0")
-        if eff_target > Decimal(0):
-            eff_cov = min(eff_target, spec_obj.covered_qty_dec + _to_decimal(e_spec.get("last_delta"), "0")) if spec_obj is not None else _to_decimal(e_spec.get("filled_qty_dec"), "0")
-            return eff_cov >= eff_target
-        if cid == lookup_cid:
-            return leaves_dec is not None and leaves_dec <= Decimal(0)
-        parent_order = self._lookup_order_in_cache(lookup_cid)
-        return parent_order is not None and _to_decimal(getattr(parent_order, "leaves_qty", None), "0") <= Decimal(0)
-
-    def _update_active_entry_fill_progress(self, cid: str, lookup_cid: str, fill_qty: Decimal, leaves_dec: Decimal | None) -> None:
-        found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
-        spec_obj = found[1] if found is not None else None
-        delta = max(Decimal(0), fill_qty)
-        for e_key, e_spec in list(self._active_entry_orders_by_inst.items()):
-            if e_spec.get("cid") not in (cid, lookup_cid):
-                continue
-            e_spec["filled_qty_dec"] = _to_decimal(e_spec.get("filled_qty_dec"), "0") + delta
-            e_spec["last_delta"] = delta
-            if self._is_entry_order_fill_complete(e_spec, spec_obj, (cid, lookup_cid), leaves_dec):
-                self._active_entry_orders_by_inst.pop(e_key, None)
-
     def _extract_event_price_and_ts(self, event: Any) -> tuple[float | None, int | None]:
         px = self._extract_price_float(self._event_get(event, "last_px", None))
         ts_raw = self._event_get(event, "ts_event", None)
@@ -3392,8 +3186,7 @@ class BaseArchetypeStrategy(Strategy):
         return (px if px > 0.0 else None), (ts if ts > 0 else None)
 
     def _route_fill_to_entry_sync(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> None:
-        lookup_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
-        self._update_active_entry_fill_progress(cid, lookup_cid, fill_qty, leaves_dec)
+        self._entry_dispatcher.on_entry_fill_progress(cid, fill_qty, completeness)
         found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
         if found is None or not self._should_submit_protective_stop():
             return
@@ -3488,12 +3281,9 @@ class BaseArchetypeStrategy(Strategy):
             return
         self._processed_terminal_events.add(dedup_key)
         was_protective_stop = self._stop_manager.is_tracked_stop(cid) if was_stop is None else was_stop
-        removed_entry_inst_keys: List[str] = []
+        removed_entry_inst_keys: tuple[str, ...] = ()
         if not parent_still_open:
-            for e_inst_key, e_spec in list(self._active_entry_orders_by_inst.items()):
-                if e_spec.get("cid") in (cid, base_cid):
-                    self._active_entry_orders_by_inst.pop(e_inst_key, None)
-                    removed_entry_inst_keys.append(e_inst_key)
+            removed_entry_inst_keys = self._entry_dispatcher.on_entry_terminal(cid)
             self._stop_manager.clear_pending_entry_stop(cid)
         self._stop_manager.registry.remove_tracked_stop(cid, None, self)
         self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_CANCELED_OR_GONE)
@@ -3514,9 +3304,8 @@ class BaseArchetypeStrategy(Strategy):
                     else self._archetype_config.instrument_id
                 )
             )
-            term_inst_key = str(term_inst)
             if (
-                term_inst_key not in self._active_entry_orders_by_inst
+                not self._entry_dispatcher.has_tracked_entry(term_inst)
                 and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
                 and self._current_position_qty(term_inst) <= 0.0
                 and not self._stop_manager.registry.has_pending_entry_stops()
@@ -3640,7 +3429,7 @@ class BaseArchetypeStrategy(Strategy):
         inst_key = str(target_inst)
         self._tracked_signed_qty_by_inst.pop(inst_key, None)
         self._safe_exit_machine.on_position_closed(target_inst)
-        self._active_entry_orders_by_inst.pop(inst_key, None)
+        self._entry_dispatcher.on_position_closed(target_inst)
         self._governance.forward_position_event(PositionLifecycleKind.CLOSED, event)
         is_primary = inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id)
         if is_primary and self._open_position_signed_qty(target_inst) == Decimal(0):
@@ -3926,97 +3715,17 @@ class BaseArchetypeStrategy(Strategy):
         tags: List[str] | None = None,
     ) -> str:
         """Creates and submits a collared `LimitOrder` entry routed via `CollaredTwap` / `PreTradeRiskGate`."""
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        try:
-            ref_val = float(reference_price)
-            atr_val = float(atr)
-        except (TypeError, ValueError):
-            return ""
-        if not math.isfinite(ref_val) or ref_val <= 0.0:
-            return ""
-        if not math.isfinite(atr_val) or atr_val < 0.0:
-            atr = 0.0
-        if limit_price is not None:
-            try:
-                lp_val = float(limit_price)
-                if not math.isfinite(lp_val) or lp_val <= 0.0:
-                    limit_price = None
-            except (TypeError, ValueError):
-                limit_price = None
-        if stop_loss_price is not None:
-            try:
-                sp_val = float(stop_loss_price)
-                if not math.isfinite(sp_val) or sp_val <= 0.0:
-                    stop_loss_price = None
-            except (TypeError, ValueError):
-                stop_loss_price = None
-        if (
-            self._in_warmup
-            or self._exit_only_mode
-            or self._thesis_invalidated
-            or self._is_instrument_halted(target_inst)
-            or self._is_entry_past_valid_until()
-        ):
-            return ""
-        if (
-            self._last_stop_exit_ts_ns > 0
-            and self._last_bar_ts_ns > 0
-            and self._last_bar_ts_ns <= self._last_stop_exit_ts_ns
-        ):
-            return ""
-        delay_bars = int(getattr(self._archetype_config, "execution_delay_bars", 0) or 0)
-        if delay_bars > 0 and not self._flushing_delayed_orders:
-            self._delayed_order_queue.append(
-                {
-                    "due_bar_seq": self._post_warmup_bar_seq + delay_bars,
-                    "action": "entry",
-                    "kwargs": {
-                        "order_side": order_side,
-                        "reference_price": reference_price,
-                        "atr": atr,
-                        "limit_price": limit_price,
-                        "quantity": quantity,
-                        "instrument_id": instrument_id,
-                        "stop_loss_price": stop_loss_price,
-                        "tags": list(tags) if tags is not None else None,
-                    },
-                }
-            )
-            return f"DELAYED-ENTRY-{self._post_warmup_bar_seq + delay_bars}"
-        spec = self._entry_dispatcher.build_limit_entry_spec(
-            PlanGatedEntryRequest(
-                order_side=order_side,
-                reference_price=ref_val,
-                atr=float(atr),
-                limit_price=limit_price,
-                quantity=quantity,
-                instrument_id=target_inst,
-                stop_loss_price=stop_loss_price,
-                tags=tuple(tags or ()),
-            )
+        req = PlanGatedEntryRequest(
+            order_side=order_side,
+            reference_price=reference_price,
+            atr=atr,
+            limit_price=limit_price,
+            quantity=quantity,
+            instrument_id=instrument_id,
+            stop_loss_price=stop_loss_price,
+            tags=tuple(tags or ()),
         )
-        if spec is None:
-            return ""
-        target_qty_dec = spec.quantity
-        outcome = self.submit_limit_entry(spec)
-        cid = outcome.client_order_id or ""
-        if outcome.status is EntrySubmissionStatus.REJECTED_OR_FAILED or not cid:
-            self._active_entry_orders_by_inst.pop(str(target_inst), None)
-            return ""
-        if outcome.status is EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL:
-            self.sync_stop_on_immediate_fill(cid, outcome.filled_qty, outcome.avg_fill_px, outcome.fill_ts_ns)
-            if outcome.filled_qty >= target_qty_dec:
-                self._active_entry_orders_by_inst.pop(str(target_inst), None)
-                return cid
-        self._active_entry_orders_by_inst[str(target_inst)] = {
-            "cid": cid,
-            "order": self._submitted_orders_by_cid.get(cid),
-            "instrument_id": target_inst,
-            "submitted_bar_seq": self._post_warmup_bar_seq,
-            "target_qty_dec": target_qty_dec,
-            "filled_qty_dec": outcome.filled_qty,
-        }
-        return cid
+        return self._entry_dispatcher.submit_plan_gated_entry(req)
 
     def _resolve_post_submit_px_ts(self, live_order: Any) -> tuple[float | None, int | None]:
         px = self._extract_price_float(getattr(live_order, "avg_px", None))
@@ -4333,29 +4042,6 @@ class BaseArchetypeStrategy(Strategy):
         )
         if self._in_warmup and not is_emergency_exit:
             return ""
-        delay_bars = int(getattr(self._archetype_config, "execution_delay_bars", 0) or 0)
-        if (
-            delay_bars > 0
-            and not self._flushing_delayed_orders
-            and not self._thesis_invalidated
-            and not is_emergency_exit
-        ):
-            self._delayed_order_queue.append(
-                {
-                    "due_bar_seq": self._post_warmup_bar_seq + delay_bars,
-                    "action": "exit",
-                    "kwargs": {
-                        "exit_side": exit_side,
-                        "quantity": quantity,
-                        "reference_price": reference_price,
-                        "reason_tag": reason_tag,
-                        "instrument_id": instrument_id,
-                        "reason": reason,
-                        "signal_tags": list(signal_tags) if signal_tags is not None else None,
-                    },
-                }
-            )
-            return f"DELAYED-EXIT-{self._post_warmup_bar_seq + delay_bars}"
         target_inst = instrument_id or self._archetype_config.instrument_id
 
         signed_pos = self._open_position_signed_qty(target_inst)
@@ -4391,19 +4077,27 @@ class BaseArchetypeStrategy(Strategy):
         if resolved_qty_dec <= Decimal(0):
             return ""
 
+        exit_req = SafeExitInitiationRequest(
+            instrument_id=target_inst,
+            exit_side=resolved_exit_side,
+            quantity=resolved_qty_dec,
+            reference_price=float(reference_price),
+            reason_tag=resolved_reason,
+            signal_tags=tuple(str(t) for t in (signal_tags or []) if t),
+            open_stop_cids=(),
+        )
+        delay_bars = int(getattr(self._archetype_config, "execution_delay_bars", 0) or 0)
+        if (
+            delay_bars > 0
+            and not self._entry_dispatcher.is_flushing_delayed_orders
+            and not self._thesis_invalidated
+            and not is_emergency_exit
+        ):
+            return self._entry_dispatcher.enqueue_delayed_exit(exit_req)
+
         open_stops = self._get_open_protective_stop_orders(target_inst)
         stop_cids = tuple(str(o.client_order_id) for o in open_stops if str(getattr(o, "client_order_id", "") or "").strip())
-        return self._safe_exit_machine.initiate_safe_exit(
-            SafeExitInitiationRequest(
-                instrument_id=target_inst,
-                exit_side=resolved_exit_side,
-                quantity=resolved_qty_dec,
-                reference_price=float(reference_price),
-                reason_tag=resolved_reason,
-                signal_tags=tuple(str(t) for t in (signal_tags or []) if t),
-                open_stop_cids=stop_cids,
-            )
-        )
+        return self._safe_exit_machine.initiate_safe_exit(replace(exit_req, open_stop_cids=stop_cids))
 
     def _submit_exit(
         self,
