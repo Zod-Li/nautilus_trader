@@ -261,11 +261,7 @@ def stop_disposition_from_side(signed_pos: Decimal, plan_side: PlanSide) -> Stop
     return StopSideDisposition.LONG if plan_side == PlanSide.LONG else StopSideDisposition.SHORT
 
 
-def tighten_stop_price(
-    base_px: float,
-    trailing_px: float | None,
-    disposition: StopSideDisposition,
-) -> float:
+def tighten_stop_price(base_px: float, trailing_px: float | None, disposition: StopSideDisposition) -> float:
     """Compute the tighter protective stop price between `base_px` and `trailing_px`."""
     if trailing_px is None or float(trailing_px) <= 0.0:
         return float(base_px)
@@ -275,57 +271,34 @@ def tighten_stop_price(
     return max(float(base_px), t_val) if disposition is StopSideDisposition.LONG else min(float(base_px), t_val)
 
 
-def is_stop_price_breached(
-    stop_px: float,
-    market_px: float,
-    disposition: StopSideDisposition,
-) -> bool:
+def is_stop_price_breached(stop_px: float, market_px: float, disposition: StopSideDisposition) -> bool:
     """Return True when `stop_px` is already at or beyond `market_px` (in-the-market)."""
     if stop_px <= 0.0 or market_px <= 0.0:
         return False
-    if disposition is StopSideDisposition.LONG:
-        return stop_px >= market_px - 1e-9
-    return stop_px <= market_px + 1e-9
+    return (stop_px >= market_px - 1e-9) if disposition is StopSideDisposition.LONG else (stop_px <= market_px + 1e-9)
 
 
-def _tightens_venue_stop(
-    candidate: float, cur_venue_stop: float, disposition: StopSideDisposition
-) -> bool:
+def _tightens_venue_stop(candidate: float, cur_venue_stop: float, disposition: StopSideDisposition) -> bool:
     if candidate <= 0.0:
         return False
     if cur_venue_stop <= 0.0:
         return True
-    if disposition is StopSideDisposition.LONG:
-        return candidate > cur_venue_stop + 1e-9
-    return candidate < cur_venue_stop - 1e-9
+    return (candidate > cur_venue_stop + 1e-9) if disposition is StopSideDisposition.LONG else (candidate < cur_venue_stop - 1e-9)
 
 
 def clamp_stop_outside_market(
-    raw_stop_px: float,
-    market_px: float,
-    tick: float,
-    cur_venue_stop: float,
-    disposition: StopSideDisposition,
+    raw_stop_px: float, market_px: float, tick: float, cur_venue_stop: float, disposition: StopSideDisposition
 ) -> float | None:
     """Clamp a trailing stop ratchet at least one tick outside `market_px`, or return `None` if no tightening."""
     if raw_stop_px <= 0.0:
         return None
-    if market_px <= tick:
-        return raw_stop_px
-    if not is_stop_price_breached(raw_stop_px, market_px, disposition):
+    if market_px <= tick or not is_stop_price_breached(raw_stop_px, market_px, disposition):
         return raw_stop_px
     admissible = (market_px - tick) if disposition is StopSideDisposition.LONG else (market_px + tick)
-    if _tightens_venue_stop(admissible, cur_venue_stop, disposition):
-        return admissible
-    return None
+    return admissible if _tightens_venue_stop(admissible, cur_venue_stop, disposition) else None
 
 
-def is_modify_rejection_breached(
-    reason_lower: str,
-    live_stop_px: float,
-    latest_px: float,
-    disposition: StopSideDisposition,
-) -> bool:
+def is_modify_rejection_breached(reason_lower: str, live_stop_px: float, latest_px: float, disposition: StopSideDisposition) -> bool:
     """Determine if a stop-modify rejection implies the live stop or market is already breached."""
     if is_stop_price_breached(live_stop_px, latest_px, disposition):
         return True
@@ -333,28 +306,84 @@ def is_modify_rejection_breached(
     return any(m in reason_lower for m in markers)
 
 
-def classify_cancel_rejection_status(
-    cached_status: str,
-    reason_lower: str,
-) -> CancelRejectionKind:
+def classify_cancel_rejection_status(cached_status: str, reason_lower: str) -> CancelRejectionKind:
     """Classify cancel rejection into `FILLED`, `ALREADY_GONE`, or `LIVE_OR_TRANSIENT`."""
     if cached_status == "FILLED" or "already filled" in reason_lower:
         return CancelRejectionKind.FILLED
     if "filled" in reason_lower and "not" not in reason_lower and "partial" not in reason_lower:
         return CancelRejectionKind.FILLED
-    gone_markers = (
-        "without venueorderid",
-        "not found",
-        "404",
-        "already cancel",
-        "already expired",
-        "already rejected",
-    )
-    if cached_status in ("CANCELED", "EXPIRED", "REJECTED", "DENIED") or any(
-        m in reason_lower for m in gone_markers
-    ):
+    gone_markers = ("without venueorderid", "not found", "404", "already cancel", "already expired", "already rejected")
+    if cached_status in ("CANCELED", "EXPIRED", "REJECTED", "DENIED") or any(m in reason_lower for m in gone_markers):
         return CancelRejectionKind.ALREADY_GONE
     return CancelRejectionKind.LIVE_OR_TRANSIENT
+
+
+def resync_needed(pos_f: float, stop_f: float, desired_px: float, cur_px: float, tick_f: float) -> bool:
+    """Return True when tracked stop qty or price materially diverges from target."""
+    if pos_f > 0.0 and abs(pos_f - stop_f) > 1e-6:
+        return True
+    return desired_px > 0.0 and cur_px > 0.0 and abs(desired_px - cur_px) >= tick_f * 0.5
+
+
+def order_qty_or_default(order_obj: object | None, fallback: Decimal) -> Decimal:
+    """Extract order quantity as `Decimal` or return `fallback` when absent or zero."""
+    if order_obj is None:
+        return fallback
+    return coerce_decimal(getattr(order_obj, "quantity", 0), "0") or fallback
+
+
+def advance_entry_coverage(spec: PendingEntryStopSpec, fill_qty: Decimal) -> Decimal:
+    """Compute cumulative entry quantity covered after a fill event."""
+    delta = fill_qty if fill_qty > Decimal(0) else max(spec.target_qty_dec - spec.covered_qty_dec, spec.target_qty_dec)
+    new_cov = spec.covered_qty_dec + max(Decimal(0), delta)
+    return min(spec.target_qty_dec, new_cov) if spec.target_qty_dec > Decimal(0) else new_cov
+
+
+def remaining_stop_qty(order_obj: object | None, stop_total: Decimal, fill_qty: Decimal) -> Decimal:
+    """Compute remaining uncovered stop quantity after a partial stop fill."""
+    rem_leaves = coerce_decimal(getattr(order_obj, "leaves_qty", None), "0") if order_obj is not None else Decimal(0)
+    return rem_leaves if rem_leaves > Decimal(0) else max(Decimal(0), stop_total - fill_qty)
+
+
+_STOP_INTENTS = frozenset(("STOP", "STOP_LOSS", "PROTECTIVE_STOP", "OCO_STOP"))
+
+
+def order_cid(order: object | None) -> str:
+    """Extract string client order ID from an order object."""
+    return str(getattr(order, "client_order_id", "") or "")
+
+
+def event_cid(event: object) -> str:
+    """Extract string client order ID from a dict or object order event."""
+    return str(extract_event_field(event, "client_order_id", "") or "")
+
+
+def exit_side(disp: StopSideDisposition) -> OrderSide:
+    """Return protective exit order side (`SELL` for long, `BUY` for short)."""
+    return OrderSide.SELL if disp is StopSideDisposition.LONG else OrderSide.BUY
+
+
+def append_positive_dec(targets: list[Decimal], raw: float | Decimal | None) -> None:
+    """Append `raw` as a positive `Decimal` to `targets` when > 0."""
+    if isinstance(raw, Decimal):
+        if raw > Decimal(0):
+            targets.append(raw)
+    elif raw is not None and float(raw) > 0.0:
+        targets.append(Decimal(f"{float(raw):.4f}"))
+
+
+def matches_stop_tags_or_intent(order: object) -> bool:
+    """Return True if an order's tags or exec intent mark it as a protective stop."""
+    for tag in getattr(order, "tags", None) or ():
+        if str(tag).strip().upper() in ("PROTECTIVE_STOP", "STOP_LOSS"):
+            return True
+    ep = getattr(order, "exec_algorithm_params", None) or {}
+    return str(ep.get("intent", "") or "").strip().upper() in _STOP_INTENTS
+
+
+def is_stale_stop_ack(cmd: StopModifyAckCommand, pending: PendingStopModify) -> bool:
+    """Return True when an update event timestamp predates the pending modify."""
+    return cmd.event_ts_ns > 0 and pending.submitted_ts_ns > 0 and cmd.event_ts_ns < pending.submitted_ts_ns
 
 
 __all__ = [
@@ -382,17 +411,27 @@ __all__ = [
     "StopReplacementNotice",
     "StopSideDisposition",
     "StopTcaRecordRequest",
+    "advance_entry_coverage",
+    "append_positive_dec",
     "build_stop_modify_ack_command",
     "clamp_stop_outside_market",
     "classify_cancel_rejection_status",
     "coerce_decimal",
     "coerce_event_decimal",
+    "event_cid",
+    "exit_side",
     "extract_event_field",
     "extract_price_float",
     "is_modify_rejection_breached",
+    "is_stale_stop_ack",
     "is_stop_price_breached",
+    "matches_stop_tags_or_intent",
     "normalize_order_status",
     "normalize_symbol",
+    "order_cid",
+    "order_qty_or_default",
+    "remaining_stop_qty",
+    "resync_needed",
     "stop_disposition_from_side",
     "tighten_stop_price",
 ]
