@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_CEILING
 from decimal import ROUND_FLOOR
@@ -10,17 +11,21 @@ from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING
-from typing import Mapping
+from typing import Protocol
+from typing import runtime_checkable
 
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import TriggerPolicy
 from nautilus_trader.quant.contracts.models import default_limit_collar_for_archetype
 from nautilus_trader.quant.contracts.models import quantize_price_rule_612
 from nautilus_trader.quant.strategies.bar_feature_window import BarPriceSnapshot
+from nautilus_trader.quant.strategies.protective_stop_models import PendingEntryStopSpec
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
 
 
@@ -167,6 +172,36 @@ class EntryCollarContext:
     eff_atr: float = 0.0
 
 
+@runtime_checkable
+class EntryHostPort(Protocol):
+    """Minimal host seam required by `PlanGatedEntryDispatcher` (zero boolean traps)."""
+
+    def entry_policy(self) -> EntryPolicyConfig: ...
+    def stop_ratchet_config(self) -> StopRatchetConfig: ...
+    def is_warmup_or_halted_or_frozen(self, instrument_id: InstrumentId) -> bool: ...
+    def is_same_bar_stop_exit_blocked(self, last_bar_ts_ns: int) -> bool: ...
+    def post_warmup_bar_seq(self) -> int: ...
+    def current_clock_ns(self) -> int: ...
+    def open_position_signed_qty(self, instrument_id: InstrumentId) -> Decimal: ...
+    def resolve_tick_size(self, instrument_id: InstrumentId) -> Decimal: ...
+    def format_price(self, raw_price: float, instrument_id: InstrumentId) -> Price: ...
+    def format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId) -> Quantity: ...
+    def snapshot_cache_prices(self, instrument_id: InstrumentId) -> LatestCachePriceSnapshot: ...
+    def list_open_entry_orders(self, instrument_id: InstrumentId) -> tuple[object, ...]: ...
+    def lookup_order(self, cid_or_order: object) -> object | None: ...
+    def submit_limit_entry(self, order_spec: LimitEntryBuildSpec) -> EntrySubmitOutcome: ...
+    def cancel_order(self, order_or_cid: object) -> None: ...
+    def register_pending_entry_stop(self, entry_cid: str, spec: PendingEntryStopSpec) -> None: ...
+    def sync_stop_on_immediate_fill(self, entry_cid: str, filled_qty: Decimal, avg_px: float | None, ts_ns: int | None) -> None: ...
+    def forward_delayed_exit(self, exit_req: SafeExitInitiationRequest, ref_px: float) -> None: ...
+    def ratchet_anchor_for_entry(self, stop_px: float, peak_px: float) -> tuple[float | None, float | None]: ...
+    def restore_ratchet_anchor(self, prev_stop: float | None, prev_peak: float | None) -> None: ...
+    def tighten_ratchet_stop_if_active(self, stop_px: float, plan_side: PlanSide) -> None: ...
+    def confirmed_stop_price(self) -> float | None: ...
+    def resolve_protective_stop_price(self, reference_price: float, side: OrderSide, raw_stop_distance: float | None, instrument_id: InstrumentId) -> float: ...
+    def clear_pending_entry_stop(self, entry_cid: str) -> None: ...
+
+
 def format_entry_stop_price(raw_stop_price: float) -> float:
     """Format a strategy-derived ATR stop price cleanly to 4 decimal places without clamping."""
     val = float(raw_stop_price)
@@ -190,12 +225,7 @@ def _eff_stop_distance(atr: float, atr_stop_mult: Decimal, plan_ref_px: float, p
     return max(atr_dist, plan_dist)
 
 
-def _reanchor_crossed_plan_stop(
-    entry_req: PlanGatedEntryRequest,
-    envelope: PlanRiskEnvelope,
-    atr_stop_mult: Decimal,
-    plan_ref_px: float,
-) -> float | None:
+def _reanchor_crossed_plan_stop(entry_req: PlanGatedEntryRequest, envelope: PlanRiskEnvelope, atr_stop_mult: Decimal, plan_ref_px: float) -> float | None:
     stop_px = entry_req.stop_loss_price
     plan_stop_px = float(envelope.initial_stop_price)
     ref_px = float(entry_req.reference_price)
@@ -253,13 +283,7 @@ def _cap_qty_by_budget(scaled_int: int, unit_cost: float, max_budget: float) -> 
     return min(scaled_int, cap) if cap >= 1 else scaled_int
 
 
-def _cap_entry_qty_to_envelope(
-    ref_px: float,
-    stop_px: float | None,
-    raw_qty: Decimal,
-    envelope: PlanRiskEnvelope,
-    plan_ref_px: float,
-) -> Decimal:
+def _cap_entry_qty_to_envelope(ref_px: float, stop_px: float | None, raw_qty: Decimal, envelope: PlanRiskEnvelope, plan_ref_px: float) -> Decimal:
     plan_stop_px, max_risk = float(envelope.initial_stop_price), float(envelope.max_risk_budget_usd)
     within_budget = float(envelope.target_qty) * abs(plan_ref_px - plan_stop_px) <= max_risk + _RISK_BUDGET_SLACK_USD
     if not (plan_ref_px > 0.0 and plan_stop_px > 0.0 and within_budget):
@@ -272,12 +296,7 @@ def _cap_entry_qty_to_envelope(
     return Decimal(str(scaled_int)) if scaled_int < int(raw_qty) else raw_qty
 
 
-def clamp_entry_stop_and_qty(
-    entry_req: PlanGatedEntryRequest,
-    raw_qty: Decimal,
-    envelope: PlanRiskEnvelope | None,
-    atr_stop_mult: Decimal,
-) -> tuple[float | None, Decimal]:
+def clamp_entry_stop_and_qty(entry_req: PlanGatedEntryRequest, raw_qty: Decimal, envelope: PlanRiskEnvelope | None, atr_stop_mult: Decimal) -> tuple[float | None, Decimal]:
     """Clamp protective stop to plan envelope bounds and cap share quantity within notional/risk budget."""
     ref_px = float(entry_req.reference_price)
     if envelope is None or ref_px <= 0.0:
@@ -302,12 +321,7 @@ def _apply_explicit_limit(
     return min(req_limit, worst_limit) if plan_side == PlanSide.LONG else max(req_limit, worst_limit)
 
 
-def resolve_collared_entry_limit_price(
-    order_side: OrderSide,
-    reference_price: float,
-    limit_price: float | None,
-    ctx: EntryCollarContext,
-) -> float:
+def resolve_collared_entry_limit_price(order_side: OrderSide, reference_price: float, limit_price: float | None, ctx: EntryCollarContext) -> float:
     """Resolve marketable Rule-612 limit entry price clamped against `MarketableLimitCollar`."""
     if reference_price <= 0.0:
         return float(limit_price or 0.0)
@@ -349,13 +363,7 @@ def _pick_fresh_quote_price(cache_snap: LatestCachePriceSnapshot, plan_side: Pla
     return float(cache_snap.pref_book_px) if cache_snap.pref_book_px > 0.0 else 0.0
 
 
-def resolve_latest_market_price(
-    bar_snap: BarPriceSnapshot,
-    cache_snap: LatestCachePriceSnapshot,
-    plan_side: PlanSide,
-    *,
-    scope: InstrumentScope = InstrumentScope.PRIMARY,
-) -> float:
+def resolve_latest_market_price(bar_snap: BarPriceSnapshot, cache_snap: LatestCachePriceSnapshot, plan_side: PlanSide, *, scope: InstrumentScope = InstrumentScope.PRIMARY) -> float:
     """Resolve freshest market price by deterministic timestamp arbitration across bar, quote, and trade snapshots."""
     best_bar_close, best_bar_ts = _merge_bar_prices(bar_snap, cache_snap, scope)
     if (quote_px := _pick_fresh_quote_price(cache_snap, plan_side, best_bar_ts)) > 0.0:
@@ -370,6 +378,7 @@ __all__ = [
     "DelayedOrderItem",
     "DelayedOrderKind",
     "EntryCollarContext",
+    "EntryHostPort",
     "EntrySignalRequest",
     "EntrySubmissionStatus",
     "EntrySubmitOutcome",
