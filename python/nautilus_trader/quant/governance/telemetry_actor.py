@@ -71,6 +71,7 @@ from quant_kernel.contracts import resolve_fee_policy
 from nautilus_trader.quant.contracts.execution_seams import DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
+from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
@@ -86,6 +87,8 @@ from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionE
 from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
+from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import OrderTcaRecord
 
@@ -590,6 +593,20 @@ class ProtectiveOcoMonitor:
                 item_id=item_id,
             )
         return coverage
+
+    def update_stop_price(self, symbol: str, stop_price: Decimal) -> None:
+        """Updates tracked protective stop price without altering covered quantity or status."""
+        norm_sym = _normalize_symbol(symbol)
+        if not norm_sym or stop_price <= Decimal(0):
+            return
+        cov = self._coverage_by_symbol.get(norm_sym)
+        if cov is None or cov.stop_price == stop_price:
+            return
+        self.register_protective_order(
+            symbol=norm_sym, covered_qty=cov.covered_qty, stop_price=stop_price,
+            take_profit_price=cov.take_profit_price, broker_order_id=cov.broker_order_id,
+            item_id=cov.item_id, status=cov.status, persist=self._persist_to_db,
+        )
 
     def invalidate_protective_order(
         self,
@@ -1583,6 +1600,44 @@ class PostgresTelemetryActor(DataActor):
     @property
     def oco_monitor(self) -> ProtectiveOcoMonitor:
         return self._oco_monitor
+
+    @property
+    def plan_gate_backend(self) -> Any | None:
+        """Public read-only accessor for the bound `PostgresPlanGateBackend`."""
+        return self._plan_gate_backend
+
+    def cancel_symbol_entries(self, symbol: str) -> None:
+        """Invoke registered callback to cancel open entry orders for `symbol`."""
+        norm_sym = _normalize_symbol(symbol)
+        if not norm_sym or not callable(self._cancel_symbol_entries_callback):
+            return
+        try:
+            self._cancel_symbol_entries_callback(norm_sym)
+        except Exception as exc:
+            logger.warning("cancel_symbol_entries callback failed for %s: %s", norm_sym, exc)
+
+    def record_stop_tca(self, request: StopTcaRecordRequest) -> None:
+        """Record decision + arrival TCA anchors for a protective stop submission."""
+        cid = str(request.client_order_id or "").strip()
+        if not cid:
+            return
+        self.tca_registry.record_decision(
+            cid,
+            DecisionTcaContext(
+                signal_ts_ns=request.signal_ts_ns if request.signal_ts_ns > 0 else None,
+                intent="PROTECTIVE_STOP", plan_id=request.plan_id, plan_item_id=request.plan_item_id,
+                archetype_id=request.archetype_id, parent_original_qty=request.qty,
+                stop_trigger_price=request.stop_price, order_type="STOP_MARKET",
+            ),
+        )
+        self.tca_registry.record_arrival(cid, ArrivalTcaContext(order_type="STOP_MARKET", effective_liquidity_role="EFFECTIVE_TAKER"))
+
+    def update_stop_tca_trigger(self, client_order_id: str, stop_price: Decimal) -> None:
+        """Update tracked protective stop trigger price in `tca_registry`."""
+        cid = str(client_order_id or "").strip()
+        if not cid or stop_price <= Decimal(0):
+            return
+        self.tca_registry.update_stop_trigger_price(cid, stop_price)
 
     def ensure_schema(self) -> None:
         """Idempotently ensures `order_fills` and dependent telemetry tables exist via `db/migrations/`."""

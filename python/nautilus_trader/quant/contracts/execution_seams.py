@@ -25,6 +25,19 @@ if TYPE_CHECKING:
 from nautilus_trader._libnautilus.quant_execution import canonical_exit_intent_tags
 from nautilus_trader._libnautilus.quant_execution import canonical_exit_order_tags
 from nautilus_trader._libnautilus.quant_execution import default_quote_stale_secs
+from nautilus_trader.quant.contracts.strategy_governance import FreezeLatchRequest
+from nautilus_trader.quant.contracts.strategy_governance import OcoRegistrationRequest
+from nautilus_trader.quant.contracts.strategy_governance import OcoStopLegStatus
+from nautilus_trader.quant.contracts.strategy_governance import PersistenceMode
+from nautilus_trader.quant.contracts.strategy_governance import PositionLifecycleKind
+from nautilus_trader.quant.contracts.strategy_governance import ReentryLifecyclePolicy
+from nautilus_trader.quant.contracts.strategy_governance import StopReplacementNotice
+from nautilus_trader.quant.contracts.strategy_governance import StopTcaRecordRequest
+from nautilus_trader.quant.contracts.strategy_governance import StrategyGovernancePort
+from nautilus_trader.quant.contracts.strategy_governance import TelemetryActorGovernanceAdapter
+from nautilus_trader.quant.contracts.strategy_governance import UnboundGovernanceAdapter
+from nautilus_trader.quant.contracts.strategy_governance import _require_decimal
+from nautilus_trader.quant.contracts.strategy_governance import _require_non_empty_text
 
 
 EXIT_INTENT_TAGS: frozenset[str] = frozenset(canonical_exit_intent_tags())
@@ -208,25 +221,6 @@ class ReleaseReservationRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class FreezeLatchRequest:
-    """Immutable command monotonically latching `ENTRY_FREEZE`."""
-
-    reason: str
-    updated_by: str = "nautilus:plan_gate"
-    alert_event_type: str = "PLAN_GATE_ENTRY_FREEZE"
-
-    def __post_init__(self) -> None:
-        """Validate non-empty reason and normalize metadata strings."""
-        clean_reason = str(self.reason or "").strip()
-        if not clean_reason:
-            raise ValueError("FreezeLatchRequest.reason must be non-empty")
-        object.__setattr__(self, "reason", clean_reason)
-        object.__setattr__(self, "updated_by", str(self.updated_by or "nautilus:plan_gate").strip())
-        evt = str(self.alert_event_type or "PLAN_GATE_ENTRY_FREEZE").strip()
-        object.__setattr__(self, "alert_event_type", evt)
-
-
-@dataclass(frozen=True, slots=True)
 class FreezeClearRequest:
     """Explicit unfreeze request evaluated only after async DB write queue drains cleanly."""
 
@@ -335,27 +329,6 @@ DEFAULT_MAX_BUFFERED_ALERTS: int = 1024
 DEFAULT_STOP_MODIFY_ACK_TIMEOUT_SECS: float = 10.0
 DEFAULT_MAX_SAFE_EXIT_CANCEL_RETRIES: int = 3
 DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE: int = 4096
-
-
-def _require_non_empty_text(value: str, field_name: str) -> str:
-    cleaned = str(value or "").strip()
-    if not cleaned:
-        raise ValueError(f"{field_name} must be a non-empty string")
-    return cleaned
-
-
-def _require_decimal(value: Decimal, field_name: str, *, strictly_positive: bool = False) -> Decimal:
-    try:
-        dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    except (InvalidOperation, ValueError, TypeError) as exc:
-        raise ValueError(f"{field_name} must be a valid Decimal: {value!r}") from exc
-    if not dec.is_finite():
-        raise ValueError(f"{field_name} must be finite: {value!r}")
-    if strictly_positive and dec <= Decimal(0):
-        raise ValueError(f"{field_name} must be > 0: {dec}")
-    if not strictly_positive and dec < Decimal(0):
-        raise ValueError(f"{field_name} must be >= 0: {dec}")
-    return dec
 
 
 class StopModifyAckOutcome(str, Enum):
@@ -635,13 +608,18 @@ __all__ = [
     "LifecycleFaultSource",
     "McpAuthDecision",
     "McpServerSecurityConfig",
+    "OcoRegistrationRequest",
+    "OcoStopLegStatus",
     "PdtAccountStateUpdate",
     "PendingStopModify",
+    "PersistenceMode",
     "PlanGateBackend",
     "PlanItemSyncDelta",
     "PlanSyncCallback",
     "PlanSyncReservationPolicy",
+    "PositionLifecycleKind",
     "ProtectiveStopConfirmState",
+    "ReentryLifecyclePolicy",
     "ReleaseReservationRequest",
     "SafeExitCancelContext",
     "SafeExitCancelDecision",
@@ -650,6 +628,11 @@ __all__ = [
     "StopModifyAckOutcome",
     "StopModifyAckResult",
     "StopModifyRollbackResult",
+    "StopReplacementNotice",
+    "StopTcaRecordRequest",
+    "StrategyGovernancePort",
+    "TelemetryActorGovernanceAdapter",
     "TrialCountQuery",
+    "UnboundGovernanceAdapter",
     "ValidatedPortfolioExposure",
 ]
