@@ -1410,6 +1410,56 @@ fn check_reduce_only_modify(
     check_exit_unlinked_capacity(engine, order, cache, new_leaves, &ctx)
 }
 
+struct EntryModifyInput<'a> {
+    modify: &'a ModifyOrder,
+    order: &'a OrderAny,
+    current_qty: Decimal,
+    ts_now: UnixNanos,
+    plan_item: Option<&'a RustPlanItemEnvelope>,
+}
+
+fn check_entry_modify_against_engine(
+    engine: &RustPlanGateEngine,
+    cache: &Cache,
+    input: EntryModifyInput<'_>,
+) -> Result<(), String> {
+    let norm_sym = normalize_symbol(&input.order.instrument_id());
+    if let Some(item) = input.plan_item
+        && let Some(expected_side) = expected_plan_entry_side(item)
+        && input.order.order_side() != expected_side
+    {
+        return Err(format!(
+            "SIDE_MISMATCH: order side {} does not match plan side '{}'",
+            format_order_side(input.order.order_side()),
+            item.side
+        ));
+    }
+    if has_exit_intent(input.order) && input.plan_item.is_none() {
+        return Err(format!(
+            "NO_LOCKED_PLAN_ITEM: no LOCKED PlanItemContract found for symbol {norm_sym}"
+        ));
+    }
+
+    let (eval_ts_ns, eval_ts_iso) = resolve_eval_timestamp(input.order, input.ts_now);
+    let ref_px = resolve_reference_price(input.order, cache, input.ts_now, input.plan_item);
+    let atr = resolve_atr(input.order, input.plan_item);
+    let stop_loss_px = resolve_stop_loss_price(input.order, cache, None);
+
+    engine.validate_entry_modify(
+        &norm_sym,
+        input.modify.quantity.map(|q| q.as_decimal()),
+        input.current_qty,
+        input.modify.price.map(|p| p.as_decimal()),
+        input.order.price().map(|p| p.as_decimal()),
+        input.modify.trigger_price.map(|p| p.as_decimal()),
+        stop_loss_px,
+        ref_px,
+        atr,
+        eval_ts_ns,
+        &eval_ts_iso,
+    )
+}
+
 fn check_single_modify(
     engine: &RustPlanGateEngine,
     modify: &ModifyOrder,
@@ -1422,41 +1472,16 @@ fn check_single_modify(
     if is_verified_exit_for_modify(order, cache, plan_item.as_ref()) {
         return check_reduce_only_modify(engine, modify, order, cache);
     }
-
-    if let Some(item) = plan_item.as_ref()
-        && let Some(expected_side) = expected_plan_entry_side(item)
-        && order.order_side() != expected_side
-    {
-        return Err(format!(
-            "SIDE_MISMATCH: order side {} does not match plan side '{}'",
-            format_order_side(order.order_side()),
-            item.side
-        ));
-    }
-
-    if has_exit_intent(order) && plan_item.is_none() {
-        return Err(format!(
-            "NO_LOCKED_PLAN_ITEM: no LOCKED PlanItemContract found for symbol {norm_sym}"
-        ));
-    }
-
-    let (eval_ts_ns, eval_ts_iso) = resolve_eval_timestamp(order, ts_now);
-    let ref_px = resolve_reference_price(order, cache, ts_now, plan_item.as_ref());
-    let atr = resolve_atr(order, plan_item.as_ref());
-    let stop_loss_px = resolve_stop_loss_price(order, cache, None);
-
-    engine.validate_entry_modify(
-        &norm_sym,
-        modify.quantity.map(|q| q.as_decimal()),
-        order.quantity().as_decimal(),
-        modify.price.map(|p| p.as_decimal()),
-        order.price().map(|p| p.as_decimal()),
-        modify.trigger_price.map(|p| p.as_decimal()),
-        stop_loss_px,
-        ref_px,
-        atr,
-        eval_ts_ns,
-        &eval_ts_iso,
+    check_entry_modify_against_engine(
+        engine,
+        cache,
+        EntryModifyInput {
+            modify,
+            order,
+            current_qty: order.quantity().as_decimal(),
+            ts_now,
+            plan_item: plan_item.as_ref(),
+        },
     )
 }
 
@@ -1498,113 +1523,180 @@ fn reconcile_cache_reservations(engine: &RustPlanGateEngine, symbol: &str, cache
     }
 }
 
+#[derive(Default)]
+struct BatchExitModifyState {
+    effective_qty_by_cid: ahash::AHashMap<ClientOrderId, Decimal>,
+    active_orders_by_cid: Vec<(ClientOrderId, OrderAny)>,
+}
+
+#[derive(Default)]
+struct BatchEntryModifyState {
+    latest_by_cid: ahash::AHashMap<ClientOrderId, (String, OrderAny, Decimal)>,
+}
+
+fn check_single_batch_exit_modify(
+    engine: &RustPlanGateEngine,
+    modify: &ModifyOrder,
+    order: &OrderAny,
+    cache: &Cache,
+    state: &mut BatchExitModifyState,
+) -> Result<(), String> {
+    check_reduce_only_modify_per_order(engine, modify, order, cache)?;
+    if is_active_exit_order(order) {
+        let cid = order.client_order_id();
+        let prev_qty = state
+            .effective_qty_by_cid
+            .get(&cid)
+            .copied()
+            .unwrap_or_else(|| order.quantity().as_decimal());
+        let next_qty = modify.quantity.map_or(prev_qty, |q| q.as_decimal());
+        if !state.effective_qty_by_cid.contains_key(&cid) {
+            state.active_orders_by_cid.push((cid, order.clone()));
+        }
+        state.effective_qty_by_cid.insert(cid, next_qty);
+    }
+    Ok(())
+}
+
+fn check_single_batch_entry_modify(
+    engine: &RustPlanGateEngine,
+    cache: &Cache,
+    input: EntryModifyInput<'_>,
+    state: &mut BatchEntryModifyState,
+) -> Result<(), String> {
+    let cid = input.order.client_order_id();
+    let prev_qty = state
+        .latest_by_cid
+        .get(&cid)
+        .map_or_else(|| input.order.quantity().as_decimal(), |(_, _, q)| *q);
+    let step_input = EntryModifyInput { current_qty: prev_qty, ..input };
+    let next_qty = step_input.modify.quantity.map_or(prev_qty, |q| q.as_decimal());
+    let order_clone = step_input.order.clone();
+    let norm_sym = normalize_symbol(&order_clone.instrument_id());
+    check_entry_modify_against_engine(engine, cache, step_input)?;
+    state.latest_by_cid.insert(cid, (norm_sym, order_clone, next_qty));
+    Ok(())
+}
+
+fn check_batch_entry_symbol_caps(
+    engine: &RustPlanGateEngine,
+    state: &BatchEntryModifyState,
+    cache: &Cache,
+) -> Result<(), String> {
+    if state.latest_by_cid.is_empty() {
+        return Ok(());
+    }
+    let mut by_sym: ahash::AHashMap<String, (OrderAny, Vec<ClientOrderId>, Decimal)> =
+        ahash::AHashMap::new();
+    for (&cid, (sym, order, final_qty)) in &state.latest_by_cid {
+        let eff_qty = (*final_qty).max(order.filled_qty().as_decimal());
+        let entry = by_sym
+            .entry(sym.clone())
+            .or_insert_with(|| (order.clone(), Vec::new(), Decimal::ZERO));
+        entry.1.push(cid);
+        entry.2 += eff_qty;
+    }
+    for (sym, (sample_order, cids, batch_qty)) in by_sym {
+        let Some(plan_item) = engine.plan_item_for_symbol(&sym) else {
+            continue;
+        };
+        if plan_item.approved_qty_cap <= Decimal::ZERO {
+            continue;
+        }
+        let (other_open, other_filled) =
+            compute_cache_entry_qty(&sample_order, cache, &cids, Some(&plan_item));
+        let post_batch_total = other_open + other_filled + batch_qty;
+        if post_batch_total > plan_item.approved_qty_cap {
+            return Err(format!(
+                "PLAN_QTY_CAP_EXCEEDED: post-batch entry total ({post_batch_total}) exceeds approved_qty_cap ({}) for {sym}",
+                plan_item.approved_qty_cap
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_single_batch_exit_post_order(
+    engine: &RustPlanGateEngine,
+    state: &BatchExitModifyState,
+    order: &OrderAny,
+    cache: &Cache,
+    ctx: &ExitBatchCtx<'_>,
+) -> Result<(), String> {
+    let final_qty = state.effective_qty_by_cid[&order.client_order_id()];
+    let new_leaves = (final_qty - order.filled_qty().as_decimal()).max(Decimal::ZERO);
+    let post_batch_qtys: Vec<(&OrderAny, Decimal)> = state
+        .active_orders_by_cid
+        .iter()
+        .map(|(cid, ord)| (ord, state.effective_qty_by_cid[cid]))
+        .collect();
+    check_active_oto_child_cap(order, final_qty, cache, ctx.exclude_cids, &[], &post_batch_qtys, true)?;
+    let norm_sym = normalize_symbol(&order.instrument_id());
+    if order.is_reduce_only()
+        && (is_safe_exit_active(cache, &norm_sym)
+            || (!has_open_unlinked_exit(engine, order, cache, ctx.exclude_cids)
+                && !has_post_batch_unlinked_exit(order, ctx.post_batch)))
+    {
+        return Ok(());
+    }
+    check_exit_unlinked_capacity(engine, order, cache, new_leaves, ctx)
+}
+
+fn check_batch_exit_post_state(
+    engine: &RustPlanGateEngine,
+    state: &BatchExitModifyState,
+    cache: &Cache,
+) -> Result<(), String> {
+    if state.active_orders_by_cid.is_empty() {
+        return Ok(());
+    }
+    let batch_cids: Vec<ClientOrderId> = state.active_orders_by_cid.iter().map(|(cid, _)| *cid).collect();
+    let post_batch: Vec<(&OrderAny, Decimal)> = state
+        .active_orders_by_cid
+        .iter()
+        .map(|(cid, order)| {
+            let new_leaves = (state.effective_qty_by_cid[cid] - order.filled_qty().as_decimal()).max(Decimal::ZERO);
+            (order, new_leaves)
+        })
+        .collect();
+    let ctx = ExitBatchCtx { exclude_cids: &batch_cids, post_batch: &post_batch };
+    for &(order, _) in &post_batch {
+        check_single_batch_exit_post_order(engine, state, order, cache, &ctx)?;
+    }
+    Ok(())
+}
+
 fn check_modify_orders_batch(
     engine: &RustPlanGateEngine,
     modifies: &[ModifyOrder],
     cache: &Cache,
+    ts_now: UnixNanos,
 ) -> Result<(), String> {
-    let mut effective_qty_by_cid: ahash::AHashMap<ClientOrderId, Decimal> =
-        ahash::AHashMap::new();
-    let mut active_orders_by_cid: Vec<(ClientOrderId, OrderAny)> = Vec::new();
+    let mut exit_state = BatchExitModifyState::default();
+    let mut entry_state = BatchEntryModifyState::default();
 
     for modify in modifies {
         let Some(order) = cache.order(&modify.client_order_id) else {
             return Err(format!("ORDER_NOT_IN_CACHE: {}", modify.client_order_id));
         };
-        if !order.is_reduce_only() {
-            return Err("ENTRY_UPWARD_MODIFY_PROHIBITED".to_string());
-        }
-        check_reduce_only_modify_per_order(engine, modify, &order, cache)?;
-
-        if is_active_exit_order(&order) {
-            let cid = order.client_order_id();
-            let prev_qty = effective_qty_by_cid
-                .get(&cid)
-                .copied()
-                .unwrap_or_else(|| order.quantity().as_decimal());
-            let next_qty = modify.quantity.map_or(prev_qty, |q| q.as_decimal());
-            if !effective_qty_by_cid.contains_key(&cid) {
-                active_orders_by_cid.push((cid, order.clone()));
-            }
-            effective_qty_by_cid.insert(cid, next_qty);
-        }
-    }
-
-    if active_orders_by_cid.is_empty() {
-        return Ok(());
-    }
-
-    let batch_cids: Vec<ClientOrderId> =
-        active_orders_by_cid.iter().map(|(cid, _)| *cid).collect();
-    let post_batch: Vec<(&OrderAny, Decimal)> = active_orders_by_cid
-        .iter()
-        .map(|(cid, order)| {
-            let final_qty = effective_qty_by_cid[cid];
-            let new_leaves = (final_qty - order.filled_qty().as_decimal()).max(Decimal::ZERO);
-            (order, new_leaves)
-        })
-        .collect();
-    let post_batch_qtys: Vec<(&OrderAny, Decimal)> = active_orders_by_cid
-        .iter()
-        .map(|(cid, order)| (order, effective_qty_by_cid[cid]))
-        .collect();
-
-    for &(order, new_leaves) in &post_batch {
-        let final_qty = effective_qty_by_cid[&order.client_order_id()];
-        check_active_oto_child_cap(
-            order,
-            final_qty,
-            cache,
-            &batch_cids,
-            &[],
-            &post_batch_qtys,
-            true,
-        )?;
-        let inst_id = order.instrument_id();
-        let norm_sym = normalize_symbol(&inst_id);
-        if is_safe_exit_active(cache, &norm_sym) {
-            continue;
-        }
-        if !has_open_unlinked_exit(engine, order, cache, &batch_cids)
-            && !has_post_batch_unlinked_exit(order, &post_batch)
-        {
-            continue;
-        }
-        let open_pos_qty = open_opposite_pos_qty(cache, &inst_id, order.order_side());
-        if open_pos_qty > Decimal::ZERO
-            && new_leaves <= order.leaves_qty().as_decimal()
-            && new_leaves <= open_pos_qty
-        {
-            continue;
-        }
-        let other_unlinked_exit_leaves = open_unlinked_exit_qty_with_oto_spillover(
-            engine,
-            order,
-            cache,
-            &batch_cids,
-            &post_batch,
-            &[],
-        );
-        if open_pos_qty > Decimal::ZERO {
-            check_modify_exit_capacity(
-                order,
-                cache,
-                open_pos_qty,
-                other_unlinked_exit_leaves,
-                new_leaves,
-            )?;
+        let norm_sym = normalize_symbol(&order.instrument_id());
+        let plan_item = engine.plan_item_for_symbol(&norm_sym);
+        if is_verified_exit_for_modify(&order, cache, plan_item.as_ref()) {
+            check_single_batch_exit_modify(engine, modify, &order, cache, &mut exit_state)?;
         } else {
-            let linked_entry_leaves_qty =
-                active_opposite_linked_entry_leaves_qty(order, cache, &[]);
-            if other_unlinked_exit_leaves + new_leaves > linked_entry_leaves_qty {
-                return Err(format!(
-                    "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: other_unlinked_exit_leaves ({other_unlinked_exit_leaves}) + new_leaves ({new_leaves}) > linked_entry_leaves_qty ({linked_entry_leaves_qty})"
-                ));
-            }
+            let input = EntryModifyInput {
+                modify,
+                order: &order,
+                current_qty: order.quantity().as_decimal(),
+                ts_now,
+                plan_item: plan_item.as_ref(),
+            };
+            check_single_batch_entry_modify(engine, cache, input, &mut entry_state)?;
         }
     }
 
-    Ok(())
+    check_batch_entry_symbol_caps(engine, &entry_state, cache)?;
+    check_batch_exit_post_state(engine, &exit_state, cache)
 }
 
 fn prune_admitted_exits_from_cache(engine: &RustPlanGateEngine, cache: &Cache) {
@@ -1747,7 +1839,7 @@ impl PreTradeRiskGate for RustPlanGateEngine {
             }
             TradingCommand::ModifyOrders(batch) => {
                 prune_admitted_exits_from_cache(self, cache);
-                check_modify_orders_batch(self, &batch.modifies, cache)
+                check_modify_orders_batch(self, &batch.modifies, cache, ts_now)
             }
             _ => Ok(()),
         }
