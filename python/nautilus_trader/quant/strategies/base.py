@@ -960,6 +960,18 @@ class BaseArchetypeStrategy(Strategy):
 
     _resolve_order_factory = _get_order_factory
 
+    def _drain_reentrant_after_submit(self) -> None:
+        if self._pending_reentrant_cancels:
+            pending_cancels = list(self._pending_reentrant_cancels)
+            self._pending_reentrant_cancels.clear()
+            for queued_cancel in pending_cancels:
+                self._cancel_single_order_safely(queued_cancel)
+        if not self._in_cancel_order_call and self._pending_reentrant_orders:
+            pending_orders = list(self._pending_reentrant_orders)
+            self._pending_reentrant_orders.clear()
+            for queued_order in pending_orders:
+                self._submit_order_safely(queued_order)
+
     def _submit_order_safely(self, order: Any) -> None:
         cid = str(order.client_order_id)
         self._managed_client_order_ids.add(cid)
@@ -973,8 +985,7 @@ class BaseArchetypeStrategy(Strategy):
             self._pending_reentrant_orders.append(order)
             return
         self._sync_engine_handles()
-        prev_in_submit = self._in_submit_order_call
-        self._in_submit_order_call = True
+        prev_in_submit, self._in_submit_order_call = self._in_submit_order_call, True
         try:
             self.submit_order(order)
         except RuntimeError as exc:
@@ -987,16 +998,7 @@ class BaseArchetypeStrategy(Strategy):
         finally:
             self._in_submit_order_call = prev_in_submit
             if not self._in_submit_order_call:
-                if self._pending_reentrant_cancels:
-                    pending_cancels = list(self._pending_reentrant_cancels)
-                    self._pending_reentrant_cancels.clear()
-                    for queued_cancel in pending_cancels:
-                        self._cancel_single_order_safely(queued_cancel)
-                if not self._in_cancel_order_call and self._pending_reentrant_orders:
-                    pending_orders = list(self._pending_reentrant_orders)
-                    self._pending_reentrant_orders.clear()
-                    for queued_order in pending_orders:
-                        self._submit_order_safely(queued_order)
+                self._drain_reentrant_after_submit()
 
     def _flush_cross_thread_orders(self) -> None:
         if not self._is_owner_thread():
@@ -1075,25 +1077,30 @@ class BaseArchetypeStrategy(Strategy):
         target_inst = instrument_id or self._archetype_config.instrument_id
         return str(target_inst).strip().upper().split(".", 1)[0]
 
-    def _resolve_tick_size(
-        self, instrument_id: InstrumentId | None = None
-    ) -> Decimal:
+    def _lookup_instrument_price_meta(
+        self, target_inst: InstrumentId, default_inc: str = "0"
+    ) -> tuple[int, Decimal | None] | None:
+        if not self._is_owner_thread():
+            return None
+        try:
+            inst = self.cache.instrument(target_inst)
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Instrument price metadata lookup skipped (%s): %s", target_inst, exc)
+            return None
+        if inst is None:
+            return None
+        prec = int(getattr(inst, "price_precision", 2) or 2)
+        px_inc = getattr(inst, "price_increment", None)
+        if px_inc is None:
+            return prec, None
+        tick_dec = Decimal(str(px_inc.as_decimal())) if hasattr(px_inc, "as_decimal") else _to_decimal(px_inc, default_inc)
+        return prec, (tick_dec if tick_dec > Decimal(0) else None)
+
+    def _resolve_tick_size(self, instrument_id: InstrumentId | None = None) -> Decimal:
         target_inst = instrument_id or self._archetype_config.instrument_id
-        if self._is_owner_thread():
-            try:
-                inst = self.cache.instrument(target_inst)
-                if inst is not None:
-                    px_inc = getattr(inst, "price_increment", None)
-                    if px_inc is not None:
-                        inc_dec = (
-                            Decimal(str(px_inc.as_decimal()))
-                            if hasattr(px_inc, "as_decimal")
-                            else _to_decimal(px_inc, "0.01")
-                        )
-                        if inc_dec > Decimal(0):
-                            return inc_dec
-            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                logger.debug("Instrument tick lookup skipped for %s: %s", target_inst, exc)
+        meta = self._lookup_instrument_price_meta(target_inst, "0.01")
+        if meta is not None and meta[1] is not None:
+            return meta[1]
         ref_px = (
             self._risk_envelope.reference_price
             if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal(0)
@@ -1583,7 +1590,7 @@ class BaseArchetypeStrategy(Strategy):
             or self._normalized_order_status(cached) in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED")
         ):
             return ModifyDispatchStatus.ORDER_NOT_LIVE
-        mod_res = self.modify_order(order_or_cid, quantity=quantity, trigger_price=trigger_price)
+        mod_res = self._modify_order_safely(order_or_cid, quantity=quantity, trigger_price=trigger_price)
         return ModifyDispatchStatus.DISPATCH_FAILED if mod_res is False else ModifyDispatchStatus.DISPATCHED
 
     def dispatch_cancel_order(self, order_or_cid: object) -> None:
@@ -2370,36 +2377,37 @@ class BaseArchetypeStrategy(Strategy):
     ) -> None:
         self._entry_dispatcher.expire_stale_entries(now_ts_ns)
 
-    def _open_position_signed_qty(
-        self, instrument_id: InstrumentId | None = None
-    ) -> Decimal:
+    @staticmethod
+    def _sum_position_signed_qty(positions: Sequence[Any]) -> Decimal:
+        total = Decimal(0)
+        for pos in positions:
+            qty = _to_decimal(getattr(pos, "quantity", 0))
+            side_str = str(getattr(pos, "side", "LONG")).upper()
+            if "SHORT" in side_str:
+                total -= qty
+            elif "LONG" in side_str:
+                total += qty
+        return total
+
+    def _cache_positions_list(self, method_name: str, target_inst: InstrumentId) -> list[Any]:
+        try:
+            return list(getattr(self.cache, method_name)(instrument_id=target_inst) or [])
+        except Exception:
+            return []
+
+    def _open_position_signed_qty(self, instrument_id: InstrumentId | None = None) -> Decimal:
         target_inst = instrument_id or self._archetype_config.instrument_id
         inst_key = str(target_inst)
         if not self._is_owner_thread():
             return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
-        total = Decimal(0)
-        try:
-            positions = list(self.cache.positions_open(instrument_id=target_inst) or [])
-        except Exception:
-            positions = []
-        if positions:
-            for pos in positions:
-                qty = _to_decimal(getattr(pos, "quantity", 0))
-                side_str = str(getattr(pos, "side", "LONG")).upper()
-                if "SHORT" in side_str:
-                    total -= qty
-                elif "LONG" in side_str:
-                    total += qty
+        if positions := self._cache_positions_list("positions_open", target_inst):
+            total = self._sum_position_signed_qty(positions)
             if total == Decimal(0):
                 self._tracked_signed_qty_by_inst.pop(inst_key, None)
             else:
                 self._tracked_signed_qty_by_inst[inst_key] = total
             return total
-        try:
-            all_positions = list(self.cache.positions(instrument_id=target_inst) or [])
-        except Exception:
-            all_positions = []
-        if all_positions:
+        if self._cache_positions_list("positions", target_inst):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
             return Decimal(0)
         return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
@@ -2444,29 +2452,15 @@ class BaseArchetypeStrategy(Strategy):
             return float(self._entry_filled_qty)
         return 0.0
 
-    def _format_price(
-        self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None
-    ) -> Price:
+    def _format_price(self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None) -> Price:
         target_inst = instrument_id or self._archetype_config.instrument_id
         val = float(raw_price)
         val_dec = Decimal(f"{max(0.0, val):.6f}")
-        if self._is_owner_thread():
-            try:
-                inst = self.cache.instrument(target_inst)
-                if inst is not None:
-                    prec = int(getattr(inst, "price_precision", 2) or 2)
-                    px_inc = getattr(inst, "price_increment", None)
-                    tick_dec = (
-                        Decimal(str(px_inc.as_decimal()))
-                        if px_inc is not None and hasattr(px_inc, "as_decimal")
-                        else (_to_decimal(px_inc, "0") if px_inc is not None else None)
-                    )
-                    if tick_dec is not None and tick_dec > Decimal(0):
-                        q_dec = quantize_price_rule_612(val_dec, tick_size=tick_dec)
-                        return Price.from_str(f"{q_dec:.{prec}f}")
-                    return Price(round(val, prec), prec)
-            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                logger.debug("Instrument price precision lookup skipped (%s): %s", target_inst, exc)
+        if (meta := self._lookup_instrument_price_meta(target_inst, "0")) is not None:
+            prec, tick_dec = meta
+            if tick_dec is not None:
+                return Price.from_str(f"{quantize_price_rule_612(val_dec, tick_size=tick_dec):.{prec}f}")
+            return Price(round(val, prec), prec)
         q_dec = quantize_price_rule_612(val_dec)
         prec = 4 if q_dec < Decimal("1.00") else 2
         return Price.from_str(f"{q_dec:.{prec}f}")
@@ -2478,6 +2472,20 @@ class BaseArchetypeStrategy(Strategy):
             status_str = status_str.rsplit(".", 1)[-1]
         return status_str
 
+    @staticmethod
+    def _query_cache_order_keys(cache_obj: Any, cid_or_order: Any, cid_str: str) -> Any | None:
+        if cache_obj is None or not hasattr(cache_obj, "order"):
+            return None
+        for key in (getattr(cid_or_order, "client_order_id", None), ClientOrderId(cid_str), cid_str):
+            if key is None:
+                continue
+            try:
+                if (found := cache_obj.order(key)) is not None:
+                    return found
+            except Exception:
+                continue
+        return None
+
     def _lookup_order_in_cache(self, cid_or_order: Any) -> Any | None:
         if cid_or_order is None or not self._is_trader_registered():
             return None
@@ -2487,80 +2495,32 @@ class BaseArchetypeStrategy(Strategy):
         try:
             cache_obj = self.cache
         except RuntimeError:
-            cache_obj = None
-        if cache_obj is not None and hasattr(cache_obj, "order"):
-            for key in (
-                getattr(cid_or_order, "client_order_id", None),
-                ClientOrderId(cid_str),
-                cid_str,
-            ):
-                if key is None:
-                    continue
-                try:
-                    found = cache_obj.order(key)
-                    if found is not None:
-                        return found
-                except Exception:
-                    continue
-        return None
+            return None
+        return self._query_cache_order_keys(cache_obj, cid_or_order, cid_str)
 
-    def modify_order(
+    def _modify_order_safely(
         self,
         order_or_client_order_id: Any,
         quantity: Quantity | None = None,
         price: Price | None = None,
         trigger_price: Price | None = None,
-        client_id: Any | None = None,
-        params: Dict[str, Any] | None = None,
     ) -> bool:
-        cid_str = str(
-            getattr(
-                order_or_client_order_id,
-                "client_order_id",
-                order_or_client_order_id,
-            )
-            or ""
-        )
-        self._modified_orders_audit.append(
-            {
-                "order": order_or_client_order_id,
-                "client_order_id": cid_str,
-                "quantity": quantity,
-                "price": price,
-                "trigger_price": trigger_price,
-                "params": params,
-            }
-        )
+        cid_str = str(getattr(order_or_client_order_id, "client_order_id", order_or_client_order_id) or "")
+        self._modified_orders_audit.append({
+            "order": order_or_client_order_id, "client_order_id": cid_str,
+            "quantity": quantity, "price": price, "trigger_price": trigger_price, "params": None,
+        })
         if not self._is_owner_thread() or not self._is_trader_registered():
             return False
-        cid_obj = (
-            order_or_client_order_id.client_order_id
-            if hasattr(order_or_client_order_id, "client_order_id")
-            and isinstance(
-                getattr(order_or_client_order_id, "client_order_id", None),
-                ClientOrderId,
-            )
-            else ClientOrderId(cid_str)
-        )
+        raw_cid = getattr(order_or_client_order_id, "client_order_id", None)
+        cid_obj = raw_cid if isinstance(raw_cid, ClientOrderId) else ClientOrderId(cid_str)
         try:
-            super().modify_order(
-                cid_obj,
-                quantity=quantity,
-                price=price,
-                trigger_price=trigger_price,
-                client_id=client_id,
-                params=params,
-            )
-            return True
+            mod_ret = self.modify_order(cid_obj, quantity=quantity, price=price, trigger_price=trigger_price)
+            return mod_ret is not False
         except TypeError:
             try:
-                super().modify_order(
-                    order_or_client_order_id,
-                    quantity=quantity,
-                    price=price,
-                    trigger_price=trigger_price,
-                )
-                return True
+                mod_ret = self.modify_order(order_or_client_order_id, quantity=quantity, price=price, trigger_price=trigger_price)
+                return mod_ret is not False
             except Exception as exc:
                 logger.warning("modify_order fallback failed for %s: %s", cid_str, exc)
                 return False
@@ -2593,36 +2553,64 @@ class BaseArchetypeStrategy(Strategy):
             alert_event_type="CANCEL_ORDER_FAILURE",
         )
 
-    def _cancel_single_order_safely(self, order_or_cid: Any) -> None:
-        cid_str = str(getattr(order_or_cid, "client_order_id", order_or_cid) or "")
+    def _should_skip_initialized_cancel(self, cid_str: str) -> bool:
+        if not (self._is_trader_registered() and cid_str):
+            return False
+        tracked_ord = self._submitted_orders_by_cid.get(cid_str) or self._stop_manager.registry.stop_order_for(cid_str)
+        try:
+            cached_ord = self.cache.order(ClientOrderId(cid_str))
+            return bool(
+                cached_ord is not None
+                and self._normalized_order_status(cached_ord) == "INITIALIZED"
+                and (
+                    self._stop_manager.is_tracked_stop(cid_str)
+                    or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
+                )
+            )
+        except (AttributeError, KeyError, RuntimeError) as exc:
+            logger.debug("Cancel order cache pre-check skipped (%s): %s", cid_str, exc)
+            return False
+
+    def _prepare_cancel_dispatch(self, order_or_cid: Any, cid_str: str) -> bool:
         if not self._is_owner_thread():
             self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OFF_THREAD)
             self._pending_cross_thread_cancels.append(order_or_cid)
-            return
+            return False
         if self._in_submit_order_call and self._is_trader_registered():
             self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_IN_SUBMIT)
             self._pending_reentrant_cancels.append(order_or_cid)
-            return
+            return False
         outcome = self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_READY)
         if outcome in (CancelDispatchOutcome.ALREADY_TERMINAL, CancelDispatchOutcome.FAILED_FROZEN):
-            return
-        tracked_ord = self._submitted_orders_by_cid.get(cid_str) or self._stop_manager.registry.stop_order_for(cid_str)
-        if self._is_trader_registered() and cid_str:
-            try:
-                cached_ord = self.cache.order(ClientOrderId(cid_str))
-                if cached_ord is not None and self._normalized_order_status(cached_ord) == "INITIALIZED" and (
-                    self._stop_manager.is_tracked_stop(cid_str) or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
-                ):
-                    return
-            except (AttributeError, KeyError, RuntimeError) as exc:
-                logger.debug("Cancel order cache pre-check skipped (%s): %s", cid_str, exc)
-        prev_in_cancel = self._in_cancel_order_call
-        self._in_cancel_order_call = True
+            return False
+        return not self._should_skip_initialized_cancel(cid_str)
+
+    @staticmethod
+    def _resolve_cancel_order_arg(order_or_cid: Any, cid_str: str) -> Any:
         cid_val = getattr(order_or_cid, "client_order_id", order_or_cid)
-        order_arg = cid_val if isinstance(cid_val, ClientOrderId) else (ClientOrderId(cid_str) if cid_str else order_or_cid)
+        if isinstance(cid_val, ClientOrderId):
+            return cid_val
+        return ClientOrderId(cid_str) if cid_str else order_or_cid
+
+    def _drain_after_cancel_call(self, cid_str: str) -> None:
+        if cid_str and self._is_trader_registered() and self.cache is not None:
+            cached = self.cache.order(ClientOrderId(cid_str))
+            if cached is not None and self._normalized_order_status(cached) == "CANCELED":
+                self.on_order_canceled(cached)
+        if self._pending_reentrant_orders:
+            pending = list(self._pending_reentrant_orders)
+            self._pending_reentrant_orders.clear()
+            for queued_order in pending:
+                self._submit_order_safely(queued_order)
+
+    def _cancel_single_order_safely(self, order_or_cid: Any) -> None:
+        cid_str = str(getattr(order_or_cid, "client_order_id", order_or_cid) or "")
+        if not self._prepare_cancel_dispatch(order_or_cid, cid_str):
+            return
+        prev_in_cancel, self._in_cancel_order_call = self._in_cancel_order_call, True
         reentrant_borrowed = False
         try:
-            self.cancel_order(order_arg)
+            self.cancel_order(self._resolve_cancel_order_arg(order_or_cid, cid_str))
         except RuntimeError as exc:
             if "already borrowed" in str(exc).lower():
                 reentrant_borrowed = True
@@ -2637,15 +2625,7 @@ class BaseArchetypeStrategy(Strategy):
             if reentrant_borrowed:
                 self._pending_reentrant_cancels.append(order_or_cid)
             elif not self._in_cancel_order_call:
-                if cid_str and self._is_trader_registered() and self.cache is not None:
-                    cached = self.cache.order(ClientOrderId(cid_str))
-                    if cached is not None and self._normalized_order_status(cached) == "CANCELED":
-                        self.on_order_canceled(cached)
-                if self._pending_reentrant_orders:
-                    pending = list(self._pending_reentrant_orders)
-                    self._pending_reentrant_orders.clear()
-                    for queued_order in pending:
-                        self._submit_order_safely(queued_order)
+                self._drain_after_cancel_call(cid_str)
 
     def on_order_accepted(self, event: Any) -> None:
         self._stop_manager.on_order_accepted(event)
