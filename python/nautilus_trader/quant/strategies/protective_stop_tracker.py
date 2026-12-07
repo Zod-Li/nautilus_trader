@@ -355,10 +355,9 @@ class ProtectiveStopRegistry:
             return None
         cached = host.lookup_order(self._orders.get(cid) or cid)
         order_obj = cached if cached is not None else self._orders.get(cid)
-        status_str = _m.normalize_order_status(order_obj) if order_obj is not None else ""
-        if order_obj is None or status_str in _TERMINAL_STATUSES:
+        if order_obj is None or _m.normalize_order_status(order_obj) in _TERMINAL_STATUSES:
             return None
-        return None if (cached is not None and has_live and status_str != "INITIALIZED") else order_obj
+        return None if (cached is not None and has_live) else order_obj
 
     def collect_open_stops(self, instrument_id: InstrumentId, host: _m.ProtectiveStopHostPort) -> tuple[object, ...]:
         inst_key = str(instrument_id)

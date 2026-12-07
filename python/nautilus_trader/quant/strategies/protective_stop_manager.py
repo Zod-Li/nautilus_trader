@@ -197,14 +197,13 @@ class ProtectiveStopLifecycleManager:
             self._register_oco(sym, abs_pos, stop_px, str(getattr(open_stops[0], "venue_order_id", "") or cid or ""))
         return cid
 
-    def _collect_replace_candidates(self, target_inst: InstrumentId, open_stops: Sequence[object]) -> dict[str, object]:
-        by_cid = {p: self._registry.stop_order_for(p) or ClientOrderId(p) for p in self._registry.active_stops_for(str(target_inst)) if p}
-        by_cid.update({c: o for o in open_stops if (c := _m.order_cid(o))})
-        return by_cid
+    def _collect_replace_candidates(self, target_inst: InstrumentId | None, open_stops: Sequence[object]) -> dict[str, object]:
+        active = self._registry.active_stops_for(str(target_inst)) if target_inst is not None else ()
+        return {p: self._registry.stop_order_for(p) or ClientOrderId(p) for p in active if p} | {c: o for o in open_stops if (c := _m.order_cid(o))}
 
-    def _register_deferred_replace_group(self, target_inst: InstrumentId, open_stops: Sequence[object], desired_qty: Decimal, stop_px: float, parent_entry_cid: str) -> str | None:
-        sym, by_cid = _m.normalize_symbol(target_inst), self._collect_replace_candidates(target_inst, open_stops)
-        planned_id, old_cids = f"deferred-replace-{sym}-{self._host.current_clock_ns()}", list(by_cid.keys())
+    def _register_deferred_replace_group(self, target_inst: InstrumentId, by_cid: dict[str, object], desired_qty: Decimal, stop_px: float, parent_entry_cid: str) -> str | None:
+        sym, old_cids = _m.normalize_symbol(target_inst), list(by_cid.keys())
+        planned_id = f"deferred-replace-{sym}-{self._host.current_clock_ns()}"
         for old_cid, old_stop in by_cid.items():
             self._registry.mark_replaced_cid(old_cid, f"replacing-{sym}")
             self._notify_leg(_m.StopReplacementNotice(sym, old_cid, planned_id, desired_qty, Decimal(f"{float(stop_px):.4f}"), _m.OcoStopLegStatus.REPLACING))
@@ -249,7 +248,7 @@ class ProtectiveStopLifecycleManager:
             return st, (ex_cid if st in (_m.ModifyDispatchStatus.DISPATCHED, _m.ModifyDispatchStatus.UNCHANGED_NOOP) else None)
         self._registry.remove_tracked_stop(ex_cid, inst, self._host)
         if open_after := self.get_open_protective_stop_orders(inst):
-            return _m.ModifyDispatchStatus.DISPATCHED, self._register_deferred_replace_group(inst, open_after, qty, px, parent_cid)
+            return _m.ModifyDispatchStatus.DISPATCHED, self._register_deferred_replace_group(inst, self._collect_replace_candidates(None, open_after), qty, px, parent_cid)
         new_cid = self._submit_or_fail_closed(inst, qty, px, parent_cid, (f"PROTECTIVE_STOP_NOT_LIVE_REPLACE_FAILED:{ex_cid}", ex_cid))
         return (_m.ModifyDispatchStatus.DISPATCHED, new_cid) if new_cid else (_m.ModifyDispatchStatus.DISPATCH_FAILED, None)
 
@@ -265,7 +264,7 @@ class ProtectiveStopLifecycleManager:
             return None
         parent_cid = f"rollover-{_m.normalize_symbol(instrument_id)}"
         if len(open_stops) != 1:
-            return self._register_deferred_replace_group(instrument_id, open_stops, desired_qty, adj_px, parent_cid)
+            return self._register_deferred_replace_group(instrument_id, self._collect_replace_candidates(None, open_stops), desired_qty, adj_px, parent_cid)
         st, cid = self._dispatch_single_stop_update(open_stops[0], instrument_id, desired_qty, adj_px, parent_cid)
         return cid if st is _m.ModifyDispatchStatus.DISPATCHED else None
 
@@ -334,8 +333,8 @@ class ProtectiveStopLifecycleManager:
         open_stops = self.get_open_protective_stop_orders(inst_id)
         if len(open_stops) == 1:
             return self._update_single_entry_stop(open_stops[0], spec, desired, target_px)
-        if open_stops:
-            return self._register_deferred_replace_group(inst_id, open_stops, desired, target_px, spec.parent_entry_cid)
+        if by_cid := self._collect_replace_candidates(inst_id, open_stops):
+            return self._register_deferred_replace_group(inst_id, by_cid, desired, target_px, spec.parent_entry_cid)
         return self._submit_or_fail_closed(inst_id, desired, target_px, spec.parent_entry_cid, (f"PROTECTIVE_STOP_SUBMISSION_FAILED:{spec.parent_entry_cid}", ""))
 
     def _update_single_entry_stop(self, ex_stop: object, spec: _m.PendingEntryStopSpec, desired: Decimal, target_px: float) -> str | None:
@@ -378,9 +377,9 @@ class ProtectiveStopLifecycleManager:
         conf_qty, conf_px_dec, outcome = ack_info
         self._registry.apply_confirmed_update(cid, conf_qty, conf_px_dec)
         eff_qty = self._registry.stop_qty_for(cid) or conf_qty
-        eff_px = self._registry.stop_price_for(cid) or float(self._registry.confirmed_stop_price or conf_px_dec or 0.0)
-        if eff_px > 0.0:
-            self._host.sync_trailing_stop_price(eff_px)
+        eff_px = self._registry.stop_price_for(cid) or float(self._registry.confirmed_stop_price or conf_px_dec)
+        if outcome is _m.StopModifyAckOutcome.COMMITTED_PENDING_MODIFY and eff_px > 0.0:
+            self._host.sync_trailing_stop_price(_m.tighten_stop_price(eff_px, self._host.current_trailing_stop_price(), self._disp(target_inst)))
         if conf_px_dec > Decimal(0):
             self._governance.update_stop_tca_trigger(cid, conf_px_dec)
         if self._safe_exit.is_pending_stop_cid(cid):
