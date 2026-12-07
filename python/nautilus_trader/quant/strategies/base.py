@@ -1206,18 +1206,77 @@ class BaseArchetypeStrategy(Strategy):
         filled_dec = _to_decimal(getattr(cached, "filled_qty", 0), "0")
         return (status_str, filled_dec)
 
+    def _resolve_active_plan_ids(self, instrument_id: InstrumentId) -> tuple[str | None, str | None]:
+        plan_id = self._archetype_config.stop_ratchet.plan_id
+        item_id = self._archetype_config.stop_ratchet.plan_item_id
+        gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(self._symbol_from_instrument_id(instrument_id))
+        return (gov_plan_id or plan_id), (gov_item_id or item_id)
+
+    def _record_exit_tca(
+        self, cid: str, request: MarketExitOrderRequest, qty_obj: Quantity, ref_px: float, plan_ids: tuple[str | None, str | None]
+    ) -> None:
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is None:
+            return
+        plan_id, item_id = plan_ids
+        try:
+            now_ns = self._capture_clock_ns()
+            cache = getattr(self, "cache", None)
+            snap = capture_top_of_book(cache, request.instrument_id, now_ns=now_ns)
+            qty_dec = qty_obj.as_decimal() if hasattr(qty_obj, "as_decimal") else _to_decimal(qty_obj, "0")
+            ref_dec = Decimal(f"{ref_px:.6f}") if ref_px > 0.0 else None
+            bid, ask, mid, sp_bps, q_ts = (
+                (snap.bid_px, snap.ask_px, snap.mid_px, snap.spread_bps, snap.quote_ts_ns)
+                if snap is not None
+                else (None, None, None, None, None)
+            )
+            tca_reg.record_decision(
+                cid,
+                DecisionTcaContext(
+                    signal_ts_ns=now_ns if now_ns > 0 else None,
+                    decision_bid=bid,
+                    decision_ask=ask,
+                    decision_mid=mid,
+                    decision_spread_bps=sp_bps,
+                    decision_quote_ts_ns=q_ts,
+                    reference_price=ref_dec,
+                    intent="EXIT",
+                    plan_id=str(plan_id) if plan_id else None,
+                    plan_item_id=str(item_id) if item_id else None,
+                    archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                    parent_original_qty=qty_dec,
+                    order_type="MARKET",
+                ),
+            )
+            tca_reg.record_arrival(cid, build_arrival_context_from_cache(cache, request.instrument_id, now_ns=now_ns, side=request.order_side, order_type="MARKET"))
+        except Exception as exc:
+            logger.warning("Best-effort exit TCA recording failed for %s (%s): %s", request.instrument_id, cid, exc)
+
     def submit_market_exit(self, request: MarketExitOrderRequest) -> str:
         """`SafeExitHostPort`: submit a reduce-only market exit order."""
         reason_tag = request.tags[0] if request.tags else "SAFE_EXIT"
-        sig_tags = list(request.tags[1:]) or None
         ref_px = float(request.reference_price)
         if ref_px <= 0.0 and self._closes:
             ref_px = float(self._closes[-1])
-        return self._execute_exit_order_submission(
-            instrument_id=request.instrument_id, exit_side=request.order_side,
-            quantity=request.quantity, reference_price=ref_px,
-            reason_tag=reason_tag, signal_tags=sig_tags,
+        qty_obj = self._format_quantity(abs(float(request.quantity)), request.instrument_id)
+        plan_id, item_id = self._resolve_active_plan_ids(request.instrument_id)
+        exec_params = {"intent": "EXIT", "reduce_only": "true", "reference_price": f"{ref_px:.6f}", "exit_reason": reason_tag, "archetype_id": self._archetype_config.ARCHETYPE_ID.value}
+        if item_id:
+            exec_params["item_id"] = str(item_id)
+        if plan_id:
+            exec_params["plan_id"] = str(plan_id)
+        order_tags = list(dict.fromkeys([reason_tag, *(str(t) for t in request.tags[1:] if t)]))
+        order = self._get_order_factory().market(
+            instrument_id=request.instrument_id, order_side=request.order_side, quantity=qty_obj,
+            time_in_force=TimeInForce.DAY, reduce_only=True, exec_algorithm_id=None, exec_algorithm_params=exec_params, tags=order_tags,
         )
+        cid = str(order.client_order_id)
+        self._safe_exit_machine.register_in_flight_exit_cid(request.instrument_id, cid)
+        self._order_side_by_cid[cid] = (str(request.instrument_id), request.order_side)
+        self._submitted_order_ids.append(cid)
+        self._record_exit_tca(cid, request, qty_obj, ref_px, (plan_id, item_id))
+        self._submit_order_safely(order)
+        return cid
 
     def cancel_stop_by_cid(self, cid: str) -> None:
         """`SafeExitHostPort`: safely cancel a tracked or cached protective stop order."""
@@ -1606,13 +1665,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def submit_protection_exit(self, request: SafeExitInitiationRequest) -> None:
         """`ChandelierRatchetHostPort`: dispatch plan-gated protective exit from ratchet breach."""
-        self._submit_plan_gated_exit(
-            exit_side=request.exit_side,
-            reference_price=request.reference_price,
-            quantity=float(request.quantity),
-            instrument_id=request.instrument_id,
-            reason_tag=request.reason_tag,
-        )
+        self._dispatch_plan_gated_exit(request)
 
     def is_warmup_or_halted_or_frozen(self, instrument_id: InstrumentId) -> bool:
         """`EntryHostPort`: return True if strategy is in warmup, exit-only, invalidated, or halted."""
@@ -1853,14 +1906,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def forward_delayed_exit(self, exit_req: SafeExitInitiationRequest, ref_px: float) -> None:
         """`EntryHostPort`: forward a released delayed exit request to safe-exit submission."""
-        self._submit_plan_gated_exit(
-            exit_side=exit_req.exit_side,
-            quantity=exit_req.quantity,
-            reference_price=float(ref_px),
-            reason_tag=exit_req.reason_tag,
-            instrument_id=exit_req.instrument_id,
-            signal_tags=list(exit_req.signal_tags) or None,
-        )
+        self._dispatch_plan_gated_exit(replace(exit_req, reference_price=float(ref_px)))
 
     def ratchet_anchor_for_entry(self, stop_px: float, peak_px: float) -> tuple[float | None, float | None]:
         """`EntryHostPort`: snapshot and set initial chandelier anchor prices before entry."""
@@ -3314,15 +3360,27 @@ class BaseArchetypeStrategy(Strategy):
                     self._risk_envelope.target_notional_usd / self._risk_envelope.target_qty
                 )
 
-        exit_cid = self._submit_plan_gated_exit(
-            reference_price=eff_ref,
-            reason_tag=self._pending_thesis_exit_reason,
-            instrument_id=target_inst,
-            signal_tags=["THESIS_INVALIDATED_EXIT"],
-        )
+        exit_cid = self._dispatch_thesis_invalidated_exit(target_inst, eff_ref)
         if exit_cid:
             self._pending_thesis_exit = False
         return exit_cid
+
+    def _dispatch_thesis_invalidated_exit(self, target_inst: InstrumentId, reference_price: float) -> str | None:
+        exit_side, exit_qty = self._resolve_exit_side_and_qty(target_inst, None, None)
+        if not exit_qty.is_finite() or exit_qty <= Decimal(0):
+            return ""
+        clean_reason = str(self._pending_thesis_exit_reason or "").strip() or "THESIS_INVALIDATED_EXIT"
+        return self._dispatch_plan_gated_exit(
+            SafeExitInitiationRequest(
+                instrument_id=target_inst,
+                exit_side=exit_side,
+                quantity=exit_qty,
+                reference_price=reference_price,
+                reason_tag=clean_reason,
+                signal_tags=("THESIS_INVALIDATED_EXIT",),
+                open_stop_cids=(),
+            )
+        )
 
     def _check_and_execute_pending_thesis_exit_at_price(
         self, reference_price: float = 0.0
@@ -3357,106 +3415,55 @@ class BaseArchetypeStrategy(Strategy):
         ts_val = int((ts_raw if ts_raw is not None else getattr(live_order, "ts_init", 0)) or 0)
         return (px if px > 0.0 else None), (ts_val if ts_val > 0 else None)
 
-    def _execute_exit_order_submission(
-        self,
-        *,
-        instrument_id: InstrumentId,
-        exit_side: OrderSide,
-        quantity: Decimal | float,
-        reference_price: float,
-        reason_tag: str,
-        signal_tags: List[str] | None = None,
-    ) -> str:
-        qty_obj = self._format_quantity(abs(float(quantity)), instrument_id)
-        exec_params = {
-            "intent": "EXIT",
-            "reduce_only": "true",
-            "reference_price": f"{reference_price:.6f}",
-            "exit_reason": reason_tag,
-            "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
-        }
-        active_item_id: str | None = self._archetype_config.stop_ratchet.plan_item_id
-        active_plan_id: str | None = self._archetype_config.stop_ratchet.plan_id
-        gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(
-            self._symbol_from_instrument_id(instrument_id)
+    @staticmethod
+    def _is_emergency_exit_reason(reason: str) -> bool:
+        return "FAIL_CLOSED" in reason or "EMERGENCY" in reason or "STOP_BREACHED" in reason
+
+    def _resolve_exit_side_and_qty(
+        self, target_inst: InstrumentId, exit_side: OrderSide | None, quantity: Decimal | float | None
+    ) -> tuple[OrderSide, Decimal]:
+        signed_pos = self._open_position_signed_qty(target_inst)
+        if exit_side is not None:
+            resolved_side = exit_side
+        elif signed_pos != Decimal(0):
+            resolved_side = OrderSide.BUY if signed_pos < Decimal(0) else OrderSide.SELL
+        else:
+            resolved_side = OrderSide.BUY if self._archetype_config.plan_side == PlanSide.SHORT else OrderSide.SELL
+        if quantity is not None:
+            return resolved_side, abs(_to_decimal(quantity, "0"))
+        if signed_pos != Decimal(0):
+            return resolved_side, abs(signed_pos)
+        is_prim = str(target_inst) == str(self._archetype_config.instrument_id)
+        if is_prim and self._entry_filled_qty > 0.0:
+            return resolved_side, Decimal(f"{self._entry_filled_qty:.6f}")
+        return resolved_side, abs(_to_decimal(self._archetype_config.trade_qty, "1"))
+
+    def _should_defer_exit(self, reason_tag: str) -> bool:
+        delay_bars = int(getattr(self._archetype_config, "execution_delay_bars", 0) or 0)
+        return (
+            delay_bars > 0
+            and not self._entry_dispatcher.is_flushing_delayed_orders
+            and not self._thesis_invalidated
+            and not self._is_emergency_exit_reason(reason_tag)
         )
-        if gov_item_id:
-            active_item_id = gov_item_id
-        if gov_plan_id:
-            active_plan_id = gov_plan_id
-        if active_item_id:
-            exec_params["item_id"] = str(active_item_id)
-        if active_plan_id:
-            exec_params["plan_id"] = str(active_plan_id)
-        order_tags = [reason_tag]
-        if signal_tags:
-            for tag in signal_tags:
-                if tag and tag not in order_tags:
-                    order_tags.append(str(tag))
-        order = self._get_order_factory().market(
-            instrument_id=instrument_id,
-            order_side=exit_side,
-            quantity=qty_obj,
-            time_in_force=TimeInForce.DAY,
-            reduce_only=True,
-            exec_algorithm_id=None,
-            exec_algorithm_params=exec_params,
-            tags=order_tags,
+
+    def _open_stop_cids_for(self, instrument_id: InstrumentId) -> tuple[str, ...]:
+        open_stops = self._get_open_protective_stop_orders(instrument_id)
+        return tuple(
+            str(o.client_order_id)
+            for o in open_stops
+            if str(getattr(o, "client_order_id", "") or "").strip()
         )
-        cid = str(order.client_order_id)
-        inst_key = str(instrument_id)
-        self._safe_exit_machine.register_in_flight_exit_cid(instrument_id, cid)
-        self._order_side_by_cid[cid] = (inst_key, exit_side)
-        self._submitted_order_ids.append(cid)
-        tca_reg = self._resolve_tca_registry()
-        if tca_reg is not None:
-            try:
-                now_ns = self._capture_clock_ns()
-                cache = getattr(self, "cache", None)
-                snap = capture_top_of_book(cache, instrument_id, now_ns=now_ns)
-                qty_dec = (
-                    qty_obj.as_decimal()
-                    if hasattr(qty_obj, "as_decimal")
-                    else _to_decimal(qty_obj, "0")
-                )
-                ref_dec = Decimal(f"{reference_price:.6f}") if reference_price > 0.0 else None
-                tca_reg.record_decision(
-                    cid,
-                    DecisionTcaContext(
-                        signal_ts_ns=now_ns if now_ns > 0 else None,
-                        decision_bid=snap.bid_px if snap is not None else None,
-                        decision_ask=snap.ask_px if snap is not None else None,
-                        decision_mid=snap.mid_px if snap is not None else None,
-                        decision_spread_bps=snap.spread_bps if snap is not None else None,
-                        decision_quote_ts_ns=snap.quote_ts_ns if snap is not None else None,
-                        reference_price=ref_dec,
-                        intent="EXIT",
-                        plan_id=str(active_plan_id) if active_plan_id else None,
-                        plan_item_id=str(active_item_id) if active_item_id else None,
-                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
-                        parent_original_qty=qty_dec,
-                        order_type="MARKET",
-                    ),
-                )
-                tca_reg.record_arrival(
-                    cid,
-                    build_arrival_context_from_cache(
-                        cache,
-                        instrument_id,
-                        now_ns=now_ns,
-                        side=exit_side,
-                        order_type="MARKET",
-                    ),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Best-effort exit TCA recording failed for %s (%s): %s",
-                    instrument_id,
-                    cid,
-                    exc,
-                )
-        self._submit_order_safely(order)
-        return cid
+
+    def _dispatch_plan_gated_exit(self, exit_req: SafeExitInitiationRequest) -> str | None:
+        if self._in_warmup and not self._is_emergency_exit_reason(exit_req.reason_tag):
+            return ""
+        ref_px = float(self._closes[-1]) if (exit_req.reference_price <= 0.0 and self._closes) else exit_req.reference_price
+        eff_req = exit_req if ref_px == exit_req.reference_price else replace(exit_req, reference_price=float(ref_px))
+        if self._should_defer_exit(eff_req.reason_tag):
+            return self._entry_dispatcher.enqueue_delayed_exit(eff_req)
+        stop_cids = self._open_stop_cids_for(eff_req.instrument_id)
+        return self._safe_exit_machine.initiate_safe_exit(replace(eff_req, open_stop_cids=stop_cids))
 
     def _submit_plan_gated_exit(
         self,
@@ -3465,91 +3472,21 @@ class BaseArchetypeStrategy(Strategy):
         reference_price: float = 0.0,
         reason_tag: str = "SIGNAL_EXIT",
         instrument_id: InstrumentId | None = None,
-        *,
-        reason: str | None = None,
-        signal_tags: List[str] | None = None,
     ) -> str | None:
         """Executes Two-Phase Safe Exit (or direct exit when no stop is open) via `PLAN_GATE`."""
-        resolved_reason = str(reason or reason_tag or "SIGNAL_EXIT")
-        is_emergency_exit = (
-            "FAIL_CLOSED" in resolved_reason
-            or "EMERGENCY" in resolved_reason
-            or "STOP_BREACHED" in resolved_reason
-        )
-        if self._in_warmup and not is_emergency_exit:
-            return ""
         target_inst = instrument_id or self._archetype_config.instrument_id
-
-        signed_pos = self._open_position_signed_qty(target_inst)
-        if exit_side is None:
-            if signed_pos < Decimal(0):
-                resolved_exit_side = OrderSide.BUY
-            elif signed_pos > Decimal(0):
-                resolved_exit_side = OrderSide.SELL
-            else:
-                resolved_exit_side = (
-                    OrderSide.BUY
-                    if self._archetype_config.plan_side == PlanSide.SHORT
-                    else OrderSide.SELL
-                )
-        else:
-            resolved_exit_side = exit_side
-
-        if quantity is not None:
-            resolved_qty_dec = abs(_to_decimal(quantity, "0"))
-        elif signed_pos != Decimal(0):
-            resolved_qty_dec = abs(signed_pos)
-        elif (
-            instrument_id is None
-            or str(instrument_id) == str(self._archetype_config.instrument_id)
-        ) and self._entry_filled_qty > 0.0:
-            resolved_qty_dec = Decimal(f"{self._entry_filled_qty:.6f}")
-        else:
-            resolved_qty_dec = abs(_to_decimal(self._archetype_config.trade_qty, "1"))
-
-        if reference_price <= 0.0 and self._closes:
-            reference_price = float(self._closes[-1])
-
-        if resolved_qty_dec <= Decimal(0):
+        resolved_side, resolved_qty = self._resolve_exit_side_and_qty(target_inst, exit_side, quantity)
+        if not resolved_qty.is_finite() or resolved_qty <= Decimal(0):
             return ""
-
-        exit_req = SafeExitInitiationRequest(
-            instrument_id=target_inst,
-            exit_side=resolved_exit_side,
-            quantity=resolved_qty_dec,
-            reference_price=float(reference_price),
-            reason_tag=resolved_reason,
-            signal_tags=tuple(str(t) for t in (signal_tags or []) if t),
-            open_stop_cids=(),
-        )
-        delay_bars = int(getattr(self._archetype_config, "execution_delay_bars", 0) or 0)
-        if (
-            delay_bars > 0
-            and not self._entry_dispatcher.is_flushing_delayed_orders
-            and not self._thesis_invalidated
-            and not is_emergency_exit
-        ):
-            return self._entry_dispatcher.enqueue_delayed_exit(exit_req)
-
-        open_stops = self._get_open_protective_stop_orders(target_inst)
-        stop_cids = tuple(str(o.client_order_id) for o in open_stops if str(getattr(o, "client_order_id", "") or "").strip())
-        return self._safe_exit_machine.initiate_safe_exit(replace(exit_req, open_stop_cids=stop_cids))
-
-    def _submit_exit(
-        self,
-        reason: str = "SIGNAL_EXIT",
-        exit_side: OrderSide | None = None,
-        quantity: Decimal | float | None = None,
-        reference_price: float = 0.0,
-        instrument_id: InstrumentId | None = None,
-        signal_tags: List[str] | None = None,
-    ) -> str | None:
-        return self._submit_plan_gated_exit(
-            exit_side=exit_side,
-            quantity=quantity,
-            reference_price=reference_price,
-            reason_tag=reason,
-            instrument_id=instrument_id,
-            reason=reason,
-            signal_tags=signal_tags,
+        clean_reason = str(reason_tag or "").strip() or "SIGNAL_EXIT"
+        return self._dispatch_plan_gated_exit(
+            SafeExitInitiationRequest(
+                instrument_id=target_inst,
+                exit_side=resolved_side,
+                quantity=resolved_qty,
+                reference_price=float(reference_price),
+                reason_tag=clean_reason,
+                signal_tags=(),
+                open_stop_cids=(),
+            )
         )
