@@ -1139,15 +1139,10 @@ class ProtectiveOcoMonitor:
 
 
 def _derive_default_quote_stale_ms() -> int:
-    """Derives the default L1 quote staleness threshold (ms) from `CollaredTwapExecAlgorithmConfig.quote_stale_secs`."""
-    from nautilus_trader.quant.execution_algorithms.collared_twap import (
-        CollaredTwapExecAlgorithmConfig,
-    )
+    """Derives the default L1 quote staleness threshold (ms) from canonical `DEFAULT_QUOTE_STALE_SECS`."""
+    from nautilus_trader.quant.contracts.execution_seams import DEFAULT_QUOTE_STALE_SECS
 
-    return max(
-        1,
-        int(round(float(CollaredTwapExecAlgorithmConfig().quote_stale_secs) * 1000.0)),
-    )
+    return max(1, int(round(DEFAULT_QUOTE_STALE_SECS * 1000.0)))
 
 
 class PostgresTelemetryActorConfig(DataActorConfig):
@@ -1347,9 +1342,8 @@ class PostgresTelemetryActor(DataActor):
         )
         self._plan_gate_backend: Any | None = plan_gate_backend
         self._plan_repo: PlanContractRepository | None = plan_repo
-        self._cancel_symbol_entries_callback: Callable[[str], Any] | None = (
-            cancel_symbol_entries_callback
-        )
+        self._live_guard_coordinator: Any | None = None
+        self._cancel_symbol_entries_callback: Callable[[str], Any] | None = cancel_symbol_entries_callback
         self._processed_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._persisted_plan_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._released_entry_cids: _BoundedFifoSet = _BoundedFifoSet(16384)
@@ -3601,6 +3595,14 @@ class PostgresTelemetryActor(DataActor):
         ):
             self.on_account_state(event)
 
+    def bind_live_guard_coordinator(self, coordinator: Any | None) -> None:
+        """Binds an optional `LiveGuardCoordinator` to sync intraday PDT `AccountState` events."""
+        self._live_guard_coordinator = coordinator
+
+    def _sync_live_guard_pdt(self, event: Any) -> None:
+        if self._live_guard_coordinator is not None:
+            self._live_guard_coordinator.sync_pdt_from_account_event(event)
+
     def on_account_state(self, event: Any) -> None:
         """Persists an `AccountState` or account balance snapshot into `trading_accounts`."""
         if event is None:
@@ -3610,6 +3612,7 @@ class PostgresTelemetryActor(DataActor):
             event_id = str(snap.get("event_id") or "")
             if event_id and event_id in self._processed_event_ids:
                 return
+            self._sync_live_guard_pdt(event)
 
             def _task(cur: Any) -> None:
                 self._upsert_trading_account_in_tx(cur, snap)
