@@ -90,7 +90,9 @@ from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TW
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithm
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithmConfig
 from nautilus_trader.quant.execution_algorithms.friction import IbkrProFixedUsEquityFeeModel
-from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
+from nautilus_trader.quant.governance.plan_gate_backend import InProcessPlanGate
+from nautilus_trader.quant.governance.plan_gate_backend import PlanGateConfig
+from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
@@ -754,6 +756,10 @@ def select_pareto_frontier(
     return [c for c in annotated if c.pareto_non_dominated]
 
 
+def _make_backtest_plan_gate(effective_date: date, items: Sequence[PlanItemContract], primary: PlanItemContract) -> InProcessPlanGate:
+    return InProcessPlanGate(PlanGateConfig(trading_date=effective_date, plan_items=tuple(items), reentry_policy=(ReentryPolicy.SINGLE_CYCLE if is_single_entry_window(primary) else ReentryPolicy.MULTI_CYCLE)))
+
+
 class IsomorphicBacktestRunner:
     """Runs 1:1 isomorphic backtests in `Nautilus BacktestEngine` with Rust `PreTradeRiskGate` and `CollaredTwapExecAlgorithm`."""
 
@@ -798,7 +804,7 @@ class IsomorphicBacktestRunner:
         self._effective_trials = max(1, int(effective_trials))
         self._venue_name = str(venue_name or "ALPACA").strip().upper()
         self._last_first_entry_fill: Tuple[int, float] | None = None
-        self._last_plan_gate_backend: PostgresPlanGateBackend | None = None
+        self._last_plan_gate_backend: InProcessPlanGate | None = None
         self._last_oco_monitor: ProtectiveOcoMonitor | None = None
         self._last_telemetry_actor: PostgresTelemetryActor | None = None
         self._last_strategy: Any | None = None
@@ -1089,7 +1095,7 @@ class IsomorphicBacktestRunner:
                 risk_engine=risk_engine_cfg,
             )
         )
-        snapshot_backend: PostgresPlanGateBackend | None = None
+        snapshot_backend: InProcessPlanGate | None = None
         collared_twap: CollaredTwapExecAlgorithm | None = None
         telemetry_actor: PostgresTelemetryActor | None = None
         strategy: Any | None = None
@@ -1131,13 +1137,7 @@ class IsomorphicBacktestRunner:
             for eq in equity_list:
                 engine.add_instrument(eq)
 
-            snapshot_backend = PostgresPlanGateBackend(
-                plan_items=items_to_lock,
-                entry_freeze=False,
-                trading_date=effective_date,
-                persist_to_db=False,
-                allow_multi_cycle_reentry=not is_single_entry_window(cloned_primary),
-            )
+            snapshot_backend = _make_backtest_plan_gate(effective_date, items_to_lock, cloned_primary)
             def _on_oco_freeze(sym: str, reason: str) -> None:
                 eff_reason = str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {sym}"
                 snapshot_backend.latch_entry_freeze(
@@ -1360,7 +1360,7 @@ class IsomorphicBacktestRunner:
         plan_item: PlanItemContract,
         bars: Sequence[Bar],
         quotes: Sequence[QuoteTick] = (),
-        backend: PostgresPlanGateBackend | None,
+        backend: InProcessPlanGate | None,
         slippage_multiplier: float,
         walk_forward: WalkForwardSummary | None,
         effective_trials: int | None = None,

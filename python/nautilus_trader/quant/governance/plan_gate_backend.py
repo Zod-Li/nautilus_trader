@@ -1272,35 +1272,21 @@ class PostgresPlanGateSync:
         _close_attr_handles(self, ("_listen_conn", "_query_conn"), lambda c: c.close(), (Exception,))
 
 
-class PostgresPlanGateBackend:
-    """In-memory O(1) Rust `PlanGate` backend synchronized with PostgreSQL via `LISTEN/NOTIFY` and async write-behind persistence."""
+class InProcessPlanGate:
+    """Zero-I/O in-memory O(1) Rust `PlanGate` state machine shared by backtests and live PostgreSQL adapters."""
 
-    def __init__(
-        self,
-        dsn: str | None = None,
-        trading_date: date | None = None,
-        market: str = "US_EQUITY",
-        connect_timeout_secs: int = 3,
-        *,
-        plan_items: Sequence[PlanItemContract] = (),
-        entry_freeze: bool = False,
-        entry_freeze_reason: str = "",
-        persist_to_db: bool = True,
-        allow_multi_cycle_reentry: bool = False,
-        oco_monitor: Any | None = None,
-    ) -> None:
-        self._persist_to_db = bool(persist_to_db)
+    def __init__(self, config: PlanGateConfig | None = None) -> None:
+        cfg = config or PlanGateConfig()
+        self._config = cfg
         self._close_callbacks: List[Callable[[], None]] = []
         self._config_freeze_reason: str = ""
         self._pg_entry_freeze_active: bool = False
-        self._allow_multi_cycle_reentry = bool(allow_multi_cycle_reentry)
-        self._oco_monitor: Any | None = oco_monitor
-        self._dsn = resolve_database_dsn(dsn) if (self._persist_to_db or dsn is not None) else ""
-        self._trading_date = trading_date
-        self._market = market
-        self._connect_timeout_secs = max(1, int(connect_timeout_secs))
-        init_freeze = bool(entry_freeze)
-        init_reason = str(entry_freeze_reason or ("ENTRY_FREEZE" if init_freeze else ""))
+        self._reentry_policy: ReentryPolicy = cfg.reentry_policy
+        self._oco_monitor: Any | None = None
+        self._trading_date = cfg.trading_date
+        self._market = cfg.market
+        init_reason = str(cfg.initial_freeze_reason or "").strip()
+        init_freeze = bool(init_reason)
         self._rust_engine = RustPlanGateEngine(init_freeze, init_reason)
         self._sync_lock = threading.RLock()
         self._freeze_lock = threading.RLock()
@@ -1321,20 +1307,21 @@ class PostgresPlanGateBackend:
         self._closed_cycle_locked_symbols: set[str] = set()
         self._backend_unavailable_reason: str = ""
         self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
-        for item in plan_items:
+        for item in cfg.plan_items:
             self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
-        self._pg_sync: PostgresPlanGateSync | None = None
-        if self._persist_to_db:
-            self._pg_sync = PostgresPlanGateSync(
-                self,
-                PostgresPlanGateSyncConfig(
-                    dsn=self._dsn,
-                    market=self._market,
-                    trading_date=self._trading_date,
-                    connect_timeout_secs=self._connect_timeout_secs,
-                ),
-            )
-            self._pg_sync.start()
+
+    @property
+    def reentry_policy(self) -> ReentryPolicy:
+        """Read-only intraday same-symbol reentry policy."""
+        return self._reentry_policy
+
+    @property
+    def _reanchor_enabled(self) -> bool:
+        return self._reentry_policy is ReentryPolicy.MULTI_CYCLE
+
+    def _on_mutations_emitted(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
+        """Protected hook invoked after Rust mutations are drained or recorded."""
+        _ = mutations
 
     @property
     def trading_date(self) -> date | None:
@@ -1441,13 +1428,13 @@ class PostgresPlanGateBackend:
                 self._mirror_single_rust_mutation(mutation)
 
     def flush_rust_mutations(self, limit: int = 256) -> int:
-        """Drains pending `RustPlanGateEngine` mutations, mirrors state, and enqueues DB writes."""
+        """Drains pending `RustPlanGateEngine` mutations, mirrors state, and notifies `_on_mutations_emitted`."""
         pending = self._drain_rust_mutations(limit)
         if not pending:
             return 0
         self._mirror_rust_mutations_to_python_items(pending)
         self._alerts.extend(pending)
-        self._enqueue_writer_mutations(pending)
+        self._on_mutations_emitted(pending)
         return len(pending)
 
     def reconcile_terminal_order(
@@ -1513,9 +1500,9 @@ class PostgresPlanGateBackend:
                 self._released_cap_by_symbol[norm_sym] = qty_dec
             else:
                 self._released_cap_by_symbol.pop(norm_sym, None)
-        if persist_db and self._pg_sync is not None:
+        if persist_db:
             if (rec_mut := _build_reconcile_reservation_mutation(item, norm_sym, persist_dec)) is not None:
-                self._enqueue_writer_mutations([rec_mut])
+                self._on_mutations_emitted([rec_mut])
         return qty_dec
 
     def mark_item_expired(self, symbol: str) -> PlanItemContract | None:
@@ -1550,10 +1537,9 @@ class PostgresPlanGateBackend:
         clear_runtime_items: bool = True,
         sync: bool = True,
     ) -> None:
-        """Hot-reloads `trading_date` on `PostgresPlanGateBackend` during daily rollover."""
+        """Hot-reloads `trading_date` on `InProcessPlanGate` during daily rollover."""
+        _ = sync
         self._trading_date = trading_date
-        if self._pg_sync is not None:
-            self._pg_sync.set_trading_date(trading_date)
         if clear_runtime_items:
             with self._sync_lock:
                 self._runtime_items_by_symbol.clear()
@@ -1562,8 +1548,6 @@ class PostgresPlanGateBackend:
                 self._released_cap_by_symbol.clear()
                 self._closed_cycle_locked_symbols.clear()
                 self._reentry_cycle_counts.clear()
-        if sync and self._persist_to_db:
-            self.sync_from_db(policy=PlanSyncReservationPolicy.REPLACE_AUTHORITATIVE)
 
     def upsert_runtime_plan_item(
         self,
@@ -1702,7 +1686,7 @@ class PostgresPlanGateBackend:
             "alert_event_type": request.alert_event_type,
         }
         self._alerts.append(mutation)
-        self._enqueue_writer_mutations([mutation])
+        self._on_mutations_emitted([mutation])
 
     def trigger_protective_oco_freeze(self, symbol: str, reason: str) -> None:
         """Triggered by `ProtectiveOcoMonitor` when an open position loses protective stop coverage."""
@@ -1720,38 +1704,9 @@ class PostgresPlanGateBackend:
         )
 
     def clear_freeze_latch(self, request: FreezeClearRequest) -> None:
-        """Explicitly clears the monotonic freeze latch when all async DB writes have succeeded."""
-        pg_sync = self._pg_sync
-        if pg_sync is None:
-            with self._freeze_lock:
-                self._clear_freeze_state_unlocked(request.reason)
-            return
-
+        """Explicitly clears the monotonic freeze latch in memory."""
         with self._freeze_lock:
-            freeze_epoch_before = self._freeze_epoch
-
-        if not pg_sync.drain_writer_before_unfreeze(2.0):
-            with self._freeze_lock:
-                self._latch_writer_failure_unlocked()
-            return
-
-        pg_sync.enqueue_mutations(
-            [
-                PlanGateMutationRecord(
-                    kind=PlanGateMutationKind.SET_ENTRY_FREEZE,
-                    freeze_state=FreezeState.UNFROZEN,
-                    reason=request.reason,
-                    updated_by=request.updated_by,
-                )
-            ]
-        )
-        snap = pg_sync.snapshot()
-        with self._freeze_lock:
-            has_block = snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags
-            if not has_block and self._freeze_epoch == freeze_epoch_before:
-                self._clear_freeze_state_unlocked(request.reason)
-            elif has_block:
-                self._latch_writer_failure_unlocked()
+            self._clear_freeze_state_unlocked(request.reason)
 
     def register_external_freeze_guard(
         self,
@@ -1768,24 +1723,15 @@ class PostgresPlanGateBackend:
             self._rust_engine.set_entry_freeze(False, unfreeze_reason)
 
     def set_config_freeze(self, reason: str | None) -> None:
-        """Updates config-driven `ENTRY_FREEZE` in Rust memory without mutating PG `system_flags`."""
+        """Updates config-driven `ENTRY_FREEZE` in Rust memory without mutating external storage."""
         clean_reason = str(reason).strip() if reason is not None else ""
-        if clean_reason:
-            with self._freeze_lock:
-                self._config_freeze_reason = clean_reason
+        with self._freeze_lock:
+            self._config_freeze_reason = clean_reason
+            if clean_reason:
                 self._rust_engine.set_entry_freeze(True, clean_reason)
-            return
-        with self._freeze_lock:
-            self._config_freeze_reason = ""
-            if self._monotonic_freeze_latched:
+            elif self._monotonic_freeze_latched:
                 self._rust_engine.set_entry_freeze(True, self._monotonic_freeze_reason or "ENTRY_FREEZE")
-                return
-            should_sync = bool(self._persist_to_db and self._pg_sync is not None)
-        if should_sync:
-            self.sync_from_db(policy=PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION)
-            return
-        with self._freeze_lock:
-            if not self._config_freeze_reason and not self._monotonic_freeze_latched and not self._pg_entry_freeze_active:
+            elif not self._pg_entry_freeze_active:
                 self._rust_engine.set_entry_freeze(False, "")
 
     def _clear_backend_unavailable(self) -> None:
@@ -1802,25 +1748,18 @@ class PostgresPlanGateBackend:
         self._clear_backend_unavailable()
 
     def flush(self, timeout_secs: float = 5.0) -> None:
-        """Waits for all queued asynchronous DB writes to complete."""
+        """Drains pending Rust mutations and mirrors them into Python state."""
+        _ = timeout_secs
         self.flush_rust_mutations(1024)
-        if self._pg_sync is not None:
-            self._pg_sync.flush(timeout_secs=timeout_secs)
 
     def close(self) -> None:
-        """Flushes pending writes and closes background DB collaborator and registered handles."""
+        """Flushes pending mutations and runs registered close callbacks."""
         if getattr(self, "_close_callbacks", None):
             _run_close_callbacks(self._close_callbacks)
-
-        pg_sync = getattr(self, "_pg_sync", None)
-        if pg_sync is not None:
-            try:
-                self.flush_rust_mutations(1024)
-            except Exception as exc:
-                logger.warning("Flushing rust mutations on close failed: %s", exc)
-            finally:
-                self._pg_sync = None
-            pg_sync.close()
+        try:
+            self.flush_rust_mutations(1024)
+        except Exception as exc:
+            logger.warning("Flushing rust mutations on close failed: %s", exc)
         self._oco_monitor = None
         if getattr(self, "_plan_sync_listeners", None):
             self._plan_sync_listeners.clear()
@@ -1832,7 +1771,7 @@ class PostgresPlanGateBackend:
             logger.debug("Plan gate cleanup in __del__ skipped: %s", exc)
 
     def _eligible_reanchor_symbol(self, request: PlanGateOrderRequest) -> str:
-        if not (self._allow_multi_cycle_reentry and not self._persist_to_db):
+        if not self._reanchor_enabled:
             return ""
         if request.is_reduce_only or request.is_exit_intent or request.cache_open_entry_qty != Decimal(0):
             return ""
@@ -1856,7 +1795,7 @@ class PostgresPlanGateBackend:
         self._maybe_reanchor_multi_cycle_envelope(request)
         stop_policy = (
             RustStopFloorPolicy.CollarTranslatedDistance
-            if self._allow_multi_cycle_reentry
+            if self._reentry_policy is ReentryPolicy.MULTI_CYCLE
             else RustStopFloorPolicy.StrictPlanInitialStop
         )
         decision = PlanGateDecision.from_rust_decision(
@@ -1869,7 +1808,7 @@ class PostgresPlanGateBackend:
             pending.append(_build_order_denied_mutation(request, decision))
         if pending:
             self._alerts.extend(pending)
-            self._enqueue_writer_mutations(pending)
+            self._on_mutations_emitted(pending)
         return decision
 
     def _resolve_release_symbol(self, request: ReleaseReservationRequest) -> str:
@@ -1920,7 +1859,7 @@ class PostgresPlanGateBackend:
                 self._relock_closed_cycle_after_release(resolved_symbol, prior_locked, new_res)
         if pending:
             self._alerts.extend(pending)
-            self._enqueue_writer_mutations(pending)
+            self._on_mutations_emitted(pending)
 
     def release_closed_position_capacity(
         self,
@@ -1939,9 +1878,7 @@ class PostgresPlanGateBackend:
             item = self._items_by_symbol.get(norm_sym)
             if item is None:
                 return
-            if not self._allow_multi_cycle_reentry:
-                if not hasattr(self, "_closed_cycle_locked_symbols"):
-                    self._closed_cycle_locked_symbols: set[str] = set()
+            if self._reentry_policy is ReentryPolicy.SINGLE_CYCLE:
                 self._closed_cycle_locked_symbols.add(norm_sym)
                 locked_qty = max(
                     self.reserved_qty(norm_sym),
@@ -1986,16 +1923,117 @@ class PostgresPlanGateBackend:
             )
             self._rust_engine.drain_pending_mutations(64)
 
+
+class PostgresPlanGateBackend(InProcessPlanGate):
+    """Live PostgreSQL `PlanGate` adapter inheriting `InProcessPlanGate` and composing `PostgresPlanGateSync`."""
+
+    def __init__(
+        self,
+        dsn: str | None = None,
+        trading_date: date | None = None,
+        market: str = "US_EQUITY",
+        connect_timeout_secs: int = 3,
+        *,
+        config: PlanGateConfig | None = None,
+    ) -> None:
+        base_cfg = config or PlanGateConfig(trading_date=trading_date, market=market)
+        eff_cfg = replace(
+            base_cfg,
+            trading_date=trading_date if trading_date is not None else base_cfg.trading_date,
+            market=market if config is None else base_cfg.market,
+        )
+        self._dsn = resolve_database_dsn(dsn)
+        self._connect_timeout_secs = max(1, int(connect_timeout_secs))
+        super().__init__(eff_cfg)
+        self._pg_sync: PostgresPlanGateSync | None = PostgresPlanGateSync(
+            self,
+            PostgresPlanGateSyncConfig(
+                dsn=self._dsn,
+                market=self._market,
+                trading_date=self._trading_date,
+                connect_timeout_secs=self._connect_timeout_secs,
+            ),
+        )
+        self._pg_sync.start()
+
     @property
     def dsn(self) -> str:
         return self._dsn
 
-    def _enqueue_writer_mutations(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
+    @property
+    def _reanchor_enabled(self) -> bool:
+        return False
+
+    def _on_mutations_emitted(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
         if self._pg_sync is None:
             return
         self._pg_sync.enqueue_mutations(
             [m if isinstance(m, PlanGateMutationRecord) else PlanGateMutationRecord.from_rust_payload(m) for m in mutations]
         )
+
+    def set_trading_date(self, trading_date: date, *, clear_runtime_items: bool = True, sync: bool = True) -> None:
+        """Hot-reloads `trading_date` on `PostgresPlanGateBackend` and optionally re-syncs from PG."""
+        super().set_trading_date(trading_date, clear_runtime_items=clear_runtime_items, sync=False)
+        if self._pg_sync is not None:
+            self._pg_sync.set_trading_date(trading_date)
+        if sync and self._pg_sync is not None:
+            self.sync_from_db(policy=PlanSyncReservationPolicy.REPLACE_AUTHORITATIVE)
+
+    def clear_freeze_latch(self, request: FreezeClearRequest) -> None:
+        """Explicitly clears the monotonic freeze latch when all async DB writes have succeeded."""
+        pg_sync = self._pg_sync
+        if pg_sync is None:
+            super().clear_freeze_latch(request)
+            return
+        with self._freeze_lock:
+            freeze_epoch_before = self._freeze_epoch
+        if not pg_sync.drain_writer_before_unfreeze(2.0):
+            with self._freeze_lock:
+                self._latch_writer_failure_unlocked()
+            return
+        pg_sync.enqueue_mutations(
+            [
+                PlanGateMutationRecord(
+                    kind=PlanGateMutationKind.SET_ENTRY_FREEZE,
+                    freeze_state=FreezeState.UNFROZEN,
+                    reason=request.reason,
+                    updated_by=request.updated_by,
+                )
+            ]
+        )
+        snap = pg_sync.snapshot()
+        with self._freeze_lock:
+            has_block = snap.has_failed_writes or "SET_ENTRY_FREEZE_ACTIVE" in snap.pending_tags
+            if not has_block and self._freeze_epoch == freeze_epoch_before:
+                self._clear_freeze_state_unlocked(request.reason)
+            elif has_block:
+                self._latch_writer_failure_unlocked()
+
+    def set_config_freeze(self, reason: str | None) -> None:
+        """Updates config-driven `ENTRY_FREEZE` and re-syncs PG state when clearing in live mode."""
+        clean_reason = str(reason).strip() if reason is not None else ""
+        if not clean_reason and not self._monotonic_freeze_latched and self._pg_sync is not None:
+            with self._freeze_lock:
+                self._config_freeze_reason = ""
+            self.sync_from_db(policy=PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION)
+            return
+        super().set_config_freeze(reason)
+
+    def flush(self, timeout_secs: float = 5.0) -> None:
+        """Waits for all queued asynchronous DB writes to complete."""
+        super().flush(timeout_secs=timeout_secs)
+        if self._pg_sync is not None:
+            self._pg_sync.flush(timeout_secs=timeout_secs)
+
+    def close(self) -> None:
+        """Flushes pending mutations while `_pg_sync` is active, then tears down PG sync."""
+        pg_sync = getattr(self, "_pg_sync", None)
+        try:
+            super().close()
+        finally:
+            self._pg_sync = None
+        if pg_sync is not None:
+            pg_sync.close()
 
     def _on_async_write_failure(self, reason: str) -> None:
         with self._freeze_lock:
@@ -2086,6 +2124,6 @@ class PostgresPlanGateBackend:
     ) -> None:
         """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
         pg_sync = self._pg_sync
-        if not self._persist_to_db or pg_sync is None:
+        if pg_sync is None:
             return
         pg_sync.sync_from_db(policy=policy)

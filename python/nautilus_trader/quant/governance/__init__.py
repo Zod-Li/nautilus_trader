@@ -17,6 +17,7 @@ from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerSnapsh
 from nautilus_trader.quant.governance.async_pg_worker import TaggedAsyncPgTask
 from nautilus_trader.quant.governance.plan_gate_backend import ADMISSIBLE_ENTRY_ITEM_STATUSES
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.plan_gate_backend import InProcessPlanGate
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateConfig
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateMutationKind
@@ -63,6 +64,7 @@ __all__ = [
     "FreezeLatchState",
     "FreezeState",
     "FreezeStateSnapshot",
+    "InProcessPlanGate",
     "OcoCheckResult",
     "OrderTcaContextRegistry",
     "OrderTcaRecord",

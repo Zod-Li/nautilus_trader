@@ -66,6 +66,7 @@ from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORD
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoList
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
+from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -5999,7 +6000,7 @@ class BaseArchetypeStrategy(Strategy):
         backend = getattr(actor, "_plan_gate_backend", None) if actor is not None else None
         if (
             backend is not None
-            and not bool(getattr(backend, "_allow_multi_cycle_reentry", True))
+            and getattr(backend, "reentry_policy", None) is ReentryPolicy.SINGLE_CYCLE
             and (inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id))
             and self._open_position_signed_qty(target_inst) == Decimal(0)
         ):
