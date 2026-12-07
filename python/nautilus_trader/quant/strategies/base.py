@@ -42,13 +42,9 @@ from nautilus_trader.quant.contracts.execution_seams import CancelDispatchOutcom
 from nautilus_trader.quant.contracts.execution_seams import CancelFailureContext
 from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
-from nautilus_trader.quant.contracts.execution_seams import PendingStopModify
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
 from nautilus_trader.quant.contracts.execution_seams import PositionLifecycleKind
 from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePolicy
-from nautilus_trader.quant.contracts.execution_seams import StopModifyAckOutcome
-from nautilus_trader.quant.contracts.execution_seams import StopModifyAckResult
-from nautilus_trader.quant.contracts.execution_seams import StopModifyRollbackResult
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.contracts.execution_seams import TelemetryActorGovernanceAdapter
 from nautilus_trader.quant.contracts.execution_seams import UnboundGovernanceAdapter
@@ -90,7 +86,6 @@ from nautilus_trader.quant.strategies.safe_exit_machine import StrategyExitUrgen
 from nautilus_trader.quant.strategies.safe_exit_machine import TwoPhaseSafeExitMachine
 from nautilus_trader.quant.strategies.safe_exit_machine import normalize_external_order_claims
 from nautilus_trader.quant.strategies.stop_modify_ack import PendingStopModifyTracker
-from nautilus_trader.quant.strategies.stop_modify_ack import build_stop_modify_ack_command
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
@@ -1654,16 +1649,6 @@ class BaseArchetypeStrategy(Strategy):
         ):
             self._trailing_stop_price = conf_px
 
-    def _current_clock_ts_ns(self) -> int:
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is None or not hasattr(clock_obj, "timestamp_ns"):
-            return 0
-        try:
-            return max(0, int(clock_obj.timestamp_ns() or 0))
-        except (AttributeError, TypeError, ValueError) as exc:
-            logger.debug("Clock timestamp_ns read failed: %s", exc)
-            return 0
-
     def _cancel_named_timer(self, timer_name: str | None) -> None:
         if not timer_name or not self._is_owner_thread():
             return
@@ -1674,137 +1659,6 @@ class BaseArchetypeStrategy(Strategy):
             clock_obj.cancel_timer(timer_name)
         except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
             logger.debug("Timer cancel skipped for %s: %s", timer_name, exc)
-
-    def _clear_pending_stop_timers(self, instrument_id: str = "") -> None:
-        for timer_name in self._pending_stop_modify_tracker.clear_instrument(instrument_id):
-            self._cancel_named_timer(timer_name)
-
-    def _schedule_stop_modify_ack_timer(self, timer_name: str, submitted_ts_ns: int) -> None:
-        if not self._is_owner_thread():
-            return
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
-            return
-        self._cancel_named_timer(timer_name)
-        alert_ns = max(0, int(submitted_ts_ns)) + self._pending_stop_modify_tracker.ack_timeout_ns
-        try:
-            clock_obj.set_time_alert_ns(name=timer_name, alert_time_ns=alert_ns, callback=self._on_stop_modify_ack_timeout)
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            logger.warning("Failed scheduling stop modify ACK timer %s: %s", timer_name, exc)
-
-    def _register_pending_stop_modify(
-        self, existing_stop: Any, existing_cid: str, target_inst: InstrumentId, qty_dec: Decimal, rounded_stop_px: float
-    ) -> None:
-        prior_qty = max(Decimal(0), self._stop_qty_by_cid.get(existing_cid, Decimal(0)))
-        prior_px_raw = self._stop_price_by_cid.get(existing_cid) or self._stop_price or 0.0
-        submitted_ts_ns = self._current_clock_ts_ns()
-        timer_name = f"stop_modify_ack_{existing_cid}"
-        self._stop_orders_by_cid[existing_cid] = existing_stop
-        if getattr(self._protective_stop_order_id, "value", None) != existing_cid:
-            self._protective_stop_order_id = getattr(existing_stop, "client_order_id", ClientOrderId(existing_cid))
-        pending = PendingStopModify(
-            client_order_id=existing_cid,
-            instrument_id=str(target_inst),
-            prior_qty=prior_qty,
-            prior_stop_price=Decimal(f"{max(0.0, float(prior_px_raw)):.6f}"),
-            attempted_qty=qty_dec,
-            attempted_stop_price=Decimal(f"{rounded_stop_px:.6f}"),
-            submitted_ts_ns=submitted_ts_ns,
-            timeout_timer_name=timer_name,
-        )
-        self._pending_stop_modify_tracker.register_pending(pending)
-        self._schedule_stop_modify_ack_timer(timer_name, submitted_ts_ns)
-
-    def _apply_stop_rollback_baseline(self, cid: str, rollback: StopModifyRollbackResult) -> tuple[bool, float]:
-        if rollback.restored_qty > Decimal(0):
-            self._stop_qty_by_cid[cid] = rollback.restored_qty
-            self._protective_stop_qty = float(rollback.restored_qty)
-        has_prior_px = rollback.restored_stop_price > Decimal(0)
-        if has_prior_px:
-            restored_px_f = float(rollback.restored_stop_price)
-            self._stop_price_by_cid[cid] = restored_px_f
-            self._stop_price = restored_px_f
-            tca_reg = self._resolve_tca_registry()
-            if tca_reg is not None:
-                tca_reg.update_stop_trigger_price(cid, rollback.restored_stop_price)
-        return (has_prior_px, float(rollback.attempted_stop_price))
-
-    def _is_price_breached_for_pos(self, signed_pos: Decimal, stop_px: float, latest_px: float) -> bool:
-        if signed_pos == Decimal(0) or stop_px <= 0.0 or latest_px <= 0.0:
-            return False
-        return latest_px <= stop_px if signed_pos > Decimal(0) else latest_px >= stop_px
-
-    def _on_stop_modify_ack_timeout(self, event: Any = None) -> None:
-        timer_name = str(self._event_get(event, "name", "") or "")
-        rb = self._pending_stop_modify_tracker.rollback_on_timeout(timer_name)
-        if not rb.had_pending:
-            return
-        self._apply_stop_rollback_baseline(rb.client_order_id, rb)
-        logger.warning("Stop modify ACK timeout (%s) for %s; rolled back to prior baseline", timer_name, rb.client_order_id)
-        target_inst = InstrumentId.from_str(rb.instrument_id) if rb.instrument_id else self._archetype_config.instrument_id
-        signed_pos = self._open_position_signed_qty(target_inst)
-        live_px = float(rb.restored_stop_price) if rb.restored_stop_price > Decimal(0) else float(self._stop_price or 0.0)
-        latest_px = self._resolve_latest_market_price(target_inst)
-        if self._is_price_breached_for_pos(signed_pos, live_px, latest_px):
-            self._fail_closed_unprotected_position(
-                target_inst=target_inst,
-                cid=rb.client_order_id,
-                reason=f"STOP_MODIFY_ACK_TIMEOUT_BREACHED:{rb.client_order_id}",
-                pos_qty=abs(signed_pos),
-                reference_price=latest_px,
-            )
-
-    def _commit_stop_modify_ack(self, cid: str, event: Any) -> StopModifyAckResult:
-        res = self._pending_stop_modify_tracker.commit_broker_ack(build_stop_modify_ack_command(cid, event))
-        if res.outcome == StopModifyAckOutcome.STALE_OR_IGNORED:
-            return res
-        if res.timeout_timer_name:
-            self._cancel_named_timer(res.timeout_timer_name)
-        if res.committed_qty > Decimal(0):
-            self._stop_qty_by_cid[cid] = res.committed_qty
-            self._protective_stop_qty = float(res.committed_qty)
-        if res.committed_stop_price > Decimal(0):
-            px_f = float(res.committed_stop_price)
-            self._stop_price_by_cid[cid] = px_f
-            self._stop_price = px_f
-            tca_reg = self._resolve_tca_registry()
-            if tca_reg is not None:
-                tca_reg.update_stop_trigger_price(cid, res.committed_stop_price)
-        return res
-
-    def _notify_stop_leg_replaced(
-        self, symbol: str, old_cid: str, new_cid: str,
-        new_covered_qty: Any = None, stop_price: Any = None, status: str | None = None,
-    ) -> None:
-        old_cid_str, new_cid_str = str(old_cid or "").strip(), str(new_cid or "").strip()
-        if old_cid_str and new_cid_str and new_cid_str != old_cid_str and not new_cid_str.startswith("deferred-replace-"):
-            self._replaced_protective_stop_cids.add(old_cid_str)
-        if new_cid_str and not new_cid_str.startswith("deferred-replace-"):
-            self._replaced_protective_stop_cids.discard(new_cid_str)
-        actor = self._resolve_telemetry_actor()
-        qty_dec, px_dec = _to_decimal(new_covered_qty, "0"), _to_decimal(stop_price, "0")
-        target_status = str(status).strip().upper() if status else ("REPLACING" if new_cid_str.startswith("deferred-replace-") else "ACTIVE")
-        oco_mon = (
-            getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
-            or (actor if hasattr(actor, "register_protective_order") or hasattr(actor, "on_stop_leg_replaced") else None)
-        )
-        try:
-            if oco_mon is not None and hasattr(oco_mon, "on_stop_leg_replaced") and qty_dec > Decimal(0) and px_dec > Decimal(0):
-                oco_mon.on_stop_leg_replaced(
-                    symbol=symbol, old_broker_order_id=old_cid_str, new_broker_order_id=new_cid_str or old_cid_str,
-                    new_covered_qty=qty_dec, stop_price=Decimal(f"{float(px_dec):.4f}"), status=target_status,
-                )
-            if actor is not None and hasattr(actor, "mark_stop_leg_replaced"):
-                actor.mark_stop_leg_replaced(symbol, old_cid, new_cid, new_covered_qty=new_covered_qty, stop_price=stop_price, status=target_status)
-                return
-            if oco_mon is not None and hasattr(oco_mon, "register_protective_order") and qty_dec > Decimal(0) and px_dec > Decimal(0):
-                oco_mon.register_protective_order(
-                    symbol=symbol, covered_qty=qty_dec, stop_price=px_dec,
-                    broker_order_id=new_cid_str or old_cid_str, status=target_status, persist=bool(getattr(oco_mon, "_persist_to_db", False)),
-                )
-        except Exception as exc:
-            logger.error("Failed syncing stop leg replacement %s->%s for %s: %s", old_cid_str, new_cid_str, symbol, exc)
-            self._latch_strategy_entry_freeze(symbol=symbol, reason=f"STOP_LEG_SYNC_FAILED:{symbol}:{new_cid_str or old_cid_str}:{exc}", alert_event_type="STOP_LEG_SYNC_FAILED")
 
     def _should_submit_protective_stop(self) -> bool:
         if bool(getattr(self._archetype_config, "submit_protective_stop", False)):
@@ -1947,26 +1801,6 @@ class BaseArchetypeStrategy(Strategy):
     def _on_rth_open_thesis_exit_timer(self, _event: Any = None) -> None:
         if self._thesis_invalidated and self._pending_thesis_exit:
             self._check_and_execute_pending_thesis_exit_at_price(0.0)
-
-    def _register_carry_over_oco(
-        self, sym: str, covered_qty: Decimal, stop_price: float, broker_order_id: str | None
-    ) -> None:
-        actor = self._resolve_telemetry_actor()
-        oco_mon = getattr(actor, "oco_monitor", None) or getattr(actor, "_oco_monitor", None)
-        if oco_mon is None or not hasattr(oco_mon, "register_protective_order"):
-            return
-        try:
-            oco_mon.register_protective_order(
-                symbol=sym,
-                covered_qty=covered_qty,
-                stop_price=Decimal(f"{float(stop_price):.4f}"),
-                broker_order_id=broker_order_id,
-                status="ACTIVE",
-                persist=bool(getattr(oco_mon, "_persist_to_db", False)),
-            )
-        except Exception as exc:
-            logger.error("Carry-over OCO register failed for %s (%s): %s", sym, broker_order_id, exc)
-            self._latch_strategy_entry_freeze(symbol=sym, reason=f"CARRY_OVER_OCO_REGISTER_FAILED:{sym}:{exc}", alert_event_type="CARRY_OVER_OCO_REGISTER_FAILED")
 
     def ensure_carry_over_protective_stop(self) -> str | None:
         return self._ensure_protective_stop_coverage_on_start()
@@ -3295,41 +3129,6 @@ class BaseArchetypeStrategy(Strategy):
             return float(self._entry_filled_qty)
         return 0.0
 
-    def _sync_plan_gate_stop_price(
-        self,
-        stop_price: float,
-        instrument_id: InstrumentId | None = None,
-        covered_qty: Decimal | float | None = None,
-    ) -> None:
-        if stop_price <= 0.0:
-            return
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        sym = self._symbol_from_instrument_id(target_inst)
-        actor = self._resolve_telemetry_actor()
-        if actor is not None and hasattr(actor, "oco_monitor"):
-            try:
-                if hasattr(actor.oco_monitor, "update_stop_price"):
-                    actor.oco_monitor.update_stop_price(
-                        symbol=sym, stop_price=Decimal(f"{float(stop_price):.4f}")
-                    )
-                elif hasattr(actor.oco_monitor, "on_stop_leg_replaced"):
-                    cid_str = str(getattr(self._protective_stop_order_id, "value", self._protective_stop_order_id) or "")
-                    qty_dec = (
-                        _to_decimal(covered_qty, "0")
-                        if covered_qty is not None
-                        else Decimal(f"{max(0.0, float(self._protective_stop_qty)):.6f}")
-                    )
-                    if cid_str and qty_dec > Decimal(0):
-                        actor.oco_monitor.on_stop_leg_replaced(
-                            symbol=sym,
-                            old_broker_order_id=cid_str,
-                            new_broker_order_id=cid_str,
-                            new_covered_qty=qty_dec,
-                            stop_price=Decimal(f"{float(stop_price):.4f}"),
-                        )
-            except Exception as exc:
-                logger.debug("OCO stop price sync failed for %s: %s", sym, exc)
-
     def _format_price(
         self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None
     ) -> Price:
@@ -3389,30 +3188,6 @@ class BaseArchetypeStrategy(Strategy):
                 except Exception:
                     continue
         return None
-
-    def _is_stop_order_unconfirmed_submitted(self, order: Any) -> bool:
-        if order is None:
-            return False
-        cid = str(getattr(order, "client_order_id", "") or "")
-        status_str = self._normalized_order_status(order)
-        venue_id = getattr(order, "venue_order_id", None) or self._venue_order_id_by_cid.get(cid)
-        if status_str in ("PENDING_CANCEL", "PENDING_UPDATE"):
-            return True
-        if status_str == "SUBMITTED":
-            return True
-        if (
-            status_str == "INITIALIZED"
-            and venue_id is None
-            and cid not in self._accepted_order_ids
-        ):
-            if self._is_trader_registered():
-                return True
-            if (
-                cid in self._unconfirmed_stop_cids
-                and self._stop_submitted_bar_seq_by_cid.get(cid) == self._post_warmup_bar_seq
-            ):
-                return True
-        return False
 
     def modify_order(
         self,
@@ -3477,74 +3252,6 @@ class BaseArchetypeStrategy(Strategy):
         except Exception as exc:
             logger.warning("modify_order failed for %s: %s", cid_str, exc)
             return False
-
-    def _apply_atomic_protective_stop_modify(
-        self,
-        existing_stop: Any,
-        *,
-        target_qty: Decimal | float,
-        target_stop_px: float,
-        instrument_id: InstrumentId | None = None,
-    ) -> str:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        existing_cid = str(
-            getattr(
-                existing_stop,
-                "client_order_id",
-                self._protective_stop_order_id or "",
-            )
-            or ""
-        )
-        qty_str = self._format_order_qty(target_qty, target_inst)
-        qty_obj = Quantity.from_str(qty_str)
-        tick_dec = self._resolve_tick_size(target_inst)
-        tick_f = float(tick_dec)
-        q_stop_dec = quantize_price_rule_612(
-            Decimal(f"{max(0.0, float(target_stop_px)):.6f}"),
-            side=self._archetype_config.plan_side,
-            tick_size=tick_dec,
-        )
-        rounded_stop_px = float(q_stop_dec)
-        trig_obj = self._format_price(rounded_stop_px, target_inst)
-        qty_dec = _to_decimal(qty_str, "0")
-        if (
-            existing_cid
-            and self._pending_stop_modify_tracker.pending_for_order(existing_cid) is None
-            and existing_cid in self._stop_price_by_cid
-            and abs(rounded_stop_px - float(self._stop_price_by_cid[existing_cid])) < (tick_f * 0.5)
-            and abs(float(qty_dec) - float(self._stop_qty_by_cid.get(existing_cid, Decimal(0)))) <= 1e-6
-        ):
-            self._protective_stop_qty = float(target_qty)
-            self._stop_price = rounded_stop_px
-            sym = self._symbol_from_instrument_id(target_inst)
-            self._notify_stop_leg_replaced(
-                sym,
-                "",
-                existing_cid,
-                new_covered_qty=qty_dec,
-                stop_price=rounded_stop_px,
-                status="ACTIVE",
-            )
-            return existing_cid
-        mod_result = self.modify_order(
-            existing_stop,
-            quantity=qty_obj,
-            trigger_price=trig_obj,
-        )
-        if mod_result is False:
-            pos_qty = self._current_position_qty(target_inst)
-            if pos_qty > 0.0:
-                self._fail_closed_unprotected_position(
-                    target_inst=target_inst,
-                    cid=existing_cid or None,
-                    reason=f"ATOMIC_STOP_MODIFY_FAILED:{existing_cid}",
-                    pos_qty=Decimal(f"{pos_qty:.6f}"),
-                    reference_price=rounded_stop_px,
-                )
-            return ""
-        if existing_cid:
-            self._register_pending_stop_modify(existing_stop, existing_cid, target_inst, qty_dec, rounded_stop_px)
-        return existing_cid
 
     def _is_protective_stop_order(
         self, order: Any, active_set: set[str] | None = None
@@ -4771,30 +4478,6 @@ class BaseArchetypeStrategy(Strategy):
                 return True
         return False
 
-    def _is_tracked_protective_stop(self, cid: str) -> bool:
-        if not cid:
-            return False
-        primary_stop_cid = (
-            str(
-                getattr(
-                    self._protective_stop_order_id,
-                    "value",
-                    self._protective_stop_order_id,
-                )
-                or ""
-            )
-            if self._protective_stop_order_id is not None
-            else ""
-        )
-        return (
-            cid == primary_stop_cid
-            or cid in self._stop_orders_by_cid
-            or any(
-                cid in cids
-                for cids in self._active_protective_stops_by_inst.values()
-            )
-        )
-
     def _on_order_terminal(self, event: Any, status_str: str, *, was_stop: bool | None = None) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         if not cid:
@@ -4883,74 +4566,6 @@ class BaseArchetypeStrategy(Strategy):
                 if hasattr(self, "_entry_reference_price"):
                     self._entry_reference_price = None
 
-    def _fail_closed_unprotected_position(
-        self,
-        *,
-        target_inst: InstrumentId | None = None,
-        cid: str | None = None,
-        reason: str,
-        pos_qty: Decimal | None = None,
-        reference_price: float | None = None,
-    ) -> str | None:
-        """
-        Transitions an unprotected live position fail-closed: invalidates OCO coverage,
-        blocks new entries (`_exit_only_mode=True`), cancels open entries, and triggers Safe Exit.
-        """
-        inst = target_inst or self._archetype_config.instrument_id
-        sym = self._symbol_from_instrument_id(inst)
-        eff_qty = (
-            float(pos_qty)
-            if pos_qty is not None and pos_qty > Decimal(0)
-            else max(self._current_position_qty(inst), self._entry_filled_qty)
-        )
-        if eff_qty <= 0.0:
-            return None
-        self._exit_only_mode = True
-        self._cancel_open_entry_orders_for_symbol(inst)
-        actor = self._resolve_telemetry_actor()
-        oco_mon = (
-            getattr(actor, "oco_monitor", None)
-            or getattr(actor, "_oco_monitor", None)
-            if actor is not None
-            else None
-        )
-        if oco_mon is not None:
-            try:
-                if hasattr(oco_mon, "invalidate_protective_order"):
-                    if cid:
-                        oco_mon.invalidate_protective_order(
-                            symbol=sym,
-                            broker_order_id=cid,
-                            reason=reason,
-                        )
-                    else:
-                        oco_mon.invalidate_protective_order(
-                            symbol=sym,
-                            reason=reason,
-                        )
-                if hasattr(oco_mon, "verify_position_coverage"):
-                    oco_mon.verify_position_coverage(
-                        symbol=sym,
-                        pos_qty=Decimal(f"{eff_qty:.6f}"),
-                        override_reason=reason,
-                    )
-            except Exception as oco_exc:
-                logger.error(
-                    "Failed to trigger protective OCO verification for %s (%s): %s",
-                    sym,
-                    reason,
-                    oco_exc,
-                )
-        self._governance.begin_safe_exit(sym)
-        exit_cid = self._submit_exit(
-            reason=reason,
-            reference_price=float(reference_price or 0.0),
-            instrument_id=inst,
-        )
-        if not exit_cid and not self._safe_exit_machine.is_active_for(inst):
-            self._governance.end_safe_exit(sym)
-        return exit_cid
-
     def _handle_terminal_order_event(self, event: Any, status_str: str) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
         norm_status = str(status_str or "").strip().upper()
@@ -4988,39 +4603,6 @@ class BaseArchetypeStrategy(Strategy):
             ex_fill = _to_decimal(getattr(cached, "filled_qty", 0), "0")
             return max(Decimal(0), ex_qty - ex_fill) <= Decimal(0)
         return False
-
-    def _resolve_residual_stop_price(self, target_inst: InstrumentId, rem_signed: Decimal) -> float:
-        tightest = self._current_tightest_stop_price(target_inst)
-        stop_px = float(tightest) if tightest is not None and tightest > Decimal(0) else float(self._stop_price or 0.0)
-        if self._trailing_stop_price is not None and float(self._trailing_stop_price) > 0.0:
-            t_px = float(self._trailing_stop_price)
-            return max(stop_px, t_px) if rem_signed > Decimal(0) else (t_px if stop_px <= 0.0 else min(stop_px, t_px))
-        return stop_px
-
-    def _cover_residual_after_normal_exit(self, cid: str, target_inst: InstrumentId, rem_signed: Decimal, event: Any) -> None:
-        rem_abs = abs(rem_signed)
-        active_cids = list(self._active_protective_stops_by_inst.get(str(target_inst), []))
-        if sum((self._stop_qty_by_cid.get(sc, Decimal(0)) for sc in active_cids), Decimal(0)) >= rem_abs:
-            return
-        stop_px = self._resolve_residual_stop_price(target_inst, rem_signed)
-        if stop_px <= 0.0:
-            return
-        entry_side = self._infer_entry_side_for_position(rem_signed)
-        is_long_rem = entry_side == OrderSide.BUY
-        ev_fill_px = self._extract_price_float(self._event_get(event, "last_px", None))
-        ev_fill_ts = int(self._event_get(event, "ts_event", None) or self._event_get(event, "ts_init", None) or 0)
-        breached, eff_px = self._check_protective_stop_already_breached(
-            target_inst, stop_px, is_long=is_long_rem,
-            fill_price=ev_fill_px if ev_fill_px > 0.0 else None,
-            fill_ts_ns=ev_fill_ts if ev_fill_ts > 0 else None,
-        )
-        if breached:
-            self._submit_breached_stop_immediate_exit(inst_id=target_inst, is_long=is_long_rem, quantity=rem_abs, reference_price=eff_px, reason_tag="RESIDUAL_STOP_BREACHED_IMMEDIATE_EXIT")
-            return
-        stop_qty_obj = self._format_quantity(float(rem_abs), target_inst)
-        rep_stop = self._build_protective_stop_order(instrument_id=target_inst, entry_side=entry_side, quantity=stop_qty_obj, stop_loss_price=stop_px, parent_entry_cid=f"residual-{cid}")
-        if rep_stop is not None:
-            self._register_and_submit_protective_stop_order(rep_stop, target_inst, stop_qty_obj, stop_loss_price=stop_px)
 
     def _find_active_exit_inst(self, cid: str) -> InstrumentId | None:
         for inst_key, active_cid in self._active_exit_orders_by_inst.items():
