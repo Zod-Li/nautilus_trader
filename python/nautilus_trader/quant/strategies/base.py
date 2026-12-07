@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
-from decimal import ROUND_CEILING
-from decimal import ROUND_FLOOR
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -85,6 +83,8 @@ from nautilus_trader.quant.strategies.entry_models import EntrySubmitOutcome
 from nautilus_trader.quant.strategies.entry_models import InstrumentScope
 from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
 from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
+from nautilus_trader.quant.strategies.entry_models import PlanGatedEntryRequest
+from nautilus_trader.quant.strategies.entry_models import clamp_entry_stop_and_qty
 from nautilus_trader.quant.strategies.entry_models import format_entry_stop_price
 from nautilus_trader.quant.strategies.entry_models import resolve_collared_entry_limit_price
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
@@ -4017,133 +4017,32 @@ class BaseArchetypeStrategy(Strategy):
             )
             if math.isfinite(derived_stop) and derived_stop > 0.0:
                 stop_loss_price = float(derived_stop)
-        if self._risk_envelope is not None and reference_price > 0.0:
-            plan_ref_dec = (
-                self._risk_envelope.target_notional_usd
-                / self._risk_envelope.target_qty
-                if self._risk_envelope.target_qty > Decimal(0)
-                and self._risk_envelope.target_notional_usd > Decimal(0)
-                else self._risk_envelope.reference_price
+        raw_qty_dec = _to_decimal(raw_qty_val, "0")
+        atr_mult_dec = _to_decimal(
+            getattr(self._archetype_config, "atr_stop_multiplier", None),
+            "2.0",
+        )
+        prev_stop_px = stop_loss_price
+        stop_loss_price, raw_qty_val = clamp_entry_stop_and_qty(
+            PlanGatedEntryRequest(
+                order_side=order_side,
+                reference_price=reference_price,
+                atr=eff_daily_atr,
+                limit_price=limit_price,
+                quantity=raw_qty_dec,
+                instrument_id=target_inst,
+                stop_loss_price=stop_loss_price,
+                tags=tuple(tags or ()),
+            ),
+            raw_qty_dec,
+            self._risk_envelope,
+            atr_mult_dec,
+        )
+        if stop_loss_price is not None and prev_stop_px is not None and stop_loss_price != prev_stop_px:
+            self._ratchet.tighten_stop_if_active(
+                float(stop_loss_price),
+                PlanSide.LONG if order_side == OrderSide.BUY else PlanSide.SHORT,
             )
-            plan_ref_px = float(plan_ref_dec)
-            plan_stop_px = float(self._risk_envelope.initial_stop_price)
-            if (
-                stop_loss_price is not None
-                and plan_stop_px > 0.0
-                and abs(float(stop_loss_price) - plan_stop_px) <= 1e-4
-                and (
-                    (order_side == OrderSide.BUY and float(stop_loss_price) >= reference_price)
-                    or (order_side == OrderSide.SELL and float(stop_loss_price) <= reference_price)
-                )
-            ):
-                atr_mult = float(
-                    _to_decimal(
-                        getattr(self._archetype_config, "atr_stop_multiplier", None),
-                        "2",
-                    )
-                )
-                atr_dist = eff_daily_atr * max(atr_mult, 1.0)
-                plan_dist = (
-                    abs(plan_ref_px - plan_stop_px)
-                    if plan_ref_px > 0.0 and abs(plan_ref_px - plan_stop_px) > 0.0
-                    else atr_dist
-                )
-                eff_dist = (
-                    min(atr_dist, plan_dist)
-                    if (atr_dist > 0.0 and plan_dist > 0.0)
-                    else max(atr_dist, plan_dist)
-                )
-                if eff_dist > 0.0:
-                    stop_loss_price = (
-                        max(0.0001, reference_price - eff_dist)
-                        if order_side == OrderSide.BUY
-                        else reference_price + eff_dist
-                    )
-            raw_qty_dec = _to_decimal(raw_qty_val, "0")
-            max_risk_usd = float(self._risk_envelope.max_risk_budget_usd)
-            if (
-                plan_stop_px > 0.0
-                and stop_loss_price is not None
-                and float(stop_loss_price) > 0.0
-            ):
-                ref_dec = Decimal(f"{reference_price:.6f}")
-                plan_stop_dec = self._risk_envelope.initial_stop_price
-                if order_side == OrderSide.BUY:
-                    raw_floor_dec: Decimal | None = None
-                    if ref_dec > plan_stop_dec:
-                        raw_floor_dec = plan_stop_dec
-                    elif plan_ref_dec > plan_stop_dec:
-                        raw_floor_dec = max(
-                            Decimal("0.01"),
-                            ref_dec - (plan_ref_dec - plan_stop_dec),
-                        )
-                    if raw_floor_dec is not None:
-                        eff_floor_dec = raw_floor_dec.quantize(
-                            Decimal("0.000001"), rounding=ROUND_CEILING
-                        )
-                        eff_floor = float(eff_floor_dec)
-                        if float(stop_loss_price) < eff_floor < reference_price:
-                            stop_loss_price = eff_floor
-                            self._ratchet.tighten_stop_if_active(float(stop_loss_price), PlanSide.LONG)
-                elif order_side == OrderSide.SELL:
-                    raw_ceil_dec: Decimal | None = None
-                    if ref_dec < plan_stop_dec:
-                        raw_ceil_dec = plan_stop_dec
-                    elif Decimal(0) < plan_ref_dec < plan_stop_dec:
-                        raw_ceil_dec = ref_dec + (plan_stop_dec - plan_ref_dec)
-                    if raw_ceil_dec is not None:
-                        eff_ceil_dec = raw_ceil_dec.quantize(
-                            Decimal("0.000001"), rounding=ROUND_FLOOR
-                        )
-                        eff_ceil = float(eff_ceil_dec)
-                        if float(stop_loss_price) > eff_ceil > reference_price:
-                            stop_loss_price = eff_ceil
-                            self._ratchet.tighten_stop_if_active(float(stop_loss_price), PlanSide.SHORT)
-            is_coherent_plan_env = (
-                plan_ref_px > 0.0
-                and plan_stop_px > 0.0
-                and (
-                    (order_side == OrderSide.BUY and plan_ref_px > plan_stop_px)
-                    or (order_side == OrderSide.SELL and plan_stop_px > plan_ref_px)
-                )
-                and float(self._risk_envelope.target_qty) * abs(plan_ref_px - plan_stop_px)
-                <= max_risk_usd + 1.0
-            )
-            if (
-                is_coherent_plan_env
-                and plan_ref_px > 0.0
-                and raw_qty_dec > Decimal(0)
-                and raw_qty_dec <= self._risk_envelope.approved_qty_cap
-                and abs(reference_price - plan_ref_px) > 1e-6
-            ):
-                scaled_qty_int = int(raw_qty_dec)
-                max_notional_usd = float(self._risk_envelope.target_notional_usd)
-                if (
-                    max_notional_usd > 0.0
-                    and float(scaled_qty_int) * reference_price > max_notional_usd + 1e-6
-                ):
-                    notional_capped = int(
-                        math.floor((max_notional_usd + 1e-6) / reference_price)
-                    )
-                    if notional_capped >= 1:
-                        scaled_qty_int = min(scaled_qty_int, notional_capped)
-                if (
-                    stop_loss_price is not None
-                    and float(stop_loss_price) > 0.0
-                    and max_risk_usd > 0.0
-                ):
-                    stop_dist_now = abs(reference_price - float(stop_loss_price))
-                    if (
-                        stop_dist_now > 0.0
-                        and float(scaled_qty_int) * stop_dist_now > max_risk_usd + 1e-6
-                    ):
-                        risk_capped = int(
-                            math.floor((max_risk_usd + 1e-6) / stop_dist_now)
-                        )
-                        if risk_capped >= 1:
-                            scaled_qty_int = min(scaled_qty_int, risk_capped)
-                if scaled_qty_int < int(raw_qty_dec):
-                    raw_qty_val = Decimal(str(scaled_qty_int))
         qty_obj = self._format_quantity(
             raw_qty_val,
             target_inst,
@@ -4237,167 +4136,48 @@ class BaseArchetypeStrategy(Strategy):
                 else self._archetype_config.exec_algorithm_id
             )
         )
-        order_factory = self._get_order_factory()
-        order = order_factory.limit(
-            instrument_id=target_inst,
-            order_side=order_side,
-            quantity=qty_obj,
-            price=limit_px_obj,
-            time_in_force=TimeInForce.DAY,
-            reduce_only=False,
-            exec_algorithm_id=eff_exec_algo_id,
-            exec_algorithm_params=exec_params,
-            tags=tags,
-        )
-
-        cid = str(order.client_order_id)
-        initial_pos_qty_dec = abs(self._open_position_signed_qty(target_inst))
         target_qty_dec = (
             Decimal(str(qty_obj.as_decimal()))
             if hasattr(qty_obj, "as_decimal")
             else _to_decimal(qty_obj, "0")
         )
-        if (
-            self._should_submit_protective_stop()
-            and stop_loss_price is not None
-            and stop_loss_price > 0.0
-        ):
-            self._stop_manager.register_pending_entry_stop(
-                cid,
-                PendingEntryStopSpec(
-                    instrument_id=target_inst,
-                    entry_side=order_side,
-                    target_qty_dec=target_qty_dec,
-                    stop_loss_price=float(stop_loss_price),
-                    parent_entry_cid=cid,
-                    initial_pos_qty_dec=initial_pos_qty_dec,
-                ),
-            )
-
-        self._order_side_by_cid[cid] = (str(target_inst), order_side)
+        limit_px_f = float(limit_px_obj.as_double()) if hasattr(limit_px_obj, "as_double") else eff_limit
+        stop_req = self._should_submit_protective_stop()
+        spec = LimitEntryBuildSpec(
+            instrument_id=target_inst,
+            order_side=order_side,
+            quantity=target_qty_dec,
+            limit_price=limit_px_f,
+            tags=tuple(tags or ()),
+            exec_algorithm_id=eff_exec_algo_id,
+            exec_algorithm_params=exec_params,
+            stop_loss_price=float(stop_loss_price) if (stop_req and stop_loss_price is not None) else None,
+        )
+        outcome = self.submit_limit_entry(spec)
+        cid = outcome.client_order_id or ""
+        if outcome.status is EntrySubmissionStatus.REJECTED_OR_FAILED or not cid:
+            self._active_entry_orders_by_inst.pop(str(target_inst), None)
+            return ""
+        if outcome.status is EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL:
+            self.sync_stop_on_immediate_fill(cid, outcome.filled_qty, outcome.avg_fill_px, outcome.fill_ts_ns)
+            if outcome.filled_qty >= target_qty_dec:
+                self._active_entry_orders_by_inst.pop(str(target_inst), None)
+                return cid
         self._active_entry_orders_by_inst[str(target_inst)] = {
             "cid": cid,
-            "order": order,
+            "order": self._submitted_orders_by_cid.get(cid),
             "instrument_id": target_inst,
             "submitted_bar_seq": self._post_warmup_bar_seq,
             "target_qty_dec": target_qty_dec,
-            "filled_qty_dec": Decimal(0),
+            "filled_qty_dec": outcome.filled_qty,
         }
-        self._submitted_order_ids.append(cid)
-        tca_reg = self._resolve_tca_registry()
-        if tca_reg is not None:
-            try:
-                now_ns = self._capture_clock_ns()
-                cache = getattr(self, "cache", None)
-                snap = capture_top_of_book(cache, target_inst, now_ns=now_ns)
-                armed_raw = getattr(self, "_armed_entry_signal", None)
-                armed_ts_ns = (
-                    int(armed_raw["armed_ts_ns"])
-                    if isinstance(armed_raw, Mapping) and armed_raw.get("armed_ts_ns")
-                    else None
-                )
-                limit_dec = (
-                    limit_px_obj.as_decimal()
-                    if hasattr(limit_px_obj, "as_decimal")
-                    else Decimal(str(limit_px_obj))
-                )
-                ref_dec = Decimal(f"{reference_price:.6f}") if reference_price > 0.0 else None
-                tca_reg.record_decision(
-                    cid,
-                    DecisionTcaContext(
-                        signal_ts_ns=signal_ts_ns if signal_ts_ns > 0 else (now_ns or None),
-                        armed_ts_ns=armed_ts_ns,
-                        decision_bid=snap.bid_px if snap is not None else None,
-                        decision_ask=snap.ask_px if snap is not None else None,
-                        decision_mid=snap.mid_px if snap is not None else None,
-                        decision_spread_bps=snap.spread_bps if snap is not None else None,
-                        decision_quote_ts_ns=snap.quote_ts_ns if snap is not None else None,
-                        reference_price=ref_dec,
-                        intent="ENTRY",
-                        plan_id=str(active_plan_id) if active_plan_id else None,
-                        plan_item_id=str(active_item_id) if active_item_id else None,
-                        archetype_id=self._archetype_config.ARCHETYPE_ID.value,
-                        exec_algorithm=exec_spec.exec_algorithm.value,
-                        trigger_policy=exec_spec.trigger_policy.value,
-                        parent_original_qty=target_qty_dec,
-                        order_type="LIMIT",
-                        limit_price=limit_dec,
-                    ),
-                )
-                if eff_exec_algo_id is None:
-                    tca_reg.record_arrival(
-                        cid,
-                        build_arrival_context_from_cache(
-                            cache,
-                            target_inst,
-                            now_ns=now_ns or signal_ts_ns,
-                            side=order_side,
-                            order_type="LIMIT",
-                            limit_price=limit_dec,
-                        ),
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Best-effort entry TCA recording failed for %s (%s): %s",
-                    target_inst,
-                    cid,
-                    exc,
-                )
-        self._submit_order_safely(order)
-
-        live_order = order
-        if self._is_trader_registered():
-            try:
-                cached = self.cache.order(order.client_order_id)
-                if cached is not None:
-                    live_order = cached
-            except (AttributeError, KeyError, RuntimeError) as exc:
-                logger.debug("Entry order post-submit cache lookup skipped (%s): %s", cid, exc)
-        status_str = self._normalized_order_status(live_order)
-        is_denied_or_rejected = self._is_order_denied_or_rejected(cid)
-        if is_denied_or_rejected or status_str in (
-            "DENIED",
-            "REJECTED",
-            "CANCELED",
-            "EXPIRED",
-            "FILLED",
-        ):
-            self._active_entry_orders_by_inst.pop(str(target_inst), None)
-        if is_denied_or_rejected and (cid, "DENIED") not in self._processed_terminal_events and (cid, "REJECTED") not in self._processed_terminal_events:
-            self.on_order_denied(live_order)
-
-        self._sync_post_submit_entry_stop(cid, live_order, initial_pos_qty_dec, status_str)
         return cid
-
-    def _resolve_post_submit_fill_qty(self, spec: PendingEntryStopSpec, live_order: Any, initial_pos_qty_dec: Decimal, status_str: str) -> Decimal:
-        order_filled_qty = _to_decimal(getattr(live_order, "filled_qty", 0), "0")
-        pos_delta_dec = max(Decimal(0), abs(self._open_position_signed_qty(spec.instrument_id)) - initial_pos_qty_dec)
-        if order_filled_qty > Decimal(0):
-            return order_filled_qty
-        if pos_delta_dec > Decimal(0):
-            return pos_delta_dec
-        return spec.target_qty_dec if status_str == "FILLED" else Decimal(0)
 
     def _resolve_post_submit_px_ts(self, live_order: Any) -> tuple[float | None, int | None]:
         px = self._extract_price_float(getattr(live_order, "avg_px", None))
         ts_raw = getattr(live_order, "ts_last", None)
         ts_val = int((ts_raw if ts_raw is not None else getattr(live_order, "ts_init", 0)) or 0)
         return (px if px > 0.0 else None), (ts_val if ts_val > 0 else None)
-
-    def _sync_post_submit_entry_stop(self, cid: str, live_order: Any, initial_pos_qty_dec: Decimal, status_str: str) -> None:
-        if self._is_order_denied_or_rejected(cid) or status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
-            self._stop_manager.clear_pending_entry_stop(cid)
-            return
-        found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
-        if found is None or found[1].covered_qty_dec != Decimal(0):
-            return
-        eff_fill = self._resolve_post_submit_fill_qty(found[1], live_order, initial_pos_qty_dec, status_str)
-        if eff_fill <= Decimal(0):
-            return
-        self._entry_filled_qty = max(self._entry_filled_qty, float(eff_fill))
-        sync_px, ts_last = self._resolve_post_submit_px_ts(live_order)
-        comp = FillCompleteness.FULL if status_str == "FILLED" else FillCompleteness.PARTIAL
-        self._stop_manager.on_entry_fill(EntryFillStopSyncRequest(fill_cid=cid, fill_qty=eff_fill, fill_price=sync_px, fill_ts_ns=ts_last, completeness=comp))
 
     def _submit_entry(
         self,
