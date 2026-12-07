@@ -130,6 +130,10 @@ class PlanGatedEntryDispatcher:
     def is_flushing_delayed_orders(self) -> bool:
         return self._flushing
 
+    def rebind_governance(self, governance: StrategyGovernancePort) -> None:
+        """Rebind governance adapter."""
+        self._gov = governance
+
     def clear_armed_signal(self) -> None:
         """Clear armed breakout or AVWAP pullback signal."""
         self._armed = None
@@ -329,7 +333,7 @@ class PlanGatedEntryDispatcher:
             return f"DELAYED-ENTRY-{due}"
         atr, spx, q_dec = self._resolve_atr_stop(cr, inst)
         if sc.stop_policy == _REQ and (spx is None or spx <= 0.0):
-            log.error("Refusing unprotected entry for %s: invalid stop_loss_price=%r", inst, spx)
+            log.error("Refusing unprotected entry for %s: stop=%r", inst, spx)
             return ""
         return self._dispatch_limit(cr, atr, spx, q_dec)
 
@@ -361,7 +365,7 @@ class PlanGatedEntryDispatcher:
         return _pos(abs(ref - es) / mult) if (es > 0.0 and ref != es and mult > 0.0) else None
 
     def submit_entry(self, request: em.PlanGatedEntryRequest) -> str:
-        """Resolve fallback reference/ATR/stop and forward to `submit_plan_gated_entry`."""
+        """Resolve fallback ref/ATR/stop and submit entry."""
         p, sc = self._h.entry_policy(), self._h.stop_ratchet_config()
         inst = request.instrument_id or p.instrument_id
         if self._h.is_warmup_or_halted_or_frozen(inst) or (ref := self._fb_ref(request)) is None:
@@ -450,9 +454,9 @@ class PlanGatedEntryDispatcher:
         self._armed = None
         self._queue = [it for it in self._queue if it.kind is not em.DelayedOrderKind.ENTRY]
         if (rec := self._active.pop(str(instrument_id), None)) is not None:
-            self._h.cancel_order(rec.cid)
+            self._h.dispatch_cancel_order(rec.cid)
         for o in self._h.list_open_entry_orders(instrument_id):
-            self._h.cancel_order(o)
+            self._h.dispatch_cancel_order(o)
         if sym := _sym(instrument_id):
             self._gov.cancel_symbol_entries(sym)
 

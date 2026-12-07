@@ -78,6 +78,12 @@ from nautilus_trader.quant.strategies.chandelier_ratchet import ChandelierTraili
 from nautilus_trader.quant.strategies.chandelier_ratchet import ExposurePresence
 from nautilus_trader.quant.strategies.chandelier_ratchet import StopProtectionScope
 from nautilus_trader.quant.strategies.chandelier_ratchet import resolve_bar_protection_step_ns
+from nautilus_trader.quant.strategies.entry_dispatcher import PlanGatedEntryDispatcher
+from nautilus_trader.quant.strategies.entry_models import EntrySubmissionStatus
+from nautilus_trader.quant.strategies.entry_models import EntrySubmitOutcome
+from nautilus_trader.quant.strategies.entry_models import InstrumentScope
+from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
+from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
 from nautilus_trader.quant.strategies.protective_stop_models import FillCompleteness
@@ -702,6 +708,11 @@ class BaseArchetypeStrategy(Strategy):
             host=self, governance=self._governance
         )
         self._stop_manager: ProtectiveStopLifecycleManager = ProtectiveStopLifecycleManager(host=self, governance=self._governance, safe_exit=self._safe_exit_machine)
+        self._entry_dispatcher: PlanGatedEntryDispatcher = PlanGatedEntryDispatcher(
+            host=self,
+            governance=self._governance,
+            feature_window=self._feature_window,
+        )
         if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
             self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
@@ -1065,6 +1076,7 @@ class BaseArchetypeStrategy(Strategy):
         )
         self._safe_exit_machine.rebind_governance(self._governance)
         self._stop_manager.rebind_governance(self._governance)
+        self._entry_dispatcher.rebind_governance(self._governance)
 
     def _resolve_telemetry_actor(self) -> Any | None:
         return self._telemetry_actor_ref
@@ -1748,8 +1760,12 @@ class BaseArchetypeStrategy(Strategy):
         return tuple(o for o in open_orders + inflight_orders if str(getattr(o, "client_order_id", "") or "") not in self._canceled_order_ids_audit)
 
     def lookup_order(self, cid_or_order: object) -> object | None:
-        """`ProtectiveStopHostPort`: look up live order object in Nautilus cache."""
-        return self._lookup_order_in_cache(cid_or_order)
+        """`ProtectiveStopHostPort` / `EntryHostPort`: look up live order in cache or standalone map."""
+        found = self._lookup_order_in_cache(cid_or_order)
+        if found is not None or self._is_trader_registered() or cid_or_order is None:
+            return found
+        cid_str = str(getattr(cid_or_order, "client_order_id", cid_or_order) or "")
+        return self._submitted_orders_by_cid.get(cid_str) if cid_str else None
 
     def cancel_open_entries_and_freeze_mode(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: latch exit-only mode and cancel pending entry orders."""
@@ -1781,14 +1797,19 @@ class BaseArchetypeStrategy(Strategy):
             )
 
     def entry_policy(self) -> EntryPolicyConfig:
-        """`ChandelierRatchetHostPort`: return immutable entry policy configuration."""
-        return self._archetype_config.entry_policy
+        """`ChandelierRatchetHostPort` / `EntryHostPort`: return immutable entry policy configuration."""
+        policy = self._archetype_config.entry_policy
+        eff_spec = self._resolve_execution_spec()
+        return replace(policy, execution_spec=eff_spec) if eff_spec != policy.execution_spec else policy
 
     def stop_ratchet_config(self) -> StopRatchetConfig:
-        """`ChandelierRatchetHostPort`: return active stop-ratchet configuration."""
+        """`ChandelierRatchetHostPort` / `EntryHostPort`: return active stop-ratchet configuration."""
         cfg = self._archetype_config.stop_ratchet
         eff_env = self._risk_envelope or cfg.plan_risk_envelope
-        return replace(cfg, plan_risk_envelope=eff_env) if eff_env is not cfg.plan_risk_envelope else cfg
+        eff_pol = StrategyProtectiveStopPolicy.REQUIRED if self._should_submit_protective_stop() else StrategyProtectiveStopPolicy.DISABLED
+        if eff_env is cfg.plan_risk_envelope and eff_pol == cfg.stop_policy:
+            return cfg
+        return replace(cfg, plan_risk_envelope=eff_env, stop_policy=eff_pol)
 
     def has_same_or_pre_entry_open_position(
         self, instrument_id: InstrumentId, bar_ts_ns: int, step_ns: int
@@ -1842,6 +1863,274 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id=request.instrument_id,
             reason_tag=request.reason_tag,
         )
+
+    def is_warmup_or_halted_or_frozen(self, instrument_id: InstrumentId) -> bool:
+        """`EntryHostPort`: return True if strategy is in warmup, exit-only, invalidated, or halted."""
+        return bool(self._in_warmup or self._exit_only_mode or self._thesis_invalidated or self._is_instrument_halted(instrument_id))
+
+    def is_same_bar_stop_exit_blocked(self, last_bar_ts_ns: int) -> bool:
+        """`EntryHostPort`: return True when re-entry on the same bar as a stop exit is blocked."""
+        return bool(self._last_stop_exit_ts_ns > 0 and last_bar_ts_ns > 0 and last_bar_ts_ns <= self._last_stop_exit_ts_ns)
+
+    @staticmethod
+    def _extract_cache_obj_ts_ns(obj: Any) -> int:
+        if obj is None:
+            return 0
+        try:
+            raw_init = int(getattr(obj, "ts_init", 0) or 0)
+        except (TypeError, ValueError):
+            raw_init = 0
+        try:
+            raw_ev = int(getattr(obj, "ts_event", 0) or 0)
+        except (TypeError, ValueError):
+            raw_ev = 0
+        return max(0, raw_init, raw_ev)
+
+    def _read_cache_bar_candidate(self, cache_obj: Any, bar_type: BarType, target_inst: InstrumentId, scope: InstrumentScope) -> tuple[float, int] | None:
+        try:
+            cb = cache_obj.bar(bar_type)
+        except Exception:
+            return None
+        if cb is None:
+            return None
+        cb_bt = getattr(cb, "bar_type", None)
+        cb_inst = getattr(cb_bt, "instrument_id", None) if cb_bt is not None else None
+        if (cb_inst is not None and str(cb_inst) != str(target_inst)) or (cb_inst is None and scope is not InstrumentScope.PRIMARY):
+            return None
+        bar_close = self._extract_price_float(getattr(cb, "close", None))
+        return (bar_close, self._extract_cache_obj_ts_ns(cb)) if bar_close > 0.0 else None
+
+    @staticmethod
+    def _is_fresher_cache_bar(best_close: float, best_ts: int, best_exec: bool, cand: tuple[float, int, bool]) -> bool:
+        return best_close <= 0.0 or cand[1] > best_ts or (cand[1] == best_ts and cand[2] and not best_exec)
+
+    def _snapshot_cache_bars(self, cache_obj: Any, target_inst: InstrumentId, scope: InstrumentScope) -> tuple[float, int, bool]:
+        if cache_obj is None or not hasattr(cache_obj, "bar"):
+            return 0.0, 0, False
+        primary_bt = self._archetype_config.bar_type
+        exec_bt = getattr(self._archetype_config, "execution_bar_type", None)
+        candidates: List[Tuple[BarType, bool]] = [(primary_bt, False)]
+        if exec_bt is not None and exec_bt != primary_bt:
+            candidates.append((exec_bt, True))
+        best_close, best_ts, best_exec = 0.0, 0, False
+        for bt, is_exec in candidates:
+            parsed = self._read_cache_bar_candidate(cache_obj, bt, target_inst, scope)
+            if parsed is not None and self._is_fresher_cache_bar(best_close, best_ts, best_exec, (parsed[0], parsed[1], is_exec)):
+                best_close, best_ts, best_exec = parsed[0], parsed[1], is_exec
+        return best_close, best_ts, best_exec
+
+    def _snapshot_cache_quote(self, cache_obj: Any, target_inst: InstrumentId) -> tuple[float, float, int, float]:
+        bid, ask, qts, pref_px = 0.0, 0.0, 0, 0.0
+        if hasattr(cache_obj, "quote"):
+            try:
+                qt = cache_obj.quote(target_inst)
+            except Exception:
+                qt = None
+            if qt is not None:
+                qts = self._extract_cache_obj_ts_ns(qt)
+                bid = self._extract_price_float(getattr(qt, "bid_price", None))
+                ask = self._extract_price_float(getattr(qt, "ask_price", None))
+        if hasattr(cache_obj, "price"):
+            pref_pt = PriceType.BID if self._archetype_config.plan_side == PlanSide.LONG else PriceType.ASK
+            try:
+                pref_px = max(0.0, self._extract_price_float(cache_obj.price(target_inst, pref_pt)))
+            except Exception:
+                pref_px = 0.0
+        return bid, ask, qts, pref_px
+
+    def _snapshot_cache_trade(self, cache_obj: Any, target_inst: InstrumentId) -> tuple[float, int]:
+        trade_px, trade_ts = 0.0, 0
+        for attr in ("trade_tick", "trade"):
+            fn = getattr(cache_obj, attr, None)
+            if not callable(fn):
+                continue
+            try:
+                tt = fn(target_inst)
+            except Exception:
+                tt = None
+            if tt is not None:
+                trade_ts = self._extract_cache_obj_ts_ns(tt)
+                break
+        if hasattr(cache_obj, "price"):
+            try:
+                trade_px = max(0.0, self._extract_price_float(cache_obj.price(target_inst, PriceType.LAST)))
+            except Exception:
+                trade_px = 0.0
+        return trade_px, trade_ts
+
+    def snapshot_cache_prices(self, instrument_id: InstrumentId) -> LatestCachePriceSnapshot:
+        """`EntryHostPort`: read latest bar, quote, and trade tick price snapshot from cache."""
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        cache_obj = None
+        if self._is_owner_thread() and self._is_trader_registered():
+            try:
+                cache_obj = self.cache
+            except RuntimeError:
+                cache_obj = None
+        if cache_obj is None:
+            return LatestCachePriceSnapshot()
+        scope = InstrumentScope.PRIMARY if str(target_inst) == str(self._archetype_config.instrument_id) else InstrumentScope.AUXILIARY
+        bc, bts, bex = self._snapshot_cache_bars(cache_obj, target_inst, scope)
+        bid, ask, qts, pref = self._snapshot_cache_quote(cache_obj, target_inst)
+        lpx, tts = self._snapshot_cache_trade(cache_obj, target_inst)
+        return LatestCachePriceSnapshot(bc, bts, bex, bid, ask, qts, pref, lpx, tts)
+
+    def list_open_entry_orders(self, instrument_id: InstrumentId) -> tuple[object, ...]:
+        """`EntryHostPort`: return open/inflight non-reduce-only, non-stop, non-rejected entry orders."""
+        orders: list[object] = []
+        for order in self.list_open_and_inflight_orders(instrument_id):
+            cid = str(getattr(order, "client_order_id", "") or "")
+            if self._is_order_denied_or_rejected(cid) or bool(getattr(order, "is_reduce_only", False)) or self._is_protective_stop_order(order):
+                continue
+            orders.append(order)
+        return tuple(orders)
+
+    def _armed_ts_ns_for_tca(self) -> int | None:
+        armed_obj = self._entry_dispatcher.armed_entry_signal
+        if armed_obj is not None and armed_obj.armed_ts_ns > 0:
+            return int(armed_obj.armed_ts_ns)
+        armed_raw = getattr(self, "_armed_entry_signal", None)
+        if isinstance(armed_raw, Mapping) and armed_raw.get("armed_ts_ns"):
+            return int(armed_raw["armed_ts_ns"])
+        return None
+
+    def _build_decision_tca_context(self, order_spec: LimitEntryBuildSpec, snap: Any, limit_dec: Decimal, sig_ts: int | None) -> DecisionTcaContext:
+        params = order_spec.exec_algorithm_params or {}
+        ref_f = float(params.get("reference_price") or 0.0)
+        bid, ask, mid, sp_bps, q_ts = (snap.bid_px, snap.ask_px, snap.mid_px, snap.spread_bps, snap.quote_ts_ns) if snap is not None else (None, None, None, None, None)
+        exec_spec = self._resolve_execution_spec()
+        return DecisionTcaContext(
+            signal_ts_ns=sig_ts,
+            armed_ts_ns=self._armed_ts_ns_for_tca(),
+            decision_bid=bid,
+            decision_ask=ask,
+            decision_mid=mid,
+            decision_spread_bps=sp_bps,
+            decision_quote_ts_ns=q_ts,
+            reference_price=Decimal(f"{ref_f:.6f}") if ref_f > 0.0 else None,
+            intent="ENTRY",
+            plan_id=str(params.get("plan_id") or "") or None,
+            plan_item_id=str(params.get("item_id") or "") or None,
+            archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+            exec_algorithm=exec_spec.exec_algorithm.value,
+            trigger_policy=exec_spec.trigger_policy.value,
+            parent_original_qty=order_spec.quantity,
+            order_type="LIMIT",
+            limit_price=limit_dec,
+        )
+
+    def _record_entry_tca(self, cid: str, order_spec: LimitEntryBuildSpec, limit_px_obj: Price) -> None:
+        tca_reg = self._resolve_tca_registry()
+        if tca_reg is None:
+            return
+        try:
+            now_ns = self._capture_clock_ns()
+            cache = getattr(self, "cache", None)
+            snap = capture_top_of_book(cache, order_spec.instrument_id, now_ns=now_ns)
+            sig_ts = int(order_spec.exec_algorithm_params.get("signal_ts_ns", 0)) if order_spec.exec_algorithm_params else 0
+            eff_sig_ts = sig_ts or now_ns or None
+            limit_dec = limit_px_obj.as_decimal() if hasattr(limit_px_obj, "as_decimal") else Decimal(str(limit_px_obj))
+            tca_reg.record_decision(cid, self._build_decision_tca_context(order_spec, snap, limit_dec, eff_sig_ts))
+            if order_spec.exec_algorithm_id is None:
+                arr_ts = now_ns if now_ns else (sig_ts or 0)
+                tca_reg.record_arrival(cid, build_arrival_context_from_cache(cache, order_spec.instrument_id, now_ns=arr_ts, side=order_spec.order_side, order_type="LIMIT", limit_price=limit_dec))
+        except Exception as exc:
+            logger.warning("Best-effort entry TCA recording failed for %s (%s): %s", order_spec.instrument_id, cid, exc)
+
+    def _resolve_submit_fill_qty(self, live_order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal, status_str: str) -> Decimal:
+        filled = _to_decimal(getattr(live_order, "filled_qty", 0), "0")
+        if filled > Decimal(0):
+            return filled
+        pos_delta = max(Decimal(0), abs(self._open_position_signed_qty(order_spec.instrument_id)) - init_pos)
+        if pos_delta > Decimal(0):
+            return pos_delta
+        return order_spec.quantity if status_str == "FILLED" else Decimal(0)
+
+    def _build_entry_submit_outcome(self, cid: str, order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal) -> EntrySubmitOutcome:
+        live_order = self._lookup_order_in_cache(cid) or order
+        status_str = self._normalized_order_status(live_order)
+        is_denied_rej = self._is_order_denied_or_rejected(cid)
+        if is_denied_rej and not {(cid, "DENIED"), (cid, "REJECTED")}.intersection(self._processed_terminal_events):
+            self.on_order_denied(live_order)
+        if is_denied_rej or status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
+            self._stop_manager.clear_pending_entry_stop(cid)
+            return EntrySubmitOutcome(status=EntrySubmissionStatus.REJECTED_OR_FAILED, client_order_id=cid, failure_reason=status_str or "DENIED_OR_REJECTED")
+        eff_fill = self._resolve_submit_fill_qty(live_order, order_spec, init_pos, status_str)
+        if status_str == "FILLED" or eff_fill > Decimal(0):
+            sync_px, ts_last = self._resolve_post_submit_px_ts(live_order)
+            return EntrySubmitOutcome(status=EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL, client_order_id=cid, filled_qty=eff_fill, avg_fill_px=sync_px, fill_ts_ns=ts_last)
+        return EntrySubmitOutcome(status=EntrySubmissionStatus.SUBMITTED_OPEN, client_order_id=cid)
+
+    def submit_limit_entry(self, order_spec: LimitEntryBuildSpec) -> EntrySubmitOutcome:
+        """`EntryHostPort`: construct and submit a collared DAY limit entry order."""
+        init_pos = abs(self._open_position_signed_qty(order_spec.instrument_id))
+        qty_obj = self._format_quantity(order_spec.quantity, order_spec.instrument_id)
+        limit_px_obj = self._format_price(order_spec.limit_price, order_spec.instrument_id)
+        order = self._get_order_factory().limit(
+            instrument_id=order_spec.instrument_id,
+            order_side=order_spec.order_side,
+            quantity=qty_obj,
+            price=limit_px_obj,
+            time_in_force=TimeInForce.DAY,
+            reduce_only=False,
+            exec_algorithm_id=order_spec.exec_algorithm_id,
+            exec_algorithm_params=dict(order_spec.exec_algorithm_params) if order_spec.exec_algorithm_params else None,
+            tags=list(order_spec.tags) or None,
+        )
+        cid = str(order.client_order_id)
+        if order_spec.stop_loss_price is not None and order_spec.stop_loss_price > 0.0:
+            self.register_pending_entry_stop(cid, PendingEntryStopSpec(instrument_id=order_spec.instrument_id, entry_side=order_spec.order_side, target_qty_dec=order_spec.quantity, stop_loss_price=float(order_spec.stop_loss_price), parent_entry_cid=cid, initial_pos_qty_dec=init_pos))
+        self._order_side_by_cid[cid] = (str(order_spec.instrument_id), order_spec.order_side)
+        self._submitted_order_ids.append(cid)
+        self._record_entry_tca(cid, order_spec, limit_px_obj)
+        self._submit_order_safely(order)
+        return self._build_entry_submit_outcome(cid, order, order_spec, init_pos)
+
+    def register_pending_entry_stop(self, entry_cid: str, spec: PendingEntryStopSpec) -> None:
+        """`EntryHostPort`: idempotently register pending protective stop before or after order send."""
+        if self._stop_manager.registry.lookup_pending_entry_stop(entry_cid) is None:
+            self._stop_manager.register_pending_entry_stop(entry_cid, spec)
+
+    def sync_stop_on_immediate_fill(self, entry_cid: str, filled_qty: Decimal, avg_px: float | None, ts_ns: int | None) -> None:
+        """`EntryHostPort`: synchronize protective stop coverage after synchronous immediate fill."""
+        found = self._stop_manager.registry.lookup_pending_entry_stop(entry_cid)
+        if found is None or found[1].covered_qty_dec != Decimal(0) or filled_qty <= Decimal(0):
+            return
+        self._entry_filled_qty = max(self._entry_filled_qty, float(filled_qty))
+        comp = FillCompleteness.FULL if filled_qty >= found[1].target_qty_dec else FillCompleteness.PARTIAL
+        self._stop_manager.on_entry_fill(EntryFillStopSyncRequest(fill_cid=entry_cid, fill_qty=filled_qty, fill_price=avg_px, fill_ts_ns=ts_ns, completeness=comp))
+
+    def clear_pending_entry_stop(self, entry_cid: str) -> None:
+        """`EntryHostPort`: clear staged pending entry stop specification."""
+        self._stop_manager.clear_pending_entry_stop(entry_cid)
+
+    def forward_delayed_exit(self, exit_req: SafeExitInitiationRequest, ref_px: float) -> None:
+        """`EntryHostPort`: forward a released delayed exit request to safe-exit submission."""
+        self._submit_plan_gated_exit(
+            exit_side=exit_req.exit_side,
+            quantity=exit_req.quantity,
+            reference_price=float(ref_px),
+            reason_tag=exit_req.reason_tag,
+            instrument_id=exit_req.instrument_id,
+            signal_tags=list(exit_req.signal_tags) or None,
+        )
+
+    def ratchet_anchor_for_entry(self, stop_px: float, peak_px: float) -> tuple[float | None, float | None]:
+        """`EntryHostPort`: snapshot and set initial chandelier anchor prices before entry."""
+        return self._ratchet.record_entry_anchor(float(stop_px), float(peak_px))
+
+    def restore_ratchet_anchor(self, prev_stop: float | None, prev_peak: float | None) -> None:
+        """`EntryHostPort`: restore prior chandelier anchor prices after failed/rejected entry."""
+        stop_val = float(prev_stop) if prev_stop is not None else None
+        self._ratchet.restore_entry_anchor(stop_val, prev_peak)
+
+    def tighten_ratchet_stop_if_active(self, stop_px: float, plan_side: PlanSide) -> None:
+        """`EntryHostPort`: tighten active ratchet trailing stop monotonically if already initialized."""
+        self._ratchet.tighten_stop_if_active(float(stop_px), plan_side)
+
+    def resolve_protective_stop_price(self, reference_price: float, side: OrderSide, raw_stop_distance: float | None, instrument_id: InstrumentId) -> float:
+        """`EntryHostPort`: derive plan-bounded protective stop price for entry request."""
+        return self._resolve_protective_stop_price(reference_price=reference_price, raw_stop_price=None, side=side, raw_stop_distance=raw_stop_distance, instrument_id=instrument_id)
 
     def _cancel_named_timer(self, timer_name: str | None) -> None:
         if not timer_name or not self._is_owner_thread():
