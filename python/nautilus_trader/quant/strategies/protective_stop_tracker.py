@@ -136,9 +136,11 @@ class ProtectiveStopRegistry:
         if "-E" in entry_cid:
             self._entry_stops.pop(entry_cid.rsplit("-E", 1)[0], None)
 
+    def has_pending_entry_stops(self) -> bool:
+        return bool(self._entry_stops)
+
     def clear_pending_entry_stops_for(self, instrument_id: InstrumentId) -> None:
-        inst_key = str(instrument_id)
-        for pending_cid in [k for k, v in self._entry_stops.items() if str(v.instrument_id) == inst_key]:
+        for pending_cid in [k for k, v in self._entry_stops.items() if str(v.instrument_id) == str(instrument_id)]:
             self._entry_stops.pop(pending_cid, None)
 
     def register_pending_modify(self, pending: _m.PendingStopModify, order: object | None = None) -> None:
@@ -190,9 +192,8 @@ class ProtectiveStopRegistry:
         return self.rollback_on_rejection(cid) if cid else _empty_rb(timer=clean_timer or None)
 
     def clear_pending_modifies(self, instrument_id: str = "") -> tuple[str, ...]:
-        inst = str(instrument_id or "").strip()
         timers: list[str] = []
-        for cid in [c for c, p in self._pending_modifies.items() if not inst or p.instrument_id == inst]:
+        for cid in [c for c, p in self._pending_modifies.items() if not instrument_id.strip() or p.instrument_id == instrument_id.strip()]:
             pending = self._pending_modifies.pop(cid, None)
             if pending is not None:
                 self._timer_to_cid.pop(pending.timeout_timer_name, None)
@@ -374,7 +375,7 @@ class ProtectiveStopRegistry:
     def current_tightest_stop_price(self, instrument_id: InstrumentId, host: _m.ProtectiveStopHostPort) -> Decimal | None:
         candidates: list[Decimal] = []
         _m.append_positive_dec(candidates, host.plan_initial_stop_price())
-        _m.append_positive_dec(candidates, host.trailing_stop_price())
+        _m.append_positive_dec(candidates, host.current_trailing_stop_price())
         _m.append_positive_dec(candidates, self._confirmed_px)
         for stop_order in self.collect_open_stops(instrument_id, host):
             _m.append_positive_dec(candidates, self._prices.get(_m.order_cid(stop_order), 0.0))
@@ -409,7 +410,7 @@ class ProtectiveStopRegistry:
     def _default_resync_pair(self, inst: InstrumentId, stop_f: float, cur_px: float, host: _m.ProtectiveStopHostPort) -> tuple[float, float]:
         pos_f = host.current_position_qty(inst)
         disp = _m.stop_disposition_from_side(host.open_position_signed_qty(inst), host.plan_side())
-        desired = _m.tighten_stop_price(float(self._confirmed_px or cur_px), host.trailing_stop_price(), disp)
+        desired = _m.tighten_stop_price(float(self._confirmed_px or cur_px), host.current_trailing_stop_price(), disp)
         return (pos_f if pos_f > 0.0 else stop_f), (desired if desired > 0.0 else cur_px)
 
     def resolve_resync_target(self, inst: InstrumentId, cid: str, base_px: float, host: _m.ProtectiveStopHostPort) -> tuple[Decimal, float] | None:

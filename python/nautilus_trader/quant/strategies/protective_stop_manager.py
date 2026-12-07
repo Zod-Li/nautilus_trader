@@ -87,20 +87,15 @@ class ProtectiveStopLifecycleManager:
         if px_f <= 0.0 or qty <= Decimal(0):
             return
         sym, px_dec = _m.normalize_symbol(inst), Decimal(f"{px_f:.4f}")
-        agg_qty = max(qty, self._registry.active_covered_qty(str(inst)))
         self._notify_leg(_m.StopReplacementNotice(sym, cid, cid, qty, px_dec, _m.OcoStopLegStatus.ACTIVE))
-        self._register_oco(sym, agg_qty, px_f, cid)
+        self._register_oco(sym, max(qty, self._registry.active_covered_qty(str(inst))), px_f, cid)
         self._governance.update_stop_price(sym, px_dec)
 
     def _check_breach(self, inst: InstrumentId, stop_px: float, disp: _m.StopSideDisposition, fill_ctx: tuple[float | None, int | None] = (None, None)) -> tuple[bool, float]:
         if stop_px <= 0.0:
             return False, 0.0
-        fill_px, fill_ts = fill_ctx
-        p_side = PlanSide.LONG if disp is _m.StopSideDisposition.LONG else PlanSide.SHORT
-        eff_px = self._host.check_fresh_quote_breach(inst, float(fill_px), int(fill_ts or 0), p_side) if (fill_px is not None and fill_px > 0.0) else self._host.resolve_latest_market_price(inst)
-        if eff_px <= 0.0:
-            return False, 0.0
-        return _m.is_stop_price_breached(_m.extract_price_float(self._host.format_price(float(stop_px), inst)), eff_px, disp), eff_px
+        eff_px = self._host.check_fresh_quote_breach(inst, float(fill_ctx[0]), int(fill_ctx[1] or 0), PlanSide.LONG if disp is _m.StopSideDisposition.LONG else PlanSide.SHORT) if (fill_ctx[0] is not None and fill_ctx[0] > 0.0) else self._host.resolve_latest_market_price(inst)
+        return (_m.is_stop_price_breached(_m.extract_price_float(self._host.format_price(float(stop_px), inst)), eff_px, disp), eff_px) if eff_px > 0.0 else (False, 0.0)
 
     def _trigger_fail_closed_exit(self, inst: InstrumentId, reason: str, qty: Decimal, ref_px: float, invalidate_cid: str | None = None) -> str | None:
         eff_qty = float(qty) if qty > Decimal(0) else max(self._host.current_position_qty(inst), float(self._host.entry_filled_qty(inst)))
@@ -125,34 +120,46 @@ class ProtectiveStopLifecycleManager:
         notify_oco_fail_closed(self._governance, symbol=_m.normalize_symbol(inst), broker_order_id=cid, pos_qty=qty_dec, reason=reasons[1])
         return None
 
-    def _submit_new_stop(self, inst: InstrumentId, disp: _m.StopSideDisposition, qty: Decimal, stop_px: float, parent_entry_cid: str) -> str | None:
-        if stop_px <= 0.0 or qty <= Decimal(0):
-            return None
-        receipt = self._host.build_and_submit_stop_market(_m.StopOrderSubmitSpec(inst, _m.exit_side(disp), qty, float(stop_px), ("PROTECTIVE_STOP", "STOP_LOSS"), parent_entry_cid))
-        if receipt is None:
-            return None
-        cid, cached = receipt.client_order_id, (self._host.lookup_order(receipt.client_order_id) or receipt.order)
-        if (cached is not None and _m.normalize_order_status(cached) in _REJECTED_STATUSES) or self._host.is_order_filled(cid):
-            self._registry.remove_tracked_stop(cid, inst, self._host)
-            return None
-        self._registry.register_submitted_stop(receipt, inst, self._host.post_warmup_bar_seq())
+    def _has_live_exposure(self, inst: InstrumentId) -> bool:
+        return self._host.current_position_qty(inst) > 0.0 or self._host.entry_filled_qty(inst) > Decimal(0)
+
+    def _record_stop_submission_tca(self, inst: InstrumentId, cid: str, receipt: _m.StopOrderSubmitReceipt) -> None:
         sym, px_dec = _m.normalize_symbol(inst), receipt.formatted_stop_price
         plan_id, item_id = self._governance.lookup_plan_ids(sym)
         self._governance.record_stop_tca(_m.StopTcaRecordRequest(client_order_id=cid, instrument_id=str(inst), qty=receipt.formatted_qty, stop_price=px_dec if px_dec > Decimal(0) else None, plan_id=plan_id, plan_item_id=item_id, signal_ts_ns=self._host.current_clock_ns()))
         if px_dec > Decimal(0):
             self._governance.update_stop_price(sym, px_dec)
+
+    def _submit_new_stop(self, inst: InstrumentId, disp: _m.StopSideDisposition, qty: Decimal, stop_px: float, parent_entry_cid: str) -> str | None:
+        if stop_px <= 0.0 or qty <= Decimal(0):
+            return None
+        built: list[str] = []
+        receipt = self._host.build_and_submit_stop_market(_m.StopOrderSubmitSpec(inst, _m.exit_side(disp), qty, float(stop_px), ("PROTECTIVE_STOP", "STOP_LOSS"), parent_entry_cid, lambda rec: (built.append(rec.client_order_id), self._registry.register_submitted_stop(rec, inst, self._host.post_warmup_bar_seq()), None)[2]))
+        if receipt is None:
+            if built:
+                self._registry.remove_tracked_stop(built[0], inst, self._host)
+            return None
+        if not built:
+            self._registry.register_submitted_stop(receipt, inst, self._host.post_warmup_bar_seq())
+        cid, cached = receipt.client_order_id, (self._host.lookup_order(receipt.client_order_id) or receipt.order)
+        if cached is not None and _m.normalize_order_status(cached) in _REJECTED_STATUSES:
+            self._registry.remove_tracked_stop(cid, inst, self._host)
+            return None
+        self._record_stop_submission_tca(inst, cid, receipt)
+        if self._host.is_order_filled(cid):
+            self._registry.remove_tracked_stop(cid, inst, self._host)
+            return None
         return cid
 
     def _submit_or_fail_closed(self, inst: InstrumentId, qty: Decimal, px: float, parent_cid: str, fail_ctx: tuple[str, str]) -> str | None:
-        fail_reason, ref_old_cid = fail_ctx
         new_cid = self._submit_new_stop(inst, self._disp(inst), qty, px, parent_cid)
-        sym, inst_key = _m.normalize_symbol(inst), str(inst)
         if not new_cid:
-            self._registry.set_single_active_stop(inst_key, None)
-            self._trigger_fail_closed_exit(inst, fail_reason, qty, px, ref_old_cid)
+            self._registry.set_single_active_stop(str(inst), None)
+            if self._has_live_exposure(inst):
+                self._trigger_fail_closed_exit(inst, fail_ctx[0], Decimal(0), px, fail_ctx[1])
             return None
-        self._notify_leg(_m.StopReplacementNotice(sym, ref_old_cid or new_cid, new_cid, qty, Decimal(f"{float(px):.4f}"), _m.OcoStopLegStatus.ACTIVE))
-        self._registry.set_single_active_stop(inst_key, new_cid)
+        self._notify_leg(_m.StopReplacementNotice(_m.normalize_symbol(inst), fail_ctx[1] or new_cid, new_cid, qty, Decimal(f"{float(px):.4f}"), _m.OcoStopLegStatus.ACTIVE))
+        self._registry.set_single_active_stop(str(inst), new_cid)
         return new_cid
 
     def _create_carry_over_stop(self, instrument_id: InstrumentId, signed_pos: Decimal) -> str | None:
@@ -167,7 +174,8 @@ class ProtectiveStopLifecycleManager:
         if new_cid := self._submit_new_stop(instrument_id, disp, abs_pos, float(eff_stop), f"carry-over-{sym}"):
             self._register_oco(sym, abs_pos, float(eff_stop), new_cid)
             return new_cid
-        self._trigger_fail_closed_exit(instrument_id, f"CARRY_OVER_PROTECTIVE_STOP_SUBMISSION_FAILED:{sym}", abs_pos, 0.0, "")
+        if self._has_live_exposure(instrument_id):
+            self._trigger_fail_closed_exit(instrument_id, f"CARRY_OVER_PROTECTIVE_STOP_SUBMISSION_FAILED:{sym}", Decimal(0), 0.0, "")
         return None
 
     def ensure_coverage_on_start(self, instrument_id: InstrumentId) -> str | None:
@@ -258,13 +266,30 @@ class ProtectiveStopLifecycleManager:
             return self._register_deferred_replace_group(instrument_id, open_stops, desired_qty, adj_px, parent_cid)
         return self._dispatch_single_stop_update(open_stops[0], instrument_id, desired_qty, adj_px, parent_cid)
 
-    def _begin_pending_modify(self, order: object, cid: str, inst: InstrumentId, qty_dec: Decimal, rounded_px: float) -> None:
+    def _prepare_pending_modify(self, order: object, cid: str, inst: InstrumentId, qty_dec: Decimal, rounded_px: float) -> tuple[Decimal, float, float, str]:
         base_px = self._registry.stop_price_for(cid) or float(self._registry.confirmed_stop_price or 0.0)
         timer_name = f"stop_modify_ack_{cid}"
         self._registry.register_pending_modify(_m.PendingStopModify(cid, str(inst), max(Decimal(0), self._registry.stop_qty_for(cid)), Decimal(f"{max(0.0, base_px):.6f}"), qty_dec, Decimal(f"{rounded_px:.6f}"), self._host.current_clock_ns(), timer_name), order)
-        self._host.schedule_ack_timeout(timer_name, self._registry.ack_timeout_secs, self.on_stop_modify_ack_timeout)
-        oco_px = base_px if base_px > 0.0 else rounded_px
-        self._notify_leg(_m.StopReplacementNotice(_m.normalize_symbol(inst), cid, cid, qty_dec, Decimal(f"{oco_px:.4f}"), _m.OcoStopLegStatus.REPLACING))
+        return qty_dec, (base_px if base_px > 0.0 else rounded_px), rounded_px, timer_name
+
+    def _finalize_modify_dispatch(self, status: _m.ModifyDispatchStatus, cid: str, inst: InstrumentId, pending_ctx: tuple[Decimal, float, float, str] | None) -> _m.ModifyDispatchStatus:
+        if status is not _m.ModifyDispatchStatus.DISPATCHED:
+            if pending_ctx is not None:
+                self._registry.rollback_on_rejection(cid)
+            if status is _m.ModifyDispatchStatus.DISPATCH_FAILED and (pos_qty := self._host.current_position_qty(inst)) > 0.0:
+                self._trigger_fail_closed_exit(inst, f"ATOMIC_STOP_MODIFY_FAILED:{cid}", Decimal(f"{pos_qty:.6f}"), pending_ctx[2] if pending_ctx else 0.0, cid)
+            return status
+        if pending_ctx is not None and self._registry.pending_modify_for(cid) is not None:
+            self._host.schedule_ack_timeout(pending_ctx[3], self._registry.ack_timeout_secs, self.on_stop_modify_ack_timeout)
+            self._notify_leg(_m.StopReplacementNotice(_m.normalize_symbol(inst), cid, cid, pending_ctx[0], Decimal(f"{pending_ctx[1]:.4f}"), _m.OcoStopLegStatus.REPLACING))
+        return _m.ModifyDispatchStatus.DISPATCHED
+
+    def _apply_noop_modify(self, existing_cid: str, instrument_id: InstrumentId, qty_dec: Decimal, rounded_px: float) -> _m.ModifyDispatchStatus:
+        sym, px_dec = _m.normalize_symbol(instrument_id), Decimal(f"{rounded_px:.4f}")
+        self._registry.apply_confirmed_update(existing_cid, qty_dec, Decimal(f"{rounded_px:.6f}"))
+        self._notify_leg(_m.StopReplacementNotice(sym, "", existing_cid, qty_dec, px_dec, _m.OcoStopLegStatus.ACTIVE))
+        self._governance.update_stop_price(sym, px_dec)
+        return _m.ModifyDispatchStatus.UNCHANGED_NOOP
 
     def apply_atomic_modify(self, order: object, target_qty: Decimal, target_stop_px: float, instrument_id: InstrumentId) -> _m.ModifyDispatchStatus:
         existing_cid = _m.order_cid(order) or (self._registry.primary_stop_cid or "")
@@ -272,20 +297,10 @@ class ProtectiveStopLifecycleManager:
         qty_dec, tick_dec = _m.coerce_decimal(qty_obj, "0"), self._host.resolve_tick_size(instrument_id)
         rounded_px = float(quantize_price_rule_612(Decimal(f"{max(0.0, float(target_stop_px)):.6f}"), side=self._host.plan_side(), tick_size=tick_dec))
         if self._registry.is_atomic_modify_noop(existing_cid, qty_dec, rounded_px, tick_dec):
-            sym, px_dec = _m.normalize_symbol(instrument_id), Decimal(f"{rounded_px:.4f}")
-            self._registry.apply_confirmed_update(existing_cid, qty_dec, Decimal(f"{rounded_px:.6f}"))
-            self._notify_leg(_m.StopReplacementNotice(sym, "", existing_cid, qty_dec, px_dec, _m.OcoStopLegStatus.ACTIVE))
-            self._governance.update_stop_price(sym, px_dec)
-            return _m.ModifyDispatchStatus.UNCHANGED_NOOP
+            return self._apply_noop_modify(existing_cid, instrument_id, qty_dec, rounded_px)
+        pending_ctx = self._prepare_pending_modify(order, existing_cid, instrument_id, qty_dec, rounded_px) if (existing_cid and qty_dec > Decimal(0) and rounded_px > 0.0) else None
         status = self._host.dispatch_modify_order(order, qty_obj, self._host.format_price(rounded_px, instrument_id))
-        if status is not _m.ModifyDispatchStatus.DISPATCHED:
-            pos_qty = self._host.current_position_qty(instrument_id)
-            if status is _m.ModifyDispatchStatus.DISPATCH_FAILED and pos_qty > 0.0:
-                self._trigger_fail_closed_exit(instrument_id, f"ATOMIC_STOP_MODIFY_FAILED:{existing_cid}", Decimal(f"{pos_qty:.6f}"), rounded_px, existing_cid)
-            return status
-        if existing_cid and qty_dec > Decimal(0) and rounded_px > 0.0:
-            self._begin_pending_modify(order, existing_cid, instrument_id, qty_dec, rounded_px)
-        return _m.ModifyDispatchStatus.DISPATCHED
+        return self._finalize_modify_dispatch(status, existing_cid, instrument_id, pending_ctx)
 
     def on_entry_fill(self, request: _m.EntryFillStopSyncRequest) -> str | None:
         if not self._host.should_submit_protective_stop() or (found := self._registry.lookup_pending_entry_stop(request.fill_cid)) is None:
@@ -309,7 +324,7 @@ class ProtectiveStopLifecycleManager:
         if desired <= Decimal(0):
             return None
         disp = _m.StopSideDisposition.LONG if spec.entry_side == OrderSide.BUY else _m.StopSideDisposition.SHORT
-        target_px = _m.tighten_stop_price(spec.stop_loss_price or float(self._registry.confirmed_stop_price or 0.0), self._host.trailing_stop_price(), disp)
+        target_px = _m.tighten_stop_price(spec.stop_loss_price or float(self._registry.confirmed_stop_price or 0.0), self._host.current_trailing_stop_price(), disp)
         breached, eff_mkt = self._check_breach(inst_id, target_px, disp, (request.fill_price, request.fill_ts_ns))
         if breached:
             return self._fail_closed_or_alert_oco(inst_id, "", desired, eff_mkt, ("FILL_BAR_STOP_BREACHED_IMMEDIATE_EXIT", "FILL_BAR_STOP_BREACHED_EXIT_SUPPRESSED"))
@@ -410,9 +425,9 @@ class ProtectiveStopLifecycleManager:
     def _live_reject_prices(self, cid: str, has_prior: bool, attempted_px: float, disp: _m.StopSideDisposition) -> tuple[float, float]:
         live_px = float(self._registry.confirmed_stop_price or self._registry.stop_price_for(cid) or 0.0)
         if not has_prior:
-            live_px = _m.tighten_stop_price(live_px, self._host.trailing_stop_price(), disp)
+            live_px = _m.tighten_stop_price(live_px, self._host.current_trailing_stop_price(), disp)
         live_px = live_px if live_px > 0.0 else float(self._host.plan_initial_stop_price() or 0.0)
-        target_px = _m.tighten_stop_price(attempted_px if attempted_px > 0.0 else live_px, self._host.trailing_stop_price(), disp)
+        target_px = _m.tighten_stop_price(attempted_px if attempted_px > 0.0 else live_px, self._host.current_trailing_stop_price(), disp)
         return live_px, target_px
 
     def _handle_live_modify_rejection(self, cid: str, order_obj: object | None, target_inst: InstrumentId, rb_info: tuple[bool, float], reason_l: str) -> None:
@@ -516,14 +531,13 @@ class ProtectiveStopLifecycleManager:
     def on_order_terminal_failure(self, event: object, status_str: str) -> None:
         if not (cid := _m.event_cid(event)) or not self._registry.is_tracked_stop(cid):
             return
-        _, target_inst = self._inst_for_cid(cid)
+        target_inst = self._inst_for_cid(cid)[1]
         self._registry.remove_tracked_stop(cid, target_inst, self._host)
-        pos_qty = self._host.current_position_qty(target_inst)
-        if pos_qty <= 0.0 and self._host.entry_filled_qty(target_inst) <= Decimal(0):
+        if not self._has_live_exposure(target_inst):
             return
-        reason_msg = str(_m.extract_event_field(event, "reason", "UNKNOWN") or "UNKNOWN")
+        pos_qty = self._host.current_position_qty(target_inst)
+        reason_msg, st = str(_m.extract_event_field(event, "reason", "UNKNOWN") or "UNKNOWN"), status_str.upper()
         qty_dec = Decimal(f"{pos_qty:.6f}") if pos_qty > 0.0 else self._host.entry_filled_qty(target_inst)
-        st = status_str.upper()
         self._fail_closed_or_alert_oco(target_inst, cid, qty_dec, 0.0, (f"PROTECTIVE_STOP_{st}_FAIL_CLOSED", f"EMERGENCY_EXIT_FAILED_ON_STOP_{st}:{cid}:{reason_msg}"))
 
     def _record_tracked_stop_fill(self, cid: str, fill_qty: Decimal, completeness: _m.FillCompleteness) -> None:
@@ -535,7 +549,6 @@ class ProtectiveStopLifecycleManager:
             self._registry.set_stop_qty_for(cid, _m.remaining_stop_qty(order_obj, stop_total, fill_qty))
 
     def on_stop_filled(self, cid: str, fill_qty: Decimal, completeness: _m.FillCompleteness, event_ts_ns: int) -> bool:
-        _ = event_ts_ns
         is_tracked = self._registry.is_tracked_stop(cid)
         meta, fallback = self._registry.pop_deferred_for_cid(cid)
         if not is_tracked and meta is None:
@@ -553,7 +566,7 @@ class ProtectiveStopLifecycleManager:
         if self._registry.active_covered_qty(str(instrument_id)) >= rem_abs:
             return
         disp = _m.stop_disposition_from_side(rem_signed, self._host.plan_side())
-        stop_px = _m.tighten_stop_price(float(self.current_tightest_stop_price(instrument_id) or self._registry.confirmed_stop_price or 0.0), self._host.trailing_stop_price(), disp)
+        stop_px = _m.tighten_stop_price(float(self.current_tightest_stop_price(instrument_id) or self._registry.confirmed_stop_price or 0.0), self._host.current_trailing_stop_price(), disp)
         if stop_px <= 0.0:
             return
         breached, eff_mkt = self._check_breach(instrument_id, stop_px, disp, (fill_px, fill_ts_ns))
