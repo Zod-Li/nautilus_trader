@@ -74,6 +74,10 @@ from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
 from nautilus_trader.quant.governance.tca_context import capture_top_of_book
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
+from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
+from nautilus_trader.quant.strategies.protective_stop_models import ModifyDispatchStatus
+from nautilus_trader.quant.strategies.protective_stop_models import StopOrderSubmitReceipt
+from nautilus_trader.quant.strategies.protective_stop_models import StopOrderSubmitSpec
 from nautilus_trader.quant.strategies.safe_exit_machine import ExitOrderCompletionState
 from nautilus_trader.quant.strategies.safe_exit_machine import MarketExitOrderRequest
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
@@ -468,6 +472,9 @@ class BaseArchetypeStrategy(Strategy):
         self._safe_exit_machine: TwoPhaseSafeExitMachine = TwoPhaseSafeExitMachine(
             host=self, governance=self._governance
         )
+        self._stop_manager: ProtectiveStopLifecycleManager = ProtectiveStopLifecycleManager(host=self, governance=self._governance, safe_exit=self._safe_exit_machine)
+        if self._stop_price is not None:
+            self._stop_manager.registry.confirmed_stop_price = self._stop_price
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._reentry_lifecycle_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy(getattr(config, "reentry_lifecycle_policy", ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED))
 
@@ -856,6 +863,7 @@ class BaseArchetypeStrategy(Strategy):
             else UnboundGovernanceAdapter(cache_flag_writer=self._write_safe_exit_cache_flag)
         )
         self._safe_exit_machine.rebind_governance(self._governance)
+        self._stop_manager.rebind_governance(self._governance)
 
     def _resolve_telemetry_actor(self) -> Any | None:
         return self._telemetry_actor_ref
@@ -1025,17 +1033,8 @@ class BaseArchetypeStrategy(Strategy):
                 cid = str(getattr(order, "client_order_id", "") or "")
                 if cid and cid not in self._canceled_order_ids_audit:
                     self._cancel_single_order_safely(order)
-        actor = self._resolve_telemetry_actor()
-        cancel_cb = (
-            getattr(actor, "_cancel_symbol_entries_callback", None)
-            if actor is not None
-            else None
-        )
-        if callable(cancel_cb) and sym:
-            try:
-                cancel_cb(sym)
-            except Exception as exc:
-                logger.debug("cancel_symbol_entries_callback failed for %s: %s", sym, exc)
+        if sym:
+            self._governance.cancel_symbol_entries(sym)
 
     def _symbol_from_instrument_id(
         self, instrument_id: InstrumentId | None = None
@@ -1396,6 +1395,264 @@ class BaseArchetypeStrategy(Strategy):
         for p_cid, p_spec in list(self._pending_protective_stops.items()):
             if str(p_spec.get("instrument_id")) == inst_key:
                 self._pending_protective_stops.pop(p_cid, None)
+
+    def primary_instrument_id(self) -> InstrumentId:
+        """`ProtectiveStopHostPort`: return primary configured instrument ID."""
+        return self._archetype_config.instrument_id
+
+    def plan_side(self) -> PlanSide:
+        """`ProtectiveStopHostPort`: return configured plan direction."""
+        return self._archetype_config.plan_side
+
+    def plan_initial_stop_price(self) -> Decimal | None:
+        """`ProtectiveStopHostPort`: return initial plan envelope stop price if present."""
+        return self._risk_envelope.initial_stop_price if self._risk_envelope is not None else None
+
+    def should_submit_protective_stop(self) -> bool:
+        """`ProtectiveStopHostPort`: return True when automatic stop submission is enabled."""
+        return self._should_submit_protective_stop()
+
+    def is_trader_registered(self) -> bool:
+        """`ProtectiveStopHostPort`: return True when bound to a live/backtest Trader."""
+        return self._is_trader_registered()
+
+    def post_warmup_bar_seq(self) -> int:
+        """`ProtectiveStopHostPort`: return monotonically increasing post-warmup bar sequence."""
+        return int(self._post_warmup_bar_seq)
+
+    def current_clock_ns(self) -> int:
+        """`ProtectiveStopHostPort`: return current engine clock timestamp in nanoseconds."""
+        clock_obj = self._resolve_timer_clock()
+        if clock_obj is None or not hasattr(clock_obj, "timestamp_ns"):
+            return 0
+        try:
+            return max(0, int(clock_obj.timestamp_ns() or 0))
+        except Exception:
+            return 0
+
+    def current_position_qty(self, instrument_id: InstrumentId) -> float:
+        """`ProtectiveStopHostPort`: return unsigned current position quantity."""
+        return self._current_position_qty(instrument_id)
+
+    def resolve_tick_size(self, instrument_id: InstrumentId) -> Decimal:
+        """`ProtectiveStopHostPort`: return minimum price increment for `instrument_id`."""
+        return self._resolve_tick_size(instrument_id)
+
+    def resolve_latest_market_price(self, instrument_id: InstrumentId) -> float:
+        """`ProtectiveStopHostPort`: return freshest observed quote/bar market price."""
+        return self._resolve_latest_market_price(instrument_id)
+
+    def latest_bar_close_price(self) -> float:
+        """`ProtectiveStopHostPort`: return latest recorded primary bar close price."""
+        return float(self._closes[-1]) if self._closes else 0.0
+
+    def current_trailing_stop_price(self) -> float | None:
+        """`ProtectiveStopHostPort`: return current chandelier/trailing stop floor."""
+        return self._trailing_stop_price
+
+    def entry_filled_qty(self, instrument_id: InstrumentId) -> Decimal:
+        """`ProtectiveStopHostPort`: return tracked entry filled quantity for `instrument_id`."""
+        if str(instrument_id) == str(self._archetype_config.instrument_id) and self._entry_filled_qty > 0.0:
+            return Decimal(f"{self._entry_filled_qty:.6f}")
+        return Decimal(0)
+
+    def is_order_filled(self, cid: str) -> bool:
+        """`ProtectiveStopHostPort`: return True if `cid` has already been marked fully filled."""
+        return bool(cid and cid in self._filled_order_ids)
+
+    def is_thesis_exit_pending(self) -> bool:
+        """`ProtectiveStopHostPort`: return True when thesis invalidation exit is pending."""
+        return bool(self._thesis_invalidated or self._pending_thesis_exit)
+
+    def _collect_cached_bar_types(self, inst_id: InstrumentId) -> List[Any]:
+        candidates: List[Any] = []
+        if inst_id == self._archetype_config.instrument_id:
+            candidates.extend((self._archetype_config.bar_type, getattr(self._archetype_config, "execution_bar_type", None)))
+        if hasattr(self.cache, "bar_types"):
+            for agg_src in (AggregationSource.EXTERNAL, AggregationSource.INTERNAL):
+                try:
+                    candidates.extend(self.cache.bar_types(agg_src, instrument_id=inst_id) or ())
+                except Exception:
+                    continue
+        return list(dict.fromkeys(bt for bt in candidates if bt is not None))
+
+    def _resolve_latest_bar_ts_for_quote(self, inst_id: InstrumentId) -> int:
+        latest_ts = max(int(self._last_exec_bar_ts_ns or 0), int(self._last_bar_ts_ns or 0)) if inst_id == self._archetype_config.instrument_id else 0
+        if not hasattr(self.cache, "bar"):
+            return latest_ts
+        for bt in self._collect_cached_bar_types(inst_id):
+            try:
+                lb = self.cache.bar(bt)
+            except Exception:
+                continue
+            if lb is not None:
+                lb_ts = int(getattr(lb, "ts_event", 0) or getattr(lb, "ts_init", 0) or 0)
+                latest_ts = max(latest_ts, lb_ts)
+        return latest_ts
+
+    def _cached_quote(self, inst_id: InstrumentId) -> Any | None:
+        if not (self._is_owner_thread() and self._is_trader_registered()):
+            return None
+        try:
+            return self.cache.quote(inst_id) if hasattr(self.cache, "quote") else None
+        except Exception:
+            return None
+
+    def _read_fresh_cached_quote(self, inst_id: InstrumentId, fill_ts_ns: int) -> Any | None:
+        qt = self._cached_quote(inst_id)
+        if qt is None:
+            return None
+        qt_ts = int(getattr(qt, "ts_event", 0) or getattr(qt, "ts_init", 0) or 0)
+        anchor_ts = int(fill_ts_ns or 0) or self._resolve_latest_bar_ts_for_quote(inst_id)
+        return qt if min(qt_ts, anchor_ts) > 0 and qt_ts >= anchor_ts else None
+
+    def check_fresh_quote_breach(self, instrument_id: InstrumentId, fill_px: float, fill_ts_ns: int, side: PlanSide) -> float:
+        """`ProtectiveStopHostPort`: tighten `fill_px` only against strictly fresh live QuoteTick."""
+        eff_market_px = float(fill_px)
+        qt = self._read_fresh_cached_quote(instrument_id, fill_ts_ns)
+        if qt is None:
+            return eff_market_px
+        is_long = side == PlanSide.LONG
+        live_px = self._extract_price_float(getattr(qt, "bid_price" if is_long else "ask_price", None))
+        if live_px <= 0.0:
+            return eff_market_px
+        return min(eff_market_px, live_px) if is_long else max(eff_market_px, live_px)
+
+    def format_price(self, raw_price: float, instrument_id: InstrumentId) -> Price:
+        """`ProtectiveStopHostPort`: format price to instrument precision & Rule 612."""
+        clamped_px = max(0.0, float(raw_price))
+        return self._format_price(clamped_px, instrument_id)
+
+    def format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId) -> Quantity:
+        """`ProtectiveStopHostPort`: format quantity to instrument lot precision."""
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        return self._format_quantity(raw_qty, target_inst)
+
+    def _build_stop_market_params(self, spec: StopOrderSubmitSpec) -> dict[str, str]:
+        stop_params = {
+            "intent": "STOP_LOSS",
+            "reduce_only": "true",
+            "reference_price": f"{float(spec.trigger_price):.6f}",
+            "stop_loss_price": f"{float(spec.trigger_price):.6f}",
+            "parent_entry_order_id": spec.parent_entry_cid,
+            "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
+        }
+        gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(self._symbol_from_instrument_id(spec.instrument_id))
+        active_item_id = gov_item_id or getattr(self._archetype_config, "_plan_item_id", None)
+        active_plan_id = gov_plan_id or getattr(self._archetype_config, "_plan_id", None)
+        if active_item_id:
+            stop_params["item_id"] = str(active_item_id)
+        if active_plan_id:
+            stop_params["plan_id"] = str(active_plan_id)
+        return stop_params
+
+    def build_and_submit_stop_market(self, spec: StopOrderSubmitSpec) -> StopOrderSubmitReceipt | None:
+        """`ProtectiveStopHostPort`: construct, track, and submit a GTC STOP_MARKET order."""
+        if spec.trigger_price <= 0.0 or spec.quantity <= Decimal(0):
+            return None
+        qty_obj = self.format_quantity(spec.quantity, spec.instrument_id)
+        trig_px = self.format_price(spec.trigger_price, spec.instrument_id)
+        stop_order = self._get_order_factory().stop_market(
+            instrument_id=spec.instrument_id,
+            order_side=spec.order_side,
+            quantity=qty_obj,
+            trigger_price=trig_px,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+            exec_algorithm_id=None,
+            exec_algorithm_params=self._build_stop_market_params(spec),
+            tags=list(spec.tags or ("PROTECTIVE_STOP", "STOP_LOSS")),
+        )
+        stop_cid = str(stop_order.client_order_id)
+        qty_dec = Decimal(str(qty_obj.as_decimal())) if hasattr(qty_obj, "as_decimal") else _to_decimal(qty_obj, "0")
+        px_dec = Decimal(str(trig_px.as_decimal())) if hasattr(trig_px, "as_decimal") else _to_decimal(trig_px, "0")
+        receipt = StopOrderSubmitReceipt(client_order_id=stop_cid, formatted_qty=qty_dec, formatted_stop_price=px_dec, order=stop_order)
+        self._submitted_order_ids.append(stop_cid)
+        self._order_side_by_cid[stop_cid] = (str(spec.instrument_id), spec.order_side)
+        if spec.on_built is not None:
+            spec.on_built(receipt)
+        self._submit_order_safely(stop_order)
+        if self._is_order_denied_or_rejected(stop_cid):
+            return None
+        return receipt
+
+    def dispatch_modify_order(self, order_or_cid: object, quantity: Quantity, trigger_price: Price) -> ModifyDispatchStatus:
+        """`ProtectiveStopHostPort`: dispatch broker modify request if order is live."""
+        cached = self._lookup_order_in_cache(order_or_cid)
+        if cached is not None and (
+            bool(getattr(cached, "is_closed", False))
+            or self._normalized_order_status(cached) in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED")
+        ):
+            return ModifyDispatchStatus.ORDER_NOT_LIVE
+        mod_res = self.modify_order(order_or_cid, quantity=quantity, trigger_price=trigger_price)
+        return ModifyDispatchStatus.DISPATCH_FAILED if mod_res is False else ModifyDispatchStatus.DISPATCHED
+
+    def dispatch_cancel_order(self, order_or_cid: object) -> None:
+        """`ProtectiveStopHostPort`: safely enqueue or submit cancel for `order_or_cid`."""
+        self._cancel_single_order_safely(order_or_cid)
+
+    def schedule_ack_timeout(self, timer_name: str, delay_secs: float, callback: Callable[[object], None]) -> None:
+        """`ProtectiveStopHostPort`: schedule Broker-ACK modify timeout timer on strategy clock."""
+        if not timer_name or not self._is_owner_thread():
+            return
+        clock_obj = self._resolve_timer_clock()
+        if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
+            return
+        try:
+            raw_now = clock_obj.timestamp_ns() if hasattr(clock_obj, "timestamp_ns") else None
+            now_ns = max(0, int(raw_now)) if raw_now is not None else int(time.time() * 1_000_000_000)
+            self._cancel_named_timer(timer_name)
+            clock_obj.set_time_alert_ns(name=timer_name, alert_time_ns=now_ns + max(1, int(float(delay_secs) * 1_000_000_000)), callback=callback)
+        except Exception as exc:
+            logger.debug("Skipping stop modify ACK timeout timer (%s): %s", timer_name, exc)
+
+    def cancel_ack_timeout(self, timer_name: str) -> None:
+        """`ProtectiveStopHostPort`: cancel Broker-ACK modify timeout timer if present."""
+        self._cancel_named_timer(timer_name)
+
+    def list_open_and_inflight_orders(self, instrument_id: InstrumentId) -> tuple[object, ...]:
+        """`ProtectiveStopHostPort`: return non-canceled open and inflight orders from cache."""
+        if not self._is_owner_thread():
+            return ()
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        try:
+            open_orders = list(self.cache.orders_open(instrument_id=target_inst) or [])
+            inflight_orders = list(self.cache.orders_inflight(instrument_id=target_inst) or [])
+        except Exception:
+            return ()
+        return tuple(o for o in open_orders + inflight_orders if str(getattr(o, "client_order_id", "") or "") not in self._canceled_order_ids_audit)
+
+    def lookup_order(self, cid_or_order: object) -> object | None:
+        """`ProtectiveStopHostPort`: look up live order object in Nautilus cache."""
+        return self._lookup_order_in_cache(cid_or_order)
+
+    def cancel_open_entries_and_freeze_mode(self, instrument_id: InstrumentId) -> None:
+        """`ProtectiveStopHostPort`: latch exit-only mode and cancel pending entry orders."""
+        self._exit_only_mode = True
+        self._cancel_open_entry_orders_for_symbol(instrument_id)
+
+    def on_stop_cleared_when_flat(self, instrument_id: InstrumentId) -> None:
+        """`ProtectiveStopHostPort`: clear strategy-owned anchors after stop clears on flat."""
+        self._trailing_stop_price = None
+        self._peak_favorable_price = None
+        if hasattr(self, "_anchor_target"):
+            self._anchor_target = None
+        if hasattr(self, "_entry_reference_price"):
+            self._entry_reference_price = None
+        inst_key = str(instrument_id)
+        if inst_key == str(self._archetype_config.instrument_id):
+            self._tracked_signed_qty_by_inst.pop(inst_key, None)
+            self._entry_filled_qty = 0.0
+
+    def _sync_trailing_from_confirmed_stop(self) -> None:
+        conf_px = self._stop_manager.confirmed_stop_price
+        if conf_px is None or conf_px <= 0.0:
+            return
+        plan_side = getattr(self._archetype_config, "plan_side", PlanSide.LONG)
+        if self._trailing_stop_price is None or self._trailing_stop_price <= 0.0 or (plan_side == PlanSide.LONG and conf_px > self._trailing_stop_price) or (
+            plan_side == PlanSide.SHORT and conf_px < self._trailing_stop_price
+        ):
+            self._trailing_stop_price = conf_px
 
     def _current_clock_ts_ns(self) -> int:
         clock_obj = self._resolve_timer_clock()
