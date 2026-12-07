@@ -14,12 +14,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import queue
 import threading
-import time
 import types
 import weakref
-from collections import deque
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
@@ -78,6 +75,9 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
 from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerCallbacks
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerConfig
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
@@ -99,167 +99,6 @@ def _build_arrival_quote_ctx(
     ok = arrival_bid is not None and arrival_ask is not None and arrival_bid > Decimal(0) and arrival_ask >= arrival_bid
     lim = limit_px if (limit_px is not None and limit_px > Decimal(0)) else None
     return ArrivalQuoteContext(limit_price=lim, arrival_bid=arrival_bid if ok else None, arrival_ask=arrival_ask if ok else None, declared_liquidity_side=liquidity_side)
-
-
-class _AsyncTelemetryDbWorker:
-    """Dedicated background write-behind worker holding a persistent PostgreSQL connection."""
-
-    def __init__(
-        self,
-        dsn: str,
-        connect_timeout_secs: int = 3,
-        on_db_error_callback: Callable[[str, str], None] | None = None,
-    ) -> None:
-        self._dsn = dsn
-        self._connect_timeout_secs = max(1, int(connect_timeout_secs))
-        self._on_db_error_callback: Callable[[str, str], None] | None = None
-        self._on_db_error_weak: weakref.WeakMethod[Any] | None = None
-        if on_db_error_callback is not None:
-            if isinstance(on_db_error_callback, types.MethodType):
-                self._on_db_error_weak = weakref.WeakMethod(on_db_error_callback)
-            else:
-                self._on_db_error_callback = on_db_error_callback
-        self._queue: queue.Queue[Tuple[Callable[[Any], None], threading.Event | None] | None] = queue.Queue()
-        self._state_lock = threading.Lock()
-        self._retry_buffer: deque[Callable[[Any], None]] = deque(maxlen=DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
-        self._consecutive_failures: int = 0
-        self._next_retry_monotonic: float = 0.0
-        self._conn: Any | None = None
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name="nautilus-telemetry-async-db-writer",
-            daemon=True,
-        )
-        self._thread.start()
-
-    def _resolve_db_error_callback(self) -> Callable[[str, str], None] | None:
-        if self._on_db_error_callback is not None:
-            return self._on_db_error_callback
-        if self._on_db_error_weak is not None:
-            return self._on_db_error_weak()
-        return None
-
-    def submit(self, task_fn: Callable[[Any], None], eager_flush: bool = False) -> None:
-        done = threading.Event() if eager_flush else None
-        self._queue.put((task_fn, done))
-        if done is not None:
-            done.wait(timeout=2.0)
-
-    def flush(self, timeout_secs: float = 5.0) -> None:
-        if not self._thread.is_alive():
-            return
-        done = threading.Event()
-        self._queue.put((lambda _cur: None, done))
-        done.wait(timeout=max(0.05, float(timeout_secs)))
-
-    def close(self) -> None:
-        self._queue.put(None)
-        if self._thread.is_alive() and threading.current_thread() is not self._thread:
-            self._thread.join(timeout=2.0)
-        self._close_conn()
-        self._on_db_error_callback = None
-        self._on_db_error_weak = None
-        with self._state_lock:
-            self._retry_buffer.clear()
-
-    def _close_conn(self) -> None:
-        conn = self._conn
-        self._conn = None
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception as exc:
-                logger.debug("Closing telemetry async DB connection skipped: %s", exc)
-
-    def _ensure_conn(self) -> Any:
-        if self._conn is None or getattr(self._conn, "closed", 1) != 0:
-            self._conn = psycopg2.connect(
-                self._dsn,
-                cursor_factory=RealDictCursor,
-                connect_timeout=self._connect_timeout_secs,
-            )
-        return self._conn
-
-    def _execute_tasks(self, tasks: List[Callable[[Any], None]]) -> None:
-        with self._state_lock:
-            combined = list(self._retry_buffer) + list(tasks)
-            self._retry_buffer.clear()
-        if not combined:
-            return
-        try:
-            conn = self._ensure_conn()
-            with conn, conn.cursor() as cur:
-                for fn in combined:
-                    fn(cur)
-            with self._state_lock:
-                self._consecutive_failures = 0
-                self._next_retry_monotonic = 0.0
-        except Exception as exc:
-            logger.error("Telemetry async write-behind batch failed: %s", exc)
-            with self._state_lock:
-                merged = combined + list(self._retry_buffer)
-                dropped = max(0, len(merged) - DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
-                if dropped > 0:
-                    logger.error("Telemetry DB retry buffer overflowed; dropping %d oldest tasks (cap=%d)", dropped, DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
-                self._retry_buffer = deque(merged, maxlen=DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE)
-                self._consecutive_failures += 1
-                backoff = min(30.0, 0.5 * (2 ** min(self._consecutive_failures, 6)))
-                self._next_retry_monotonic = time.monotonic() + backoff
-            cb = self._resolve_db_error_callback()
-            if cb is not None:
-                try:
-                    cb(
-                        "POSTGRES_TELEMETRY",
-                        f"TELEMETRY_DB_WRITE_FAILED: {exc}",
-                    )
-                except Exception as cb_exc:
-                    logger.error("Telemetry DB error callback failed: %s", cb_exc)
-            self._close_conn()
-
-    def _run_loop(self) -> None:
-        try:
-            while True:
-                try:
-                    item = self._queue.get(timeout=0.5)
-                except queue.Empty:
-                    now_mono = time.monotonic()
-                    with self._state_lock:
-                        has_retries = bool(self._retry_buffer)
-                        should_retry = (
-                            has_retries and now_mono >= self._next_retry_monotonic
-                        )
-                    if should_retry:
-                        self._execute_tasks([])
-                    elif not has_retries:
-                        self._close_conn()
-                    continue
-                if item is None:
-                    self._queue.task_done()
-                    break
-                batch = [item]
-                should_exit = False
-                while True:
-                    try:
-                        nxt = self._queue.get_nowait()
-                        if nxt is None:
-                            self._queue.task_done()
-                            should_exit = True
-                            break
-                        batch.append(nxt)
-                    except queue.Empty:
-                        break
-
-                try:
-                    self._execute_tasks([fn for fn, _ in batch])
-                finally:
-                    for _, done_ev in batch:
-                        if done_ev is not None:
-                            done_ev.set()
-                        self._queue.task_done()
-                if should_exit:
-                    break
-        finally:
-            self._close_conn()
 
 
 # Canonical alias matching Nautilus Actor terminology
@@ -407,17 +246,24 @@ class ProtectiveOcoMonitor:
         self._coverage_by_symbol: Dict[str, ProtectiveOrderCoverage] = {}
         self._protective_orders_by_id: Dict[str, ProtectiveOrderCoverage] = {}
         self._safe_exit_symbols: Set[str] = set()
-        self._async_writer: _AsyncTelemetryDbWorker | None = (
-            _AsyncTelemetryDbWorker(
-                dsn=self._dsn,
-                connect_timeout_secs=self._connect_timeout_secs,
-                on_db_error_callback=self._notify_entry_freeze,
+        self._async_writer: AsyncPgWorker | None = (
+            AsyncPgWorker(
+                AsyncPgWorkerConfig(
+                    dsn=self._dsn,
+                    worker_name="nautilus-telemetry-async-db-writer",
+                    connect_timeout_secs=self._connect_timeout_secs,
+                    max_retry_buffer=DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE,
+                ),
+                AsyncPgWorkerCallbacks(on_batch_failure=self._on_async_pg_batch_failure),
             )
             if self._persist_to_db
             else None
         )
         if self._persist_to_db and self._dsn:
             self._hydrate_coverage_from_db()
+
+    def _on_async_pg_batch_failure(self, exc: Exception) -> None:
+        self._notify_entry_freeze("POSTGRES_TELEMETRY", f"TELEMETRY_DB_WRITE_FAILED: {exc}")
 
     def begin_safe_exit(self, symbol: str, reason: str = "TWO_PHASE_SAFE_EXIT") -> None:
         _ = reason

@@ -9,6 +9,12 @@ from nautilus_trader.quant.contracts.execution_seams import FreezeState
 from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import PlanGateBackend
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgTask
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerCallbacks
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerConfig
+from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerSnapshot
+from nautilus_trader.quant.governance.async_pg_worker import TaggedAsyncPgTask
 from nautilus_trader.quant.governance.plan_gate_backend import ADMISSIBLE_ENTRY_ITEM_STATUSES
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
@@ -39,6 +45,11 @@ __all__ = [
     "Actor",
     "ActorConfig",
     "ArrivalTcaContext",
+    "AsyncPgTask",
+    "AsyncPgWorker",
+    "AsyncPgWorkerCallbacks",
+    "AsyncPgWorkerConfig",
+    "AsyncPgWorkerSnapshot",
     "BackendProbeStatus",
     "DecisionTcaContext",
     "FreezeClearRequest",
@@ -60,6 +71,7 @@ __all__ = [
     "ProtectiveOrderCoverage",
     "QuoteSnapshot",
     "ReleaseReservationRequest",
+    "TaggedAsyncPgTask",
     "_AsyncPlanGateDbWorker",
     "build_arrival_context_from_cache",
     "capture_top_of_book",
