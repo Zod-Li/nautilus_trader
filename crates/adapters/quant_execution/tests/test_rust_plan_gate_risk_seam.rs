@@ -612,8 +612,8 @@ fn test_upward_entry_modify_and_non_reduce_only_batch_modify_denied() {
         "expected ENTRY_UPWARD_MODIFY_PROHIBITED, got: {err_upward}"
     );
 
-    // Non-reduce_only BatchModifyOrders must be denied with ENTRY_UPWARD_MODIFY_PROHIBITED.
-    let batch = BatchModifyOrders::new(
+    // W2-02 §3.3(1): Compliant downward + within-collar non-reduce_only BatchModifyOrders is admitted.
+    let ok_batch = BatchModifyOrders::new(
         entry1.trader_id(),
         Some(ClientId::from("ALPACA")),
         entry1.strategy_id(),
@@ -627,16 +627,68 @@ fn test_upward_entry_modify_and_non_reduce_only_batch_modify_denied() {
         None,
         None,
     );
+    let res_ok_batch = gate.check_command(
+        &TradingCommand::ModifyOrders(ok_batch),
+        &cache,
+        UnixNanos::from(TS_NOW),
+    );
+    assert!(
+        res_ok_batch.is_ok(),
+        "compliant downward within-collar entry BatchModifyOrders must be admitted: {res_ok_batch:?}"
+    );
+
+    // Upward entry modify inside BatchModifyOrders must still be denied atomically with ENTRY_UPWARD_MODIFY_PROHIBITED.
+    let bad_upward_batch = BatchModifyOrders::new(
+        entry1.trader_id(),
+        Some(ClientId::from("ALPACA")),
+        entry1.strategy_id(),
+        inst.id(),
+        vec![
+            modify_cmd(&entry1, Some("30"), Some("150.05"), None),
+            modify_cmd(&entry2, Some("25"), Some("150.05"), None),
+        ],
+        UUID4::new(),
+        UnixNanos::from(TS_NOW),
+        None,
+        None,
+    );
     let err_batch = gate
         .check_command(
-            &TradingCommand::ModifyOrders(batch),
+            &TradingCommand::ModifyOrders(bad_upward_batch),
             &cache,
             UnixNanos::from(TS_NOW),
         )
         .unwrap_err();
     assert!(
         err_batch.contains("ENTRY_UPWARD_MODIFY_PROHIBITED"),
-        "expected ENTRY_UPWARD_MODIFY_PROHIBITED for batch modify, got: {err_batch}"
+        "expected ENTRY_UPWARD_MODIFY_PROHIBITED for upward entry in batch modify, got: {err_batch}"
+    );
+
+    // Collar violation on an entry inside BatchModifyOrders must be denied atomically.
+    let bad_collar_batch = BatchModifyOrders::new(
+        entry1.trader_id(),
+        Some(ClientId::from("ALPACA")),
+        entry1.strategy_id(),
+        inst.id(),
+        vec![
+            modify_cmd(&entry1, Some("30"), Some("160.00"), None),
+            modify_cmd(&entry2, Some("15"), Some("150.05"), None),
+        ],
+        UUID4::new(),
+        UnixNanos::from(TS_NOW),
+        None,
+        None,
+    );
+    let err_collar_batch = gate
+        .check_command(
+            &TradingCommand::ModifyOrders(bad_collar_batch),
+            &cache,
+            UnixNanos::from(TS_NOW),
+        )
+        .unwrap_err();
+    assert!(
+        err_collar_batch.contains("COLLAR_LIMIT_VIOLATION"),
+        "expected COLLAR_LIMIT_VIOLATION for out-of-collar entry batch modify, got: {err_collar_batch}"
     );
 
     // Non-upward entry modify within collar (40 -> 30 at 150.10) is permitted.
@@ -3013,9 +3065,9 @@ fn test_non_reduce_only_batch_modify_orders_still_denied_with_entry_upward_modif
     cache.add_order(entry.clone(), None, None, true).unwrap();
     cache.add_order(stop.clone(), None, None, true).unwrap();
 
-    // Mixed BatchModifyOrders containing a reduce_only stop AND a non-reduce_only entry
-    // must still be denied with ENTRY_UPWARD_MODIFY_PROHIBITED.
-    let mixed_batch = BatchModifyOrders::new(
+    // W2-02 §3.3(1): Mixed BatchModifyOrders containing a valid reduce_only stop tightening AND
+    // a compliant downward within-collar entry modify is admitted.
+    let mixed_ok_batch = BatchModifyOrders::new(
         entry.trader_id(),
         Some(ClientId::from("ALPACA")),
         entry.strategy_id(),
@@ -3029,16 +3081,96 @@ fn test_non_reduce_only_batch_modify_orders_still_denied_with_entry_upward_modif
         None,
         None,
     );
-    let err = gate
+    let res_mixed_ok = gate.check_command(
+        &TradingCommand::ModifyOrders(mixed_ok_batch),
+        &cache,
+        UnixNanos::from(TS_NOW),
+    );
+    assert!(
+        res_mixed_ok.is_ok(),
+        "compliant mixed ModifyOrders (stop tighten + downward entry within collar) must be admitted: {res_mixed_ok:?}"
+    );
+
+    // Mixed BatchModifyOrders with upward entry quantity must be rejected with ENTRY_UPWARD_MODIFY_PROHIBITED.
+    let mixed_upward_batch = BatchModifyOrders::new(
+        entry.trader_id(),
+        Some(ClientId::from("ALPACA")),
+        entry.strategy_id(),
+        inst.id(),
+        vec![
+            modify_cmd(&stop, None, None, Some("146.00")),
+            modify_cmd(&entry, Some("25"), Some("149.60"), None),
+        ],
+        UUID4::new(),
+        UnixNanos::from(TS_NOW),
+        None,
+        None,
+    );
+    let err_upward = gate
         .check_command(
-            &TradingCommand::ModifyOrders(mixed_batch),
+            &TradingCommand::ModifyOrders(mixed_upward_batch),
             &cache,
             UnixNanos::from(TS_NOW),
         )
         .unwrap_err();
     assert!(
-        err.contains("ENTRY_UPWARD_MODIFY_PROHIBITED"),
-        "expected ENTRY_UPWARD_MODIFY_PROHIBITED for mixed non-reduce_only ModifyOrders, got: {err}"
+        err_upward.contains("ENTRY_UPWARD_MODIFY_PROHIBITED"),
+        "expected ENTRY_UPWARD_MODIFY_PROHIBITED for upward entry in mixed ModifyOrders, got: {err_upward}"
+    );
+
+    // Mixed BatchModifyOrders with entry collar violation must be rejected with COLLAR_LIMIT_VIOLATION.
+    let mixed_collar_batch = BatchModifyOrders::new(
+        entry.trader_id(),
+        Some(ClientId::from("ALPACA")),
+        entry.strategy_id(),
+        inst.id(),
+        vec![
+            modify_cmd(&stop, None, None, Some("146.00")),
+            modify_cmd(&entry, Some("15"), Some("160.00"), None),
+        ],
+        UUID4::new(),
+        UnixNanos::from(TS_NOW),
+        None,
+        None,
+    );
+    let err_collar = gate
+        .check_command(
+            &TradingCommand::ModifyOrders(mixed_collar_batch),
+            &cache,
+            UnixNanos::from(TS_NOW),
+        )
+        .unwrap_err();
+    assert!(
+        err_collar.contains("COLLAR_LIMIT_VIOLATION"),
+        "expected COLLAR_LIMIT_VIOLATION for out-of-collar entry in mixed ModifyOrders, got: {err_collar}"
+    );
+
+    // Mixed BatchModifyOrders under ENTRY_FREEZE must reject entry modify atomically.
+    gate.set_entry_freeze(true, "FREEZE_TEST".to_string());
+    let mixed_freeze_batch = BatchModifyOrders::new(
+        entry.trader_id(),
+        Some(ClientId::from("ALPACA")),
+        entry.strategy_id(),
+        inst.id(),
+        vec![
+            modify_cmd(&stop, None, None, Some("146.00")),
+            modify_cmd(&entry, Some("15"), Some("149.60"), None),
+        ],
+        UUID4::new(),
+        UnixNanos::from(TS_NOW),
+        None,
+        None,
+    );
+    let err_freeze = gate
+        .check_command(
+            &TradingCommand::ModifyOrders(mixed_freeze_batch),
+            &cache,
+            UnixNanos::from(TS_NOW),
+        )
+        .unwrap_err();
+    assert!(
+        err_freeze.contains("ENTRY_FREEZE_ACTIVE"),
+        "expected ENTRY_FREEZE_ACTIVE for entry in mixed ModifyOrders under freeze, got: {err_freeze}"
     );
 }
 
@@ -5996,7 +6128,8 @@ fn test_iter9_batch_modify_orders_cumulative_unlinked_exit_cap() {
         }
     }
 
-    // Non-reduce_only entry in ModifyOrders continues to reject with ENTRY_UPWARD_MODIFY_PROHIBITED.
+    // W2-02 §3.3(1): Compliant downward entry in mixed ModifyOrders is admitted, while
+    // upward entry in mixed ModifyOrders continues to reject with ENTRY_UPWARD_MODIFY_PROHIBITED.
     {
         let (inst, mut cache, gate) = setup_aapl_cache_and_gate("LONG", dec!(50), dec!(145.00));
         open_position_in_cache(&mut cache, &inst, OrderSide::Buy, "10", "150.00", "P-I9-NRO");
@@ -6019,7 +6152,7 @@ fn test_iter9_batch_modify_orders_cumulative_unlinked_exit_cap() {
         cache.add_order(entry.clone(), None, None, true).unwrap();
         cache.add_order(exit_ro.clone(), None, None, true).unwrap();
 
-        let batch = BatchModifyOrders::new(
+        let ok_batch = BatchModifyOrders::new(
             entry.trader_id(),
             Some(ClientId::from("ALPACA")),
             entry.strategy_id(),
@@ -6033,16 +6166,40 @@ fn test_iter9_batch_modify_orders_cumulative_unlinked_exit_cap() {
             None,
             None,
         );
-        let err = gate
-            .check_command(
-                &TradingCommand::ModifyOrders(batch),
+        assert!(
+            gate.check_command(
+                &TradingCommand::ModifyOrders(ok_batch),
                 &cache,
                 UnixNanos::from(TS_NOW + 1),
+            )
+            .is_ok(),
+            "compliant downward within-collar entry in mixed ModifyOrders must be admitted"
+        );
+
+        let upward_batch = BatchModifyOrders::new(
+            entry.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            entry.strategy_id(),
+            inst.id(),
+            vec![
+                modify_cmd(&exit_ro, Some("5"), Some("159.00"), None),
+                modify_cmd(&entry, Some("12"), Some("148.50"), None),
+            ],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 2),
+            None,
+            None,
+        );
+        let err = gate
+            .check_command(
+                &TradingCommand::ModifyOrders(upward_batch),
+                &cache,
+                UnixNanos::from(TS_NOW + 2),
             )
             .unwrap_err();
         assert!(
             err.contains("ENTRY_UPWARD_MODIFY_PROHIBITED"),
-            "non-reduce_only entry in ModifyOrders must reject with ENTRY_UPWARD_MODIFY_PROHIBITED, got: {err}"
+            "upward non-reduce_only entry in ModifyOrders must reject with ENTRY_UPWARD_MODIFY_PROHIBITED, got: {err}"
         );
     }
 }
@@ -13998,5 +14155,377 @@ fn test_iter15_reduce_only_exit_downstream_denial_rollback_does_not_block_same_c
                 assert_eq!(gate.reserved_qty("AAPL"), dec!(0));
             }
         }
+    }
+}
+
+#[test]
+fn test_w2_02_batch_modify_orders_spec_3_3_1_contracts() {
+    // 1. Valid entry downward qty + within-collar price adjustment passes;
+    //    same-CID reduce-then-increase (20 -> 15 -> 18) and single-step upward (20 -> 25)
+    //    both reject with ENTRY_UPWARD_MODIFY_PROHIBITED.
+    {
+        let (inst, mut cache, gate) = setup_aapl_cache_and_gate("LONG", dec!(100), dec!(145.00));
+        let entry1 = accept_order(make_limit_order(
+            inst.id(),
+            "O-W2-ENT-1",
+            OrderSide::Buy,
+            "20",
+            "149.50",
+            false,
+        ));
+        cache.add_order(entry1.clone(), None, None, true).unwrap();
+
+        let ok_batch = BatchModifyOrders::new(
+            entry1.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            entry1.strategy_id(),
+            inst.id(),
+            vec![
+                modify_cmd(&entry1, Some("15"), Some("150.10"), None),
+                modify_cmd(&entry1, Some("12"), Some("150.20"), None),
+            ],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW),
+            None,
+            None,
+        );
+        assert!(
+            gate.check_command(
+                &TradingCommand::ModifyOrders(ok_batch),
+                &cache,
+                UnixNanos::from(TS_NOW),
+            )
+            .is_ok()
+        );
+
+        let reduce_then_increase = BatchModifyOrders::new(
+            entry1.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            entry1.strategy_id(),
+            inst.id(),
+            vec![
+                modify_cmd(&entry1, Some("15"), Some("150.00"), None),
+                modify_cmd(&entry1, Some("18"), Some("150.00"), None),
+            ],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 1),
+            None,
+            None,
+        );
+        let err_rti = gate
+            .check_command(
+                &TradingCommand::ModifyOrders(reduce_then_increase),
+                &cache,
+                UnixNanos::from(TS_NOW + 1),
+            )
+            .unwrap_err();
+        assert!(
+            err_rti.contains("ENTRY_UPWARD_MODIFY_PROHIBITED"),
+            "reduce-then-increase within same ModifyOrders must fail: {err_rti}"
+        );
+
+        let single_upward = BatchModifyOrders::new(
+            entry1.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            entry1.strategy_id(),
+            inst.id(),
+            vec![modify_cmd(&entry1, Some("25"), Some("150.00"), None)],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 2),
+            None,
+            None,
+        );
+        let err_up = gate
+            .check_command(
+                &TradingCommand::ModifyOrders(single_upward),
+                &cache,
+                UnixNanos::from(TS_NOW + 2),
+            )
+            .unwrap_err();
+        assert!(
+            err_up.contains("ENTRY_UPWARD_MODIFY_PROHIBITED"),
+            "single-step upward ModifyOrders must fail: {err_up}"
+        );
+    }
+
+    // 2. Multiple entry orders on same symbol exceeding approved_qty_cap trigger PLAN_QTY_CAP_EXCEEDED.
+    {
+        let (inst, mut cache, gate) = setup_aapl_cache_and_gate("LONG", dec!(30), dec!(145.00));
+        let e1 = accept_order(make_limit_order(
+            inst.id(),
+            "O-W2-CAP-1",
+            OrderSide::Buy,
+            "20",
+            "149.80",
+            false,
+        ));
+        let e2 = accept_order(make_limit_order(
+            inst.id(),
+            "O-W2-CAP-2",
+            OrderSide::Buy,
+            "20",
+            "149.80",
+            false,
+        ));
+        cache.add_order(e1.clone(), None, None, true).unwrap();
+        cache.add_order(e2.clone(), None, None, true).unwrap();
+
+        // Downward modifies individually (20->18 and 20->15), but post-batch total = 33 > 30 -> PLAN_QTY_CAP_EXCEEDED.
+        let over_cap_batch = BatchModifyOrders::new(
+            e1.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            e1.strategy_id(),
+            inst.id(),
+            vec![
+                modify_cmd(&e1, Some("18"), Some("149.90"), None),
+                modify_cmd(&e2, Some("15"), Some("149.90"), None),
+            ],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW),
+            None,
+            None,
+        );
+        let err_cap = gate
+            .check_command(
+                &TradingCommand::ModifyOrders(over_cap_batch),
+                &cache,
+                UnixNanos::from(TS_NOW),
+            )
+            .unwrap_err();
+        assert!(
+            err_cap.contains("PLAN_QTY_CAP_EXCEEDED"),
+            "post-batch entry total exceeding approved_qty_cap must reject with PLAN_QTY_CAP_EXCEEDED, got: {err_cap}"
+        );
+
+        // Downward modifies bringing total to 15 + 15 = 30 <= 30 -> ADMITTED.
+        let within_cap_batch = BatchModifyOrders::new(
+            e1.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            e1.strategy_id(),
+            inst.id(),
+            vec![
+                modify_cmd(&e1, Some("15"), Some("149.90"), None),
+                modify_cmd(&e2, Some("15"), Some("149.90"), None),
+            ],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 1),
+            None,
+            None,
+        );
+        assert!(
+            gate.check_command(
+                &TradingCommand::ModifyOrders(within_cap_batch),
+                &cache,
+                UnixNanos::from(TS_NOW + 1),
+            )
+            .is_ok()
+        );
+    }
+
+    // 3. Non-reduce_only verified exit (TAKE_PROFIT marker) in ModifyOrders enforces unlinked exit cap,
+    //    bypasses entry freeze when within open_pos, and rejects REDUCE_ONLY_MODIFY_EXCEEDS_POSITION when over.
+    //    With safe_exit active, reduce_only exit skips unlinked cumulative cap while non-reduce_only verified exit remains enforced.
+    {
+        let (inst, mut cache, gate) = setup_aapl_cache_and_gate("LONG", dec!(50), dec!(145.00));
+        open_position_in_cache(&mut cache, &inst, OrderSide::Buy, "10", "150.00", "P-W2-EXIT");
+
+        let ro_exit = accept_order(make_limit_order(
+            inst.id(),
+            "O-W2-RO",
+            OrderSide::Sell,
+            "4",
+            "160.00",
+            true,
+        ));
+        let verified_non_ro_exit = accept_order(with_exit_marker(
+            make_limit_order(inst.id(), "O-W2-TP", OrderSide::Sell, "4", "162.00", false),
+            Some("TAKE_PROFIT"),
+            None,
+        ));
+        cache.add_order(ro_exit.clone(), None, None, true).unwrap();
+        cache
+            .add_order(verified_non_ro_exit.clone(), None, None, true)
+            .unwrap();
+        assert!(
+            gate.check_command(&submit_cmd(&ro_exit), &cache, UnixNanos::from(TS_NOW))
+                .is_ok()
+        );
+        assert!(
+            gate.check_command(
+                &submit_cmd(&verified_non_ro_exit),
+                &cache,
+                UnixNanos::from(TS_NOW),
+            )
+            .is_ok()
+        );
+
+        gate.set_entry_freeze(true, "FREEZE_ACTIVE".to_string());
+
+        // 4 + 6 = 10 <= 10 -> admitted even under entry freeze.
+        let exit_ok_batch = BatchModifyOrders::new(
+            verified_non_ro_exit.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            verified_non_ro_exit.strategy_id(),
+            inst.id(),
+            vec![modify_cmd(&verified_non_ro_exit, Some("6"), Some("161.00"), None)],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 1),
+            None,
+            None,
+        );
+        assert!(
+            gate.check_command(
+                &TradingCommand::ModifyOrders(exit_ok_batch),
+                &cache,
+                UnixNanos::from(TS_NOW + 1),
+            )
+            .is_ok()
+        );
+
+        // 4 + 7 = 11 > 10 -> rejected with REDUCE_ONLY_MODIFY_EXCEEDS_POSITION.
+        let exit_over_batch = BatchModifyOrders::new(
+            verified_non_ro_exit.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            verified_non_ro_exit.strategy_id(),
+            inst.id(),
+            vec![modify_cmd(&verified_non_ro_exit, Some("7"), Some("161.00"), None)],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 2),
+            None,
+            None,
+        );
+        let err_over = gate
+            .check_command(
+                &TradingCommand::ModifyOrders(exit_over_batch),
+                &cache,
+                UnixNanos::from(TS_NOW + 2),
+            )
+            .unwrap_err();
+        assert!(
+            err_over.contains("REDUCE_ONLY_MODIFY_EXCEEDS_POSITION"),
+            "non-reduce_only verified exit exceeding position in ModifyOrders must fail: {err_over}"
+        );
+
+        // Activate safe_exit for AAPL: reduce_only exit is admitted even alongside non-ro exit,
+        // while non-reduce_only verified exit > position remains blocked.
+        cache
+            .add("__nautilus_safe_exit__AAPL", b"1".to_vec().into())
+            .unwrap();
+        let safe_exit_ro_batch = BatchModifyOrders::new(
+            ro_exit.trader_id(),
+            Some(ClientId::from("ALPACA")),
+            ro_exit.strategy_id(),
+            inst.id(),
+            vec![modify_cmd(&ro_exit, Some("8"), Some("159.00"), None)],
+            UUID4::new(),
+            UnixNanos::from(TS_NOW + 3),
+            None,
+            None,
+        );
+        assert!(
+            gate.check_command(
+                &TradingCommand::ModifyOrders(safe_exit_ro_batch),
+                &cache,
+                UnixNanos::from(TS_NOW + 3),
+            )
+            .is_ok(),
+            "safe_exit must admit reduce_only ModifyOrders"
+        );
+    }
+}
+
+#[test]
+fn test_w2_02_quote_stale_ns_default_and_plan_item_override() {
+    let inst = make_equity("AAPL");
+    let quote_ts = 1_700_000_000_000_000_000_u64;
+    let sec_ns = 1_000_000_000_u64;
+
+    let build_cache = || {
+        let mut cache = Cache::default();
+        cache.add_instrument(inst.clone()).unwrap();
+        // Shifted market quote mid = 154.00, while implied plan ref = 150.00 (100 * 150 / 100).
+        // Order limit = 154.10 passes collar against 154.00, but fails COLLAR_LIMIT_VIOLATION if quote is stale and falls back to 150.00.
+        let q = QuoteTick::new(
+            inst.id(),
+            Price::from("153.95"),
+            Price::from("154.05"),
+            Quantity::from("1000"),
+            Quantity::from("1000"),
+            UnixNanos::from(quote_ts),
+            UnixNanos::from(quote_ts),
+        );
+        cache.add_quote(q).unwrap();
+        cache
+    };
+
+    // 1. Default quote_stale_ns = 0 (15s default ceiling):
+    //    14s age is fresh (Ok), 16s age is stale (COLLAR_LIMIT_VIOLATION).
+    {
+        let cache = build_cache();
+        let gate = RustPlanGateEngine::new(false, String::new());
+        gate.upsert_plan_item(
+            make_plan_item("AAPL", "LONG", dec!(100), dec!(145.00), TS_FUTURE),
+            false,
+        );
+
+        let o_fresh = make_limit_order(inst.id(), "O-QS-14S", OrderSide::Buy, "10", "154.10", false);
+        assert!(
+            gate.check_command(
+                &submit_cmd(&o_fresh),
+                &cache,
+                UnixNanos::from(quote_ts + 14 * sec_ns),
+            )
+            .is_ok(),
+            "14s quote age must be fresh under default 15s quote_stale_ns=0"
+        );
+
+        let o_stale = make_limit_order(inst.id(), "O-QS-16S", OrderSide::Buy, "10", "154.10", false);
+        let err_stale = gate
+            .check_command(
+                &submit_cmd(&o_stale),
+                &cache,
+                UnixNanos::from(quote_ts + 16 * sec_ns),
+            )
+            .unwrap_err();
+        assert!(
+            err_stale.contains("COLLAR_LIMIT_VIOLATION"),
+            "16s quote age must be ignored as stale under default 15s ceiling, falling back to implied ref 150.00: {err_stale}"
+        );
+    }
+
+    // 2. PlanItem override quote_stale_ns = 30s:
+    //    29s age is fresh (Ok), 31s age is stale (COLLAR_LIMIT_VIOLATION).
+    {
+        let cache = build_cache();
+        let gate = RustPlanGateEngine::new(false, String::new());
+        gate.upsert_plan_item(
+            make_plan_item("AAPL", "LONG", dec!(100), dec!(145.00), TS_FUTURE)
+                .with_quote_stale_ns(30 * sec_ns),
+            false,
+        );
+
+        let o_29s = make_limit_order(inst.id(), "O-QS-29S", OrderSide::Buy, "10", "154.10", false);
+        assert!(
+            gate.check_command(
+                &submit_cmd(&o_29s),
+                &cache,
+                UnixNanos::from(quote_ts + 29 * sec_ns),
+            )
+            .is_ok(),
+            "29s quote age must be fresh under 30s PlanItem override"
+        );
+
+        let o_31s = make_limit_order(inst.id(), "O-QS-31S", OrderSide::Buy, "10", "154.10", false);
+        let err_31s = gate
+            .check_command(
+                &submit_cmd(&o_31s),
+                &cache,
+                UnixNanos::from(quote_ts + 31 * sec_ns),
+            )
+            .unwrap_err();
+        assert!(
+            err_31s.contains("COLLAR_LIMIT_VIOLATION"),
+            "31s quote age must be rejected as stale under 30s PlanItem override: {err_31s}"
+        );
     }
 }
