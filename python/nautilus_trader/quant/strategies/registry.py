@@ -14,7 +14,6 @@ from typing import List
 from typing import Type
 
 from nautilus_trader.quant.contracts.models import SUPPORTED_TIMEFRAMES
-from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecAlgorithm
 from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
@@ -23,7 +22,10 @@ from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExe
 from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.base import EntryPolicyConfig
+from nautilus_trader.quant.strategies.base import StopRatchetConfig
 from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
+from nautilus_trader.quant.strategies.base import TelemetryStrategyConfig
 from nautilus_trader.quant.strategies.mean_reversion import MeanReversionConfig
 from nautilus_trader.quant.strategies.mean_reversion import MeanReversionStrategy
 from nautilus_trader.quant.strategies.trend_momentum import TrendMomentumConfig
@@ -243,21 +245,15 @@ def instantiate_strategy_from_contract(
 
 def instantiate_strategy_by_archetype(
     archetype_id: str | StrategyArchetypeId,
-    **kwargs: Any,
+    entry_policy: EntryPolicyConfig,
+    stop_ratchet: StopRatchetConfig | None = None,
+    telemetry: TelemetryStrategyConfig | None = None,
 ) -> BaseArchetypeStrategy:
-    """Validates parameters against `ArchetypeStrategyConfig` and instantiates the `Strategy`."""
+    """Validates 3-VO config contracts and instantiates the `Strategy`."""
     descriptor = get_archetype_descriptor(archetype_id)
-    # Validate core empirical parameters first via ArchetypeStrategyConfig
-    _ = ArchetypeStrategyConfig(
-        archetype_id=descriptor.archetype_id,
-        instrument_id=str(kwargs["instrument_id"]),
-        bar_timeframe=str(kwargs.get("bar_timeframe", "15m")),
-        lookback_window=int(kwargs.get("lookback_window", 30)),
-        fast_window=int(kwargs.get("fast_window", 5)),
-        slow_window=int(kwargs.get("slow_window", 20)),
-        entry_quantile_threshold=kwargs.get("entry_quantile_threshold", "0.80"),
-        exit_quantile_threshold=kwargs.get("exit_quantile_threshold", "0.35"),
-        atr_stop_multiplier=kwargs.get("atr_stop_multiplier", "2.0"),
+    config = descriptor.config_cls(
+        entry_policy=entry_policy,
+        stop_ratchet=stop_ratchet,
+        telemetry=telemetry,
     )
-    config = descriptor.config_cls(**kwargs)
     return descriptor.strategy_cls(config)

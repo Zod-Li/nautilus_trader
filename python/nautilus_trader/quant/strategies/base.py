@@ -406,199 +406,150 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         """Resolve canonical Nautilus `StrategyId` for `cls.ARCHETYPE_ID`."""
         return TelemetryStrategyConfig.resolve_strategy_id(cls.ARCHETYPE_ID, strategy_id, default_tag)
 
-    @classmethod
-    def _resolve_strategy_id(
-        cls,
-        strategy_id: str | StrategyId | None,
-        default_tag: str,
-    ) -> StrategyId:
-        return TelemetryStrategyConfig.resolve_strategy_id(cls.ARCHETYPE_ID, strategy_id, default_tag)
-
     def __new__(
         cls,
-        instrument_id: str | InstrumentId,
-        bar_timeframe: str = "15m",
-        lookback_window: int = 30,
-        fast_window: int = 5,
-        slow_window: int = 20,
-        entry_quantile_threshold: Decimal | float | str = Decimal("0.80"),
-        exit_quantile_threshold: Decimal | float | str = Decimal("0.35"),
-        atr_stop_multiplier: Decimal | float | str = Decimal("2.0"),
-        trade_qty: Decimal | float | str = Decimal(100),
-        plan_side: str | PlanSide = PlanSide.LONG,
-        use_limit_orders: bool = True,
-        submit_protective_stop: bool = False,
-        execution_delay_bars: int = 0,
-        exec_algorithm_id: str | ExecAlgorithmId | None = COLLARED_TWAP_EXEC_ALGORITHM_ID,
-        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
-        daily_atr_14: Decimal | float | str | None = None,
-        strategy_id: str | StrategyId | None = None,
-        order_id_tag: str | None = None,
-        manage_contingent_orders: bool = False,
-        log_events: bool = True,
-        log_commands: bool = True,
-    ):
-        _ = (
-            execution_delay_bars,
-            exec_algorithm_id,
-            execution_spec,
-            daily_atr_14,
-        )
-        inst_str = str(instrument_id).strip()
+        entry_policy: EntryPolicyConfig,
+        stop_ratchet: StopRatchetConfig | None = None,
+        telemetry: TelemetryStrategyConfig | None = None,
+    ) -> BaseArchetypeStrategyConfig:
+        _ = stop_ratchet
+        tel = telemetry if telemetry is not None else TelemetryStrategyConfig()
+        inst_str = str(entry_policy.instrument_id).strip()
         sym_clean = inst_str.split(".", 1)[0].replace("/", "")
-        default_tag = str(order_id_tag or sym_clean[:8] or "001")
-        resolved_strategy_id = cls._resolve_strategy_id(strategy_id, default_tag)
+        default_tag = str(tel.order_id_tag or sym_clean[:8] or "001")
+        resolved_sid = cls.resolve_strategy_id(tel.strategy_id, default_tag)
+        manage_cont = tel.contingent_handling is ContingentOrderHandling.MANAGED
+        log_ev = tel.log_verbosity in (StrategyLogVerbosity.EVENTS_AND_COMMANDS, StrategyLogVerbosity.EVENTS_ONLY)
+        log_cmd = tel.log_verbosity in (StrategyLogVerbosity.EVENTS_AND_COMMANDS, StrategyLogVerbosity.COMMANDS_ONLY)
         return super().__new__(
             cls,
-            strategy_id=resolved_strategy_id,
+            strategy_id=resolved_sid,
             order_id_tag=default_tag,
             external_order_instrument_ids=normalize_external_order_claims(inst_str),
-            manage_contingent_orders=manage_contingent_orders,
-            log_events=log_events,
-            log_commands=log_commands,
+            manage_contingent_orders=manage_cont,
+            log_events=log_ev,
+            log_commands=log_cmd,
         )
 
     def __init__(
         self,
-        instrument_id: str | InstrumentId,
-        bar_timeframe: str = "15m",
-        lookback_window: int = 30,
-        fast_window: int = 5,
-        slow_window: int = 20,
-        entry_quantile_threshold: Decimal | float | str = Decimal("0.80"),
-        exit_quantile_threshold: Decimal | float | str = Decimal("0.35"),
-        atr_stop_multiplier: Decimal | float | str = Decimal("2.0"),
-        trade_qty: Decimal | float | str = Decimal(100),
-        plan_side: str | PlanSide = PlanSide.LONG,
-        use_limit_orders: bool = True,
-        submit_protective_stop: bool = False,
-        execution_delay_bars: int = 0,
-        exec_algorithm_id: str | ExecAlgorithmId | None = COLLARED_TWAP_EXEC_ALGORITHM_ID,
-        execution_spec: ExecutionSpec | Mapping[str, Any] | None = None,
-        daily_atr_14: Decimal | float | str | None = None,
-        strategy_id: str | StrategyId | None = None,
-        order_id_tag: str | None = None,
-        manage_contingent_orders: bool = False,
-        log_events: bool = True,
-        log_commands: bool = True,
+        entry_policy: EntryPolicyConfig,
+        stop_ratchet: StopRatchetConfig | None = None,
+        telemetry: TelemetryStrategyConfig | None = None,
     ) -> None:
-        inst_str = str(instrument_id).strip()
-        self.archetype_contract = ArchetypeStrategyConfig(
+        ep = replace(entry_policy, archetype_id=self.ARCHETYPE_ID) if entry_policy.archetype_id != self.ARCHETYPE_ID else entry_policy
+        sr = stop_ratchet if stop_ratchet is not None else StopRatchetConfig()
+        tel = telemetry if telemetry is not None else TelemetryStrategyConfig()
+        self._archetype_contract = ArchetypeStrategyConfig(
             archetype_id=self.ARCHETYPE_ID,
-            instrument_id=inst_str,
-            bar_timeframe=str(bar_timeframe).strip(),
-            lookback_window=int(lookback_window),
-            fast_window=int(fast_window),
-            slow_window=int(slow_window),
-            entry_quantile_threshold=_to_decimal(entry_quantile_threshold),
-            exit_quantile_threshold=_to_decimal(exit_quantile_threshold),
-            atr_stop_multiplier=_to_decimal(atr_stop_multiplier),
+            instrument_id=str(ep.instrument_id),
+            bar_timeframe=ep.bar_timeframe,
+            lookback_window=ep.lookback_window,
+            fast_window=ep.fast_window,
+            slow_window=ep.slow_window,
+            entry_quantile_threshold=ep.entry_quantile_threshold,
+            exit_quantile_threshold=ep.exit_quantile_threshold,
+            atr_stop_multiplier=sr.atr_stop_multiplier,
         )
-        self.instrument_id = InstrumentId.from_str(inst_str)
-        self.bar_timeframe = self.archetype_contract.bar_timeframe
-        self.bar_type = format_datainfra_bar_type(inst_str, self.bar_timeframe)
-        self.execution_bar_timeframe = "1m"
-        self.execution_bar_type = format_datainfra_bar_type(inst_str, "1m")
-        self.lookback_window = self.archetype_contract.lookback_window
-        self.fast_window = self.archetype_contract.fast_window
-        self.slow_window = self.archetype_contract.slow_window
-        self.entry_quantile_threshold = (
-            self.archetype_contract.entry_quantile_threshold
-        )
-        self.exit_quantile_threshold = self.archetype_contract.exit_quantile_threshold
-        self.atr_stop_multiplier = self.archetype_contract.atr_stop_multiplier
-        self.trade_qty = _to_decimal(trade_qty, "100")
-        if self.trade_qty <= Decimal(0):
-            raise ValueError(f"trade_qty must be > 0, got {self.trade_qty}")
-        self.plan_side = (
-            plan_side
-            if isinstance(plan_side, PlanSide)
-            else PlanSide(str(plan_side).strip().lower())
-        )
-        self.use_limit_orders = bool(use_limit_orders)
-        self.submit_protective_stop = bool(submit_protective_stop)
-        self.execution_delay_bars = max(0, int(execution_delay_bars))
-        if execution_spec is None:
-            resolved_spec = ExecutionSpec(bar_timeframe=self.bar_timeframe)
-        elif isinstance(execution_spec, ExecutionSpec):
-            resolved_spec = execution_spec
-        else:
-            resolved_spec = ExecutionSpec.from_dict(
-                execution_spec, default_bar_timeframe=self.bar_timeframe
-            )
-        self._execution_spec, self.reentry_lifecycle_policy = resolved_spec, ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED
-
-        if exec_algorithm_id is None:
-            self.exec_algorithm_id: ExecAlgorithmId | None = None
-        elif isinstance(exec_algorithm_id, ExecAlgorithmId):
-            self.exec_algorithm_id = exec_algorithm_id
-        else:
-            raw_ea = str(exec_algorithm_id).strip()
-            self.exec_algorithm_id = ExecAlgorithmId(raw_ea) if raw_ea else None
-
-        sym_clean = inst_str.split(".", 1)[0].replace("/", "")
-        default_tag = str(order_id_tag or sym_clean[:8] or "001")
-        self._resolved_order_id_tag: str = default_tag
-        self._resolved_strategy_id: StrategyId = self._resolve_strategy_id(
-            strategy_id,
-            default_tag,
-        )
-        self._plan_risk_envelope: PlanRiskEnvelope | None = None
-        self._plan_initial_stop_price: Decimal | None = None
-        self._plan_max_risk_budget_usd: Decimal | None = None
-        self._plan_item_id: str | None = None
-        self._plan_id: str | None = None
-        if daily_atr_14 is not None and str(daily_atr_14).strip() != "":
-            try:
-                d_atr_f = float(daily_atr_14)
-            except (TypeError, ValueError):
-                d_atr_f = 0.0
-            if math.isfinite(d_atr_f) and d_atr_f > 0.0:
-                d_atr = _to_decimal(daily_atr_14, "0")
-                self._plan_daily_atr_14: Decimal | None = (
-                    d_atr if d_atr > Decimal(0) else None
-                )
-            else:
-                self._plan_daily_atr_14 = None
-        else:
-            self._plan_daily_atr_14 = None
+        self._entry_policy = ep
+        self._stop_ratchet = sr
+        self._telemetry = tel
 
     @property
     def entry_policy(self) -> EntryPolicyConfig:
-        """Return immutable `EntryPolicyConfig` view derived from this strategy config."""
-        return EntryPolicyConfig(
-            instrument_id=self.instrument_id,
-            archetype_id=self.ARCHETYPE_ID,
-            bar_timeframe=self.bar_timeframe,
-            lookback_window=self.lookback_window,
-            fast_window=self.fast_window,
-            slow_window=self.slow_window,
-            entry_quantile_threshold=self.entry_quantile_threshold,
-            exit_quantile_threshold=self.exit_quantile_threshold,
-            trade_qty=self.trade_qty,
-            plan_side=self.plan_side,
-            pricing_mode=OrderPricingMode.COLLARED_LIMIT if self.use_limit_orders else OrderPricingMode.MARKET_NO_COLLAR,
-            execution_delay_bars=self.execution_delay_bars,
-            execution_spec=self._execution_spec,
-            exec_algorithm_id=self.exec_algorithm_id,
-        )
+        """Return immutable `EntryPolicyConfig`."""
+        return self._entry_policy
 
     @property
     def stop_ratchet(self) -> StopRatchetConfig:
-        """Return immutable `StopRatchetConfig` view derived from this strategy config."""
-        return StopRatchetConfig(
-            atr_stop_multiplier=self.atr_stop_multiplier,
-            stop_policy=StrategyProtectiveStopPolicy.REQUIRED if self.submit_protective_stop else StrategyProtectiveStopPolicy.DISABLED,
-            reentry_policy=self.reentry_lifecycle_policy,
-            daily_atr_14=self._plan_daily_atr_14,
-            plan_risk_envelope=self._plan_risk_envelope,
-            plan_item_id=self._plan_item_id,
-            plan_id=self._plan_id,
-        )
+        """Return immutable `StopRatchetConfig`."""
+        return self._stop_ratchet
+
+    @property
+    def telemetry(self) -> TelemetryStrategyConfig:
+        """Return immutable `TelemetryStrategyConfig`."""
+        return self._telemetry
+
+    @property
+    def archetype_contract(self) -> ArchetypeStrategyConfig:
+        """Return validated `ArchetypeStrategyConfig` contract."""
+        return self._archetype_contract
+
+    @property
+    def instrument_id(self) -> InstrumentId:
+        return self._entry_policy.instrument_id
+
+    @property
+    def bar_timeframe(self) -> str:
+        return self._entry_policy.bar_timeframe
+
+    @property
+    def bar_type(self) -> BarType:
+        return self._entry_policy.bar_type
+
+    @property
+    def execution_bar_timeframe(self) -> str:
+        return self._entry_policy.execution_bar_timeframe
+
+    @property
+    def execution_bar_type(self) -> BarType:
+        return self._entry_policy.execution_bar_type
+
+    @property
+    def lookback_window(self) -> int:
+        return self._entry_policy.lookback_window
+
+    @property
+    def fast_window(self) -> int:
+        return self._entry_policy.fast_window
+
+    @property
+    def slow_window(self) -> int:
+        return self._entry_policy.slow_window
+
+    @property
+    def entry_quantile_threshold(self) -> Decimal:
+        return self._entry_policy.entry_quantile_threshold
+
+    @property
+    def exit_quantile_threshold(self) -> Decimal:
+        return self._entry_policy.exit_quantile_threshold
+
+    @property
+    def trade_qty(self) -> Decimal:
+        return self._entry_policy.trade_qty
+
+    @property
+    def plan_side(self) -> PlanSide:
+        return self._entry_policy.plan_side
+
+    @property
+    def use_limit_orders(self) -> bool:
+        return self._entry_policy.use_limit_orders
+
+    @property
+    def execution_delay_bars(self) -> int:
+        return self._entry_policy.execution_delay_bars
+
+    @property
+    def exec_algorithm_id(self) -> ExecAlgorithmId | None:
+        return self._entry_policy.exec_algorithm_id
 
     @property
     def required_warmup_bars(self) -> int:
-        return required_warmup_bars(self.lookback_window)
+        return self._entry_policy.required_warmup_bars
+
+    @property
+    def atr_stop_multiplier(self) -> Decimal:
+        return self._stop_ratchet.atr_stop_multiplier
+
+    @property
+    def submit_protective_stop(self) -> bool:
+        return self._stop_ratchet.submit_protective_stop
+
+    @property
+    def reentry_policy(self) -> ReentryLifecyclePolicy:
+        return self._stop_ratchet.reentry_policy
 
     @classmethod
     def from_plan_item(
@@ -619,35 +570,36 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             else None
         )
         daily_atr = plan_item.daily_atr_14 or plan_item.risk_envelope.daily_atr_14
-        instance = cls(
+        ep = EntryPolicyConfig(
             instrument_id=cfg.instrument_id,
+            archetype_id=cls.ARCHETYPE_ID,
             bar_timeframe=cfg.bar_timeframe,
             lookback_window=cfg.lookback_window,
             fast_window=cfg.fast_window,
             slow_window=cfg.slow_window,
             entry_quantile_threshold=cfg.entry_quantile_threshold,
             exit_quantile_threshold=cfg.exit_quantile_threshold,
-            atr_stop_multiplier=cfg.atr_stop_multiplier,
             trade_qty=plan_item.risk_envelope.target_qty,
             plan_side=plan_item.risk_envelope.side,
-            use_limit_orders=opts.pricing_mode is OrderPricingMode.COLLARED_LIMIT,
-            submit_protective_stop=opts.stop_policy is StrategyProtectiveStopPolicy.REQUIRED,
+            pricing_mode=opts.pricing_mode,
             execution_delay_bars=opts.execution_delay_bars,
-            exec_algorithm_id=exec_algo_id,
             execution_spec=exec_spec,
+            exec_algorithm_id=exec_algo_id,
+        )
+        sr = StopRatchetConfig(
+            atr_stop_multiplier=cfg.atr_stop_multiplier,
+            stop_policy=opts.stop_policy,
+            reentry_policy=opts.reentry_policy,
             daily_atr_14=daily_atr,
+            plan_risk_envelope=plan_item.risk_envelope,
+            plan_item_id=str(plan_item.item_id),
+            plan_id=str(plan_item.plan_id),
+        )
+        tel = TelemetryStrategyConfig(
             strategy_id=plan_item.strategy_id if getattr(plan_item, "strategy_id", None) else None,
             order_id_tag=plan_item.symbol[:8],
         )
-        instance._plan_risk_envelope = plan_item.risk_envelope
-        instance._plan_initial_stop_price = plan_item.risk_envelope.initial_stop_price
-        instance._plan_max_risk_budget_usd = plan_item.risk_envelope.max_risk_budget_usd
-        instance._plan_daily_atr_14 = daily_atr
-        instance._execution_spec = exec_spec
-        instance._plan_item_id = str(plan_item.item_id)
-        instance._plan_id = str(plan_item.plan_id)
-        instance.reentry_lifecycle_policy = opts.reentry_policy
-        return instance
+        return cls(entry_policy=ep, stop_ratchet=sr, telemetry=tel)
 
 
 class BaseArchetypeStrategy(Strategy):
@@ -3406,31 +3358,34 @@ class BaseArchetypeStrategy(Strategy):
             take_profit_price=renewed_tp,
         )
 
-        cfg.archetype_contract = new_cfg
-        cfg.lookback_window = new_cfg.lookback_window
-        cfg.fast_window = new_cfg.fast_window
-        cfg.slow_window = new_cfg.slow_window
-        cfg.entry_quantile_threshold = new_cfg.entry_quantile_threshold
-        cfg.exit_quantile_threshold = new_cfg.exit_quantile_threshold
-        cfg.atr_stop_multiplier = new_cfg.atr_stop_multiplier
-        cfg.trade_qty = renewed_env.target_qty
-        cfg.plan_side = renewed_env.side
-        cfg._plan_risk_envelope = renewed_env
-        cfg._plan_initial_stop_price = tightened_stop_dec
-        cfg._plan_max_risk_budget_usd = renewed_env.max_risk_budget_usd
-        cfg._plan_daily_atr_14 = new_item.daily_atr_14 or renewed_env.daily_atr_14
-        cfg._plan_item_id = str(new_item.item_id)
-        cfg._plan_id = str(new_item.plan_id)
-        if hasattr(self, "_plan_item_id"):
-            self._plan_item_id = str(new_item.item_id)
-        if hasattr(self, "_plan_id"):
-            self._plan_id = str(new_item.plan_id)
         renewed_exec_spec = new_item.execution_spec or renewed_env.execution_spec
-        cfg._execution_spec = renewed_exec_spec
-        cfg.exec_algorithm_id = COLLARED_TWAP_EXEC_ALGORITHM_ID if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP else None
+        eff_exec_algo_id = COLLARED_TWAP_EXEC_ALGORITHM_ID if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP else None
+        new_ep = replace(
+            cfg.entry_policy,
+            bar_timeframe=new_cfg.bar_timeframe,
+            lookback_window=new_cfg.lookback_window,
+            fast_window=new_cfg.fast_window,
+            slow_window=new_cfg.slow_window,
+            entry_quantile_threshold=new_cfg.entry_quantile_threshold,
+            exit_quantile_threshold=new_cfg.exit_quantile_threshold,
+            trade_qty=renewed_env.target_qty,
+            plan_side=renewed_env.side,
+            execution_spec=renewed_exec_spec,
+            exec_algorithm_id=eff_exec_algo_id,
+        )
+        new_sr = replace(
+            cfg.stop_ratchet,
+            atr_stop_multiplier=new_cfg.atr_stop_multiplier,
+            daily_atr_14=new_item.daily_atr_14 or renewed_env.daily_atr_14,
+            plan_risk_envelope=renewed_env,
+            plan_item_id=str(new_item.item_id),
+            plan_id=str(new_item.plan_id),
+        )
+        cfg = type(cfg)(entry_policy=new_ep, stop_ratchet=new_sr, telemetry=cfg.telemetry)
+        self._archetype_config = cfg
 
         self._risk_envelope = renewed_env
-        self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
+        self._feature_window.update_policies(new_ep, new_sr)
         self._exit_only_mode = False
         self._thesis_invalidated = False
         self._pending_thesis_exit = False
@@ -3475,7 +3430,9 @@ class BaseArchetypeStrategy(Strategy):
         self._ratchet.sync_stop_price(stop_f)
         if self._risk_envelope is not None:
             self._risk_envelope = replace(self._risk_envelope, initial_stop_price=target_stop)
-            cfg._plan_risk_envelope = self._risk_envelope
+            new_sr = replace(cfg.stop_ratchet, plan_risk_envelope=self._risk_envelope)
+            cfg = type(cfg)(entry_policy=cfg.entry_policy, stop_ratchet=new_sr, telemetry=cfg.telemetry)
+            self._archetype_config = cfg
             self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
         if self._get_open_protective_stop_orders(cfg.instrument_id):
             self._replace_protective_stop_price(stop_f, cfg.instrument_id)
