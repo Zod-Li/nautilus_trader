@@ -436,7 +436,6 @@ class BaseArchetypeStrategy(Strategy):
         self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
         self._delayed_order_queue: List[Dict[str, Any]] = []
         self._flushing_delayed_orders = False
-        self._standalone_clock: Any | None = None
         self._cached_order_factory: OrderFactory | None = None
         self._cached_clock: Any | None = None
         self._cached_trader_registered, self._standalone_order_seq = False, 0
@@ -847,7 +846,7 @@ class BaseArchetypeStrategy(Strategy):
     def _capture_clock_ns(self) -> int:
         if self._is_owner_thread():
             try:
-                clk = getattr(self, "clock", None) or getattr(self, "_standalone_clock", None)
+                clk = getattr(self, "clock", None) or self._cached_clock
                 if clk is not None and hasattr(clk, "timestamp_ns"):
                     return int(clk.timestamp_ns() or 0)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -967,7 +966,7 @@ class BaseArchetypeStrategy(Strategy):
             eff_now_ns = max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
         if eff_now_ns <= 0 and self._is_owner_thread():
             try:
-                clk = getattr(self, "clock", None) or self._standalone_clock
+                clk = getattr(self, "clock", None) or self._cached_clock
                 if clk is not None and hasattr(clk, "timestamp_ns"):
                     eff_now_ns = int(clk.timestamp_ns() or 0)
             except Exception:
@@ -1250,7 +1249,7 @@ class BaseArchetypeStrategy(Strategy):
         except Exception:
             clock_obj = None
         if clock_obj is None:
-            clock_obj = self._cached_clock or self._standalone_clock
+            clock_obj = self._cached_clock
         return clock_obj
 
     def _cancel_safe_exit_ttl_timer(self, inst_key: str) -> None:
@@ -1542,7 +1541,7 @@ class BaseArchetypeStrategy(Strategy):
         resolved_ns = int(ts_ns or 0)
         if resolved_ns <= 0 and self._is_owner_thread():
             try:
-                clock_obj = getattr(self, "clock", None) or self._standalone_clock
+                clock_obj = getattr(self, "clock", None) or self._cached_clock
                 if clock_obj is not None and hasattr(clock_obj, "timestamp_ns"):
                     resolved_ns = int(clock_obj.timestamp_ns() or 0)
             except Exception:
@@ -1563,7 +1562,7 @@ class BaseArchetypeStrategy(Strategy):
         if not self._is_owner_thread():
             return
         try:
-            clock_obj = getattr(self, "clock", None) or self._standalone_clock
+            clock_obj = getattr(self, "clock", None) or self._cached_clock
             if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
                 return
             now_ns = int(clock_obj.timestamp_ns() or 0) if hasattr(clock_obj, "timestamp_ns") else 0
@@ -1763,28 +1762,18 @@ class BaseArchetypeStrategy(Strategy):
             except Exception:
                 clock_obj = None
             if clock_obj is None:
-                clock_obj = self._cached_clock or self._standalone_clock
-            clocks_to_cancel: List[Any] = []
-            if clock_obj is not None:
-                clocks_to_cancel.append(clock_obj)
-            if (
-                self._standalone_clock is not None
-                and self._standalone_clock is not clock_obj
-            ):
-                clocks_to_cancel.append(self._standalone_clock)
-            for clk in clocks_to_cancel:
-                if hasattr(clk, "cancel_timer"):
+                clock_obj = self._cached_clock
+            if clock_obj is not None and hasattr(clock_obj, "cancel_timer"):
+                try:
+                    clock_obj.cancel_timer(alert_name)
+                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                    logger.debug("Dispose timer cancel skipped (%s): %s", alert_name, exc)
+                for safe_alert_name in list(self._safe_exit_ttl_alert_names.values()):
                     try:
-                        clk.cancel_timer(alert_name)
+                        clock_obj.cancel_timer(safe_alert_name)
                     except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                        logger.debug("Dispose timer cancel skipped (%s): %s", alert_name, exc)
-                    for safe_alert_name in list(self._safe_exit_ttl_alert_names.values()):
-                        try:
-                            clk.cancel_timer(safe_alert_name)
-                        except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                            logger.debug("Dispose safe-exit timer cancel skipped (%s): %s", safe_alert_name, exc)
+                        logger.debug("Dispose safe-exit timer cancel skipped (%s): %s", safe_alert_name, exc)
             self._safe_exit_ttl_alert_names.clear()
-            self._standalone_clock = None
             self._cached_order_factory = None
             self._cached_clock = None
             self._telemetry_actor_ref = None
@@ -2818,11 +2807,6 @@ class BaseArchetypeStrategy(Strategy):
                 self._daily_cur_high = max(self._daily_cur_high, cleaned_high)
                 self._daily_cur_low = min(self._daily_cur_low, cleaned_low)
                 self._daily_cur_close = close_val
-            if self._standalone_clock is not None:
-                try:
-                    self._standalone_clock.set_time(bar_ts)
-                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                    logger.debug("Standalone clock advance skipped: %s", exc)
 
         self._highs.append(cleaned_high)
         self._lows.append(cleaned_low)
@@ -6809,7 +6793,7 @@ class BaseArchetypeStrategy(Strategy):
         signal_ts_ns = max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
         if signal_ts_ns <= 0 and self._is_owner_thread():
             try:
-                clk = getattr(self, "clock", None) or self._standalone_clock
+                clk = getattr(self, "clock", None) or self._cached_clock
                 if clk is not None and hasattr(clk, "timestamp_ns"):
                     signal_ts_ns = int(clk.timestamp_ns() or 0)
             except Exception:
