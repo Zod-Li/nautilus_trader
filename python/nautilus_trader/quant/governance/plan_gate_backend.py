@@ -819,15 +819,195 @@ class PostgresPlanGateSync:
             self._query_conn = conn
         return conn
 
+    def _apply_freeze_sync_state(
+        self,
+        gate: Any,
+        db_freeze_active: bool,
+        db_freeze_reason: str,
+        freeze_epoch_before: int,
+        can_clear_before_query: bool,
+    ) -> Tuple[bool, str]:
+        with gate._freeze_lock:
+            gate._pg_entry_freeze_active = bool(db_freeze_active)
+            writer_pending = self.has_failed_or_pending_freeze()
+            guard_reason = gate._read_external_freeze_guard()
+            if db_freeze_active or writer_pending or guard_reason:
+                return gate._latch_from_sync_unlocked(db_freeze_active, db_freeze_reason, guard_reason)
+            if gate._monotonic_freeze_latched:
+                return gate._latch_or_clear_monotonic_freeze(freeze_epoch_before, can_clear_before_query)
+            if gate._freeze_epoch == freeze_epoch_before:
+                gate._sync_rust_freeze_unlocked()
+        return False, ""
+
+    def _flush_and_connect_for_sync(self, gate: Any) -> Any | None:
+        gate.flush_rust_mutations(1024)
+        if self.writer_has_pending_or_failed():
+            self.flush(timeout_secs=min(float(self._config.connect_timeout_secs), 1.0))
+        try:
+            return self._ensure_query_conn()
+        except Exception as exc:
+            self._rust_engine.set_backend_unavailable(True, f"PostgreSQL connection failed ({exc})")
+            return None
+
+    def _sync_flag_and_persist_latch(
+        self, gate: Any, cur: Any, freeze_epoch_before: int, can_clear_before: bool
+    ) -> None:
+        cur.execute("SELECT active, reason FROM system_flags WHERE flag = 'ENTRY_FREEZE'")
+        flag_row = cur.fetchone()
+        db_active = bool(flag_row["active"]) if flag_row else False
+        db_reason = str(flag_row["reason"] or "") if flag_row else ""
+        need_latch, reason_to_persist = self._apply_freeze_sync_state(
+            gate, db_active, db_reason, freeze_epoch_before, can_clear_before
+        )
+        if need_latch:
+            _persist_monotonic_latch_sql(cur, reason_to_persist)
+            with gate._freeze_lock:
+                if gate._monotonic_freeze_latched:
+                    gate._db_freeze_persisted = True
+        with gate._freeze_lock:
+            if self.snapshot().has_failed_writes:
+                unavail_msg = gate._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
+                self._rust_engine.set_backend_unavailable(True, f"ENTRY_FREEZE_ACTIVE: {unavail_msg}")
+            else:
+                gate._clear_backend_unavailable()
+
+    def _snapshot_prev_reserved(self, gate: Any, rows: Sequence[Any]) -> dict[str, Decimal]:
+        syms = set(gate._known_symbols) | set(gate._runtime_items_by_symbol)
+        for row in rows:
+            row_sym = str(row.get("symbol") or "").strip().upper()
+            if row_sym:
+                syms.add(row_sym)
+        return {sym: Decimal(self._rust_engine.reserved_qty(sym)) for sym in syms}
+
+    def _collect_loaded_db_items(
+        self, gate: Any, rows: Sequence[Any], prev_res: Mapping[str, Decimal], eff_preserve: bool
+    ) -> dict[str, tuple[PlanItemContract, bool]]:
+        loaded: dict[str, tuple[PlanItemContract, bool]] = {}
+        for row in rows:
+            parsed = _parse_single_db_plan_row(
+                row, prev_res, gate._evicted_runtime_item_ids, gate._released_cap_by_symbol, eff_preserve
+            )
+            if parsed is None:
+                continue
+            if len(parsed) == 2 and parsed[0] == "__PAPER_BREACH__":
+                logger.critical("Fail-closed PAPER isolation breach in PlanGate.sync_from_db: %s", parsed[1])
+                gate.latch_entry_freeze(
+                    FreezeLatchRequest(
+                        reason=parsed[1],
+                        updated_by="nautilus:plan_gate:paper_isolation",
+                        alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
+                    )
+                )
+                self._rust_engine.set_backend_unavailable(True, parsed[1])
+                continue
+            if len(parsed) == 3:
+                loaded[parsed[0]] = (parsed[1], parsed[2])
+        return loaded
+
+    def _commit_rust_upserts(
+        self, gate: Any, final_upserts: Mapping[str, tuple[PlanItemContract, bool]], prior_known: set[str]
+    ) -> None:
+        for norm_sym, (final_item, final_preserve) in final_upserts.items():
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(final_item), final_preserve)
+            if final_preserve:
+                rust_res = Decimal(self._rust_engine.reserved_qty(norm_sym))
+                if rust_res > final_item.filled_qty:
+                    final_item = replace(final_item, filled_qty=rust_res)
+                    if norm_sym in gate._runtime_items_by_symbol:
+                        gate._runtime_items_by_symbol[norm_sym] = (final_item, rust_res)
+            gate._known_symbols.add(norm_sym)
+            gate._symbol_by_item_id[str(final_item.item_id)] = norm_sym
+            gate._items_by_symbol[norm_sym] = final_item
+        for stale_sym in prior_known - gate._known_symbols:
+            self._rust_engine.remove_plan_item(stale_sym)
+
+    def _apply_synced_plan_rows(
+        self, gate: Any, rows: Sequence[Any], effective_preserve: bool
+    ) -> dict[str, PlanItemContract]:
+        with gate._sync_lock:
+            prior_items = dict(gate._items_by_symbol)
+            if late_pending := gate._drain_rust_mutations(1024):
+                gate._mirror_rust_mutations_to_python_items(late_pending)
+                gate._alerts.extend(late_pending)
+                self.enqueue_mutations([PlanGateMutationRecord.from_rust_payload(m) for m in late_pending])
+            with gate._freeze_lock:
+                eff_preserve = bool(
+                    effective_preserve
+                    or late_pending
+                    or gate._monotonic_freeze_latched
+                    or self.writer_has_pending_or_failed()
+                )
+            prev_res = self._snapshot_prev_reserved(gate, rows) if eff_preserve else {}
+            prior_known = set(gate._known_symbols)
+            gate._known_symbols.clear()
+            gate._symbol_by_item_id.clear()
+            gate._items_by_symbol.clear()
+            loaded = self._collect_loaded_db_items(gate, rows, prev_res, eff_preserve)
+            final_upserts: dict[str, tuple[PlanItemContract, bool]] = {}
+            for sym, rt_tuple in list(gate._runtime_items_by_symbol.items()):
+                ctx = (prev_res.get(sym, Decimal(0)), gate._released_cap_by_symbol.get(sym), eff_preserve)
+                if sym in loaded:
+                    db_item, _ = loaded.pop(sym)
+                    final_upserts[sym] = _merge_runtime_with_db(sym, rt_tuple, db_item, ctx, gate._runtime_items_by_symbol)
+                else:
+                    final_upserts[sym] = _merge_runtime_without_db(rt_tuple, ctx[0], ctx[1], ctx[2])
+            final_upserts.update(loaded)
+            self._commit_rust_upserts(gate, final_upserts, prior_known)
+            return prior_items
+
+    def _apply_oco_coverage_tightening(self, gate: Any, get_cov: Any) -> None:
+        for sym_k, cur_item in list(gate._items_by_symbol.items()):
+            cov = get_cov(sym_k)
+            cov_stop = getattr(cov, "stop_price", Decimal(0))
+            if cov is None or not isinstance(cov_stop, Decimal) or cov_stop <= Decimal(0):
+                continue
+            if (updated := _tighten_item_stop_from_oco(cur_item, cov_stop)) is None:
+                continue
+            gate._items_by_symbol[sym_k] = updated
+            if sym_k in gate._runtime_items_by_symbol:
+                gate._runtime_items_by_symbol[sym_k] = (updated, gate._runtime_items_by_symbol[sym_k][1])
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(updated), True)
+
+    def _refresh_oco_monitor_on_sync(self, gate: Any) -> None:
+        if gate._oco_monitor is None:
+            return
+        try:
+            _trigger_oco_hydrate(gate._oco_monitor, gate._known_symbols)
+            if callable(get_cov := getattr(gate._oco_monitor, "get_coverage", None)):
+                self._apply_oco_coverage_tightening(gate, get_cov)
+        except Exception as oco_exc:
+            logger.error("Failed to refresh ProtectiveOcoMonitor during sync_from_db: %s", oco_exc, exc_info=True)
+            raise
+
     def sync_from_db(
         self,
         *,
         policy: PlanSyncReservationPolicy = PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION,
     ) -> None:
-        """Synchronizes `system_flags` and `trading_plan_items` with PostgreSQL."""
+        """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
         gate = self._gate_ref()
-        if gate is not None:
-            gate.sync_from_db(preserve_higher_reservation=(policy is PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION))
+        if gate is None:
+            return
+        preserve_flag = policy is PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION
+        with self._db_query_lock:
+            conn = self._flush_and_connect_for_sync(gate)
+            if conn is None:
+                return
+            with gate._freeze_lock:
+                freeze_epoch_before = gate._freeze_epoch
+                effective_preserve = bool(
+                    preserve_flag or gate._monotonic_freeze_latched or self.writer_has_pending_or_failed()
+                )
+                can_clear_before = gate._db_freeze_persisted and self.writer_is_idle_clean()
+            try:
+                with conn.cursor() as cur:
+                    self._sync_flag_and_persist_latch(gate, cur, freeze_epoch_before, can_clear_before)
+                    rows = _query_locked_plan_rows(cur, self._config.market, self._config.trading_date)
+                    prior_items = self._apply_synced_plan_rows(gate, rows, effective_preserve)
+                    self._refresh_oco_monitor_on_sync(gate)
+                    gate._dispatch_plan_sync_deltas(prior_items)
+            except Exception as exc:
+                self._rust_engine.set_backend_unavailable(True, f"PostgreSQL sync failed ({exc})")
 
     def _open_listen_conn(self) -> Any:
         conn = psycopg2.connect(
@@ -1385,7 +1565,7 @@ class PostgresPlanGateBackend:
                 self._closed_cycle_locked_symbols.clear()
                 self._reentry_cycle_counts.clear()
         if sync and self._persist_to_db:
-            self.sync_from_db(preserve_higher_reservation=False)
+            self.sync_from_db(policy=PlanSyncReservationPolicy.REPLACE_AUTHORITATIVE)
 
     def upsert_runtime_plan_item(
         self,
@@ -1612,7 +1792,7 @@ class PostgresPlanGateBackend:
                 return
             should_sync = bool(self._persist_to_db and self._pg_sync is not None)
         if should_sync:
-            self.sync_from_db(preserve_higher_reservation=True)
+            self.sync_from_db(policy=PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION)
             return
         with self._freeze_lock:
             if not self._config_freeze_reason and not self._monotonic_freeze_latched and not self._pg_entry_freeze_active:
@@ -1707,25 +1887,6 @@ class PostgresPlanGateBackend:
             return True, effective_reason
         return False, ""
 
-    def _apply_freeze_sync_state(
-        self,
-        db_freeze_active: bool,
-        db_freeze_reason: str,
-        freeze_epoch_before: int,
-        can_clear_before_query: bool,
-    ) -> Tuple[bool, str]:
-        with self._freeze_lock:
-            self._pg_entry_freeze_active = bool(db_freeze_active)
-            writer_pending = bool(self._pg_sync is not None and self._pg_sync.has_failed_or_pending_freeze())
-            guard_reason = self._read_external_freeze_guard()
-            if db_freeze_active or writer_pending or guard_reason:
-                return self._latch_from_sync_unlocked(db_freeze_active, db_freeze_reason, guard_reason)
-            if self._monotonic_freeze_latched:
-                return self._latch_or_clear_monotonic_freeze(freeze_epoch_before, can_clear_before_query)
-            if self._freeze_epoch == freeze_epoch_before:
-                self._sync_rust_freeze_unlocked()
-        return False, ""
-
     def _dispatch_plan_sync_deltas(self, prior_items: Mapping[str, PlanItemContract]) -> None:
         with self._sync_lock:
             listeners = list(self._plan_sync_listeners)
@@ -1739,170 +1900,16 @@ class PostgresPlanGateBackend:
                 except Exception as exc:
                     logger.error("PlanSyncListener failed for %s: %s", delta.symbol, exc)
 
-    def _flush_and_connect_for_sync(self) -> Any | None:
-        pg_sync = self._pg_sync
-        if pg_sync is None:
-            return None
-        self.flush_rust_mutations(1024)
-        if pg_sync.writer_has_pending_or_failed():
-            pg_sync.flush(timeout_secs=min(float(self._connect_timeout_secs), 1.0))
-        try:
-            return pg_sync._ensure_query_conn()
-        except Exception as exc:
-            self._rust_engine.set_backend_unavailable(True, f"PostgreSQL connection failed ({exc})")
-            return None
-
-    def _sync_flag_and_persist_latch(
-        self, cur: Any, freeze_epoch_before: int, can_clear_before: bool
+    def sync_from_db(
+        self,
+        *,
+        policy: PlanSyncReservationPolicy = PlanSyncReservationPolicy.PRESERVE_HIGHER_RESERVATION,
     ) -> None:
-        cur.execute("SELECT active, reason FROM system_flags WHERE flag = 'ENTRY_FREEZE'")
-        flag_row = cur.fetchone()
-        db_active = bool(flag_row["active"]) if flag_row else False
-        db_reason = str(flag_row["reason"] or "") if flag_row else ""
-        need_latch, reason_to_persist = self._apply_freeze_sync_state(
-            db_active, db_reason, freeze_epoch_before, can_clear_before
-        )
-        if need_latch:
-            _persist_monotonic_latch_sql(cur, reason_to_persist)
-            with self._freeze_lock:
-                if self._monotonic_freeze_latched:
-                    self._db_freeze_persisted = True
-        with self._freeze_lock:
-            if self._pg_sync is not None and self._pg_sync.snapshot().has_failed_writes:
-                unavail_msg = self._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
-                self._rust_engine.set_backend_unavailable(True, f"ENTRY_FREEZE_ACTIVE: {unavail_msg}")
-            else:
-                self._clear_backend_unavailable()
-
-    def _snapshot_prev_reserved(self, rows: Sequence[Any]) -> dict[str, Decimal]:
-        syms = set(self._known_symbols) | set(self._runtime_items_by_symbol)
-        for row in rows:
-            row_sym = str(row.get("symbol") or "").strip().upper()
-            if row_sym:
-                syms.add(row_sym)
-        return {sym: Decimal(self._rust_engine.reserved_qty(sym)) for sym in syms}
-
-    def _collect_loaded_db_items(
-        self, rows: Sequence[Any], prev_res: Mapping[str, Decimal], eff_preserve: bool
-    ) -> dict[str, tuple[PlanItemContract, bool]]:
-        loaded: dict[str, tuple[PlanItemContract, bool]] = {}
-        for row in rows:
-            parsed = _parse_single_db_plan_row(
-                row, prev_res, self._evicted_runtime_item_ids, self._released_cap_by_symbol, eff_preserve
-            )
-            if parsed is None:
-                continue
-            if len(parsed) == 2 and parsed[0] == "__PAPER_BREACH__":
-                logger.critical("Fail-closed PAPER isolation breach in PlanGate.sync_from_db: %s", parsed[1])
-                self.latch_entry_freeze(
-                    FreezeLatchRequest(
-                        reason=parsed[1],
-                        updated_by="nautilus:plan_gate:paper_isolation",
-                        alert_event_type="MANUAL_PAPER_ITEM_IN_LIVE_MODE",
-                    )
-                )
-                self._rust_engine.set_backend_unavailable(True, parsed[1])
-                continue
-            if len(parsed) == 3:
-                loaded[parsed[0]] = (parsed[1], parsed[2])
-        return loaded
-
-    def _commit_rust_upserts(
-        self, final_upserts: Mapping[str, tuple[PlanItemContract, bool]], prior_known: set[str]
-    ) -> None:
-        for norm_sym, (final_item, final_preserve) in final_upserts.items():
-            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(final_item), final_preserve)
-            if final_preserve:
-                rust_res = Decimal(self._rust_engine.reserved_qty(norm_sym))
-                if rust_res > final_item.filled_qty:
-                    final_item = replace(final_item, filled_qty=rust_res)
-                    if norm_sym in self._runtime_items_by_symbol:
-                        self._runtime_items_by_symbol[norm_sym] = (final_item, rust_res)
-            self._known_symbols.add(norm_sym)
-            self._symbol_by_item_id[str(final_item.item_id)] = norm_sym
-            self._items_by_symbol[norm_sym] = final_item
-        for stale_sym in prior_known - self._known_symbols:
-            self._rust_engine.remove_plan_item(stale_sym)
-
-    def _apply_synced_plan_rows(self, rows: Sequence[Any], effective_preserve: bool) -> dict[str, PlanItemContract]:
-        with self._sync_lock:
-            prior_items = dict(self._items_by_symbol)
-            if late_pending := self._drain_rust_mutations(1024):
-                self._mirror_rust_mutations_to_python_items(late_pending)
-                self._alerts.extend(late_pending)
-                self._enqueue_writer_mutations(late_pending)
-            with self._freeze_lock:
-                pg_sync = self._pg_sync
-                writer_busy = bool(pg_sync is not None and pg_sync.writer_has_pending_or_failed())
-                eff_preserve = bool(
-                    effective_preserve or late_pending or self._monotonic_freeze_latched or writer_busy
-                )
-            prev_res = self._snapshot_prev_reserved(rows) if eff_preserve else {}
-            prior_known = set(self._known_symbols)
-            self._known_symbols.clear()
-            self._symbol_by_item_id.clear()
-            self._items_by_symbol.clear()
-            loaded = self._collect_loaded_db_items(rows, prev_res, eff_preserve)
-            final_upserts: dict[str, tuple[PlanItemContract, bool]] = {}
-            for sym, rt_tuple in list(self._runtime_items_by_symbol.items()):
-                ctx = (prev_res.get(sym, Decimal(0)), self._released_cap_by_symbol.get(sym), eff_preserve)
-                if sym in loaded:
-                    db_item, _ = loaded.pop(sym)
-                    final_upserts[sym] = _merge_runtime_with_db(sym, rt_tuple, db_item, ctx, self._runtime_items_by_symbol)
-                else:
-                    final_upserts[sym] = _merge_runtime_without_db(rt_tuple, ctx[0], ctx[1], ctx[2])
-            final_upserts.update(loaded)
-            self._commit_rust_upserts(final_upserts, prior_known)
-            return prior_items
-
-    def _apply_oco_coverage_tightening(self, get_cov: Any) -> None:
-        for sym_k, cur_item in list(self._items_by_symbol.items()):
-            cov = get_cov(sym_k)
-            cov_stop = getattr(cov, "stop_price", Decimal(0))
-            if cov is None or not isinstance(cov_stop, Decimal) or cov_stop <= Decimal(0):
-                continue
-            if (updated := _tighten_item_stop_from_oco(cur_item, cov_stop)) is None:
-                continue
-            self._items_by_symbol[sym_k] = updated
-            if sym_k in self._runtime_items_by_symbol:
-                self._runtime_items_by_symbol[sym_k] = (updated, self._runtime_items_by_symbol[sym_k][1])
-            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(updated), True)
-
-    def _refresh_oco_monitor_on_sync(self) -> None:
-        if self._oco_monitor is None:
-            return
-        try:
-            _trigger_oco_hydrate(self._oco_monitor, self._known_symbols)
-            if callable(get_cov := getattr(self._oco_monitor, "get_coverage", None)):
-                self._apply_oco_coverage_tightening(get_cov)
-        except Exception as oco_exc:
-            logger.error("Failed to refresh ProtectiveOcoMonitor during sync_from_db: %s", oco_exc, exc_info=True)
-            raise
-
-    def sync_from_db(self, preserve_higher_reservation: bool = True) -> None:
         """Synchronizes `system_flags.ENTRY_FREEZE` and locked `trading_plan_items` into `RustPlanGateEngine`."""
         pg_sync = self._pg_sync
         if not self._persist_to_db or pg_sync is None:
             return
-        with pg_sync._db_query_lock:
-            conn = self._flush_and_connect_for_sync()
-            if conn is None:
-                return
-            with self._freeze_lock:
-                freeze_epoch_before = self._freeze_epoch
-                effective_preserve = bool(
-                    preserve_higher_reservation or self._monotonic_freeze_latched or pg_sync.writer_has_pending_or_failed()
-                )
-                can_clear_before = self._db_freeze_persisted and pg_sync.writer_is_idle_clean()
-            try:
-                with conn.cursor() as cur:
-                    self._sync_flag_and_persist_latch(cur, freeze_epoch_before, can_clear_before)
-                    rows = _query_locked_plan_rows(cur, self._market, self._trading_date)
-                    prior_items = self._apply_synced_plan_rows(rows, effective_preserve)
-                    self._refresh_oco_monitor_on_sync()
-                    self._dispatch_plan_sync_deltas(prior_items)
-            except Exception as exc:
-                self._rust_engine.set_backend_unavailable(True, f"PostgreSQL sync failed ({exc})")
+        pg_sync.sync_from_db(policy=policy)
 
     def _maybe_reanchor_multi_cycle_envelope(self, request: PlanGateOrderRequest) -> None:
         """Re-anchor flat multi-day backtest envelope around current entry price while preserving risk budget."""
