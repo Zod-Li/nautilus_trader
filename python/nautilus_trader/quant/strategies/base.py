@@ -79,11 +79,14 @@ from nautilus_trader.quant.strategies.chandelier_ratchet import ExposurePresence
 from nautilus_trader.quant.strategies.chandelier_ratchet import StopProtectionScope
 from nautilus_trader.quant.strategies.chandelier_ratchet import resolve_bar_protection_step_ns
 from nautilus_trader.quant.strategies.entry_dispatcher import PlanGatedEntryDispatcher
+from nautilus_trader.quant.strategies.entry_models import EntryCollarContext
 from nautilus_trader.quant.strategies.entry_models import EntrySubmissionStatus
 from nautilus_trader.quant.strategies.entry_models import EntrySubmitOutcome
 from nautilus_trader.quant.strategies.entry_models import InstrumentScope
 from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
 from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
+from nautilus_trader.quant.strategies.entry_models import format_entry_stop_price
+from nautilus_trader.quant.strategies.entry_models import resolve_collared_entry_limit_price
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
 from nautilus_trader.quant.strategies.protective_stop_models import FillCompleteness
@@ -1113,33 +1116,7 @@ class BaseArchetypeStrategy(Strategy):
         return self._feature_window.resolve_daily_atr_14()
 
     def _is_entry_past_valid_until(self, now_ts_ns: int | None = None) -> bool:
-        env = self._risk_envelope or getattr(
-            self._archetype_config, "_plan_risk_envelope", None
-        )
-        vu = getattr(env, "valid_until", None) if env is not None else None
-        if vu is None:
-            return False
-        if isinstance(vu, datetime):
-            vu_utc = vu if vu.tzinfo is not None else vu.replace(tzinfo=UTC)
-            valid_until_ns = int(vu_utc.timestamp() * 1_000_000_000)
-        elif isinstance(vu, (int, float)):
-            valid_until_ns = int(vu)
-        else:
-            return False
-        if valid_until_ns <= 0:
-            return False
-
-        eff_now_ns = int(now_ts_ns or 0)
-        if eff_now_ns <= 0:
-            eff_now_ns = max(self._last_exec_bar_ts_ns, self._last_bar_ts_ns)
-        if eff_now_ns <= 0 and self._is_owner_thread():
-            try:
-                clk = getattr(self, "clock", None) or self._cached_clock
-                if clk is not None and hasattr(clk, "timestamp_ns"):
-                    eff_now_ns = int(clk.timestamp_ns() or 0)
-            except Exception:
-                eff_now_ns = 0
-        return eff_now_ns > valid_until_ns
+        return self._entry_dispatcher.is_entry_past_valid_until(now_ts_ns)
 
     def _cancel_open_entry_orders_for_symbol(
         self, instrument_id: InstrumentId | None = None
@@ -1215,10 +1192,7 @@ class BaseArchetypeStrategy(Strategy):
     ) -> float:
         """Formats the strategy's ATR-derived stop-loss price without clamping, delegating floor/budget enforcement to `PlanGate`."""
         _ = (reference_price, quantity, instrument_id)
-        val = float(raw_stop_price)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"raw_stop_price must be positive finite, got {raw_stop_price!r}")
-        return float(Decimal(f"{val:.4f}"))
+        return format_entry_stop_price(raw_stop_price)
 
     def _resolve_protective_stop_price(
         self,
@@ -2780,62 +2754,12 @@ class BaseArchetypeStrategy(Strategy):
         instrument_id: InstrumentId | None = None,
     ) -> float:
         """Resolves the marketable limit entry price bounded by `MarketableLimitCollar` (Rule 612)."""
-        if reference_price <= 0.0:
-            return float(limit_price or 0.0)
-        cfg = self._archetype_config
-        env = self._risk_envelope or getattr(cfg, "_plan_risk_envelope", None)
-        plan_side = (
-            PlanSide.LONG
-            if "BUY" in str(order_side).upper()
-            else PlanSide.SHORT
-        )
-        ref_dec = Decimal(f"{float(reference_price):.6f}")
-        use_atr_collar = (
-            (float(atr) > 0.0)
-            or bool(cfg.use_limit_orders)
-            or self._has_explicit_plan_atr()
-        )
-        if use_atr_collar:
-            eff_atr = float(atr) if float(atr) > 0.0 else self._resolve_daily_atr_14(reference_price)
-            atr_dec: Decimal | None = Decimal(f"{max(0.0, eff_atr):.6f}")
-            daily_atr_arg: Decimal | None = env.daily_atr_14 if env is not None else None
-        else:
-            atr_dec = None
-            daily_atr_arg = None
-        collar = (
-            env.collar
-            if env is not None and getattr(env, "collar", None) is not None
-            else default_limit_collar_for_archetype(self._archetype_config.ARCHETYPE_ID)
-        )
-        tick_dec = (
-            self._resolve_tick_size(instrument_id)
-            if instrument_id is not None
-            else rule_612_tick_size(ref_dec)
-        )
-        worst_limit_dec = collar.compute_worst_limit_price(
-            plan_side,
-            ref_dec,
-            atr_dec,
-            daily_atr_14=daily_atr_arg,
-            tick_size=tick_dec,
-        )
-        worst_limit = float(worst_limit_dec)
-        if (
-            limit_price is not None
-            and float(limit_price) > 0.0
-            and abs(float(limit_price) - float(reference_price)) > 1e-9
-        ):
-            req_limit = float(
-                quantize_price_rule_612(
-                    Decimal(f"{float(limit_price):.6f}"),
-                    side=plan_side,
-                    tick_size=tick_dec,
-                )
-            )
-            if plan_side == PlanSide.LONG:
-                return min(req_limit, worst_limit)
-            return max(req_limit, worst_limit)
-        return worst_limit
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        use_atr = (float(atr) > 0.0) or bool(self._archetype_config.use_limit_orders) or self._has_explicit_plan_atr()
+        eff_atr = float(atr) if float(atr) > 0.0 else (self._resolve_daily_atr_14(reference_price) if use_atr else 0.0)
+        tick_size = self._resolve_tick_size(target_inst) if instrument_id is not None else rule_612_tick_size(Decimal(f"{max(0.0, float(reference_price)):.6f}"))
+        ctx = EntryCollarContext(policy=self.entry_policy(), stop_cfg=self.stop_ratchet_config(), tick_size=tick_size, eff_atr=eff_atr)
+        return resolve_collared_entry_limit_price(order_side, reference_price, limit_price, ctx)
 
     def _flush_delayed_orders(self, current_bar: Bar) -> None:
         if not self._delayed_order_queue or self._in_warmup:
@@ -3323,164 +3247,9 @@ class BaseArchetypeStrategy(Strategy):
     def _resolve_latest_market_price(
         self, instrument_id: InstrumentId | None = None
     ) -> float:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        is_primary_inst = str(target_inst) == str(self._archetype_config.instrument_id)
-
-        def _extract_ts_ns(obj: Any) -> int:
-            if obj is None:
-                return 0
-            try:
-                raw_ts_init = int(getattr(obj, "ts_init", 0) or 0)
-            except (TypeError, ValueError):
-                raw_ts_init = 0
-            try:
-                raw_ts_event = int(getattr(obj, "ts_event", 0) or 0)
-            except (TypeError, ValueError):
-                raw_ts_event = 0
-            return max(0, raw_ts_init, raw_ts_event)
-
-        cache_obj = None
-        if self._is_owner_thread() and self._is_trader_registered():
-            try:
-                cache_obj = self.cache
-            except RuntimeError:
-                cache_obj = None
-
-        best_bar_close = 0.0
-        best_bar_ts = 0
-        best_is_exec = False
-
-        if cache_obj is not None and hasattr(cache_obj, "bar"):
-            primary_bt = self._archetype_config.bar_type
-            exec_bt = getattr(self._archetype_config, "execution_bar_type", None)
-            candidates: List[Tuple[BarType, bool]] = [(primary_bt, False)]
-            if exec_bt is not None and exec_bt != primary_bt:
-                candidates.append((exec_bt, True))
-            for bt, is_exec in candidates:
-                try:
-                    cb = cache_obj.bar(bt)
-                except Exception:
-                    continue
-                if cb is None:
-                    continue
-                cb_bt = getattr(cb, "bar_type", None)
-                cb_inst = (
-                    getattr(cb_bt, "instrument_id", None)
-                    if cb_bt is not None
-                    else None
-                )
-                if cb_inst is not None and str(cb_inst) != str(target_inst):
-                    continue
-                if cb_inst is None and not is_primary_inst:
-                    continue
-                bar_close = self._extract_price_float(getattr(cb, "close", None))
-                if bar_close <= 0.0:
-                    continue
-                cb_ts = _extract_ts_ns(cb)
-                if (
-                    best_bar_close <= 0.0
-                    or cb_ts > best_bar_ts
-                    or (cb_ts == best_bar_ts and is_exec and not best_is_exec)
-                ):
-                    best_bar_close = bar_close
-                    best_bar_ts = cb_ts
-                    best_is_exec = is_exec
-
-        if is_primary_inst:
-            snap = self._feature_window.latest_price_snapshot()
-            exec_ts, exec_close = max(0, int(snap.exec_ts_ns)), float(snap.exec_close)
-            if exec_close > 0.0 and (
-                best_bar_close <= 0.0
-                or exec_ts > best_bar_ts
-                or (exec_ts == best_bar_ts and not best_is_exec)
-            ):
-                best_bar_close, best_bar_ts, best_is_exec = exec_close, exec_ts, True
-
-            prim_ts, prim_close = max(0, int(snap.primary_ts_ns)), float(snap.primary_close)
-            if prim_close > 0.0 and (best_bar_close <= 0.0 or prim_ts > best_bar_ts):
-                best_bar_close, best_bar_ts, best_is_exec = prim_close, prim_ts, False
-
-        if cache_obj is not None:
-            qt = None
-            qt_ts = 0
-            if hasattr(cache_obj, "quote"):
-                try:
-                    qt = cache_obj.quote(target_inst)
-                except Exception:
-                    qt = None
-                if qt is not None:
-                    qt_ts = _extract_ts_ns(qt)
-                    if best_bar_ts <= 0 or qt_ts >= best_bar_ts:
-                        try:
-                            bid_val = self._extract_price_float(
-                                getattr(qt, "bid_price", None)
-                            )
-                            ask_val = self._extract_price_float(
-                                getattr(qt, "ask_price", None)
-                            )
-                            if (
-                                self._archetype_config.plan_side == PlanSide.LONG
-                                and bid_val > 0.0
-                            ):
-                                return bid_val
-                            if (
-                                self._archetype_config.plan_side == PlanSide.SHORT
-                                and ask_val > 0.0
-                            ):
-                                return ask_val
-                            if bid_val > 0.0 and ask_val > 0.0:
-                                return 0.5 * (bid_val + ask_val)
-                        except (AttributeError, TypeError, ValueError) as exc:
-                            logger.debug("Quote tick market price read skipped (%s): %s", target_inst, exc)
-
-            if hasattr(cache_obj, "price"):
-                quote_price_fresh = best_bar_ts <= 0 or (
-                    qt is not None and qt_ts >= best_bar_ts
-                )
-                if quote_price_fresh:
-                    try:
-                        pref_pt = (
-                            PriceType.BID
-                            if self._archetype_config.plan_side == PlanSide.LONG
-                            else PriceType.ASK
-                        )
-                        px_obj = cache_obj.price(target_inst, pref_pt)
-                        if px_obj is not None:
-                            px_val = self._extract_price_float(px_obj)
-                            if px_val > 0.0:
-                                return px_val
-                    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                        logger.debug("Quote cache price read skipped (%s): %s", target_inst, exc)
-
-                tt = None
-                tt_ts = 0
-                for trade_attr in ("trade_tick", "trade"):
-                    trade_fn = getattr(cache_obj, trade_attr, None)
-                    if callable(trade_fn):
-                        try:
-                            tt = trade_fn(target_inst)
-                        except Exception:
-                            tt = None
-                        if tt is not None:
-                            tt_ts = _extract_ts_ns(tt)
-                            break
-
-                last_price_fresh = best_bar_ts <= 0 or (
-                    tt is not None and tt_ts >= best_bar_ts
-                )
-                if last_price_fresh:
-                    try:
-                        px_obj = cache_obj.price(target_inst, PriceType.LAST)
-                        if px_obj is not None:
-                            px_val = self._extract_price_float(px_obj)
-                            if px_val > 0.0:
-                                return px_val
-                    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                        logger.debug("Last cache price read skipped (%s): %s", target_inst, exc)
-
-        if best_bar_close > 0.0:
-            return float(best_bar_close)
-        return 0.0
+        return self._entry_dispatcher.resolve_latest_market_price(
+            instrument_id or self._archetype_config.instrument_id
+        )
 
     def on_order_modify_rejected(self, event: Any) -> None:
         self._stop_manager.on_order_modify_rejected(event)
