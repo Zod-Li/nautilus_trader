@@ -173,6 +173,7 @@ _HALT_ACTION_NAMES = frozenset({
 _RESUME_ACTION_NAMES = frozenset({"TRADING", "OPEN", "RESUME", "RESUMED", "NORMAL", "ACTIVE"})
 _HALT_ACTION_INTS = frozenset({8, 9, 10, 12, 15})
 _RESUME_ACTION_INT = 7
+_TERMINAL_FAILURE_STATUSES = frozenset({"CANCELED", "EXPIRED", "DENIED", "REJECTED"})
 
 
 def _epoch_ns_to_ny_datetime(ts_ns: int) -> datetime:
@@ -2786,101 +2787,91 @@ class BaseArchetypeStrategy(Strategy):
         if not cid:
             return True
         base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
-        if (
-            cid in self._denied_order_ids
-            or base_cid in self._denied_order_ids
-            or cid in self._rejected_order_ids
-            or base_cid in self._rejected_order_ids
-        ):
+        if {cid, base_cid} & (self._denied_order_ids | self._rejected_order_ids):
             return True
         order_obj = self._submitted_orders_by_cid.get(cid)
-        cached = self._lookup_order_in_cache(order_obj if order_obj is not None else cid)
-        if cached is not None:
-            order_obj = cached
-        if order_obj is not None:
-            status_str = self._normalized_order_status(order_obj)
-            if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
-                return True
-        return False
+        cached = self._lookup_order_in_cache(cid if order_obj is None else order_obj)
+        eff_obj = cached if cached is not None else order_obj
+        return eff_obj is not None and self._normalized_order_status(eff_obj) in _TERMINAL_FAILURE_STATUSES
 
-    def _on_order_terminal(self, event: Any, status_str: str, *, was_stop: bool | None = None) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        if not cid:
+    @staticmethod
+    def _is_open_sibling_order(sib: Any, cid: str, prefix: str) -> bool:
+        sib_cid = str(getattr(sib, "client_order_id", "") or "")
+        return (
+            sib_cid != cid
+            and sib_cid.startswith(prefix)
+            and not bool(getattr(sib, "is_closed", False))
+            and _to_decimal(getattr(sib, "leaves_qty", None), "0") > Decimal(0)
+        )
+
+    def _has_open_sibling_exec_order(self, cid: str, base_cid: str) -> bool:
+        if not self._is_trader_registered():
+            return False
+        try:
+            open_orders = self.cache.orders_open() or ()
+        except Exception:
+            return False
+        prefix = f"{base_cid}-E"
+        return any(self._is_open_sibling_order(sib, cid, prefix) for sib in open_orders)
+
+    def _is_parent_open_for_child_terminal(self, cid: str, base_cid: str, norm_status: str) -> bool:
+        if "-E" not in cid or norm_status not in _TERMINAL_FAILURE_STATUSES:
+            return False
+        parent_order = self._lookup_order_in_cache(base_cid)
+        if parent_order is not None and not bool(getattr(parent_order, "is_closed", False)):
+            if _to_decimal(getattr(parent_order, "leaves_qty", None), "0") > Decimal(0):
+                return True
+        return self._has_open_sibling_exec_order(cid, base_cid)
+
+    def _record_terminal_ids(self, cids: tuple[str, ...], norm_status: str) -> None:
+        if norm_status == "DENIED":
+            self._denied_order_ids.update(cids)
+        elif norm_status == "REJECTED":
+            self._rejected_order_ids.update(cids)
+
+    def _clear_ratchet_if_flat_after_terminal(
+        self, cid: str, base_cid: str, norm_status: str, removed_keys: tuple[str, ...]
+    ) -> None:
+        if norm_status not in _TERMINAL_FAILURE_STATUSES or self._safe_exit_machine.is_active_exit_cid(cid):
             return
+        t_meta = self._order_side_by_cid.get(cid) or self._order_side_by_cid.get(base_cid)
+        term_inst = (
+            InstrumentId.from_str(t_meta[0])
+            if t_meta is not None
+            else (InstrumentId.from_str(removed_keys[0]) if removed_keys else self._archetype_config.instrument_id)
+        )
+        if (
+            not self._entry_dispatcher.has_tracked_entry(term_inst)
+            and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
+            and self._current_position_qty(term_inst) <= 0.0
+            and not self._stop_manager.registry.has_pending_entry_stops()
+        ):
+            self._ratchet.clear_on_flat()
+
+    def _resolve_terminal_meta(self, event: Any, status_str: str) -> tuple[str, str, str]:
+        cid = str(self._event_get(event, "client_order_id", "") or "")
         base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
         norm_status = str(status_str or "").strip().upper()
-        parent_still_open = False
-        if "-E" in cid and norm_status in ("CANCELED", "EXPIRED", "DENIED", "REJECTED"):
-            parent_order = self._lookup_order_in_cache(base_cid)
-            if parent_order is not None and not bool(
-                getattr(parent_order, "is_closed", False)
-            ):
-                p_leaves = _to_decimal(getattr(parent_order, "leaves_qty", None), "0")
-                parent_still_open = p_leaves > Decimal(0)
-            if not parent_still_open and self._is_trader_registered():
-                try:
-                    cache_obj = self.cache
-                except RuntimeError:
-                    cache_obj = None
-                if cache_obj is not None and hasattr(cache_obj, "orders_open"):
-                    try:
-                        open_orders = cache_obj.orders_open() or ()
-                    except Exception:
-                        open_orders = ()
-                    sibling_prefix = f"{base_cid}-E"
-                    for sib in open_orders:
-                        sib_cid = str(getattr(sib, "client_order_id", "") or "")
-                        if (
-                            sib_cid != cid
-                            and sib_cid.startswith(sibling_prefix)
-                            and not bool(getattr(sib, "is_closed", False))
-                            and _to_decimal(getattr(sib, "leaves_qty", None), "0") > Decimal(0)
-                        ):
-                            parent_still_open = True
-                            break
-        if norm_status == "DENIED":
-            self._denied_order_ids.add(cid)
-            if not parent_still_open:
-                self._denied_order_ids.add(base_cid)
-        elif norm_status == "REJECTED":
-            self._rejected_order_ids.add(cid)
-            if not parent_still_open:
-                self._rejected_order_ids.add(base_cid)
-        dedup_key = (cid, norm_status)
-        if dedup_key in self._processed_terminal_events:
+        return cid, base_cid, norm_status
+
+    def _on_order_terminal(self, event: Any, status_str: str, *, was_stop: bool | None = None) -> None:
+        cid, base_cid, norm_status = self._resolve_terminal_meta(event, status_str)
+        if not cid:
+            return
+        parent_open = self._is_parent_open_for_child_terminal(cid, base_cid, norm_status)
+        self._record_terminal_ids((cid,) if parent_open else (cid, base_cid), norm_status)
+        if (dedup_key := (cid, norm_status)) in self._processed_terminal_events:
             return
         self._processed_terminal_events.add(dedup_key)
-        was_protective_stop = self._stop_manager.is_tracked_stop(cid) if was_stop is None else was_stop
-        removed_entry_inst_keys: tuple[str, ...] = ()
-        if not parent_still_open:
-            removed_entry_inst_keys = self._entry_dispatcher.on_entry_terminal(cid)
+        was_stop_flag = self._stop_manager.is_tracked_stop(cid) if was_stop is None else was_stop
+        removed_keys = () if parent_open else self._entry_dispatcher.on_entry_terminal(cid)
+        if not parent_open:
             self._stop_manager.clear_pending_entry_stop(cid)
         self._stop_manager.registry.remove_tracked_stop(cid, None, self)
         self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_CANCELED_OR_GONE)
         self._safe_exit_machine.on_exit_order_terminal_failure(cid, status_str)
-        if (
-            not parent_still_open
-            and not was_protective_stop
-            and norm_status in ("CANCELED", "EXPIRED", "DENIED", "REJECTED")
-            and not self._safe_exit_machine.is_active_exit_cid(cid)
-        ):
-            t_meta = self._order_side_by_cid.get(cid) or self._order_side_by_cid.get(base_cid)
-            term_inst = (
-                InstrumentId.from_str(t_meta[0])
-                if t_meta is not None
-                else (
-                    InstrumentId.from_str(removed_entry_inst_keys[0])
-                    if removed_entry_inst_keys
-                    else self._archetype_config.instrument_id
-                )
-            )
-            if (
-                not self._entry_dispatcher.has_tracked_entry(term_inst)
-                and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
-                and self._current_position_qty(term_inst) <= 0.0
-                and not self._stop_manager.registry.has_pending_entry_stops()
-            ):
-                self._ratchet.clear_on_flat()
+        if not parent_open and not was_stop_flag:
+            self._clear_ratchet_if_flat_after_terminal(cid, base_cid, norm_status, removed_keys)
 
     def _handle_terminal_order_event(self, event: Any, status_str: str) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
@@ -3024,61 +3015,35 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id or self._archetype_config.instrument_id,
         )
 
-    def apply_renewed_plan_item(
-        self,
-        new_item: PlanItemContract,
-        *,
-        enforce_monotonic_stop: bool = True,
-    ) -> PlanRiskEnvelope:
-        """
-        Applies a `RENEWED_ACTIVE` `PlanItemContract` in-place while enforcing monotonic
-        stop-loss tightening when holding open exposure or preserving prior active stops
-        (`new_stop >= current_stop` for LONG, `new_stop <= current_stop` for SHORT),
-        and resets stale stops when flat (`enforce_monotonic_stop=False`).
-        """
-        cfg = self._archetype_config
-        new_cfg = new_item.strategy_config
-        new_env = new_item.risk_envelope
-
+    def _validate_renewed_plan_item(self, cfg: BaseArchetypeStrategyConfig, new_item: PlanItemContract) -> bool:
+        new_cfg, new_env = new_item.strategy_config, new_item.risk_envelope
         if str(cfg.bar_timeframe) != str(new_cfg.bar_timeframe):
             raise ValueError(
-                f"Cannot apply renewed plan item with changed bar_timeframe "
-                f"({cfg.bar_timeframe} -> {new_cfg.bar_timeframe}); instantiate fresh strategy"
+                f"Cannot apply renewed plan item with changed bar_timeframe ({cfg.bar_timeframe} -> {new_cfg.bar_timeframe}); instantiate fresh strategy"
             )
-
         has_open_exposure = (
             self._open_position_signed_qty(cfg.instrument_id) != Decimal(0)
         ) or bool(self._get_open_protective_stop_orders(cfg.instrument_id))
         if has_open_exposure and cfg.plan_side != new_env.side:
             raise ValueError(
-                f"Cannot flip plan_side ({cfg.plan_side.value} -> {new_env.side.value}) "
-                f"on {cfg.instrument_id} while holding open exposure"
+                f"Cannot flip plan_side ({cfg.plan_side.value} -> {new_env.side.value}) on {cfg.instrument_id} while holding open exposure"
             )
-        proposed_stop_dec = new_env.initial_stop_price
-        if enforce_monotonic_stop or has_open_exposure:
-            current_stop_dec = self._current_tightest_stop_price(cfg.instrument_id)
-            if current_stop_dec is not None and current_stop_dec > Decimal(0):
-                if new_env.side == PlanSide.LONG:
-                    tightened_stop_dec = max(current_stop_dec, proposed_stop_dec)
-                else:
-                    tightened_stop_dec = min(current_stop_dec, proposed_stop_dec)
-            else:
-                tightened_stop_dec = proposed_stop_dec
-        else:
-            current_stop_dec = None
-            tightened_stop_dec = proposed_stop_dec
-            self._stop_manager.registry.confirmed_stop_price = None
-            self._ratchet.clear_on_flat()
+        return has_open_exposure
 
-        renewed_tp = self._clear_crossed_take_profit(
-            new_env.side, tightened_stop_dec, new_env.take_profit_price
-        )
-        renewed_env = replace(
-            new_env,
-            initial_stop_price=tightened_stop_dec,
-            take_profit_price=renewed_tp,
-        )
+    def _resolve_renewed_monotonic_stop(
+        self, cfg: BaseArchetypeStrategyConfig, new_env: PlanRiskEnvelope
+    ) -> tuple[Decimal | None, Decimal]:
+        proposed = new_env.initial_stop_price
+        cur = self._current_tightest_stop_price(cfg.instrument_id)
+        if cur is None or cur <= Decimal(0):
+            return cur, proposed
+        tightened = max(cur, proposed) if new_env.side == PlanSide.LONG else min(cur, proposed)
+        return cur, tightened
 
+    def _build_renewed_strategy_config(
+        self, new_item: PlanItemContract, renewed_env: PlanRiskEnvelope
+    ) -> BaseArchetypeStrategyConfig:
+        cfg, new_cfg = self._archetype_config, new_item.strategy_config
         renewed_exec_spec = new_item.execution_spec or renewed_env.execution_spec
         eff_exec_algo_id = COLLARED_TWAP_EXEC_ALGORITHM_ID if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP else None
         new_ep = replace(
@@ -3102,31 +3067,51 @@ class BaseArchetypeStrategy(Strategy):
             plan_item_id=str(new_item.item_id),
             plan_id=str(new_item.plan_id),
         )
-        cfg = type(cfg)(entry_policy=new_ep, stop_ratchet=new_sr, telemetry=cfg.telemetry)
-        self._archetype_config = cfg
+        return type(cfg)(entry_policy=new_ep, stop_ratchet=new_sr, telemetry=cfg.telemetry)
 
-        self._risk_envelope = renewed_env
-        self._feature_window.update_policies(new_ep, new_sr)
-        self._exit_only_mode = False
-        self._thesis_invalidated = False
-        self._pending_thesis_exit = False
+    def _sync_renewed_stop_order_if_tightened(
+        self, current_stop_dec: Decimal | None, tightened_stop_dec: Decimal
+    ) -> None:
+        cfg = self._archetype_config
+        is_tighter = current_stop_dec is None or (
+            tightened_stop_dec > current_stop_dec if cfg.plan_side == PlanSide.LONG else tightened_stop_dec < current_stop_dec
+        )
+        if is_tighter and self._get_open_protective_stop_orders(cfg.instrument_id):
+            self._replace_protective_stop_price(float(tightened_stop_dec), cfg.instrument_id)
+
+    def apply_renewed_plan_item(
+        self,
+        new_item: PlanItemContract,
+        *,
+        enforce_monotonic_stop: bool = True,
+    ) -> PlanRiskEnvelope:
+        """
+        Applies a `RENEWED_ACTIVE` `PlanItemContract` in-place while enforcing monotonic
+        stop-loss tightening when holding open exposure or preserving prior active stops
+        (`new_stop >= current_stop` for LONG, `new_stop <= current_stop` for SHORT),
+        and resets stale stops when flat (`enforce_monotonic_stop=False`).
+        """
+        cfg, new_env = self._archetype_config, new_item.risk_envelope
+        has_open_exposure = self._validate_renewed_plan_item(cfg, new_item)
+        if enforce_monotonic_stop or has_open_exposure:
+            current_stop_dec, tightened_stop_dec = self._resolve_renewed_monotonic_stop(cfg, new_env)
+        else:
+            current_stop_dec, tightened_stop_dec = None, new_env.initial_stop_price
+            self._stop_manager.registry.confirmed_stop_price = None
+            self._ratchet.clear_on_flat()
+        renewed_tp = self._clear_crossed_take_profit(new_env.side, tightened_stop_dec, new_env.take_profit_price)
+        renewed_env = replace(new_env, initial_stop_price=tightened_stop_dec, take_profit_price=renewed_tp)
+        cfg = self._build_renewed_strategy_config(new_item, renewed_env)
+        self._archetype_config, self._risk_envelope = cfg, renewed_env
+        self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
+        self._exit_only_mode = self._thesis_invalidated = self._pending_thesis_exit = False
         if not has_open_exposure:
             self._entry_filled_qty = 0.0
             self._safe_exit_machine.reset_cancel_retries(self._symbol_from_instrument_id(cfg.instrument_id))
             self._stop_manager.on_position_closed(cfg.instrument_id)
-
         exposure = ExposurePresence.OPEN_EXPOSURE if self._open_position_signed_qty(cfg.instrument_id) != Decimal(0) else ExposurePresence.FLAT
         self._ratchet.apply_renewed_envelope(tightened_stop_dec, exposure)
-        tightened_float = float(tightened_stop_dec)
-
-        if (
-            current_stop_dec is None
-            or (cfg.plan_side == PlanSide.LONG and tightened_stop_dec > current_stop_dec)
-            or (cfg.plan_side == PlanSide.SHORT and tightened_stop_dec < current_stop_dec)
-        ):
-            if self._get_open_protective_stop_orders(cfg.instrument_id):
-                self._replace_protective_stop_price(tightened_float, cfg.instrument_id)
-
+        self._sync_renewed_stop_order_if_tightened(current_stop_dec, tightened_stop_dec)
         return renewed_env
 
     def enter_carry_over_exit_only_mode(self) -> None:
@@ -3177,6 +3162,29 @@ class BaseArchetypeStrategy(Strategy):
             return
         self._apply_plan_sync_delta_on_owner_thread(delta)
 
+    def _forward_thesis_exit_async(self, sym: str, call_fn: Callable[[], Any]) -> None:
+        owner_loop = getattr(self, "_owner_loop", None)
+        if owner_loop is None or owner_loop.is_closed():
+            return
+        try:
+            owner_loop.call_soon_threadsafe(call_fn)
+        except Exception as exc:
+            logger.error("Failed dispatching thesis-invalidated exit for %s: %s", sym, exc)
+            self._latch_strategy_entry_freeze(symbol=sym, reason=f"THESIS_EXIT_DISPATCH_FAILED:{sym}:{exc}", alert_event_type="THESIS_EXIT_DISPATCH_FAILED")
+
+    def _resolve_thesis_exit_reference_price(self, reference_price: float | None) -> float:
+        if reference_price is not None and float(reference_price) > 0.0:
+            return float(reference_price)
+        if self._closes:
+            return float(self._closes[-1])
+        if self._risk_envelope is not None:
+            env_ref = _to_decimal(getattr(self._risk_envelope, "reference_price", None), "0")
+            if env_ref > Decimal(0):
+                return float(env_ref)
+            if self._risk_envelope.target_qty > Decimal(0):
+                return float(self._risk_envelope.target_notional_usd / self._risk_envelope.target_qty)
+        return 0.0
+
     def trigger_thesis_invalidated_exit(
         self,
         reference_price: float | None = None,
@@ -3188,54 +3196,29 @@ class BaseArchetypeStrategy(Strategy):
         Transitions the strategy into `THESIS_INVALIDATED_EXIT` mode and triggers
         Two-Phase Safe Exit (`begin_safe_exit` -> cancel old stop leg -> submit `reduce_only=True` exit).
         """
-        self._exit_only_mode = True
-        self._thesis_invalidated = True
-        self._pending_thesis_exit = True
+        self._exit_only_mode = self._thesis_invalidated = self._pending_thesis_exit = True
         self._pending_thesis_exit_reason = str(reason_tag or "THESIS_INVALIDATED_EXIT")
         target_inst = self._archetype_config.instrument_id
         sym = self._symbol_from_instrument_id(target_inst)
-
-        if not execute_immediately or not self._is_owner_thread():
-            if self._is_owner_thread():
-                self._schedule_rth_open_thesis_exit_timer()
-            else:
-                owner_loop = getattr(self, "_owner_loop", None)
-                if owner_loop is not None and not owner_loop.is_closed():
-                    try:
-                        owner_loop.call_soon_threadsafe(
-                            lambda: self.trigger_thesis_invalidated_exit(
-                                reference_price=reference_price,
-                                execute_immediately=execute_immediately,
-                                reason_tag=reason_tag,
-                            )
-                        )
-                    except Exception as exc:
-                        logger.error("Failed dispatching thesis-invalidated exit for %s: %s", sym, exc)
-                        self._latch_strategy_entry_freeze(symbol=sym, reason=f"THESIS_EXIT_DISPATCH_FAILED:{sym}:{exc}", alert_event_type="THESIS_EXIT_DISPATCH_FAILED")
+        if not self._is_owner_thread():
+            self._forward_thesis_exit_async(
+                sym,
+                lambda: self.trigger_thesis_invalidated_exit(
+                    reference_price=reference_price,
+                    execute_immediately=execute_immediately,
+                    reason_tag=reason_tag,
+                ),
+            )
             return None
-
+        if not execute_immediately:
+            self._schedule_rth_open_thesis_exit_timer()
+            return None
         signed_pos = self._open_position_signed_qty(target_inst)
         open_stops = self._get_open_protective_stop_orders(target_inst)
         if signed_pos == Decimal(0) and not open_stops:
             return None
-
         self._governance.begin_safe_exit(sym)
-
-        eff_ref = (
-            float(reference_price)
-            if reference_price is not None and float(reference_price) > 0.0
-            else (float(self._closes[-1]) if self._closes else 0.0)
-        )
-        if eff_ref <= 0.0 and self._risk_envelope is not None:
-            env_ref = _to_decimal(getattr(self._risk_envelope, "reference_price", None), "0")
-            if env_ref > Decimal(0):
-                eff_ref = float(env_ref)
-            elif self._risk_envelope.target_qty > Decimal(0):
-                eff_ref = float(
-                    self._risk_envelope.target_notional_usd / self._risk_envelope.target_qty
-                )
-
-        exit_cid = self._dispatch_thesis_invalidated_exit(target_inst, eff_ref)
+        exit_cid = self._dispatch_thesis_invalidated_exit(target_inst, self._resolve_thesis_exit_reference_price(reference_price))
         if exit_cid:
             self._pending_thesis_exit = False
         return exit_cid
