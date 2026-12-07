@@ -862,6 +862,7 @@ struct AlpacaExecutionWsObserver {
     tracking: SharedExecutionTracking,
     clock: &'static AtomicTime,
     reconnecting: AtomicBool,
+    ws_fault_callback: Option<crate::config::AlpacaWsFaultCallback>,
 }
 
 impl AlpacaWsLifecycleObserver for AlpacaExecutionWsObserver {
@@ -869,25 +870,35 @@ impl AlpacaWsLifecycleObserver for AlpacaExecutionWsObserver {
 
     fn on_ws_listening(&self, _streams: &[String]) {
         if self.reconnecting.swap(false, Ordering::AcqRel) {
-            let http = Arc::clone(&self.http_client);
-            let emitter = self.emitter.clone();
-            let tracking = self.tracking.clone();
-            let clock = self.clock;
+            let (http, emitter, tracking, clock) = (Arc::clone(&self.http_client), self.emitter.clone(), self.tracking.clone(), self.clock);
             spawn_alpaca_order_task(async move {
-                AlpacaExecutionClient::reconcile_tracked_orders_once(
-                    &http, &emitter, &tracking, clock,
-                )
-                .await;
+                AlpacaExecutionClient::reconcile_tracked_orders_once(&http, &emitter, &tracking, clock).await;
             });
         }
     }
 
-    fn on_ws_reconnecting(&self, _reconnect_count: u32) {
+    fn on_ws_reconnecting(&self, reconnect_count: u32) {
         self.reconnecting.store(true, Ordering::Release);
+        if let Some(ref cb) = self.ws_fault_callback {
+            cb.dispatch(
+                "ALPACA_WS_RECONNECTING",
+                &format!("Alpaca trade_updates reconnecting attempt {reconnect_count}"),
+            );
+        }
     }
 
     fn on_ws_auth_failed(&self, reason: &str) {
         log::error!("Alpaca trade_updates WebSocket authentication failed: {reason}");
+        if let Some(ref cb) = self.ws_fault_callback {
+            cb.dispatch("ALPACA_WS_AUTH_FAILED", reason);
+        }
+    }
+
+    fn on_ws_disconnected(&self, reason: &str) {
+        log::error!("Alpaca trade_updates WebSocket disconnected: {reason}");
+        if let Some(ref cb) = self.ws_fault_callback {
+            cb.dispatch("ALPACA_WS_DISCONNECTED", reason);
+        }
     }
 }
 
@@ -923,21 +934,11 @@ impl AlpacaExecutionClient {
         let venue = Venue::from(config.venue.as_str());
         let clock = get_atomic_clock_realtime();
         let core = ExecutionClientCore::new(
-            trader_id,
-            client_id,
-            venue,
-            OmsType::Netting,
-            account_id,
-            AccountType::Margin,
-            Some(Currency::USD()),
-            cache,
+            trader_id, client_id, venue, OmsType::Netting, account_id,
+            AccountType::Margin, Some(Currency::USD()), cache,
         );
         let mut emitter = ExecutionEventEmitter::new(
-            clock,
-            trader_id,
-            account_id,
-            AccountType::Margin,
-            Some(Currency::USD()),
+            clock, trader_id, account_id, AccountType::Margin, Some(Currency::USD()),
         );
         if let Some(sender) = try_get_exec_event_sender() {
             emitter.set_sender(sender);
@@ -949,13 +950,11 @@ impl AlpacaExecutionClient {
             tracking: tracking.clone(),
             clock,
             reconnecting: AtomicBool::new(false),
+            ws_fault_callback: config.ws_fault_callback.clone(),
         });
         let ws_client = AlpacaWsClient::new(
-            config.clone(),
-            account_id,
-            DEFAULT_EQUITY_PRICE_PRECISION,
-            DEFAULT_EQUITY_SIZE_PRECISION,
-            Some(ws_observer),
+            config.clone(), account_id, DEFAULT_EQUITY_PRICE_PRECISION,
+            DEFAULT_EQUITY_SIZE_PRECISION, Some(ws_observer),
         )?;
 
         Ok(Self {

@@ -20,8 +20,9 @@
 
 use std::str::FromStr;
 
+use indexmap::IndexMap;
 use jiff::Timestamp;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::{
         AccountType, LiquiditySide, OrderSide, OrderType, PositionSide, TimeInForce, TriggerType,
@@ -36,6 +37,7 @@ use nautilus_model::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use serde_json::{Value, json};
 
 use crate::{
     common::enums::parse_alpaca_order_status,
@@ -233,7 +235,15 @@ pub fn parse_account_state(
         None => ts_init,
     };
 
-    Ok(AccountState::new(
+    let mut info_map = IndexMap::with_capacity(3);
+    info_map.insert(
+        "pattern_day_trader".to_string(),
+        json!(resp.pattern_day_trader),
+    );
+    info_map.insert("daytrade_count".to_string(), json!(resp.daytrade_count));
+    info_map.insert("equity".to_string(), Value::String(resp.equity.to_string()));
+
+    let mut state = AccountState::new(
         account_id,
         AccountType::Margin,
         vec![balance],
@@ -243,7 +253,9 @@ pub fn parse_account_state(
         ts_event,
         ts_init,
         Some(currency),
-    ))
+    );
+    state.info = Some(Params::new(info_map));
+    Ok(state)
 }
 
 /// Converts an [`AlpacaPositionResponse`] into a Nautilus [`PositionStatusReport`].

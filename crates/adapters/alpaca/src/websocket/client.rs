@@ -24,7 +24,7 @@ use std::{
     fmt::Debug,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -87,6 +87,9 @@ pub trait AlpacaWsLifecycleObserver: Send + Sync + Debug {
 
     /// Invoked when authentication is rejected (`unauthorized`).
     fn on_ws_auth_failed(&self, reason: &str);
+
+    /// Invoked when the `trade_updates` WebSocket closes unexpectedly without `disconnect()`.
+    fn on_ws_disconnected(&self, reason: &str);
 }
 
 /// Alpaca `trade_updates` WebSocket client with automatic authentication and reconnect recovery.
@@ -100,6 +103,7 @@ pub struct AlpacaWsClient {
     subscriptions: SubscriptionState,
     session_state: Arc<RwLock<AlpacaWsSessionState>>,
     reconnect_count: Arc<AtomicU32>,
+    graceful_disconnect: Arc<AtomicBool>,
     observer: Option<Arc<dyn AlpacaWsLifecycleObserver>>,
     reader_task: Option<JoinHandle<()>>,
 }
@@ -143,6 +147,7 @@ impl AlpacaWsClient {
             subscriptions: SubscriptionState::new(':'),
             session_state: Arc::new(RwLock::new(AlpacaWsSessionState::Disconnected)),
             reconnect_count: Arc::new(AtomicU32::new(0)),
+            graceful_disconnect: Arc::new(AtomicBool::new(false)),
             observer,
             reader_task: None,
         })
@@ -182,7 +187,7 @@ impl AlpacaWsClient {
     pub async fn connect(
         &mut self,
     ) -> AlpacaResult<mpsc::UnboundedReceiver<AlpacaExecutionUpdate>> {
-        let (msg_handler, mut raw_rx) = channel_message_handler();
+        let (msg_handler, raw_rx) = channel_message_handler();
 
         let ws_config = WebSocketConfig {
             url: self.config.ws_url.clone(),
@@ -239,149 +244,33 @@ impl AlpacaWsClient {
                 AlpacaError::WebSocket(format!("failed to send initial authenticate frame: {e}"))
             })?;
 
-        let ws_for_task = Arc::clone(&ws_client);
-        let auth_tracker = self.auth_tracker.clone();
-        let subscriptions = self.subscriptions.clone();
-        let session_state = Arc::clone(&self.session_state);
-        let reconnect_count = Arc::clone(&self.reconnect_count);
-        let observer = self.observer.clone();
-        let account_id = self.account_id;
-        let venue = self.config.venue.clone();
-        let price_precision = self.price_precision;
-        let size_precision = self.size_precision;
-
-        let handle = tokio::spawn(async move {
-            let mut ready_tx_opt = Some(ready_tx);
-
-            while let Some(msg) = raw_rx.recv().await {
-                let raw_bytes: Vec<u8> = match msg {
-                    TungsteniteMessage::Text(text) => {
-                        if text.as_str() == RECONNECTED {
-                            let attempt = reconnect_count.fetch_add(1, Ordering::AcqRel) + 1;
-                            *session_state.write() = AlpacaWsSessionState::Reconnecting;
-                            auth_tracker.invalidate();
-                            let _ = auth_tracker.begin();
-                            subscriptions.mark_failure(TRADE_UPDATES_STREAM);
-                            subscriptions.mark_subscribe(TRADE_UPDATES_STREAM);
-                            if let Some(ref obs) = observer {
-                                obs.on_ws_reconnecting(attempt);
-                            }
-                            *session_state.write() = AlpacaWsSessionState::Authenticating;
-                            let _ = ws_for_task.send_text(auth_cmd_json.clone(), None).await;
-                            continue;
-                        }
-                        text.as_bytes().to_vec()
-                    }
-                    TungsteniteMessage::Binary(bin) => bin.to_vec(),
-                    TungsteniteMessage::Ping(_)
-                    | TungsteniteMessage::Pong(_)
-                    | TungsteniteMessage::Close(_)
-                    | TungsteniteMessage::Frame(_) => continue,
-                };
-
-                match classify_alpaca_ws_frame(&raw_bytes) {
-                    Ok(AlpacaWsFrameClassification::Control(signals)) => {
-                        for sig in signals {
-                            match sig {
-                                AlpacaWsControlSignal::Connected => {}
-                                AlpacaWsControlSignal::Authorization {
-                                    authorized,
-                                    message,
-                                } => {
-                                    if authorized {
-                                        auth_tracker.succeed();
-                                        *session_state.write() = AlpacaWsSessionState::Subscribing;
-                                        if let Some(ref obs) = observer {
-                                            obs.on_ws_authenticated();
-                                        }
-                                        let _ = ws_for_task
-                                            .send_text(listen_cmd_json.clone(), None)
-                                            .await;
-                                    } else {
-                                        let reason = message
-                                            .unwrap_or_else(|| "unauthorized".to_string());
-                                        auth_tracker.fail(&reason);
-                                        *session_state.write() = AlpacaWsSessionState::Failed;
-                                        if let Some(ref obs) = observer {
-                                            obs.on_ws_auth_failed(&reason);
-                                        }
-                                        if let Some(tx) = ready_tx_opt.take() {
-                                            let _ = tx.send(Err(AlpacaError::AuthError {
-                                                status: 401,
-                                                message: reason,
-                                            }));
-                                        }
-                                    }
-                                }
-                                AlpacaWsControlSignal::Listening { streams } => {
-                                    if streams.iter().any(|s| s == TRADE_UPDATES_STREAM) {
-                                        subscriptions.confirm_subscribe(TRADE_UPDATES_STREAM);
-                                        *session_state.write() = AlpacaWsSessionState::Listening;
-                                    }
-                                    if let Some(ref obs) = observer {
-                                        obs.on_ws_listening(&streams);
-                                    }
-                                    if let Some(tx) = ready_tx_opt.take() {
-                                        let _ = tx.send(Ok(()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(AlpacaWsFrameClassification::TradeUpdate(payload)) => {
-                        let ts_init = current_unix_nanos();
-                        match parse_trade_update_payload(
-                            &payload,
-                            account_id,
-                            &venue,
-                            price_precision,
-                            size_precision,
-                            ts_init,
-                        ) {
-                            Ok(update) => {
-                                if update_tx.send(update).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Failed to parse Alpaca trade_update frame: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("Ignoring malformed Alpaca WebSocket frame: {e}");
-                    }
-                }
-            }
-        });
-
-        self.reader_task = Some(handle);
+        self.graceful_disconnect.store(false, Ordering::Release);
+        let ctx = WsReaderCtx {
+            ws_client: Arc::clone(&ws_client),
+            auth_tracker: self.auth_tracker.clone(),
+            subscriptions: self.subscriptions.clone(),
+            session_state: Arc::clone(&self.session_state),
+            reconnect_count: Arc::clone(&self.reconnect_count),
+            graceful_disconnect: Arc::clone(&self.graceful_disconnect),
+            observer: self.observer.clone(),
+            account_id: self.account_id,
+            venue: self.config.venue.clone(),
+            price_precision: self.price_precision,
+            size_precision: self.size_precision,
+            auth_cmd_json,
+            listen_cmd_json,
+        };
+        self.reader_task = Some(tokio::spawn(run_alpaca_ws_reader_loop(
+            raw_rx, update_tx, ready_tx, ctx,
+        )));
 
         let handshake_timeout = Duration::from_secs(self.config.timeout_secs.max(1));
-        match tokio::time::timeout(handshake_timeout, ready_rx).await {
-            Ok(Ok(Ok(()))) => Ok(update_rx),
-            Ok(Ok(Err(auth_err))) => {
-                self.disconnect().await;
-                Err(auth_err)
-            }
-            Ok(Err(_closed)) => {
-                self.disconnect().await;
-                Err(AlpacaError::WebSocket(
-                    "Alpaca WebSocket closed before handshake completed".to_string(),
-                ))
-            }
-            Err(_) => {
-                self.disconnect().await;
-                Err(AlpacaError::WebSocket(format!(
-                    "Alpaca WebSocket handshake timed out after {}s",
-                    handshake_timeout.as_secs()
-                )))
-            }
-        }
+        await_ws_handshake(self, ready_rx, handshake_timeout).await.map(|()| update_rx)
     }
 
     /// Gracefully disconnects the WebSocket client and aborts the background session task.
     pub async fn disconnect(&mut self) {
+        self.graceful_disconnect.store(true, Ordering::Release);
         if let Some(ref client) = self.ws_client {
             client.disconnect().await;
         }
@@ -389,6 +278,202 @@ impl AlpacaWsClient {
             task.abort();
         }
         *self.session_state.write() = AlpacaWsSessionState::Disconnected;
+    }
+}
+
+struct WsReaderCtx {
+    ws_client: Arc<WebSocketClient>,
+    auth_tracker: AuthTracker,
+    subscriptions: SubscriptionState,
+    session_state: Arc<RwLock<AlpacaWsSessionState>>,
+    reconnect_count: Arc<AtomicU32>,
+    graceful_disconnect: Arc<AtomicBool>,
+    observer: Option<Arc<dyn AlpacaWsLifecycleObserver>>,
+    account_id: AccountId,
+    venue: String,
+    price_precision: u8,
+    size_precision: u8,
+    auth_cmd_json: String,
+    listen_cmd_json: String,
+}
+
+async fn await_ws_handshake(
+    client: &mut AlpacaWsClient,
+    ready_rx: tokio::sync::oneshot::Receiver<AlpacaResult<()>>,
+    handshake_timeout: Duration,
+) -> AlpacaResult<()> {
+    match tokio::time::timeout(handshake_timeout, ready_rx).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(auth_err))) => {
+            client.disconnect().await;
+            Err(auth_err)
+        }
+        Ok(Err(_closed)) => {
+            client.disconnect().await;
+            Err(AlpacaError::WebSocket(
+                "Alpaca WebSocket closed before handshake completed".to_string(),
+            ))
+        }
+        Err(_) => {
+            client.disconnect().await;
+            Err(AlpacaError::WebSocket(format!(
+                "Alpaca WebSocket handshake timed out after {}s",
+                handshake_timeout.as_secs()
+            )))
+        }
+    }
+}
+
+async fn handle_ws_reconnect(ctx: &WsReaderCtx) {
+    let attempt = ctx.reconnect_count.fetch_add(1, Ordering::AcqRel) + 1;
+    *ctx.session_state.write() = AlpacaWsSessionState::Reconnecting;
+    ctx.auth_tracker.invalidate();
+    let _ = ctx.auth_tracker.begin();
+    ctx.subscriptions.mark_failure(TRADE_UPDATES_STREAM);
+    ctx.subscriptions.mark_subscribe(TRADE_UPDATES_STREAM);
+    if let Some(ref obs) = ctx.observer {
+        obs.on_ws_reconnecting(attempt);
+    }
+    *ctx.session_state.write() = AlpacaWsSessionState::Authenticating;
+    let _ = ctx.ws_client.send_text(ctx.auth_cmd_json.clone(), None).await;
+}
+
+async fn handle_ws_auth_signal(
+    authorized: bool,
+    message: Option<String>,
+    ctx: &WsReaderCtx,
+    ready_tx_opt: &mut Option<tokio::sync::oneshot::Sender<AlpacaResult<()>>>,
+    auth_rejected: &mut bool,
+) {
+    if authorized {
+        ctx.auth_tracker.succeed();
+        *ctx.session_state.write() = AlpacaWsSessionState::Subscribing;
+        if let Some(obs) = ctx.observer.as_deref() {
+            obs.on_ws_authenticated();
+        }
+        let _ = ctx.ws_client.send_text(ctx.listen_cmd_json.clone(), None).await;
+        return;
+    }
+
+    *auth_rejected = true;
+    let reason = message.unwrap_or_else(|| "unauthorized".to_string());
+    ctx.auth_tracker.fail(&reason);
+    *ctx.session_state.write() = AlpacaWsSessionState::Failed;
+    if let Some(obs) = ctx.observer.as_deref() {
+        obs.on_ws_auth_failed(&reason);
+    }
+    if let Some(tx) = ready_tx_opt.take() {
+        let _ = tx.send(Err(AlpacaError::AuthError { status: 401, message: reason }));
+    }
+}
+
+fn handle_ws_listening_signal(
+    streams: &[String],
+    ctx: &WsReaderCtx,
+    ready_tx_opt: &mut Option<tokio::sync::oneshot::Sender<AlpacaResult<()>>>,
+) {
+    if streams.iter().any(|s| s == TRADE_UPDATES_STREAM) {
+        ctx.subscriptions.confirm_subscribe(TRADE_UPDATES_STREAM);
+        *ctx.session_state.write() = AlpacaWsSessionState::Listening;
+    }
+    if let Some(obs) = ctx.observer.as_deref() {
+        obs.on_ws_listening(streams);
+    }
+    if let Some(tx) = ready_tx_opt.take() {
+        let _ = tx.send(Ok(()));
+    }
+}
+
+async fn handle_ws_control_signals(
+    signals: Vec<AlpacaWsControlSignal>,
+    ctx: &WsReaderCtx,
+    ready_tx_opt: &mut Option<tokio::sync::oneshot::Sender<AlpacaResult<()>>>,
+    auth_rejected: &mut bool,
+) {
+    for sig in signals {
+        match sig {
+            AlpacaWsControlSignal::Connected => {}
+            AlpacaWsControlSignal::Authorization { authorized, message } => {
+                handle_ws_auth_signal(authorized, message, ctx, ready_tx_opt, auth_rejected).await;
+            }
+            AlpacaWsControlSignal::Listening { streams } => {
+                handle_ws_listening_signal(&streams, ctx, ready_tx_opt);
+            }
+        }
+    }
+}
+
+async fn dispatch_ws_raw_message(
+    msg: TungsteniteMessage,
+    ctx: &WsReaderCtx,
+    update_tx: &mpsc::UnboundedSender<AlpacaExecutionUpdate>,
+    ready_tx_opt: &mut Option<tokio::sync::oneshot::Sender<AlpacaResult<()>>>,
+    auth_rejected: &mut bool,
+) -> bool {
+    let raw_bytes: Vec<u8> = match msg {
+        TungsteniteMessage::Text(text) if text.as_str() == RECONNECTED => {
+            handle_ws_reconnect(ctx).await;
+            return true;
+        }
+        TungsteniteMessage::Text(text) => text.as_bytes().to_vec(),
+        TungsteniteMessage::Binary(bin) => bin.to_vec(),
+        TungsteniteMessage::Ping(_)
+        | TungsteniteMessage::Pong(_)
+        | TungsteniteMessage::Close(_)
+        | TungsteniteMessage::Frame(_) => return true,
+    };
+
+    match classify_alpaca_ws_frame(&raw_bytes) {
+        Ok(AlpacaWsFrameClassification::Control(signals)) => {
+            handle_ws_control_signals(signals, ctx, ready_tx_opt, auth_rejected).await;
+        }
+        Ok(AlpacaWsFrameClassification::TradeUpdate(payload)) => {
+            return parse_and_send_trade_update(&payload, ctx, update_tx);
+        }
+        Err(e) => log::warn!("Ignoring malformed Alpaca WebSocket frame: {e}"),
+    }
+    true
+}
+
+fn parse_and_send_trade_update(
+    payload: &crate::websocket::messages::AlpacaTradeUpdatePayload,
+    ctx: &WsReaderCtx,
+    update_tx: &mpsc::UnboundedSender<AlpacaExecutionUpdate>,
+) -> bool {
+    let ts_init = current_unix_nanos();
+    match parse_trade_update_payload(
+        payload, ctx.account_id, &ctx.venue, ctx.price_precision, ctx.size_precision, ts_init,
+    ) {
+        Ok(update) => update_tx.send(update).is_ok(),
+        Err(e) => {
+            log::error!("Failed to parse Alpaca trade_update frame: {e}");
+            true
+        }
+    }
+}
+
+async fn run_alpaca_ws_reader_loop(
+    mut raw_rx: mpsc::UnboundedReceiver<TungsteniteMessage>,
+    update_tx: mpsc::UnboundedSender<AlpacaExecutionUpdate>,
+    ready_tx: tokio::sync::oneshot::Sender<AlpacaResult<()>>,
+    ctx: WsReaderCtx,
+) {
+    let mut ready_tx_opt = Some(ready_tx);
+    let mut auth_rejected = false;
+
+    while let Some(msg) = raw_rx.recv().await {
+        if !dispatch_ws_raw_message(msg, &ctx, &update_tx, &mut ready_tx_opt, &mut auth_rejected)
+            .await
+        {
+            break;
+        }
+    }
+
+    if !ctx.graceful_disconnect.load(Ordering::Acquire) && !auth_rejected {
+        *ctx.session_state.write() = AlpacaWsSessionState::Disconnected;
+        if let Some(ref obs) = ctx.observer {
+            obs.on_ws_disconnected("Alpaca trade_updates WebSocket stream closed unexpectedly");
+        }
     }
 }
 

@@ -15,6 +15,8 @@
 
 //! Strongly typed configuration for the Alpaca Markets adapter.
 
+use std::{fmt, sync::Arc};
+
 use url::Url;
 
 use crate::{
@@ -32,6 +34,31 @@ pub const MIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_TIMEOUT_SECS: u64 = 120;
 /// Maximum retry count for transient HTTP failures.
 pub const MAX_RETRIES: u32 = 10;
+
+/// Non-blocking callback invoked on Alpaca `trade_updates` WebSocket lifecycle faults
+/// (`"ALPACA_WS_RECONNECTING"`, `"ALPACA_WS_AUTH_FAILED"`, `"ALPACA_WS_DISCONNECTED"`).
+#[derive(Clone)]
+pub struct AlpacaWsFaultCallback(pub Arc<dyn Fn(&str, &str) + Send + Sync>);
+
+impl fmt::Debug for AlpacaWsFaultCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AlpacaWsFaultCallback(<fn>)")
+    }
+}
+
+impl AlpacaWsFaultCallback {
+    /// Dispatches a lifecycle fault off the WebSocket reader/tokio worker thread.
+    pub fn dispatch(&self, fault_kind: &str, reason: &str) {
+        let cb = Arc::clone(&self.0);
+        let kind = fault_kind.to_string();
+        let detail = reason.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || (cb)(&kind, &detail));
+        } else {
+            std::thread::spawn(move || (cb)(&kind, &detail));
+        }
+    }
+}
 
 /// Configuration for the Alpaca Markets REST and WebSocket execution adapter.
 #[derive(Debug, Clone)]
@@ -64,6 +91,8 @@ pub struct AlpacaConfig {
     pub rate_limit_per_sec: u32,
     /// Venue identifier (defaults to `"ALPACA"`).
     pub venue: String,
+    /// Optional non-blocking callback for WebSocket lifecycle faults.
+    pub ws_fault_callback: Option<AlpacaWsFaultCallback>,
 }
 
 impl AlpacaConfig {
@@ -121,9 +150,17 @@ impl AlpacaConfig {
             retry_max_ms,
             rate_limit_per_sec,
             venue: venue.into(),
+            ws_fault_callback: None,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Attaches an optional non-blocking callback for WebSocket lifecycle faults.
+    #[must_use]
+    pub fn with_ws_fault_callback(mut self, callback: Option<AlpacaWsFaultCallback>) -> Self {
+        self.ws_fault_callback = callback;
+        self
     }
 
     /// Validates all fields of [`AlpacaConfig`] against fail-closed invariants.
