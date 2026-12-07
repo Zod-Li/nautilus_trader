@@ -75,7 +75,6 @@ from nautilus_trader.quant.strategies.chandelier_ratchet import ExposurePresence
 from nautilus_trader.quant.strategies.chandelier_ratchet import StopProtectionScope
 from nautilus_trader.quant.strategies.chandelier_ratchet import resolve_bar_protection_step_ns
 from nautilus_trader.quant.strategies.entry_dispatcher import PlanGatedEntryDispatcher
-from nautilus_trader.quant.strategies.entry_models import EntryCollarContext
 from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
 from nautilus_trader.quant.strategies.entry_models import EntrySubmissionStatus
 from nautilus_trader.quant.strategies.entry_models import EntrySubmitOutcome
@@ -83,7 +82,6 @@ from nautilus_trader.quant.strategies.entry_models import InstrumentScope
 from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
 from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
 from nautilus_trader.quant.strategies.entry_models import format_entry_stop_price
-from nautilus_trader.quant.strategies.entry_models import resolve_collared_entry_limit_price
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
 from nautilus_trader.quant.strategies.protective_stop_models import FillCompleteness
@@ -144,6 +142,26 @@ def _to_decimal(val: Any, default: str = "0") -> Decimal:
         return Decimal(default)
     token = text.split()[0]
     return Decimal(token)
+
+
+def _bound_long_plan_stop(eff_ref: float, eff_raw: float, plan_stop: float, plan_ref: float) -> float:
+    if eff_ref <= 0.0 or eff_ref > plan_stop:
+        return max(eff_raw, plan_stop)
+    if plan_ref > plan_stop:
+        eff_floor = max(0.01, eff_ref - (plan_ref - plan_stop))
+        if eff_floor < eff_ref:
+            return max(eff_raw, eff_floor)
+    return eff_raw
+
+
+def _bound_short_plan_stop(eff_ref: float, eff_raw: float, plan_stop: float, plan_ref: float) -> float:
+    if eff_ref <= 0.0 or eff_ref < plan_stop:
+        return min(eff_raw, plan_stop)
+    if 0.0 < plan_ref < plan_stop:
+        eff_ceil = eff_ref + (plan_stop - plan_ref)
+        if eff_ceil > eff_ref:
+            return min(eff_raw, eff_ceil)
+    return eff_raw
 
 
 class OrderPricingMode(str, Enum):
@@ -669,22 +687,6 @@ class BaseArchetypeStrategy(Strategy):
     def instrument_id(self) -> InstrumentId:
         return self._archetype_config.instrument_id
 
-    @property
-    def _modified_orders(self) -> List[Dict[str, Any]]:
-        return self._modified_orders_audit
-
-    @property
-    def _submitted_orders(self) -> List[Any]:
-        return self._submitted_orders_audit
-
-    @property
-    def _canceled_orders(self) -> List[str]:
-        return self._canceled_order_ids_audit
-
-    @property
-    def _canceled_order_ids(self) -> List[str]:
-        return self._canceled_order_ids_audit
-
     @staticmethod
     def _event_get(event: Any, key: str, default: Any = None) -> Any:
         if isinstance(event, dict):
@@ -861,19 +863,6 @@ class BaseArchetypeStrategy(Strategy):
             if cid in self._submitted_orders_by_cid
         ]
 
-    def _resolve_strategy_id_str(self) -> str:
-        if self._is_owner_thread():
-            try:
-                sid = getattr(self, "id", None)
-                if sid is not None:
-                    return str(sid)
-            except (AttributeError, RuntimeError, TypeError) as exc:
-                logger.debug("Strategy id lookup skipped: %s", exc)
-        resolved_sid = getattr(self._archetype_config, "strategy_id", None)
-        if resolved_sid is not None:
-            return str(resolved_sid)
-        return f"{self._archetype_config.ARCHETYPE_ID.value}-001"
-
     def _sync_engine_handles(self) -> None:
         if not self._is_owner_thread():
             return
@@ -1031,14 +1020,6 @@ class BaseArchetypeStrategy(Strategy):
         _ = reference_price
         return self._feature_window.resolve_daily_atr_14()
 
-    def _is_entry_past_valid_until(self, now_ts_ns: int | None = None) -> bool:
-        return self._entry_dispatcher.is_entry_past_valid_until(now_ts_ns)
-
-    def _cancel_open_entry_orders_for_symbol(
-        self, instrument_id: InstrumentId | None = None
-    ) -> None:
-        self._entry_dispatcher.cancel_open_entries(instrument_id or self._archetype_config.instrument_id)
-
     def _symbol_from_instrument_id(
         self, instrument_id: InstrumentId | None = None
     ) -> str:
@@ -1082,103 +1063,30 @@ class BaseArchetypeStrategy(Strategy):
         _ = (reference_price, quantity, instrument_id)
         return format_entry_stop_price(raw_stop_price)
 
-    def _resolve_protective_stop_price(
-        self,
-        reference_price: float | None = None,
-        raw_stop_price: float | None = None,
-        *,
-        side: OrderSide | None = None,
-        entry_price: float | None = None,
-        raw_stop_distance: float | None = None,
-        quantity: Decimal | None = None,
-        instrument_id: InstrumentId | None = None,
-    ) -> float:
-        """Resolves protective stop-loss price bounded by the locked `PlanRiskEnvelope`."""
-        eff_ref = float(
-            reference_price
-            if reference_price is not None
-            else (entry_price if entry_price is not None else 0.0)
-        )
-        is_buy = (
-            side == OrderSide.BUY
-            if side is not None
-            else self._archetype_config.plan_side == PlanSide.LONG
-        )
+    def _plan_stop_bounds(self) -> tuple[float, float]:
         env = self._risk_envelope or self._archetype_config.stop_ratchet.plan_risk_envelope
-        plan_stop = 0.0
-        plan_ref = 0.0
         init_stop = self._archetype_config.stop_ratchet.plan_initial_stop_price
         if env is not None and env.initial_stop_price > Decimal(0):
-            plan_stop = float(env.initial_stop_price)
-            if env.target_qty > Decimal(0) and env.target_notional_usd > Decimal(0):
-                plan_ref = float(env.target_notional_usd / env.target_qty)
-        elif init_stop is not None and init_stop > Decimal(0):
-            plan_stop = float(init_stop)
-
-        def _fallback_dist() -> float:
-            d = max(0.0, float(raw_stop_distance or 0.0))
-            if d <= 0.0 and plan_ref > 0.0 and plan_stop > 0.0 and abs(plan_ref - plan_stop) > 0.0:
-                d = abs(plan_ref - plan_stop)
-            if d <= 0.0 and eff_ref > 0.0:
-                daily_atr = self._resolve_daily_atr_14(eff_ref)
-                if daily_atr > 0.0:
-                    atr_mult = float(
-                        _to_decimal(
-                            getattr(self._archetype_config, "atr_stop_multiplier", None),
-                            "2.0",
-                        )
-                    )
-                    d = max(0.0, atr_mult * daily_atr)
-            return d
-
-        if raw_stop_price is not None:
-            eff_raw_stop = float(raw_stop_price)
-            if eff_ref > 0.0 and (
-                (is_buy and eff_raw_stop >= eff_ref)
-                or (not is_buy and eff_raw_stop <= eff_ref)
-            ):
-                dist = _fallback_dist()
-                if dist > 0.0:
-                    eff_raw_stop = max(0.01, eff_ref - dist) if is_buy else eff_ref + dist
-        else:
-            dist = _fallback_dist()
-            eff_raw_stop = (
-                (max(0.01, eff_ref - dist) if is_buy else eff_ref + dist)
-                if eff_ref > 0.0
-                else (0.0 - dist if is_buy else dist)
+            plan_ref = (
+                float(env.target_notional_usd / env.target_qty)
+                if env.target_qty > Decimal(0) and env.target_notional_usd > Decimal(0)
+                else 0.0
             )
+            return float(env.initial_stop_price), plan_ref
+        return (float(init_stop), 0.0) if (init_stop is not None and init_stop > Decimal(0)) else (0.0, 0.0)
 
-        if plan_stop > 0.0:
-            if is_buy:
-                if eff_ref <= 0.0 or eff_ref > plan_stop:
-                    eff_raw_stop = max(eff_raw_stop, plan_stop)
-                else:
-                    if eff_raw_stop >= eff_ref:
-                        dist = _fallback_dist()
-                        if dist > 0.0:
-                            eff_raw_stop = max(0.01, eff_ref - dist)
-                    if plan_ref > plan_stop:
-                        eff_floor = max(0.01, eff_ref - (plan_ref - plan_stop))
-                        if eff_floor < eff_ref:
-                            eff_raw_stop = max(eff_raw_stop, eff_floor)
-            elif eff_ref <= 0.0 or eff_ref < plan_stop:
-                eff_raw_stop = min(eff_raw_stop, plan_stop)
-            else:
-                if eff_raw_stop <= eff_ref:
-                    dist = _fallback_dist()
-                    if dist > 0.0:
-                        eff_raw_stop = eff_ref + dist
-                if 0.0 < plan_ref < plan_stop:
-                    eff_ceil = eff_ref + (plan_stop - plan_ref)
-                    if eff_ceil > eff_ref:
-                        eff_raw_stop = min(eff_raw_stop, eff_ceil)
-
-        return self._resolve_entry_stop_price(
-            eff_ref,
-            eff_raw_stop,
-            quantity=quantity,
-            instrument_id=instrument_id,
-        )
+    def _fallback_stop_distance(
+        self, eff_ref: float, raw_stop_distance: float | None, plan_stop: float, plan_ref: float
+    ) -> float:
+        dist = max(0.0, float(raw_stop_distance or 0.0))
+        if dist <= 0.0 and plan_ref > 0.0 and plan_stop > 0.0 and abs(plan_ref - plan_stop) > 0.0:
+            dist = abs(plan_ref - plan_stop)
+        if dist <= 0.0 and eff_ref > 0.0:
+            daily_atr = self._resolve_daily_atr_14(eff_ref)
+            if daily_atr > 0.0:
+                atr_mult = float(_to_decimal(getattr(self._archetype_config, "atr_stop_multiplier", None), "2.0"))
+                dist = max(0.0, atr_mult * daily_atr)
+        return dist
 
     def _latch_strategy_entry_freeze(
         self, *, symbol: str, reason: str, alert_event_type: str,
@@ -1206,18 +1114,6 @@ class BaseArchetypeStrategy(Strategy):
         except Exception as exc:
             logger.error("Failed persisting safe-exit cache flag for %s: %s", norm_sym, exc)
             self._latch_strategy_entry_freeze(symbol=norm_sym, reason=f"SAFE_EXIT_CACHE_SYNC_FAILED:{norm_sym}:{exc}", alert_event_type="SAFE_EXIT_SYNC_FAILED")
-
-    def _infer_entry_side_for_position(self, signed_pos: Decimal) -> OrderSide:
-        """Infers the original entry OrderSide from signed position quantity, falling back to plan_side when flat."""
-        if signed_pos > Decimal(0):
-            return OrderSide.BUY
-        if signed_pos < Decimal(0):
-            return OrderSide.SELL
-        return (
-            OrderSide.BUY
-            if self._archetype_config.plan_side == PlanSide.LONG
-            else OrderSide.SELL
-        )
 
     @staticmethod
     def _clear_crossed_take_profit(
@@ -1628,7 +1524,7 @@ class BaseArchetypeStrategy(Strategy):
     def cancel_open_entries_and_freeze_mode(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: latch exit-only mode and cancel pending entry orders."""
         self._exit_only_mode = True
-        self._cancel_open_entry_orders_for_symbol(instrument_id)
+        self._entry_dispatcher.cancel_open_entries(instrument_id or self._archetype_config.instrument_id)
 
     def on_stop_cleared_when_flat(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: clear strategy-owned anchors after stop clears on flat."""
@@ -1981,7 +1877,15 @@ class BaseArchetypeStrategy(Strategy):
 
     def resolve_protective_stop_price(self, reference_price: float, side: OrderSide, raw_stop_distance: float | None, instrument_id: InstrumentId) -> float:
         """`EntryHostPort`: derive plan-bounded protective stop price for entry request."""
-        return self._resolve_protective_stop_price(reference_price=reference_price, raw_stop_price=None, side=side, raw_stop_distance=raw_stop_distance, instrument_id=instrument_id)
+        _ = instrument_id
+        eff_ref = float(reference_price)
+        is_buy = side == OrderSide.BUY
+        plan_stop, plan_ref = self._plan_stop_bounds()
+        dist = self._fallback_stop_distance(eff_ref, raw_stop_distance, plan_stop, plan_ref)
+        eff_raw = (max(0.01, eff_ref - dist) if is_buy else eff_ref + dist) if eff_ref > 0.0 else (0.0 - dist if is_buy else dist)
+        if plan_stop > 0.0:
+            eff_raw = _bound_long_plan_stop(eff_ref, eff_raw, plan_stop, plan_ref) if is_buy else _bound_short_plan_stop(eff_ref, eff_raw, plan_stop, plan_ref)
+        return format_entry_stop_price(eff_raw)
 
     def _cancel_named_timer(self, timer_name: str | None) -> None:
         if not timer_name or not self._is_owner_thread():
@@ -2392,9 +2296,6 @@ class BaseArchetypeStrategy(Strategy):
         )
         return self._ratchet.evaluate_bar_protection(req) is not BarProtectionAction.NONE
 
-    def _current_intraday_avwap(self) -> float:
-        return self._feature_window.current_intraday_avwap()
-
     def _update_daily_atr_chandelier_ratchet(self, bar: Bar) -> None:
         """Ratchets protective stop strictly monotonically using `daily_atr_14` and throttled by `c_collar_atr * daily_atr_14`."""
         if not self._in_warmup:
@@ -2506,22 +2407,6 @@ class BaseArchetypeStrategy(Strategy):
     def _has_explicit_plan_atr(self) -> bool:
         return self._feature_window.has_explicit_plan_atr()
 
-    def _resolve_entry_limit_price(
-        self,
-        order_side: OrderSide,
-        reference_price: float,
-        atr: float,
-        limit_price: float | None = None,
-        instrument_id: InstrumentId | None = None,
-    ) -> float:
-        """Resolves the marketable limit entry price bounded by `MarketableLimitCollar` (Rule 612)."""
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        use_atr = (float(atr) > 0.0) or bool(self._archetype_config.use_limit_orders) or self._has_explicit_plan_atr()
-        eff_atr = float(atr) if float(atr) > 0.0 else (self._resolve_daily_atr_14(reference_price) if use_atr else 0.0)
-        tick_size = self._resolve_tick_size(target_inst) if instrument_id is not None else rule_612_tick_size(Decimal(f"{max(0.0, float(reference_price)):.6f}"))
-        ctx = EntryCollarContext(policy=self.entry_policy(), stop_cfg=self.stop_ratchet_config(), tick_size=tick_size, eff_atr=eff_atr)
-        return resolve_collared_entry_limit_price(order_side, reference_price, limit_price, ctx)
-
     def _flush_delayed_orders(self, current_bar: Bar) -> None:
         if self._in_warmup:
             return
@@ -2603,12 +2488,6 @@ class BaseArchetypeStrategy(Strategy):
         if dec_qty == dec_qty.to_integral_value():
             return Quantity.from_int(max(1, int(dec_qty)))
         return Quantity.from_str(str(dec_qty))
-
-    def _format_order_qty(
-        self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None
-    ) -> str:
-        qty_obj = self._format_quantity(raw_qty, instrument_id)
-        return str(qty_obj)
 
     def _current_position_qty(
         self, instrument_id: InstrumentId | None = None
@@ -2826,18 +2705,6 @@ class BaseArchetypeStrategy(Strategy):
                     self._pending_reentrant_orders.clear()
                     for queued_order in pending:
                         self._submit_order_safely(queued_order)
-
-    def _remove_tracked_stop_cid(
-        self, cid: str, instrument_id: InstrumentId | None = None
-    ) -> None:
-        self._stop_manager.registry.remove_tracked_stop(cid, instrument_id, self)
-
-    def _cancel_protective_stops_for(
-        self, instrument_id: InstrumentId | None = None
-    ) -> None:
-        self._stop_manager.cancel_all_for_instrument(
-            instrument_id or self._archetype_config.instrument_id
-        )
 
     def on_order_accepted(self, event: Any) -> None:
         self._stop_manager.on_order_accepted(event)
@@ -3374,7 +3241,7 @@ class BaseArchetypeStrategy(Strategy):
         status_norm = str(delta.status or "").strip().upper()
         if status_norm in ("CANCELLED", "EXPIRED", "CLOSED") or delta.approved_qty_cap <= Decimal(0):
             self._exit_only_mode = True
-            self._cancel_open_entry_orders_for_symbol(self._archetype_config.instrument_id)
+            self._entry_dispatcher.cancel_open_entries(self._archetype_config.instrument_id)
         stop_px = delta.current_stop_price
         if stop_px is not None and stop_px > Decimal(0):
             self._apply_plan_sync_stop_delta(stop_px)
