@@ -22,6 +22,7 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
 
 
 class VolatilityBreakoutConfig(BaseArchetypeStrategyConfig):
@@ -45,7 +46,6 @@ class VolatilityBreakoutStrategy(BaseArchetypeStrategy):
     def __init__(self, config: VolatilityBreakoutConfig) -> None:
         super().__init__(config)
         self._vol_ratios: List[float] = []
-        self._entry_reference_price: float | None = None
 
     @property
     def volume_expansion_ratios(self) -> List[float]:
@@ -55,104 +55,65 @@ class VolatilityBreakoutStrategy(BaseArchetypeStrategy):
         super().reset_rolling_windows()
         self._vol_ratios.clear()
 
+    def _update_volume_ratio_buffer(self) -> float:
+        cfg = self._archetype_config
+        mean_vol = rolling_mean(self._volumes[-cfg.slow_window :])
+        vol_ratio = self._volumes[-1] / mean_vol if mean_vol > 0.0 else 1.0
+        self._vol_ratios.append(vol_ratio)
+        max_keep = max(cfg.lookback_window * 3, 120)
+        if len(self._vol_ratios) > max_keep:
+            del self._vol_ratios[:-max_keep]
+        return vol_ratio
+
+    def _is_breakout_entry_signal(self, side: PlanSide, close_px: float, vol_ratio: float) -> bool:
+        cfg = self._archetype_config
+        close_window = self._closes[-min(len(self._closes), cfg.lookback_window) :]
+        vol_w = self._vol_ratios[-min(len(self._vol_ratios), cfg.lookback_window) :]
+        causal_closes = close_window[:-1] if len(close_window) >= 2 else close_window
+        causal_vols = vol_w[:-1] if len(vol_w) >= 2 else vol_w
+        price_q = empirical_rank_quantile(causal_closes, close_px)
+        vol_q = empirical_rank_quantile(causal_vols, vol_ratio)
+        entry_q = quantile_to_float(cfg.entry_quantile_threshold)
+        exit_q = quantile_to_float(cfg.exit_quantile_threshold)
+        ref_closes = close_window[:-1] or close_window
+        if side == PlanSide.LONG:
+            return (price_q >= entry_q or close_px >= empirical_quantile_value(ref_closes, entry_q)) and vol_q >= exit_q
+        if side == PlanSide.SHORT:
+            return ((1.0 - price_q) >= entry_q or close_px <= empirical_quantile_value(ref_closes, 1.0 - entry_q)) and vol_q >= exit_q
+        return False
+
+    def _emit_entry_signal(self, bar: Bar, close_px: float, daily_atr: float) -> None:
+        cfg = self._archetype_config
+        is_long = cfg.plan_side == PlanSide.LONG
+        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
+        raw_stop = close_px - (atr_mult * daily_atr) if is_long else close_px + (atr_mult * daily_atr)
+        stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
+        req = EntrySignalRequest(
+            order_side=OrderSide.BUY if is_long else OrderSide.SELL,
+            bar=bar,
+            reference_price=close_px,
+            stop_loss_price=stop_px,
+            tags=("VOLATILITY_BREAKOUT_LONG_ENTRY" if is_long else "VOLATILITY_BREAKOUT_SHORT_ENTRY",),
+            tod_volume_quantile=self._last_tod_volume_quantile,
+        )
+        self.dispatch_entry_signal(req)
+
     def evaluate_primary_bar(self, bar: Bar) -> None:
         n = len(self._closes)
         cfg = self._archetype_config
         if n < cfg.slow_window:
             return
-
-        vol_slice = self._volumes[-cfg.slow_window :]
-        mean_vol = rolling_mean(vol_slice)
-        curr_vol = self._volumes[-1]
-        vol_ratio = curr_vol / mean_vol if mean_vol > 0.0 else 1.0
-        self._vol_ratios.append(vol_ratio)
-        max_keep = max(cfg.lookback_window * 3, 120)
-        if len(self._vol_ratios) > max_keep:
-            del self._vol_ratios[:-max_keep]
-
-        if self._in_warmup:
+        vol_ratio = self._update_volume_ratio_buffer()
+        if self._in_warmup or self.open_position_signed_qty() != Decimal(0):
             return
-
-        tod_vol_q = self._last_tod_volume_quantile
-
-        if self._open_position_signed_qty() != Decimal(0):
-            return
-
         close_px = self._closes[-1]
         daily_atr = self._resolve_daily_atr_14(close_px)
-        if daily_atr <= 0.0:
-            return
-
         if (
-            self._exit_only_mode
+            daily_atr <= 0.0
+            or self._exit_only_mode
             or n < cfg.lookback_window
             or self._has_inflight_or_open_entry_order()
         ):
             return
-
-        lookback_len = min(n, cfg.lookback_window)
-        close_window = self._closes[-lookback_len:]
-        vol_ratio_window = self._vol_ratios[-min(len(self._vol_ratios), cfg.lookback_window) :]
-
-        causal_close_window = close_window[:-1] if len(close_window) >= 2 else close_window
-        causal_vol_window = (
-            vol_ratio_window[:-1] if len(vol_ratio_window) >= 2 else vol_ratio_window
-        )
-        price_quantile = empirical_rank_quantile(causal_close_window, close_px)
-        vol_quantile = empirical_rank_quantile(causal_vol_window, vol_ratio)
-
-        entry_q = quantile_to_float(cfg.entry_quantile_threshold)
-        exit_q = quantile_to_float(cfg.exit_quantile_threshold)
-        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
-
-        upper_channel = empirical_quantile_value(close_window[:-1] or close_window, entry_q)
-        lower_channel = empirical_quantile_value(
-            close_window[:-1] or close_window, 1.0 - entry_q
-        )
-
-        if cfg.plan_side == PlanSide.LONG:
-            if (
-                (price_quantile >= entry_q or close_px >= upper_channel)
-                and vol_quantile >= exit_q
-            ):
-                stop_px = self._resolve_entry_stop_price(
-                    close_px, close_px - (atr_mult * daily_atr)
-                )
-                prev_stop = self._trailing_stop_price
-                prev_ref = self._entry_reference_price
-                self._trailing_stop_price = stop_px
-                self._entry_reference_price = close_px
-                cid = self._dispatch_entry_signal(
-                    order_side=OrderSide.BUY,
-                    bar=bar,
-                    reference_price=close_px,
-                    stop_loss_price=stop_px,
-                    tags=["VOLATILITY_BREAKOUT_LONG_ENTRY"],
-                    tod_volume_quantile=tod_vol_q,
-                )
-                if not cid or self._is_order_denied_or_rejected(cid):
-                    self._trailing_stop_price = prev_stop
-                    self._entry_reference_price = prev_ref
-        elif cfg.plan_side == PlanSide.SHORT:
-            if (
-                ((1.0 - price_quantile) >= entry_q or close_px <= lower_channel)
-                and vol_quantile >= exit_q
-            ):
-                stop_px = self._resolve_entry_stop_price(
-                    close_px, close_px + (atr_mult * daily_atr)
-                )
-                prev_stop = self._trailing_stop_price
-                prev_ref = self._entry_reference_price
-                self._trailing_stop_price = stop_px
-                self._entry_reference_price = close_px
-                cid = self._dispatch_entry_signal(
-                    order_side=OrderSide.SELL,
-                    bar=bar,
-                    reference_price=close_px,
-                    stop_loss_price=stop_px,
-                    tags=["VOLATILITY_BREAKOUT_SHORT_ENTRY"],
-                    tod_volume_quantile=tod_vol_q,
-                )
-                if not cid or self._is_order_denied_or_rejected(cid):
-                    self._trailing_stop_price = prev_stop
-                    self._entry_reference_price = prev_ref
+        if self._is_breakout_entry_signal(cfg.plan_side, close_px, vol_ratio):
+            self._emit_entry_signal(bar, close_px, daily_atr)

@@ -24,6 +24,12 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
+
+
+def _causal_rank_quantile(values: List[float], current: float) -> float:
+    window = values[:-1] if len(values) >= 2 else values
+    return empirical_rank_quantile(window, current)
 
 
 class TrendMomentumConfig(BaseArchetypeStrategyConfig):
@@ -49,7 +55,6 @@ class TrendMomentumStrategy(BaseArchetypeStrategy):
         super().__init__(config)
         self._momentum_scores: List[float] = []
         self._slope_diffs: List[float] = []
-        self._peak_favorable_price: float | None = None
 
     @property
     def momentum_scores(self) -> List[float]:
@@ -60,119 +65,90 @@ class TrendMomentumStrategy(BaseArchetypeStrategy):
         self._momentum_scores.clear()
         self._slope_diffs.clear()
 
-    def evaluate_primary_bar(self, bar: Bar) -> None:
-        n = len(self._closes)
+    def _update_momentum_buffers(self) -> tuple[float, float, float, float] | None:
         cfg = self._archetype_config
-        if n < cfg.slow_window:
-            return
-
+        if len(self._closes) < cfg.slow_window:
+            return None
         fast_slice = self._closes[-cfg.fast_window :]
         slow_slice = self._closes[-cfg.slow_window :]
-        fast_mean = rolling_mean(fast_slice)
-        slow_mean = rolling_mean(slow_slice)
+        slope_diff = rolling_linear_slope(fast_slice) - rolling_linear_slope(slow_slice)
         fast_slope = rolling_linear_slope(fast_slice)
-        slow_slope = rolling_linear_slope(slow_slice)
-        slope_diff = fast_slope - slow_slope
-
-        price_std = rolling_std(slow_slice)
         daily_atr = self._resolve_daily_atr_14(self._closes[-1])
-        scale = max(price_std, daily_atr)
+        scale = max(rolling_std(slow_slice), daily_atr)
         if scale <= 0.0:
-            return
-
-        mom_score = ((fast_mean - slow_mean) + slope_diff * float(cfg.fast_window)) / scale
+            return None
+        mom_score = ((rolling_mean(fast_slice) - rolling_mean(slow_slice)) + slope_diff * float(cfg.fast_window)) / scale
         self._momentum_scores.append(mom_score)
         self._slope_diffs.append(slope_diff)
         max_keep = max(cfg.lookback_window * 3, 120)
         if len(self._momentum_scores) > max_keep:
             del self._momentum_scores[:-max_keep]
             del self._slope_diffs[:-max_keep]
+        return mom_score, slope_diff, fast_slope, daily_atr
 
-        if self._in_warmup:
-            return
-
-        tod_vol_q = self._last_tod_volume_quantile
-
+    def _is_momentum_entry_signal(
+        self,
+        side: PlanSide,
+        mom_score: float,
+        slope_diff: float,
+        fast_slope: float,
+    ) -> bool:
+        if side not in (PlanSide.LONG, PlanSide.SHORT):
+            return False
+        cfg = self._archetype_config
         history_len = min(len(self._momentum_scores), cfg.lookback_window)
-        if history_len < cfg.slow_window:
-            return
+        mom_q = _causal_rank_quantile(self._momentum_scores[-history_len:], mom_score)
+        slope_q = _causal_rank_quantile(self._slope_diffs[-history_len:], slope_diff)
+        entry_q = quantile_to_float(cfg.entry_quantile_threshold)
+        exit_q = quantile_to_float(cfg.exit_quantile_threshold)
+        eff_mom_q, eff_slope_q, sign = (
+            (mom_q, slope_q, 1.0)
+            if side == PlanSide.LONG
+            else (1.0 - mom_q, 1.0 - slope_q, -1.0)
+        )
+        return all(
+            (
+                eff_mom_q >= entry_q,
+                eff_slope_q >= exit_q,
+                (sign * slope_diff) > 0.0,
+                (sign * fast_slope) >= 0.0,
+                (sign * mom_score) > 0.0,
+            )
+        )
 
-        if self._open_position_signed_qty() != Decimal(0):
-            return
+    def _emit_entry_signal(self, bar: Bar, daily_atr: float) -> None:
+        cfg = self._archetype_config
+        is_long = cfg.plan_side == PlanSide.LONG
+        close_px = self._closes[-1]
+        peak_px = self._highs[-1] if is_long else self._lows[-1]
+        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
+        raw_stop = close_px - (atr_mult * daily_atr) if is_long else close_px + (atr_mult * daily_atr)
+        stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
+        req = EntrySignalRequest(
+            order_side=OrderSide.BUY if is_long else OrderSide.SELL,
+            bar=bar,
+            reference_price=close_px,
+            stop_loss_price=stop_px,
+            peak_favorable_price=peak_px,
+            tags=("TREND_MOMENTUM_LONG_ENTRY" if is_long else "TREND_MOMENTUM_SHORT_ENTRY",),
+            tod_volume_quantile=self._last_tod_volume_quantile,
+        )
+        self.dispatch_entry_signal(req)
 
+    def evaluate_primary_bar(self, bar: Bar) -> None:
+        if (metrics := self._update_momentum_buffers()) is None or self._in_warmup:
+            return
+        mom_score, slope_diff, fast_slope, daily_atr = metrics
+        cfg = self._archetype_config
+        if min(len(self._momentum_scores), cfg.lookback_window) < cfg.slow_window:
+            return
         if (
-            self._exit_only_mode
-            or n < cfg.lookback_window
+            self.open_position_signed_qty() != Decimal(0)
+            or self._exit_only_mode
+            or len(self._closes) < cfg.lookback_window
             or self._has_inflight_or_open_entry_order()
             or daily_atr <= 0.0
         ):
             return
-
-        mom_window = self._momentum_scores[-history_len:]
-        slope_window = self._slope_diffs[-history_len:]
-        causal_mom_window = mom_window[:-1] if len(mom_window) >= 2 else mom_window
-        causal_slope_window = slope_window[:-1] if len(slope_window) >= 2 else slope_window
-        mom_quantile = empirical_rank_quantile(causal_mom_window, mom_score)
-        slope_quantile = empirical_rank_quantile(causal_slope_window, slope_diff)
-
-        entry_q = quantile_to_float(cfg.entry_quantile_threshold)
-        exit_q = quantile_to_float(cfg.exit_quantile_threshold)
-        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
-        close_px = self._closes[-1]
-        high_px = self._highs[-1]
-        low_px = self._lows[-1]
-
-        if cfg.plan_side == PlanSide.LONG:
-            if (
-                mom_quantile >= entry_q
-                and slope_quantile >= exit_q
-                and slope_diff > 0.0
-                and fast_slope >= 0.0
-                and mom_score > 0.0
-            ):
-                stop_px = self._resolve_entry_stop_price(
-                    close_px, close_px - (atr_mult * daily_atr)
-                )
-                prev_stop = self._trailing_stop_price
-                prev_peak = self._peak_favorable_price
-                self._trailing_stop_price = stop_px
-                self._peak_favorable_price = high_px
-                cid = self._dispatch_entry_signal(
-                    order_side=OrderSide.BUY,
-                    bar=bar,
-                    reference_price=close_px,
-                    stop_loss_price=stop_px,
-                    tags=["TREND_MOMENTUM_LONG_ENTRY"],
-                    tod_volume_quantile=tod_vol_q,
-                )
-                if not cid or self._is_order_denied_or_rejected(cid):
-                    self._trailing_stop_price = prev_stop
-                    self._peak_favorable_price = prev_peak
-        elif cfg.plan_side == PlanSide.SHORT:
-            short_mom_q = 1.0 - mom_quantile
-            short_slope_q = 1.0 - slope_quantile
-            if (
-                short_mom_q >= entry_q
-                and short_slope_q >= exit_q
-                and slope_diff < 0.0
-                and fast_slope <= 0.0
-                and mom_score < 0.0
-            ):
-                stop_px = self._resolve_entry_stop_price(
-                    close_px, close_px + (atr_mult * daily_atr)
-                )
-                prev_stop = self._trailing_stop_price
-                prev_peak = self._peak_favorable_price
-                self._trailing_stop_price = stop_px
-                self._peak_favorable_price = low_px
-                cid = self._dispatch_entry_signal(
-                    order_side=OrderSide.SELL,
-                    bar=bar,
-                    reference_price=close_px,
-                    stop_loss_price=stop_px,
-                    tags=["TREND_MOMENTUM_SHORT_ENTRY"],
-                    tod_volume_quantile=tod_vol_q,
-                )
-                if not cid or self._is_order_denied_or_rejected(cid):
-                    self._trailing_stop_price = prev_stop
-                    self._peak_favorable_price = prev_peak
+        if self._is_momentum_entry_signal(cfg.plan_side, mom_score, slope_diff, fast_slope):
+            self._emit_entry_signal(bar, daily_atr)

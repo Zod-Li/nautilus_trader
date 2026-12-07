@@ -22,6 +22,7 @@ from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
 
 
 class MeanReversionConfig(BaseArchetypeStrategyConfig):
@@ -49,7 +50,6 @@ class MeanReversionStrategy(BaseArchetypeStrategy):
         super().__init__(config)
         self._residuals: List[float] = []
         self._mad_zscores: List[float] = []
-        self._anchor_target: float | None = None
 
     @property
     def mad_zscores(self) -> List[float]:
@@ -59,7 +59,6 @@ class MeanReversionStrategy(BaseArchetypeStrategy):
         super().reset_rolling_windows()
         self._residuals.clear()
         self._mad_zscores.clear()
-        self._anchor_target = None
 
     def _compute_rolling_vwap_anchor(self, window: int) -> float:
         typical_prices = [
@@ -70,91 +69,64 @@ class MeanReversionStrategy(BaseArchetypeStrategy):
         ]
         return rolling_vwap(typical_prices, self._volumes[-window:], window)
 
+    def _update_residual_buffers(self) -> float:
+        cfg = self._archetype_config
+        residual = self._closes[-1] - self._compute_rolling_vwap_anchor(cfg.slow_window)
+        self._residuals.append(residual)
+        res_window = self._residuals[-min(len(self._residuals), cfg.lookback_window) :]
+        causal_res = res_window[:-1] if len(res_window) >= 2 else res_window
+        mad_z = rolling_mad_zscore(causal_res, residual)
+        self._mad_zscores.append(mad_z)
+        max_keep = max(cfg.lookback_window * 3, 120)
+        if len(self._residuals) > max_keep:
+            del self._residuals[:-max_keep]
+            del self._mad_zscores[:-max_keep]
+        return mad_z
+
+    def _is_reversion_entry_signal(self, side: PlanSide, mad_z: float) -> bool:
+        cfg = self._archetype_config
+        z_window = self._mad_zscores[-min(len(self._mad_zscores), cfg.lookback_window) :]
+        causal_z = z_window[:-1] if len(z_window) >= 2 else z_window
+        z_quantile = empirical_rank_quantile(causal_z, mad_z)
+        entry_q = quantile_to_float(cfg.entry_quantile_threshold)
+        if side == PlanSide.LONG:
+            return (1.0 - z_quantile) >= entry_q and mad_z < 0.0
+        if side == PlanSide.SHORT:
+            return z_quantile >= entry_q and mad_z > 0.0
+        return False
+
+    def _emit_entry_signal(self, bar: Bar, close_px: float, daily_atr: float) -> None:
+        cfg = self._archetype_config
+        is_long = cfg.plan_side == PlanSide.LONG
+        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
+        raw_stop = close_px - (atr_mult * daily_atr) if is_long else close_px + (atr_mult * daily_atr)
+        stop_px = self._resolve_entry_stop_price(close_px, raw_stop)
+        req = EntrySignalRequest(
+            order_side=OrderSide.BUY if is_long else OrderSide.SELL,
+            bar=bar,
+            reference_price=close_px,
+            stop_loss_price=stop_px,
+            tags=("MEAN_REVERSION_LONG_ENTRY" if is_long else "MEAN_REVERSION_SHORT_ENTRY",),
+            tod_volume_quantile=self._last_tod_volume_quantile,
+        )
+        self.dispatch_entry_signal(req)
+
     def evaluate_primary_bar(self, bar: Bar) -> None:
         n = len(self._closes)
         cfg = self._archetype_config
         if n < cfg.slow_window:
             return
-
-        vwap_anchor = self._compute_rolling_vwap_anchor(cfg.slow_window)
+        mad_z = self._update_residual_buffers()
+        if self._in_warmup or self.open_position_signed_qty() != Decimal(0):
+            return
         close_px = self._closes[-1]
-        residual = close_px - vwap_anchor
-        self._residuals.append(residual)
-
-        res_window = self._residuals[-min(len(self._residuals), cfg.lookback_window) :]
-        causal_res_window = res_window[:-1] if len(res_window) >= 2 else res_window
-        mad_z = rolling_mad_zscore(causal_res_window, residual)
-        self._mad_zscores.append(mad_z)
-
-        max_keep = max(cfg.lookback_window * 3, 120)
-        if len(self._residuals) > max_keep:
-            del self._residuals[:-max_keep]
-            del self._mad_zscores[:-max_keep]
-
-        if self._in_warmup:
-            return
-
-        tod_vol_q = self._last_tod_volume_quantile
-        z_window = self._mad_zscores[-min(len(self._mad_zscores), cfg.lookback_window) :]
-        causal_z_window = z_window[:-1] if len(z_window) >= 2 else z_window
-        z_quantile = empirical_rank_quantile(causal_z_window, mad_z)
-
-        if self._open_position_signed_qty() != Decimal(0):
-            return
-
         daily_atr = self._resolve_daily_atr_14(close_px)
-        if daily_atr <= 0.0:
-            return
-
         if (
-            self._exit_only_mode
+            daily_atr <= 0.0
+            or self._exit_only_mode
             or n < cfg.lookback_window
             or self._has_inflight_or_open_entry_order()
         ):
             return
-
-        entry_q = quantile_to_float(cfg.entry_quantile_threshold)
-        atr_mult = quantile_to_float(cfg.atr_stop_multiplier)
-
-        # Oversold tail for LONG mean reversion: (1.0 - z_quantile) >= entry_q and mad_z < 0
-        if cfg.plan_side == PlanSide.LONG:
-            oversold_quantile = 1.0 - z_quantile
-            if oversold_quantile >= entry_q and mad_z < 0.0:
-                stop_px = self._resolve_entry_stop_price(
-                    close_px, close_px - (atr_mult * daily_atr)
-                )
-                prev_stop = self._trailing_stop_price
-                prev_anchor = self._anchor_target
-                self._trailing_stop_price = stop_px
-                self._anchor_target = vwap_anchor
-                cid = self._dispatch_entry_signal(
-                    order_side=OrderSide.BUY,
-                    bar=bar,
-                    reference_price=close_px,
-                    stop_loss_price=stop_px,
-                    tags=["MEAN_REVERSION_LONG_ENTRY"],
-                    tod_volume_quantile=tod_vol_q,
-                )
-                if not cid or self._is_order_denied_or_rejected(cid):
-                    self._trailing_stop_price = prev_stop
-                    self._anchor_target = prev_anchor
-        elif cfg.plan_side == PlanSide.SHORT:
-            if z_quantile >= entry_q and mad_z > 0.0:
-                stop_px = self._resolve_entry_stop_price(
-                    close_px, close_px + (atr_mult * daily_atr)
-                )
-                prev_stop = self._trailing_stop_price
-                prev_anchor = self._anchor_target
-                self._trailing_stop_price = stop_px
-                self._anchor_target = vwap_anchor
-                cid = self._dispatch_entry_signal(
-                    order_side=OrderSide.SELL,
-                    bar=bar,
-                    reference_price=close_px,
-                    stop_loss_price=stop_px,
-                    tags=["MEAN_REVERSION_SHORT_ENTRY"],
-                    tod_volume_quantile=tod_vol_q,
-                )
-                if not cid or self._is_order_denied_or_rejected(cid):
-                    self._trailing_stop_price = prev_stop
-                    self._anchor_target = prev_anchor
+        if self._is_reversion_entry_signal(cfg.plan_side, mad_z):
+            self._emit_entry_signal(bar, close_px, daily_atr)
