@@ -671,14 +671,10 @@ struct ConsumerLoopContext {
     subscriptions: Arc<SubscriptionRegistry>,
     shared_sender: Arc<RwLock<Option<EventSender<DataEvent>>>>,
     calendar_gate: CalendarSessionGate,
-    enforce_calendar: bool,
 }
 
 impl ConsumerLoopContext {
     async fn validate_bar_rth(&self, bar: &Bar) -> bool {
-        if !self.enforce_calendar && self.calendar_gate.cached_status().is_none() {
-            return true;
-        }
         let bounds = self.calendar_gate.cached_status().and_then(|s| s.rth_open_ns().zip(s.rth_close_ns())).map(|(o, c)| (o.as_u64(), c.as_u64()));
         let bar_open_ns = UnixNanos::from(compute_rth_bar_open_ns_with_bounds(&bar.bar_type, bar.ts_event.as_u64(), bounds));
         if self.calendar_gate.should_refresh_for_bar_open(bar_open_ns) {
@@ -749,7 +745,6 @@ pub struct DataInfraDataClient {
     warmup_completeness: RwLock<IndexMap<BarType, WarmupCompleteness>>,
     warmup_degraded: AtomicBool,
     clock: &'static AtomicTime,
-    enforce_calendar_on_connect: bool,
 }
 
 impl Drop for DataInfraDataClient {
@@ -876,7 +871,6 @@ impl DataInfraDataClient {
             warmup_completeness: RwLock::new(IndexMap::new()),
             warmup_degraded: AtomicBool::new(false),
             clock: get_atomic_clock_realtime(),
-            enforce_calendar_on_connect: true,
         })
     }
 
@@ -891,13 +885,6 @@ impl DataInfraDataClient {
     pub fn set_data_sender(&mut self, sender: EventSender<DataEvent>) {
         *self.shared_sender.write() = Some(sender.clone());
         self.data_sender = Some(sender);
-    }
-
-    /// Configures whether `connect()` must query `calendar-service` before marking the client connected.
-    #[must_use]
-    pub const fn with_calendar_check_on_connect(mut self, enforce: bool) -> Self {
-        self.enforce_calendar_on_connect = enforce;
-        self
     }
 
     /// Returns whether the background Tokio Kafka consumer loop is currently active.
@@ -967,40 +954,6 @@ impl DataInfraDataClient {
         }
     }
 
-    /// Decodes a raw Kafka message payload on `topic`, applies version/sanity filtering via
-    /// [`KafkaStreamSessionCoordinator`], checks active subscriptions, and forwards emitted
-    /// [`DataEvent`]s into `DataEngine`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataInfraError`] on malformed JSON, sanity failure, or channel send error.
-    pub fn ingest_kafka_payload(
-        &mut self,
-        topic: &str,
-        payload: &[u8],
-        _ts_init: UnixNanos,
-    ) -> DataInfraResult<StreamDecodeOutcome> {
-        let outcome = self.coordinator.process_kafka_message(topic, payload)?;
-        match outcome {
-            StreamDecodeOutcome::Emitted(ref event) => {
-                self.forward_stream_event(event)?;
-            }
-            StreamDecodeOutcome::FilteredSynthetic { ref symbol, bar_ts } => {
-                let bar_open_ns =
-                    crate::arrow_decoder::normalize_epoch_to_unix_nanos(bar_ts, "bar_ts")?;
-                let watermark_close_ns = bar_open_ns.as_u64().saturating_add(M1_STEP_NS);
-                for agg_bar in self
-                    .subscriptions
-                    .advance_synthetic_watermarks(symbol, watermark_close_ns)?
-                {
-                    self.send_data_event(DataEvent::Data(Data::Bar(agg_bar)))?;
-                }
-            }
-            _ => {}
-        }
-        Ok(outcome)
-    }
-
     fn authoritative_session_bounds(&self) -> Option<(u64, u64)> {
         self.calendar_gate
             .cached_status()
@@ -1019,9 +972,7 @@ impl DataInfraDataClient {
     /// or [`DataInfraError::CalendarGate`] if a bar falls outside the cached RTH session window.
     pub fn forward_stream_event(&self, event: &DataInfraStreamEvent) -> DataInfraResult<bool> {
         let session_bounds = self.authoritative_session_bounds();
-        if let DataInfraStreamEvent::Bar(bar) | DataInfraStreamEvent::UpdatedBar { bar, .. } = event
-            && (self.enforce_calendar_on_connect || self.calendar_gate.cached_status().is_some())
-        {
+        if let DataInfraStreamEvent::Bar(bar) | DataInfraStreamEvent::UpdatedBar { bar, .. } = event {
             let bar_open_ns = UnixNanos::from(compute_rth_bar_open_ns_with_bounds(
                 &bar.bar_type,
                 bar.ts_event.as_u64(),
@@ -1064,7 +1015,6 @@ impl DataInfraDataClient {
             subscriptions: Arc::clone(&self.subscriptions),
             shared_sender: Arc::clone(&self.shared_sender),
             calendar_gate: self.calendar_gate.clone(),
-            enforce_calendar: self.enforce_calendar_on_connect,
         };
         let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| get_runtime().handle().clone());
         let join_handle = handle.spawn(async move {
@@ -1219,9 +1169,7 @@ impl DataClient for DataInfraDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.enforce_calendar_on_connect {
-            self.calendar_gate.refresh_session_status(None).await?;
-        }
+        self.calendar_gate.refresh_session_status(None).await?;
         self.stop_consumer_task().await;
         self.coordinator.notify_connected();
         self.is_connected.store(true, Ordering::Release);
