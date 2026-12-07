@@ -107,9 +107,26 @@ from nautilus_trader.quant.nodes.alpha_swing_gates import SwingStressDecision
 from nautilus_trader.quant.nodes.alpha_swing_gates import (
     build_conditional_friction_and_delay_results,
 )
+from nautilus_trader.quant.strategies.base import OrderPricingMode
+from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
+from nautilus_trader.quant.strategies.base import StrategyProtectiveStopPolicy
 from nautilus_trader.quant.strategies.base import format_datainfra_bar_type
 from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
 from nautilus_trader.risk import RiskEngineConfig
+
+
+def _build_contract_options(
+    use_limit_orders: bool,
+    submit_protective_stop: bool,
+    execution_delay_bars: int = 0,
+    reentry_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED,
+) -> StrategyContractBuildOptions:
+    return StrategyContractBuildOptions(
+        pricing_mode=OrderPricingMode.COLLARED_LIMIT if use_limit_orders else OrderPricingMode.MARKET_NO_COLLAR,
+        stop_policy=StrategyProtectiveStopPolicy.REQUIRED if submit_protective_stop else StrategyProtectiveStopPolicy.DISABLED,
+        execution_delay_bars=execution_delay_bars,
+        reentry_policy=reentry_policy,
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -1192,16 +1209,19 @@ class IsomorphicBacktestRunner:
             engine.add_actor(telemetry_actor)
             engine.add_exec_algorithm(collared_twap)
 
-            strategy = instantiate_strategy_from_contract(
-                cloned_primary, use_limit_orders=use_limit_orders,
-                submit_protective_stop=submit_protective_stop, execution_delay_bars=execution_delay_bars,
-            )
-            strategy.bind_telemetry_actor(telemetry_actor)
-            strategy.set_reentry_lifecycle_policy(
+            reentry_pol = (
                 ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED
                 if is_single_entry_window(cloned_primary)
                 else ReentryLifecyclePolicy.MULTI_CYCLE_REANCHOR
             )
+            strategy = instantiate_strategy_from_contract(
+                cloned_primary,
+                options=_build_contract_options(
+                    use_limit_orders, submit_protective_stop, execution_delay_bars, reentry_pol,
+                ),
+            )
+            strategy.bind_telemetry_actor(telemetry_actor)
+            strategy.set_reentry_lifecycle_policy(reentry_pol)
             _bind_held_session_hydrator_for_bars(strategy, engine_bar_list)
             if has_raw_divergence and hasattr(strategy, "bind_dual_track_bar_extremes"):
                 strategy.bind_dual_track_bar_extremes(cleaned_by_ts_ns=cleaned_by_ts_ns, raw_by_ts_ns=raw_by_ts_ns)

@@ -604,10 +604,9 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
     def from_plan_item(
         cls,
         plan_item: PlanItemContract,
-        use_limit_orders: bool = True,
-        submit_protective_stop: bool = True,
-        execution_delay_bars: int = 0,
+        options: StrategyContractBuildOptions | None = None,
     ) -> BaseArchetypeStrategyConfig:
+        opts = options if options is not None else StrategyContractBuildOptions()
         cfg = plan_item.strategy_config
         exec_spec = (
             plan_item.execution_spec
@@ -631,9 +630,9 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
             atr_stop_multiplier=cfg.atr_stop_multiplier,
             trade_qty=plan_item.risk_envelope.target_qty,
             plan_side=plan_item.risk_envelope.side,
-            use_limit_orders=use_limit_orders,
-            submit_protective_stop=submit_protective_stop,
-            execution_delay_bars=execution_delay_bars,
+            use_limit_orders=opts.pricing_mode is OrderPricingMode.COLLARED_LIMIT,
+            submit_protective_stop=opts.stop_policy is StrategyProtectiveStopPolicy.REQUIRED,
+            execution_delay_bars=opts.execution_delay_bars,
             exec_algorithm_id=exec_algo_id,
             execution_spec=exec_spec,
             daily_atr_14=daily_atr,
@@ -647,6 +646,7 @@ class BaseArchetypeStrategyConfig(StrategyConfig):
         instance._execution_spec = exec_spec
         instance._plan_item_id = str(plan_item.item_id)
         instance._plan_id = str(plan_item.plan_id)
+        instance.reentry_lifecycle_policy = opts.reentry_policy
         return instance
 
 
@@ -660,7 +660,7 @@ class BaseArchetypeStrategy(Strategy):
         super().__init__(config)
         self._owner_thread_id: int = threading.get_ident()
         self._archetype_config = config
-        self._risk_envelope: PlanRiskEnvelope | None = getattr(config, "_plan_risk_envelope", None)
+        self._risk_envelope: PlanRiskEnvelope | None = config.stop_ratchet.plan_risk_envelope
         self._feature_window = BarFeatureWindow(config.entry_policy, config.stop_ratchet)
         self._ratchet = ChandelierTrailingRatchet(self)
         self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
@@ -712,7 +712,7 @@ class BaseArchetypeStrategy(Strategy):
         if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
             self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._reentry_lifecycle_policy: ReentryLifecyclePolicy = ReentryLifecyclePolicy(getattr(config, "reentry_lifecycle_policy", ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED))
+        self._reentry_lifecycle_policy: ReentryLifecyclePolicy = config.stop_ratchet.reentry_policy
 
     @property
     def _pending_safe_exits(self) -> Mapping[str, SafeExitSpec]:
@@ -951,7 +951,7 @@ class BaseArchetypeStrategy(Strategy):
                     return str(sid)
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Strategy id lookup skipped: %s", exc)
-        resolved_sid = getattr(self._archetype_config, "_resolved_strategy_id", None)
+        resolved_sid = getattr(self._archetype_config, "strategy_id", None)
         if resolved_sid is not None:
             return str(resolved_sid)
         return f"{self._archetype_config.ARCHETYPE_ID.value}-001"
@@ -1100,12 +1100,10 @@ class BaseArchetypeStrategy(Strategy):
         return 0
 
     def _resolve_execution_spec(self) -> ExecutionSpec:
-        env = self._risk_envelope or getattr(
-            self._archetype_config, "_plan_risk_envelope", None
-        )
+        env = self._risk_envelope or self._archetype_config.stop_ratchet.plan_risk_envelope
         if env is not None and getattr(env, "execution_spec", None) is not None:
             return env.execution_spec
-        cfg_spec = getattr(self._archetype_config, "_execution_spec", None)
+        cfg_spec = self._archetype_config.entry_policy.execution_spec
         if isinstance(cfg_spec, ExecutionSpec):
             return cfg_spec
         return ExecutionSpec(bar_timeframe=self._archetype_config.bar_timeframe)
@@ -1188,20 +1186,16 @@ class BaseArchetypeStrategy(Strategy):
             if side is not None
             else self._archetype_config.plan_side == PlanSide.LONG
         )
-        env = self._risk_envelope or getattr(
-            self._archetype_config, "_plan_risk_envelope", None
-        )
+        env = self._risk_envelope or self._archetype_config.stop_ratchet.plan_risk_envelope
         plan_stop = 0.0
         plan_ref = 0.0
+        init_stop = self._archetype_config.stop_ratchet.plan_initial_stop_price
         if env is not None and env.initial_stop_price > Decimal(0):
             plan_stop = float(env.initial_stop_price)
             if env.target_qty > Decimal(0) and env.target_notional_usd > Decimal(0):
                 plan_ref = float(env.target_notional_usd / env.target_qty)
-        elif (
-            getattr(self._archetype_config, "_plan_initial_stop_price", None) is not None
-            and self._archetype_config._plan_initial_stop_price > Decimal(0)
-        ):
-            plan_stop = float(self._archetype_config._plan_initial_stop_price)
+        elif init_stop is not None and init_stop > Decimal(0):
+            plan_stop = float(init_stop)
 
         def _fallback_dist() -> float:
             d = max(0.0, float(raw_stop_distance or 0.0))
@@ -1619,8 +1613,8 @@ class BaseArchetypeStrategy(Strategy):
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
         gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(self._symbol_from_instrument_id(spec.instrument_id))
-        active_item_id = gov_item_id or getattr(self._archetype_config, "_plan_item_id", None) or getattr(self, "_plan_item_id", None)
-        active_plan_id = gov_plan_id or getattr(self._archetype_config, "_plan_id", None) or getattr(self, "_plan_id", None)
+        active_item_id = gov_item_id or self._archetype_config.stop_ratchet.plan_item_id or getattr(self, "_plan_item_id", None)
+        active_plan_id = gov_plan_id or self._archetype_config.stop_ratchet.plan_id or getattr(self, "_plan_id", None)
         if active_item_id:
             stop_params["item_id"] = str(active_item_id)
         if active_plan_id:
@@ -1753,9 +1747,9 @@ class BaseArchetypeStrategy(Strategy):
         cfg = self._archetype_config.stop_ratchet
         eff_env = self._risk_envelope or cfg.plan_risk_envelope
         eff_pol = StrategyProtectiveStopPolicy.REQUIRED if self._should_submit_protective_stop() else StrategyProtectiveStopPolicy.DISABLED
-        if eff_env is cfg.plan_risk_envelope and eff_pol == cfg.stop_policy:
+        if eff_env is cfg.plan_risk_envelope and eff_pol == cfg.stop_policy and self._reentry_lifecycle_policy == cfg.reentry_policy:
             return cfg
-        return replace(cfg, plan_risk_envelope=eff_env, stop_policy=eff_pol)
+        return replace(cfg, plan_risk_envelope=eff_env, stop_policy=eff_pol, reentry_policy=self._reentry_lifecycle_policy)
 
     def has_same_or_pre_entry_open_position(
         self, instrument_id: InstrumentId, bar_ts_ns: int, step_ns: int
@@ -3624,8 +3618,8 @@ class BaseArchetypeStrategy(Strategy):
             "exit_reason": reason_tag,
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
-        active_item_id: str | None = getattr(self._archetype_config, "_plan_item_id", None)
-        active_plan_id: str | None = getattr(self._archetype_config, "_plan_id", None)
+        active_item_id: str | None = self._archetype_config.stop_ratchet.plan_item_id
+        active_plan_id: str | None = self._archetype_config.stop_ratchet.plan_id
         gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(
             self._symbol_from_instrument_id(instrument_id)
         )

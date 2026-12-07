@@ -5,8 +5,17 @@ from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExe
 from nautilus_trader.quant.strategies.base import TIMEFRAME_TO_BAR_SPEC
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.base import ContingentOrderHandling
+from nautilus_trader.quant.strategies.base import EntryPolicyConfig
+from nautilus_trader.quant.strategies.base import OrderPricingMode
+from nautilus_trader.quant.strategies.base import StopRatchetConfig
+from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
+from nautilus_trader.quant.strategies.base import StrategyLogVerbosity
+from nautilus_trader.quant.strategies.base import StrategyProtectiveStopPolicy
+from nautilus_trader.quant.strategies.base import TelemetryStrategyConfig
 from nautilus_trader.quant.strategies.base import format_datainfra_bar_type
 from nautilus_trader.quant.strategies.base import required_warmup_bars
+from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
 from nautilus_trader.quant.strategies.mean_reversion import MeanReversionConfig
 from nautilus_trader.quant.strategies.mean_reversion import MeanReversionStrategy
 from nautilus_trader.quant.strategies.registry import STRATEGY_ARCHETYPE_REGISTRY
@@ -30,8 +39,17 @@ __all__ = [
     "ArchetypeDescriptor",
     "BaseArchetypeStrategy",
     "BaseArchetypeStrategyConfig",
+    "ContingentOrderHandling",
+    "EntryPolicyConfig",
+    "EntrySignalRequest",
     "MeanReversionConfig",
     "MeanReversionStrategy",
+    "OrderPricingMode",
+    "StopRatchetConfig",
+    "StrategyContractBuildOptions",
+    "StrategyLogVerbosity",
+    "StrategyProtectiveStopPolicy",
+    "TelemetryStrategyConfig",
     "TrendMomentumConfig",
     "TrendMomentumStrategy",
     "VolatilityBreakoutConfig",

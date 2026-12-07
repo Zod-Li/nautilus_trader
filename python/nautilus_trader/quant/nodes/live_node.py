@@ -112,8 +112,23 @@ from nautilus_trader.quant.nodes.live_guard_sync import record_live_catalog_item
 from nautilus_trader.quant.nodes.live_guard_sync import wire_and_build_node_clients
 from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+from nautilus_trader.quant.strategies.base import OrderPricingMode
+from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
+from nautilus_trader.quant.strategies.base import StrategyProtectiveStopPolicy
 from nautilus_trader.quant.strategies.base import required_warmup_bars
 from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
+
+
+def _build_contract_options(
+    use_limit_orders: bool,
+    submit_protective_stop: bool,
+    execution_delay_bars: int = 0,
+) -> StrategyContractBuildOptions:
+    return StrategyContractBuildOptions(
+        pricing_mode=OrderPricingMode.COLLARED_LIMIT if use_limit_orders else OrderPricingMode.MARKET_NO_COLLAR,
+        stop_policy=StrategyProtectiveStopPolicy.REQUIRED if submit_protective_stop else StrategyProtectiveStopPolicy.DISABLED,
+        execution_delay_bars=execution_delay_bars,
+    )
 
 
 PLAN_LOCKED_NOTIFY_CHANNEL: str = "nautilus_plan_locked"
@@ -1830,8 +1845,7 @@ class NautilusLiveNodeAssembler:
                     )
                 strategy = instantiate_strategy_from_contract(
                     item,
-                    use_limit_orders=use_limit_orders,
-                    submit_protective_stop=submit_protective_stop,
+                    options=_build_contract_options(use_limit_orders, submit_protective_stop),
                 )
                 if hasattr(strategy, "bind_telemetry_actor"):
                     strategy.bind_telemetry_actor(telemetry_actor)
@@ -2834,8 +2848,7 @@ class DailyPlanReconciler:
                         if not _defer_reload_only:
                             strat = instantiate_strategy_from_contract(
                                 prior_item,
-                                use_limit_orders=self._use_limit_orders,
-                                submit_protective_stop=self._submit_protective_stop,
+                                options=_build_contract_options(self._use_limit_orders, self._submit_protective_stop),
                             )
                             if self._telemetry_actor is not None:
                                 strat.bind_telemetry_actor(self._telemetry_actor)
@@ -2976,8 +2989,7 @@ class DailyPlanReconciler:
                         if not _defer_reload_only:
                             strat = instantiate_strategy_from_contract(
                                 replace(new_item, risk_envelope=renewed_env),
-                                use_limit_orders=self._use_limit_orders,
-                                submit_protective_stop=self._submit_protective_stop,
+                                options=_build_contract_options(self._use_limit_orders, self._submit_protective_stop),
                             )
                             if self._telemetry_actor is not None:
                                 strat.bind_telemetry_actor(self._telemetry_actor)
@@ -3040,8 +3052,7 @@ class DailyPlanReconciler:
                     if (strat is None or sym in self._stopped_symbols) and prior_item is not None and not _defer_reload_only:
                         strat = instantiate_strategy_from_contract(
                             prior_item,
-                            use_limit_orders=self._use_limit_orders,
-                            submit_protective_stop=self._submit_protective_stop,
+                            options=_build_contract_options(self._use_limit_orders, self._submit_protective_stop),
                         )
                         if self._telemetry_actor is not None:
                             strat.bind_telemetry_actor(self._telemetry_actor)
@@ -3162,8 +3173,7 @@ class DailyPlanReconciler:
                         if not can_reuse_flat_strat:
                             strat = instantiate_strategy_from_contract(
                                 new_item,
-                                use_limit_orders=self._use_limit_orders,
-                                submit_protective_stop=self._submit_protective_stop,
+                                options=_build_contract_options(self._use_limit_orders, self._submit_protective_stop),
                             )
                             if self._telemetry_actor is not None and hasattr(
                                 strat, "bind_telemetry_actor"

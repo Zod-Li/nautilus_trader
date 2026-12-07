@@ -1,4 +1,5 @@
-"""Registry and reflective schema catalog for pre-audited Nautilus v2 strategy archetypes.
+"""
+Registry and reflective schema catalog for pre-audited Nautilus v2 strategy archetypes.
 
 Provides `STRATEGY_ARCHETYPE_REGISTRY`, parameter schema reflection, empirical
 calibration bounds, and 1:1 isomorphic instantiation from `PlanItemContract`.
@@ -7,36 +8,29 @@ calibration bounds, and 1:1 isomorphic instantiation from `PlanItemContract`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Type
+from typing import Any
+from typing import Dict
+from typing import List
+from typing import Type
 
-from nautilus_trader.quant.contracts.models import (
-    SUPPORTED_TIMEFRAMES,
-    ArchetypeStrategyConfig,
-    ExecAlgorithm,
-    ExecutionSpec,
-    PlanItemContract,
-    StrategyArchetypeId,
-)
-from nautilus_trader.quant.strategies.alpha_swing_execution import (
-    AlphaSwingExecutionConfig,
-    AlphaSwingExecutionStrategy,
-)
-from nautilus_trader.quant.strategies.base import (
-    BaseArchetypeStrategy,
-    BaseArchetypeStrategyConfig,
-)
-from nautilus_trader.quant.strategies.mean_reversion import (
-    MeanReversionConfig,
-    MeanReversionStrategy,
-)
-from nautilus_trader.quant.strategies.trend_momentum import (
-    TrendMomentumConfig,
-    TrendMomentumStrategy,
-)
-from nautilus_trader.quant.strategies.volatility_breakout import (
-    VolatilityBreakoutConfig,
-    VolatilityBreakoutStrategy,
-)
+from nautilus_trader.quant.contracts.models import SUPPORTED_TIMEFRAMES
+from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
+from nautilus_trader.quant.contracts.models import ExecAlgorithm
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import StrategyArchetypeId
+from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionConfig
+from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionStrategy
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
+from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
+from nautilus_trader.quant.strategies.mean_reversion import MeanReversionConfig
+from nautilus_trader.quant.strategies.mean_reversion import MeanReversionStrategy
+from nautilus_trader.quant.strategies.trend_momentum import TrendMomentumConfig
+from nautilus_trader.quant.strategies.trend_momentum import TrendMomentumStrategy
+from nautilus_trader.quant.strategies.volatility_breakout import VolatilityBreakoutConfig
+from nautilus_trader.quant.strategies.volatility_breakout import VolatilityBreakoutStrategy
+
 
 ALLOWED_BAR_TIMEFRAMES = SUPPORTED_TIMEFRAMES
 MIN_LOOKBACK_WINDOW = 5
@@ -230,34 +224,20 @@ def list_strategy_archetype_schemas() -> List[Dict[str, Any]]:
 
 def create_strategy_config_from_contract(
     plan_item: PlanItemContract,
-    use_limit_orders: bool = True,
-    submit_protective_stop: bool = True,
-    execution_delay_bars: int = 0,
+    options: StrategyContractBuildOptions | None = None,
 ) -> BaseArchetypeStrategyConfig:
     """Creates a concrete `StrategyConfig` instance from a locked `PlanItemContract`."""
     descriptor = get_archetype_descriptor(plan_item.strategy_config.archetype_id)
-    return descriptor.config_cls.from_plan_item(
-        plan_item=plan_item,
-        use_limit_orders=use_limit_orders,
-        submit_protective_stop=submit_protective_stop,
-        execution_delay_bars=execution_delay_bars,
-    )
+    return descriptor.config_cls.from_plan_item(plan_item=plan_item, options=options)
 
 
 def instantiate_strategy_from_contract(
     plan_item: PlanItemContract,
-    use_limit_orders: bool = True,
-    submit_protective_stop: bool = True,
-    execution_delay_bars: int = 0,
+    options: StrategyContractBuildOptions | None = None,
 ) -> BaseArchetypeStrategy:
     """Instantiates the exact pre-audited `Strategy` bound to `plan_item` (1:1 isomorphic)."""
     descriptor = get_archetype_descriptor(plan_item.strategy_config.archetype_id)
-    config = descriptor.config_cls.from_plan_item(
-        plan_item=plan_item,
-        use_limit_orders=use_limit_orders,
-        submit_protective_stop=submit_protective_stop,
-        execution_delay_bars=execution_delay_bars,
-    )
+    config = descriptor.config_cls.from_plan_item(plan_item=plan_item, options=options)
     return descriptor.strategy_cls(config)
 
 
