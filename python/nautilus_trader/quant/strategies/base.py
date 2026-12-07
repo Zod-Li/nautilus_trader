@@ -1508,8 +1508,8 @@ class BaseArchetypeStrategy(Strategy):
             "archetype_id": self._archetype_config.ARCHETYPE_ID.value,
         }
         gov_plan_id, gov_item_id = self._governance.lookup_plan_ids(self._symbol_from_instrument_id(spec.instrument_id))
-        active_item_id = gov_item_id or getattr(self._archetype_config, "_plan_item_id", None)
-        active_plan_id = gov_plan_id or getattr(self._archetype_config, "_plan_id", None)
+        active_item_id = gov_item_id or getattr(self._archetype_config, "_plan_item_id", None) or getattr(self, "_plan_item_id", None)
+        active_plan_id = gov_plan_id or getattr(self._archetype_config, "_plan_id", None) or getattr(self, "_plan_id", None)
         if active_item_id:
             stop_params["item_id"] = str(active_item_id)
         if active_plan_id:
@@ -1613,6 +1613,11 @@ class BaseArchetypeStrategy(Strategy):
         if inst_key == str(self._archetype_config.instrument_id):
             self._tracked_signed_qty_by_inst.pop(inst_key, None)
             self._entry_filled_qty = 0.0
+
+    def sync_trailing_stop_price(self, price: float | None) -> None:
+        """`ProtectiveStopHostPort`: synchronize strategy-held trailing stop from confirmed or hydrated stop."""
+        if price is not None and price > 0.0:
+            self._trailing_stop_price = float(price)
 
     def _sync_trailing_from_confirmed_stop(self) -> None:
         conf_px = self._stop_manager.confirmed_stop_price
@@ -3675,17 +3680,9 @@ class BaseArchetypeStrategy(Strategy):
         ):
             return True
         order_obj = self._submitted_orders_by_cid.get(cid)
-        if self._is_trader_registered():
-            try:
-                cached = self.cache.order(
-                    getattr(order_obj, "client_order_id", cid)
-                    if order_obj is not None
-                    else cid
-                )
-                if cached is not None:
-                    order_obj = cached
-            except (AttributeError, KeyError, RuntimeError) as exc:
-                logger.debug("Order status cache lookup skipped (%s): %s", cid, exc)
+        cached = self._lookup_order_in_cache(order_obj if order_obj is not None else cid)
+        if cached is not None:
+            order_obj = cached
         if order_obj is not None:
             status_str = self._normalized_order_status(order_obj)
             if status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):

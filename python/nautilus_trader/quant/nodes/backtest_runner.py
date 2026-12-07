@@ -1236,7 +1236,7 @@ class IsomorphicBacktestRunner:
                 telemetry_actor._cached_cache = None
                 telemetry_actor._cached_clock = None
                 telemetry_actor._cancel_symbol_entries_callback = None
-                telemetry_actor._plan_gate_backend = None
+                telemetry_actor.attach_plan_gate_backend(None)
                 telemetry_actor._plan_repo = None
                 if (
                     hasattr(telemetry_actor, "_oco_monitor")

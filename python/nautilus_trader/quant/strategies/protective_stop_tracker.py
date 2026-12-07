@@ -323,16 +323,17 @@ class ProtectiveStopRegistry:
             if self._primary_qty <= 0.0:
                 self._primary_qty = float(qty_dec)
 
-    def _hydrate_stop_from_live_order(self, order: object, cid: str, inst_key: str) -> None:
+    def _hydrate_stop_from_live_order(self, order: object, cid: str, inst_key: str, host: _m.ProtectiveStopHostPort) -> None:
         self._orders[cid] = order
         inst_cids = self._active_by_inst.setdefault(inst_key, [])
         if cid not in inst_cids:
             inst_cids.append(cid)
         trig_px = _m.extract_price_float(getattr(order, "trigger_price", None))
         if trig_px > 0.0:
+            disp = _m.stop_disposition_from_side(Decimal(0), host.plan_side())
             self._prices[cid] = trig_px
-            if (self._confirmed_px or 0.0) <= 0.0:
-                self._confirmed_px = trig_px
+            self._confirmed_px = _m.tighten_stop_price(self._confirmed_px or 0.0, trig_px, disp)
+            host.sync_trailing_stop_price(_m.tighten_stop_price(host.current_trailing_stop_price() or 0.0, trig_px, disp))
         self._hydrate_stop_qty(order, cid)
         self._primary_cid = self._primary_cid or cid
 
@@ -346,7 +347,7 @@ class ProtectiveStopRegistry:
             if self.is_protective_stop_order(order, host, active_set):
                 seen.add(cid)
                 result.append(order)
-                self._hydrate_stop_from_live_order(order, cid, inst_key)
+                self._hydrate_stop_from_live_order(order, cid, inst_key, host)
         return result, seen
 
     def _resolve_fallback_stop(self, cid: str, has_live: bool, host: _m.ProtectiveStopHostPort) -> object | None:
@@ -354,9 +355,10 @@ class ProtectiveStopRegistry:
             return None
         cached = host.lookup_order(self._orders.get(cid) or cid)
         order_obj = cached if cached is not None else self._orders.get(cid)
-        if order_obj is None or _m.normalize_order_status(order_obj) in _TERMINAL_STATUSES:
+        status_str = _m.normalize_order_status(order_obj) if order_obj is not None else ""
+        if order_obj is None or status_str in _TERMINAL_STATUSES:
             return None
-        return None if (cached is not None and has_live) else order_obj
+        return None if (cached is not None and has_live and status_str != "INITIALIZED") else order_obj
 
     def collect_open_stops(self, instrument_id: InstrumentId, host: _m.ProtectiveStopHostPort) -> tuple[object, ...]:
         inst_key = str(instrument_id)
@@ -454,9 +456,7 @@ class ProtectiveStopRegistry:
         cached = (host.lookup_order(order) if order is not None else None) or host.lookup_order(cid)
         return cached is not None and not bool(getattr(cached, "is_closed", True))
 
-    def register_deferred_group(
-        self, *, target_inst: InstrumentId, still_open_cids: Sequence[str], target_qty: Decimal, target_stop_px: float, parent_entry_cid: str
-    ) -> str:
+    def register_deferred_group(self, *, target_inst: InstrumentId, still_open_cids: Sequence[str], target_qty: Decimal, target_stop_px: float, parent_entry_cid: str) -> str:
         inst_key = str(target_inst)
         prior = self._def_groups.pop(inst_key, None)
         if prior is not None:
