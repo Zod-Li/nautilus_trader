@@ -25,7 +25,6 @@ from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequ
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateSyncConfig
 from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
-from nautilus_trader.quant.governance.plan_gate_backend import _AsyncPlanGateDbWorker
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -82,7 +81,6 @@ __all__ = [
     "ReentryPolicy",
     "ReleaseReservationRequest",
     "TaggedAsyncPgTask",
-    "_AsyncPlanGateDbWorker",
     "build_arrival_context_from_cache",
     "capture_top_of_book",
 ]
