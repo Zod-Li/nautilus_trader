@@ -173,7 +173,7 @@ class BaseArchetypeStrategy(Strategy):
             entry_dispatcher=self._entry_dispatcher, ratchet=self._ratchet,
             feature_window=self._feature_window, stop_host=self,
         ), OrderEventRouterHooks(
-            should_submit_protective_stop=self._should_submit_protective_stop,
+            should_submit_protective_stop=self.should_submit_protective_stop,
             is_forced_exit_urgency=lambda: bool(self._thesis_invalidated or self._exit_only_mode),
             reentry_policy=self.reentry_lifecycle_policy, enter_exit_only_mode=self.enter_exit_only_mode,
             clear_pending_thesis_exit=lambda: setattr(self, "_pending_thesis_exit", False),
@@ -240,22 +240,6 @@ class BaseArchetypeStrategy(Strategy):
     @property
     def _last_bar_ts_ns(self) -> int:
         return self._feature_window.last_bar_ts_ns
-
-    @property
-    def _last_exec_bar_ts_ns(self) -> int:
-        return self._feature_window.last_exec_bar_ts_ns
-
-    @property
-    def _last_exec_close(self) -> float:
-        return self._feature_window.last_exec_close
-
-    @property
-    def _last_exec_high(self) -> float:
-        return self._feature_window.last_exec_high
-
-    @property
-    def _last_exec_low(self) -> float:
-        return self._feature_window.last_exec_low
 
     @property
     def exit_only_mode(self) -> bool:
@@ -407,15 +391,6 @@ class BaseArchetypeStrategy(Strategy):
     def _registered_owner_cache(self) -> Any | None:
         return self._transport.registered_owner_cache()
 
-    def _resolve_tick_size(self, instrument_id: InstrumentId | None = None) -> Decimal:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        ref_px = (
-            self._risk_envelope.reference_price
-            if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal(0)
-            else (Decimal(f"{self._closes[-1]:.6f}") if self._closes else Decimal("1.00"))
-        )
-        return resolve_tick_size_from_cache(self._owner_cache(), target_inst, ref_px)
-
     def _resolve_entry_stop_price(
         self,
         reference_price: float,
@@ -439,7 +414,7 @@ class BaseArchetypeStrategy(Strategy):
         )
 
     def _write_safe_exit_cache_flag(self, norm_sym: str, payload: bytes) -> None:
-        if not self._is_owner_thread() or not self._is_trader_registered():
+        if not self._is_owner_thread() or not self.is_trader_registered():
             return
         try:
             cache_obj = self.cache
@@ -549,7 +524,7 @@ class BaseArchetypeStrategy(Strategy):
         ref_px = float(request.reference_price)
         if ref_px <= 0.0 and self._closes:
             ref_px = float(self._closes[-1])
-        qty_obj = self._format_quantity(abs(float(request.quantity)), request.instrument_id)
+        qty_obj = self.format_quantity(abs(float(request.quantity)), request.instrument_id)
         plan_id, item_id = self._resolve_active_plan_ids(request.instrument_id)
         exec_params = {"intent": "EXIT", "reduce_only": "true", "reference_price": f"{ref_px:.6f}", "exit_reason": reason_tag, "archetype_id": self._archetype_config.ARCHETYPE_ID.value}
         if item_id:
@@ -638,11 +613,20 @@ class BaseArchetypeStrategy(Strategy):
 
     def should_submit_protective_stop(self) -> bool:
         """`ProtectiveStopHostPort`: return True when automatic stop submission is enabled."""
-        return self._should_submit_protective_stop()
+        if bool(getattr(self._archetype_config, "submit_protective_stop", False)):
+            return True
+        if self._is_owner_thread():
+            try:
+                cfg_obj = getattr(self, "config", None)
+                if cfg_obj is not None and bool(getattr(cfg_obj, "submit_protective_stop", False)):
+                    return True
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Config submit_protective_stop check skipped: %s", exc)
+        return False
 
     def is_trader_registered(self) -> bool:
         """`ProtectiveStopHostPort`: return True when bound to a live/backtest Trader."""
-        return self._is_trader_registered()
+        return self._transport.is_trader_registered()
 
     def post_warmup_bar_seq(self) -> int:
         """`ProtectiveStopHostPort`: return monotonically increasing post-warmup bar sequence."""
@@ -656,13 +640,21 @@ class BaseArchetypeStrategy(Strategy):
         """`ProtectiveStopHostPort`: return unsigned current position quantity."""
         return self._event_router.current_position_qty(instrument_id)
 
-    def resolve_tick_size(self, instrument_id: InstrumentId) -> Decimal:
+    def resolve_tick_size(self, instrument_id: InstrumentId | None = None) -> Decimal:
         """`ProtectiveStopHostPort`: return minimum price increment for `instrument_id`."""
-        return self._resolve_tick_size(instrument_id)
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        ref_px = (
+            self._risk_envelope.reference_price
+            if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal(0)
+            else (Decimal(f"{self._closes[-1]:.6f}") if self._closes else Decimal("1.00"))
+        )
+        return resolve_tick_size_from_cache(self._owner_cache(), target_inst, ref_px)
 
-    def resolve_latest_market_price(self, instrument_id: InstrumentId) -> float:
+    def resolve_latest_market_price(self, instrument_id: InstrumentId | None = None) -> float:
         """`ProtectiveStopHostPort`: return freshest observed quote/bar market price."""
-        return self._resolve_latest_market_price(instrument_id)
+        return self._entry_dispatcher.resolve_latest_market_price(
+            instrument_id or self._archetype_config.instrument_id
+        )
 
     def latest_bar_close_price(self) -> float:
         """`ProtectiveStopHostPort`: return latest recorded primary bar close price."""
@@ -688,16 +680,16 @@ class BaseArchetypeStrategy(Strategy):
         """`ProtectiveStopHostPort`: tighten `fill_px` only against strictly fresh live QuoteTick."""
         is_primary = instrument_id == self._archetype_config.instrument_id
         primary_bts = (self._archetype_config.bar_type, getattr(self._archetype_config, "execution_bar_type", None)) if is_primary else ()
-        fallback_ts = max(int(self._last_exec_bar_ts_ns or 0), int(self._last_bar_ts_ns or 0)) if is_primary else 0
+        fallback_ts = max(int(self._feature_window.last_exec_bar_ts_ns or 0), int(self._last_bar_ts_ns or 0)) if is_primary else 0
         ctx = QuoteBreachContext(fill_px=fill_px, fill_ts_ns=fill_ts_ns, side=side, fallback_bar_ts_ns=fallback_ts)
         return check_fresh_quote_breach_from_cache(self._registered_owner_cache(), instrument_id, ctx, primary_bts)
 
-    def format_price(self, raw_price: float, instrument_id: InstrumentId) -> Price:
+    def format_price(self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None) -> Price:
         """`ProtectiveStopHostPort`: format price to instrument precision & Rule 612."""
         target_inst = instrument_id or self._archetype_config.instrument_id
         return format_price_from_cache(self._owner_cache(), max(0.0, float(raw_price)), target_inst)
 
-    def format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId) -> Quantity:
+    def format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None) -> Quantity:
         """`ProtectiveStopHostPort`: format quantity to instrument lot precision."""
         target_inst = instrument_id or self._archetype_config.instrument_id
         return format_quantity_from_cache(self._owner_cache(), raw_qty, target_inst)
@@ -811,7 +803,7 @@ class BaseArchetypeStrategy(Strategy):
         """`ChandelierRatchetHostPort` / `EntryHostPort`: return active stop-ratchet configuration."""
         cfg = self._archetype_config.stop_ratchet
         eff_env = self._risk_envelope or cfg.plan_risk_envelope
-        eff_pol = StrategyProtectiveStopPolicy.REQUIRED if self._should_submit_protective_stop() else StrategyProtectiveStopPolicy.DISABLED
+        eff_pol = StrategyProtectiveStopPolicy.REQUIRED if self.should_submit_protective_stop() else StrategyProtectiveStopPolicy.DISABLED
         if eff_env is cfg.plan_risk_envelope and eff_pol == cfg.stop_policy and self._reentry_lifecycle_policy == cfg.reentry_policy:
             return cfg
         return replace(cfg, plan_risk_envelope=eff_env, stop_policy=eff_pol, reentry_policy=self._reentry_lifecycle_policy)
@@ -876,7 +868,7 @@ class BaseArchetypeStrategy(Strategy):
         orders: list[object] = []
         for order in self.list_open_and_inflight_orders(instrument_id):
             cid = str(getattr(order, "client_order_id", "") or "")
-            if self._is_order_denied_or_rejected(cid) or bool(getattr(order, "is_reduce_only", False)) or self._is_protective_stop_order(order):
+            if self._is_order_denied_or_rejected(cid) or bool(getattr(order, "is_reduce_only", False)) or self._stop_manager.is_protective_stop_order(order):
                 continue
             orders.append(order)
         return tuple(orders)
@@ -922,8 +914,8 @@ class BaseArchetypeStrategy(Strategy):
     def submit_limit_entry(self, order_spec: LimitEntryBuildSpec) -> EntrySubmitOutcome:
         """`EntryHostPort`: construct and submit a collared DAY limit entry order."""
         init_pos = abs(self._open_position_signed_qty(order_spec.instrument_id))
-        qty_obj = self._format_quantity(order_spec.quantity, order_spec.instrument_id)
-        limit_px_obj = self._format_price(order_spec.limit_price, order_spec.instrument_id)
+        qty_obj = self.format_quantity(order_spec.quantity, order_spec.instrument_id)
+        limit_px_obj = self.format_price(order_spec.limit_price, order_spec.instrument_id)
         order = self._transport.get_order_factory().limit(
             instrument_id=order_spec.instrument_id,
             order_side=order_spec.order_side,
@@ -990,21 +982,6 @@ class BaseArchetypeStrategy(Strategy):
             dist = compute_fallback_stop_distance(raw_stop_distance, bounds[0], bounds[1], max(0.0, atr_mult * daily_atr))
         return compute_bounded_entry_stop_price(eff_ref, dist, side, bounds)
 
-    def _should_submit_protective_stop(self) -> bool:
-        if bool(getattr(self._archetype_config, "submit_protective_stop", False)):
-            return True
-        if self._is_owner_thread():
-            try:
-                cfg_obj = getattr(self, "config", None)
-                if cfg_obj is not None and bool(getattr(cfg_obj, "submit_protective_stop", False)):
-                    return True
-            except (AttributeError, RuntimeError, TypeError) as exc:
-                logger.debug("Config submit_protective_stop check skipped: %s", exc)
-        return False
-
-    def _is_trader_registered(self) -> bool:
-        return self._transport.is_trader_registered()
-
     def _distinct_execution_bar_type(self) -> BarType | None:
         exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
         return exec_bar_type if exec_bar_type is not None and exec_bar_type != self._archetype_config.bar_type else None
@@ -1022,7 +999,7 @@ class BaseArchetypeStrategy(Strategy):
         try:
             self.subscribe_quotes(self.instrument_id)
         except Exception as exc:
-            if self._is_trader_registered():
+            if self.is_trader_registered():
                 logger.warning("Failed to subscribe_quotes on_start for %s: %s", self.instrument_id, exc)
             else:
                 logger.debug("Skipping subscribe_quotes on_start for %s (unattached harness): %s", self.instrument_id, exc)
@@ -1284,9 +1261,6 @@ class BaseArchetypeStrategy(Strategy):
         if exec_bar_type is not None and bar.bar_type == exec_bar_type:
             self._handle_execution_bar(bar)
 
-    def _has_explicit_plan_atr(self) -> bool:
-        return self._feature_window.has_explicit_plan_atr()
-
     def _flush_delayed_orders(self, current_bar: Bar) -> None:
         if self._in_warmup:
             return
@@ -1316,18 +1290,6 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id or self._archetype_config.instrument_id
         )
 
-    def _format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None) -> Quantity:
-        return format_quantity_from_cache(self._owner_cache(), raw_qty, instrument_id or self._archetype_config.instrument_id)
-
-    def _format_price(self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None) -> Price:
-        return format_price_from_cache(self._owner_cache(), raw_price, instrument_id or self._archetype_config.instrument_id)
-
-    def _is_protective_stop_order(
-        self, order: Any, active_set: set[str] | None = None
-    ) -> bool:
-        _ = active_set
-        return self._stop_manager.is_protective_stop_order(order)
-
     def _get_open_protective_stop_orders(
         self, instrument_id: InstrumentId | None = None
     ) -> List[Any]:
@@ -1352,13 +1314,6 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_order_updated(self, event: Any) -> None:
         self._event_router.on_order_updated(event)
-
-    def _resolve_latest_market_price(
-        self, instrument_id: InstrumentId | None = None
-    ) -> float:
-        return self._entry_dispatcher.resolve_latest_market_price(
-            instrument_id or self._archetype_config.instrument_id
-        )
 
     def on_order_modify_rejected(self, event: Any) -> None:
         self._event_router.on_order_modify_rejected(event)
