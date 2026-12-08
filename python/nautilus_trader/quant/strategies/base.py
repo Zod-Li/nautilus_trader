@@ -4,11 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-import threading
-import time
 from dataclasses import replace
-from datetime import UTC
-from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from typing import Callable
@@ -17,7 +13,6 @@ from typing import List
 from typing import Mapping
 from typing import Sequence
 from typing import Tuple
-from zoneinfo import ZoneInfo
 
 from nautilus_trader.common import OrderFactory
 from nautilus_trader.model import Bar
@@ -85,6 +80,8 @@ from nautilus_trader.quant.strategies.entry_models import InstrumentScope
 from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
 from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
 from nautilus_trader.quant.strategies.entry_models import format_entry_stop_price
+from nautilus_trader.quant.strategies.order_transport import OrderTransportCallbacks
+from nautilus_trader.quant.strategies.order_transport import StrategyOrderTransport
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
 from nautilus_trader.quant.strategies.protective_stop_models import FillCompleteness
@@ -142,8 +139,6 @@ from nautilus_trader.trading import Strategy
 logger = logging.getLogger(__name__)
 
 
-_NY_TZ = ZoneInfo("America/New_York")
-_MIN_VALID_EPOCH_NS = 100_000_000_000_000_000
 _HALT_ACTION_NAMES = frozenset({
     "HALT", "HALTED", "PAUSE", "PAUSED", "SUSPEND", "SUSPENDED",
     "NOT_AVAILABLE_FOR_TRADING", "NOT_AVAILABLE", "TRADING_HALT", "CLOSE", "CLOSED",
@@ -152,11 +147,6 @@ _RESUME_ACTION_NAMES = frozenset({"TRADING", "OPEN", "RESUME", "RESUMED", "NORMA
 _HALT_ACTION_INTS = frozenset({8, 9, 10, 12, 15})
 _RESUME_ACTION_INT = 7
 _TERMINAL_FAILURE_STATUSES = frozenset({"CANCELED", "EXPIRED", "DENIED", "REJECTED"})
-
-
-def _epoch_ns_to_ny_datetime(ts_ns: int) -> datetime:
-    dt_utc = datetime.fromtimestamp(ts_ns / 1_000_000_000.0, tz=UTC) if ts_ns > _MIN_VALID_EPOCH_NS else datetime.now(UTC)
-    return dt_utc.astimezone(_NY_TZ)
 
 
 def _parse_action_name_and_int(raw_action: Any) -> tuple[str, int | None]:
@@ -200,7 +190,6 @@ class BaseArchetypeStrategy(Strategy):
 
     def __init__(self, config: BaseArchetypeStrategyConfig) -> None:
         super().__init__(config)
-        self._owner_thread_id: int = threading.get_ident()
         self._archetype_config = config
         self._risk_envelope: PlanRiskEnvelope | None = config.stop_ratchet.plan_risk_envelope
         self._feature_window = BarFeatureWindow(config.entry_policy, config.stop_ratchet)
@@ -219,8 +208,6 @@ class BaseArchetypeStrategy(Strategy):
         self._submitted_orders_audit: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._cancel_tracker = SafeCancelOrderTracker(on_cancel_failure=self._on_cancel_failure_freeze)
         self._canceled_order_ids_audit: List[str] = self._cancel_tracker.terminal_canceled_audit
-        self._audit_trail: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._decision_traces: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._managed_client_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._filled_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_fill_keys: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
@@ -230,9 +217,6 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_reentrant_orders: List[Any] = []
         self._pending_reentrant_cancels: List[Any] = []
         self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
-        self._cached_order_factory: OrderFactory | None = None
-        self._cached_clock: Any | None = None
-        self._cached_trader_registered, self._standalone_order_seq = False, 0
         self._denied_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._rejected_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
@@ -251,6 +235,11 @@ class BaseArchetypeStrategy(Strategy):
             governance=self._governance,
             feature_window=self._feature_window,
         )
+        self._transport = StrategyOrderTransport(self, OrderTransportCallbacks(
+            on_cancel_failure_freeze=self._on_cancel_failure_freeze, on_order_canceled=self.on_order_canceled,
+            is_tracked_stop=self._stop_manager.is_tracked_stop, lookup_tracked_stop_order=self._stop_manager.registry.stop_order_for,
+            before_cross_thread_flush=self._before_cross_thread_flush, symbol_resolver=self._symbol_from_instrument_id,
+        ))
         if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
             self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
         self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
@@ -266,10 +255,12 @@ class BaseArchetypeStrategy(Strategy):
             return event.get(key, default)
         return getattr(event, key, default)
 
+    def _before_cross_thread_flush(self) -> None:
+        if self._thesis_invalidated or self._safe_exit_machine.has_any_active:
+            self._governance.begin_safe_exit(self._symbol_from_instrument_id())
+
     def _is_owner_thread(self) -> bool:
-        return threading.get_ident() == getattr(
-            self, "_owner_thread_id", threading.get_ident()
-        )
+        return self._transport.is_owner_thread()
 
     @property
     def archetype_config(self) -> BaseArchetypeStrategyConfig:
@@ -436,53 +427,8 @@ class BaseArchetypeStrategy(Strategy):
             if cid in self._submitted_orders_by_cid
         ]
 
-    def _sync_engine_handles(self) -> None:
-        if not self._is_owner_thread():
-            return
-        try:
-            if getattr(self, "trader_id", None) is not None:
-                self._cached_trader_registered = True
-        except (AttributeError, RuntimeError) as exc:
-            logger.debug("Skipping trader_id handle sync: %s", exc)
-        try:
-            of = getattr(self, "order_factory", None)
-            if of is not None and self._cached_order_factory is None:
-                self._cached_order_factory = of
-        except (AttributeError, RuntimeError) as exc:
-            logger.debug("Skipping order_factory handle sync: %s", exc)
-        try:
-            clk = getattr(self, "clock", None)
-            if clk is not None:
-                self._cached_clock = clk
-        except (AttributeError, RuntimeError) as exc:
-            logger.debug("Skipping clock handle sync: %s", exc)
-        try:
-            import asyncio
-
-            self._owner_loop = asyncio.get_running_loop()
-        except RuntimeError as exc:
-            logger.debug("No running event loop during handle sync: %s", exc)
-
     def _get_order_factory(self) -> OrderFactory:
-        if self._cached_order_factory is not None:
-            return self._cached_order_factory
-        if self._is_owner_thread():
-            try:
-                of = self.order_factory
-                if of is not None:
-                    self._cached_order_factory = of
-                    try:
-                        clk = getattr(self, "clock", None)
-                        if clk is not None:
-                            self._cached_clock = clk
-                    except (AttributeError, RuntimeError) as exc:
-                        logger.debug("Skipping clock cache during factory lookup: %s", exc)
-                    return of
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug("Order factory handle lookup failed: %s", exc)
-        return self.order_factory
-
-    _resolve_order_factory = _get_order_factory
+        return self._transport.get_order_factory()
 
     def _drain_reentrant_after_submit(self) -> None:
         if self._pending_reentrant_cancels:
@@ -508,7 +454,7 @@ class BaseArchetypeStrategy(Strategy):
         if self._in_cancel_order_call or self._in_submit_order_call:
             self._pending_reentrant_orders.append(order)
             return
-        self._sync_engine_handles()
+        self._transport.sync_engine_handles()
         prev_in_submit, self._in_submit_order_call = self._in_submit_order_call, True
         try:
             self.submit_order(order)
@@ -572,14 +518,7 @@ class BaseArchetypeStrategy(Strategy):
         return reg if isinstance(reg, OrderTcaContextRegistry) else None
 
     def _capture_clock_ns(self) -> int:
-        if self._is_owner_thread():
-            try:
-                clk = getattr(self, "clock", None) or self._cached_clock
-                if clk is not None and hasattr(clk, "timestamp_ns"):
-                    return int(clk.timestamp_ns() or 0)
-            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                logger.debug("Clock timestamp capture skipped: %s", exc)
-        return 0
+        return self._transport.capture_clock_ns()
 
     def _resolve_execution_spec(self) -> ExecutionSpec:
         env = self._risk_envelope or self._archetype_config.stop_ratchet.plan_risk_envelope
@@ -602,15 +541,10 @@ class BaseArchetypeStrategy(Strategy):
         return str(target_inst).strip().upper().split(".", 1)[0]
 
     def _owner_cache(self) -> Any | None:
-        if not self._is_owner_thread():
-            return None
-        try:
-            return getattr(self, "cache", None)
-        except RuntimeError:
-            return None
+        return self._transport.owner_cache()
 
     def _registered_owner_cache(self) -> Any | None:
-        return self._owner_cache() if self._is_trader_registered() else None
+        return self._transport.registered_owner_cache()
 
     def _resolve_tick_size(self, instrument_id: InstrumentId | None = None) -> Decimal:
         target_inst = instrument_id or self._archetype_config.instrument_id
@@ -667,16 +601,6 @@ class BaseArchetypeStrategy(Strategy):
     ) -> Decimal | None:
         return clear_crossed_take_profit(side, stop_price, take_profit_price)
 
-    def _resolve_timer_clock(self) -> Any | None:
-        clock_obj: Any | None = None
-        try:
-            clock_obj = getattr(self, "clock", None)
-        except Exception:
-            clock_obj = None
-        if clock_obj is None:
-            clock_obj = self._cached_clock
-        return clock_obj
-
     def open_position_signed_qty(self, instrument_id: InstrumentId | None = None) -> Decimal:
         """`SafeExitHostPort`: return signed open position quantity in cache or ledger."""
         return self._open_position_signed_qty(instrument_id)
@@ -693,15 +617,15 @@ class BaseArchetypeStrategy(Strategy):
 
     def bind_owner_thread(self, thread_id: int | None = None) -> None:
         """Bind strategy owner thread identifier to current or explicit thread ID."""
-        self._owner_thread_id = threading.get_ident() if thread_id is None else int(thread_id)
+        self._transport.bind_owner_thread(thread_id)
 
     def is_owner_thread(self) -> bool:
         """Return True when called on the bound strategy owner thread."""
-        return self._is_owner_thread()
+        return self._transport.is_owner_thread()
 
     def owner_loop(self) -> Any | None:
         """Return cached asyncio event loop captured during `on_start`, if any."""
-        return getattr(self, "_owner_loop", None)
+        return self._transport.owner_loop()
 
     def flush_cross_thread_orders(self) -> None:
         """Flush queued cross-thread submit and cancel commands on the owner thread."""
@@ -726,8 +650,7 @@ class BaseArchetypeStrategy(Strategy):
     def release_runtime_handles(self) -> None:
         """Release external actor, order-factory, clock, and warmup-loader references on teardown."""
         self.bind_telemetry_actor(None)
-        self._cached_order_factory = None
-        self._cached_clock = None
+        self._transport.release_runtime_handles()
         self._warmup_loader = None
 
     def lookup_order_status(self, cid: str) -> tuple[str, Decimal]:
@@ -829,23 +752,13 @@ class BaseArchetypeStrategy(Strategy):
 
     def schedule_ttl_timer(self, alert_name: str, delay_ns: int, callback: Callable[[object], None]) -> None:
         """`SafeExitHostPort`: register Safe-Exit TTL timer on strategy clock."""
-        if not alert_name or not self._is_owner_thread():
+        if not alert_name:
             return
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
-            return
-        try:
-            now_ns = self._capture_clock_ns()
-            if now_ns <= 0:
-                now_ns = int(time.time() * 1_000_000_000)
-            self._cancel_named_timer(alert_name)
-            clock_obj.set_time_alert_ns(name=alert_name, alert_time_ns=now_ns + max(1, int(delay_ns)), callback=callback)
-        except Exception as exc:
-            logger.debug("Skipping safe-exit TTL timer registration: %s", exc)
+        self._transport.schedule_ttl_timer(alert_name, delay_ns, callback)
 
     def cancel_ttl_timer(self, alert_name: str) -> None:
         """`SafeExitHostPort`: cancel Safe-Exit TTL timer if present."""
-        self._cancel_named_timer(alert_name)
+        self._transport.cancel_named_timer(alert_name)
 
     def has_open_protective_stops(self, instrument_id: InstrumentId) -> bool:
         """`SafeExitHostPort`: return True when open protective stop orders exist."""
@@ -885,13 +798,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def current_clock_ns(self) -> int:
         """`ProtectiveStopHostPort`: return current engine clock timestamp in nanoseconds."""
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is None or not hasattr(clock_obj, "timestamp_ns"):
-            return 0
-        try:
-            return max(0, int(clock_obj.timestamp_ns() or 0))
-        except Exception:
-            return 0
+        return self._transport.current_clock_ns()
 
     def current_position_qty(self, instrument_id: InstrumentId) -> float:
         """`ProtectiveStopHostPort`: return unsigned current position quantity."""
@@ -1012,22 +919,13 @@ class BaseArchetypeStrategy(Strategy):
 
     def schedule_ack_timeout(self, timer_name: str, delay_secs: float, callback: Callable[[object], None]) -> None:
         """`ProtectiveStopHostPort`: schedule Broker-ACK modify timeout timer on strategy clock."""
-        if not timer_name or not self._is_owner_thread():
+        if not timer_name:
             return
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
-            return
-        try:
-            raw_now = clock_obj.timestamp_ns() if hasattr(clock_obj, "timestamp_ns") else None
-            now_ns = max(0, int(raw_now)) if raw_now is not None else int(time.time() * 1_000_000_000)
-            self._cancel_named_timer(timer_name)
-            clock_obj.set_time_alert_ns(name=timer_name, alert_time_ns=now_ns + max(1, int(float(delay_secs) * 1_000_000_000)), callback=callback)
-        except Exception as exc:
-            logger.debug("Skipping stop modify ACK timeout timer (%s): %s", timer_name, exc)
+        self._transport.schedule_ack_timeout(timer_name, delay_secs, callback)
 
     def cancel_ack_timeout(self, timer_name: str) -> None:
         """`ProtectiveStopHostPort`: cancel Broker-ACK modify timeout timer if present."""
-        self._cancel_named_timer(timer_name)
+        self._transport.cancel_named_timer(timer_name)
 
     def list_open_and_inflight_orders(self, instrument_id: InstrumentId) -> tuple[object, ...]:
         """`ProtectiveStopHostPort`: return non-canceled open and inflight orders from cache."""
@@ -1273,17 +1171,6 @@ class BaseArchetypeStrategy(Strategy):
             dist = compute_fallback_stop_distance(raw_stop_distance, bounds[0], bounds[1], max(0.0, atr_mult * daily_atr))
         return compute_bounded_entry_stop_price(eff_ref, dist, side, bounds)
 
-    def _cancel_named_timer(self, timer_name: str | None) -> None:
-        if not timer_name or not self._is_owner_thread():
-            return
-        clock_obj = self._resolve_timer_clock()
-        if clock_obj is None or not hasattr(clock_obj, "cancel_timer"):
-            return
-        try:
-            clock_obj.cancel_timer(timer_name)
-        except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-            logger.debug("Timer cancel skipped for %s: %s", timer_name, exc)
-
     def _should_submit_protective_stop(self) -> bool:
         if bool(getattr(self._archetype_config, "submit_protective_stop", False)):
             return True
@@ -1297,18 +1184,7 @@ class BaseArchetypeStrategy(Strategy):
         return False
 
     def _is_trader_registered(self) -> bool:
-        if not self._is_owner_thread():
-            return False
-        try:
-            if getattr(self, "trader_id", None) is not None:
-                self._cached_trader_registered = True
-                return True
-        except RuntimeError as exc:
-            if "already borrowed" in str(exc).lower():
-                return self._cached_trader_registered
-        except (AttributeError, TypeError) as exc:
-            logger.debug("Trader registration probe skipped: %s", exc)
-        return self._cached_trader_registered
+        return self._transport.is_trader_registered()
 
     def _distinct_execution_bar_type(self) -> BarType | None:
         exec_bar_type = getattr(self._archetype_config, "execution_bar_type", None)
@@ -1348,49 +1224,23 @@ class BaseArchetypeStrategy(Strategy):
     def _start_pending_thesis_exit_if_needed(self) -> None:
         if not (self._thesis_invalidated and self._pending_thesis_exit):
             return
-        if self._is_rth_open_ts():
+        if self._transport.is_rth_open_ts(fallback_ts_ns=self._last_bar_ts_ns):
             self._check_and_execute_pending_thesis_exit_at_price(0.0)
         else:
             self._schedule_rth_open_thesis_exit_timer()
 
     def on_start(self) -> None:
-        self._sync_engine_handles()
+        self._transport.sync_engine_handles()
         self._maybe_run_warmup_loader()
         if self._is_owner_thread():
             self._subscribe_market_data()
             self._ensure_protective_stop_coverage_on_start()
             self._start_pending_thesis_exit_if_needed()
 
-    def _is_rth_open_ts(self, ts_ns: int | None = None) -> bool:
-        resolved_ns = int(ts_ns or 0)
-        if resolved_ns <= 0 and self._is_owner_thread():
-            resolved_ns = self.current_clock_ns()
-        if resolved_ns <= 0:
-            resolved_ns = int(self._last_bar_ts_ns or 0)
-        ny_dt = _epoch_ns_to_ny_datetime(resolved_ns)
-        if ny_dt.weekday() >= 5:
-            return False
-        minutes_of_day = ny_dt.hour * 60 + ny_dt.minute
-        return (9 * 60 + 30) <= minutes_of_day < (16 * 60)
-
     def _schedule_rth_open_thesis_exit_timer(self) -> None:
-        if not self._is_owner_thread():
-            return
-        try:
-            clock_obj = self._resolve_timer_clock()
-            if clock_obj is None or not hasattr(clock_obj, "set_time_alert_ns"):
-                return
-            now_ns = int(clock_obj.timestamp_ns() or 0) if hasattr(clock_obj, "timestamp_ns") else 0
-            ny_now = _epoch_ns_to_ny_datetime(now_ns)
-            rth_open_ny = ny_now.replace(hour=9, minute=30, second=0, microsecond=0)
-            if ny_now >= rth_open_ny:
-                return
-            alert_ns = int(rth_open_ny.astimezone(UTC).timestamp() * 1_000_000_000)
-            alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
-            self._cancel_named_timer(alert_name)
-            clock_obj.set_time_alert_ns(name=alert_name, alert_time_ns=alert_ns, callback=self._on_rth_open_thesis_exit_timer)
-        except Exception as exc:
-            logger.debug("Skipping RTH open thesis exit timer registration: %s", exc)
+        self._transport.schedule_rth_open_timer(
+            f"thesis_exit_rth_open_{self._symbol_from_instrument_id()}", self._on_rth_open_thesis_exit_timer
+        )
 
     def _on_rth_open_thesis_exit_timer(self, _event: Any = None) -> None:
         if self._thesis_invalidated and self._pending_thesis_exit:
@@ -1430,8 +1280,7 @@ class BaseArchetypeStrategy(Strategy):
     def on_dispose(self) -> None:
         if not self._is_owner_thread():
             return
-        alert_name = f"thesis_exit_rth_open_{self._symbol_from_instrument_id(self._archetype_config.instrument_id)}"
-        self._cancel_named_timer(alert_name)
+        self._transport.cancel_named_timer(f"thesis_exit_rth_open_{self._symbol_from_instrument_id()}")
         self._safe_exit_machine.reset_all()
         self._stop_manager.reset_all()
         self.release_runtime_handles()
@@ -1440,7 +1289,7 @@ class BaseArchetypeStrategy(Strategy):
         if tick is None or self._in_warmup or not (self._thesis_invalidated and self._pending_thesis_exit):
             return
         tick_ts = int(getattr(tick, "ts_event", 0) or getattr(tick, "ts_init", 0) or 0)
-        if tick_ts == 0 or self._is_rth_open_ts(tick_ts):
+        if tick_ts == 0 or self._transport.is_rth_open_ts(tick_ts, fallback_ts_ns=self._last_bar_ts_ns):
             self._check_and_execute_pending_thesis_exit_at_price(quote_reference_price(tick))
 
     def _is_instrument_halted(
@@ -1626,7 +1475,7 @@ class BaseArchetypeStrategy(Strategy):
         self._entry_dispatcher.flush_delayed_orders(current_bar)
 
     def _record_primary_bar(self, bar: Bar) -> BarIngestionOutcome:
-        self._sync_engine_handles()
+        self._transport.sync_engine_handles()
         if not self._in_warmup and self._is_owner_thread():
             self._flush_cross_thread_orders()
         phase = BarFeedPhase.WARMUP if self._in_warmup else BarFeedPhase.LIVE
@@ -2291,14 +2140,14 @@ class BaseArchetypeStrategy(Strategy):
         """Apply incremental `nautilus_plan_gate_sync` cancel or stop-ratchet deltas on the owner thread."""
         if delta.symbol.strip().upper() != self._symbol_from_instrument_id():
             return
-        owner_loop = getattr(self, "_owner_loop", None)
+        owner_loop = self._transport.owner_loop()
         if not self._is_owner_thread() and owner_loop is not None and not owner_loop.is_closed():
             owner_loop.call_soon_threadsafe(self._apply_plan_sync_delta_on_owner_thread, delta)
             return
         self._apply_plan_sync_delta_on_owner_thread(delta)
 
     def _forward_thesis_exit_async(self, sym: str, call_fn: Callable[[], Any]) -> None:
-        owner_loop = getattr(self, "_owner_loop", None)
+        owner_loop = self._transport.owner_loop()
         if owner_loop is None or owner_loop.is_closed():
             return
         try:
