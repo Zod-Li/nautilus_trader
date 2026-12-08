@@ -185,6 +185,23 @@ class ProtectiveOcoMonitor:
         """Attach an optional observer notified on OCO coverage updates or missing alerts."""
         self._on_protective_event = callback
 
+    def on_async_pg_batch_failure(self, exc: Exception) -> None:
+        """Fail closed to `ENTRY_FREEZE` when the backing `AsyncPgWorker` batch write fails."""
+        self._notify_entry_freeze("POSTGRES_TELEMETRY", f"TELEMETRY_DB_WRITE_FAILED: {exc}")
+
+    def attach_store(self, store: ProtectiveOcoPgStore | None) -> None:
+        """Attach a `ProtectiveOcoPgStore` and hydrate active OCO rows when persistence is enabled."""
+        prev = self._store
+        if prev is not None and prev is not store:
+            prev.close()
+        self._store = store
+        if self._config.persistence is PersistenceMode.PERSIST and self._store is not None and self._store.dsn:
+            try:
+                self.refresh_coverage_from_db()
+            except Exception:
+                self._store = None
+                raise
+
     def _notify_entry_freeze(self, symbol: str, reason: str) -> None:
         primary = _resolve_callback(self._on_entry_freeze_callback)
         if primary is not None:
@@ -470,6 +487,33 @@ class ProtectiveOcoMonitor:
             logger.debug("OCO monitor cleanup in __del__ skipped: %s", exc)
 
 
+def build_protective_oco_monitor(
+    config: OcoMonitorConfig,
+    store_config: ProtectiveOcoStoreConfig | None = None,
+    on_entry_freeze_callback: Callable[[str, str], None] | None = None,
+    on_protective_event: Callable[[ProtectiveOrderCoverage, str], None] | None = None,
+) -> ProtectiveOcoMonitor:
+    """Construct a `ProtectiveOcoMonitor` with fail-closed `AsyncPgWorker` batch-failure wiring."""
+    monitor = ProtectiveOcoMonitor(
+        config=config,
+        store=None,
+        on_entry_freeze_callback=on_entry_freeze_callback,
+        on_protective_event=on_protective_event,
+    )
+    if config.persistence is PersistenceMode.PERSIST and store_config is not None:
+        store = build_protective_oco_store(
+            store_config,
+            on_batch_failure=monitor.on_async_pg_batch_failure,
+        )
+        try:
+            monitor.attach_store(store)
+        except Exception:
+            store.close()
+            monitor.clear_callbacks()
+            raise
+    return monitor
+
+
 __all__ = [
     "MissingOcoBreachRecord",
     "OcoCheckResult",
@@ -478,6 +522,7 @@ __all__ = [
     "ProtectiveOcoPgStore",
     "ProtectiveOcoStoreConfig",
     "ProtectiveOrderCoverage",
+    "build_protective_oco_monitor",
     "build_protective_oco_store",
     "pg_table_exists",
 ]

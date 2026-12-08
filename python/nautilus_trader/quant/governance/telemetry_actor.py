@@ -11,13 +11,11 @@ coverage via `ProtectiveOcoMonitor`.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import threading
 import types
 import weakref
-from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -68,7 +66,6 @@ from quant_kernel.contracts import is_sell_side
 from quant_kernel.contracts import resolve_database_dsn
 from quant_kernel.contracts import resolve_fee_policy
 
-from nautilus_trader.quant.contracts.execution_seams import DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
@@ -79,8 +76,6 @@ from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
 from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
-from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerCallbacks
-from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerConfig
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
@@ -89,6 +84,12 @@ from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionE
 from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.protective_oco_store import OcoCheckResult
+from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOcoPgStore
+from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOcoStoreConfig
+from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOrderCoverage
+from nautilus_trader.quant.governance.protective_oco_store import build_protective_oco_store
+from nautilus_trader.quant.governance.protective_oco_store import pg_table_exists
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -175,34 +176,6 @@ def _is_protective_stop_meta(meta: Dict[str, Any]) -> bool:
     return True
 
 
-@dataclass(frozen=True)
-class ProtectiveOrderCoverage:
-    """Tracked protective stop-loss / OCO coverage for a symbol."""
-
-    symbol: str
-    broker: str = "alpaca"
-    broker_order_id: str = ""
-    covered_qty: Decimal = Decimal(0)
-    stop_price: Decimal = Decimal(0)
-    take_profit_price: Decimal | None = None
-    status: str = "ACTIVE"
-    item_id: UUID | None = None
-
-
-@dataclass(frozen=True)
-class OcoCheckResult:
-    """Outcome of a `ProtectiveOcoMonitor` coverage verification."""
-
-    symbol: str
-    pos_qty: Decimal
-    covered_qty: Decimal
-    stop_price: Decimal
-    status: str
-    is_covered: bool
-    triggered_entry_freeze: bool
-    reason: str | None = None
-
-
 class ProtectiveOcoMonitor:
     """
     Monitors non-zero positions for protective stop-loss/OCO coverage.
@@ -251,18 +224,21 @@ class ProtectiveOcoMonitor:
         self._coverage_by_symbol: Dict[str, ProtectiveOrderCoverage] = {}
         self._protective_orders_by_id: Dict[str, ProtectiveOrderCoverage] = {}
         self._safe_exit_symbols: Set[str] = set()
-        self._async_writer: AsyncPgWorker | None = (
-            AsyncPgWorker(
-                AsyncPgWorkerConfig(
+        self._store: ProtectiveOcoPgStore | None = (
+            build_protective_oco_store(
+                ProtectiveOcoStoreConfig(
                     dsn=self._dsn,
-                    worker_name="nautilus-telemetry-async-db-writer",
+                    broker=self._broker,
+                    market=self._market,
                     connect_timeout_secs=self._connect_timeout_secs,
-                    max_retry_buffer=DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE,
                 ),
-                AsyncPgWorkerCallbacks(on_batch_failure=self._on_async_pg_batch_failure),
+                on_batch_failure=self._on_async_pg_batch_failure,
             )
             if self._persist_to_db
             else None
+        )
+        self._async_writer: AsyncPgWorker | None = (
+            self._store.worker if self._store is not None else None
         )
         if self._persist_to_db and self._dsn:
             self._hydrate_coverage_from_db()
@@ -363,16 +339,16 @@ class ProtectiveOcoMonitor:
         if self._async_writer is not None:
             self._async_writer.flush(timeout_secs=timeout_secs)
 
-    def close(self) -> None:
+    def clear_callbacks(self) -> None:
         self._on_entry_freeze_callback = None
+        self._on_protective_event = None
         self._entry_freeze_callbacks.clear()
-        writer = self._async_writer
+
+    def close(self) -> None:
+        self.clear_callbacks()
         self._async_writer = None
-        try:
-            if writer is not None:
-                writer.close()
-        except Exception as exc:
-            logger.warning("Closing OCO monitor async writer failed: %s", exc)
+        if self._store is not None:
+            self._store.close()
 
     def __del__(self) -> None:
         try:
@@ -384,80 +360,12 @@ class ProtectiveOcoMonitor:
         norm = _normalize_symbol(symbol)
         return self._positions_qty.get(norm, Decimal(0))
 
-    @staticmethod
-    def _table_exists(cur: Any, table_name: str) -> bool:
-        cur.execute("SELECT to_regclass(%s) AS reg", (f"public.{table_name}",))
-        row = cur.fetchone()
-        if isinstance(row, Mapping):
-            return row.get("reg") is not None
-        if isinstance(row, (tuple, list)) and row:
-            return row[0] is not None
-        return False
-
     def _hydrate_coverage_from_db(self) -> None:
-        if not self._persist_to_db or not self._dsn:
+        if not self._persist_to_db or not self._dsn or self._store is None:
             return
-        try:
-            conn = psycopg2.connect(
-                self._dsn,
-                cursor_factory=RealDictCursor,
-                connect_timeout=self._connect_timeout_secs,
-            )
-            try:
-                with conn.cursor() as cur:
-                    if not self._table_exists(cur, "protective_orders"):
-                        return
-                    cur.execute(
-                        """
-                        SELECT broker, symbol, item_id, broker_order_id,
-                               qty, stop_price, take_profit_price, status
-                        FROM protective_orders
-                        WHERE LOWER(broker) = LOWER(%s)
-                        """,
-                        (self._broker,),
-                    )
-                    rows = cur.fetchall() or []
-                    for row in rows:
-                        norm_sym = _normalize_symbol(str(row.get("symbol") or ""))
-                        if not norm_sym:
-                            continue
-                        raw_item_id = row.get("item_id")
-                        parsed_item_id: UUID | None = None
-                        if raw_item_id:
-                            try:
-                                parsed_item_id = (
-                                    raw_item_id
-                                    if isinstance(raw_item_id, UUID)
-                                    else UUID(str(raw_item_id))
-                                )
-                            except (TypeError, ValueError):
-                                parsed_item_id = None
-                        cov = ProtectiveOrderCoverage(
-                            symbol=norm_sym,
-                            broker=str(row.get("broker") or self._broker),
-                            broker_order_id=str(row.get("broker_order_id") or ""),
-                            covered_qty=_to_decimal(row.get("qty"), "0"),
-                            stop_price=_to_decimal(row.get("stop_price"), "0"),
-                            take_profit_price=(
-                                _to_decimal(row.get("take_profit_price"), "0")
-                                if row.get("take_profit_price") is not None
-                                else None
-                            ),
-                            status=str(row.get("status") or "MISSING").strip().upper(),
-                            item_id=parsed_item_id,
-                        )
-                        self._coverage_by_symbol[norm_sym] = cov
-                        if cov.broker_order_id:
-                            self._protective_orders_by_id[cov.broker_order_id] = cov
-            finally:
-                conn.close()
-        except Exception as exc:
-            logger.error(
-                "ProtectiveOcoMonitor failed to hydrate protective_orders on startup: %s",
-                exc,
-                exc_info=True,
-            )
-            raise
+        by_sym, by_id = self._store.hydrate_all()
+        self._coverage_by_symbol.update(by_sym)
+        self._protective_orders_by_id.update(by_id)
 
     def get_coverage(self, symbol: str) -> ProtectiveOrderCoverage | None:
         norm = _normalize_symbol(symbol)
@@ -475,70 +383,14 @@ class ProtectiveOcoMonitor:
     def refresh_symbol_coverage_from_db(
         self, symbol: str
     ) -> ProtectiveOrderCoverage | None:
-        norm_sym = _normalize_symbol(symbol)
-        if not norm_sym or not self._persist_to_db or not self._dsn:
+        if not self._persist_to_db or not self._dsn or self._store is None:
             return None
-        try:
-            timeout_secs = max(1, min(int(self._connect_timeout_secs), 2))
-            with contextlib.closing(
-                psycopg2.connect(
-                    self._dsn,
-                    cursor_factory=RealDictCursor,
-                    connect_timeout=timeout_secs,
-                    options="-c statement_timeout=1500",
-                )
-            ) as conn, conn.cursor() as cur:
-                if not self._table_exists(cur, "protective_orders"):
-                    return None
-                cur.execute(
-                    """
-                        SELECT broker, symbol, item_id, broker_order_id,
-                               qty, stop_price, take_profit_price, status
-                        FROM protective_orders
-                        WHERE LOWER(broker) = LOWER(%s) AND symbol = %s
-                        """,
-                    (self._broker, norm_sym),
-                )
-                row = cur.fetchone()
-                if not row:
-                    return None
-                raw_item_id = row.get("item_id")
-                parsed_item_id: UUID | None = None
-                if raw_item_id:
-                    try:
-                        parsed_item_id = (
-                            raw_item_id
-                            if isinstance(raw_item_id, UUID)
-                            else UUID(str(raw_item_id))
-                        )
-                    except (TypeError, ValueError):
-                        parsed_item_id = None
-                cov = ProtectiveOrderCoverage(
-                    symbol=norm_sym,
-                    broker=str(row.get("broker") or self._broker),
-                    broker_order_id=str(row.get("broker_order_id") or "").strip(),
-                    covered_qty=_to_decimal(row.get("qty"), "0"),
-                    stop_price=_to_decimal(row.get("stop_price"), "0"),
-                    take_profit_price=(
-                        _to_decimal(row.get("take_profit_price"), "0")
-                        if row.get("take_profit_price") is not None
-                        else None
-                    ),
-                    status=str(row.get("status") or "MISSING").strip().upper(),
-                    item_id=parsed_item_id,
-                )
-                self._coverage_by_symbol[norm_sym] = cov
-                if cov.broker_order_id:
-                    self._protective_orders_by_id[cov.broker_order_id] = cov
-                return cov
-        except Exception as exc:
-            logger.error(
-                "ProtectiveOcoMonitor failed to refresh protective_orders for %s: %s",
-                norm_sym,
-                exc,
-                exc_info=True,
-            )
-            raise
+        if (cov := self._store.refresh_symbol(symbol)) is None:
+            return None
+        self._coverage_by_symbol[cov.symbol] = cov
+        if cov.broker_order_id:
+            self._protective_orders_by_id[cov.broker_order_id] = cov
+        return cov
 
     def register_protective_order(
         self,
@@ -1345,6 +1197,16 @@ class PostgresTelemetryActor(DataActor):
     ) -> None:
         self._cancel_symbol_entries_callback = callback
 
+    def detach_runtime_dependencies(self) -> None:
+        """Release cached node, backend, repo, and OCO callback references on teardown."""
+        self._cached_cache = None
+        self._cached_clock = None
+        self._cancel_symbol_entries_callback = None
+        self.attach_plan_gate_backend(None)
+        self._plan_repo = None
+        if self._oco_monitor is not None:
+            self._oco_monitor.clear_callbacks()
+
     def _is_owner_thread(self) -> bool:
         return threading.get_ident() == getattr(
             self, "_owner_thread_id", threading.get_ident()
@@ -1895,7 +1757,7 @@ class PostgresTelemetryActor(DataActor):
                 )
                 try:
                     with conn.cursor() as cur:
-                        if ProtectiveOcoMonitor._table_exists(cur, "orders"):
+                        if pg_table_exists(cur, "orders"):
                             cur.execute(
                                 """
                                 SELECT UPPER(symbol) AS sym,
@@ -1918,7 +1780,7 @@ class PostgresTelemetryActor(DataActor):
                                         Decimal(0),
                                         _to_decimal(row.get("total_filled"), "0"),
                                     )
-                        if ProtectiveOcoMonitor._table_exists(cur, "trading_positions"):
+                        if pg_table_exists(cur, "trading_positions"):
                             cur.execute(
                                 """
                                 SELECT UPPER(symbol) AS sym,
@@ -1943,7 +1805,7 @@ class PostgresTelemetryActor(DataActor):
                                         p_date = p_date.date()
                                     if p_qty > Decimal(0):
                                         pg_pos_by_sym[p_sym] = (p_qty, p_date)
-                        if ProtectiveOcoMonitor._table_exists(cur, "trading_plan_items") and ProtectiveOcoMonitor._table_exists(cur, "trading_plans"):
+                        if pg_table_exists(cur, "trading_plan_items") and pg_table_exists(cur, "trading_plans"):
                             cur.execute(
                                 """
                                 SELECT UPPER(i.symbol) AS sym,
@@ -2277,7 +2139,7 @@ class PostgresTelemetryActor(DataActor):
             )
 
             def _alert_task(cur: Any) -> None:
-                if not ProtectiveOcoMonitor._table_exists(cur, "alert_outbox"):
+                if not pg_table_exists(cur, "alert_outbox"):
                     return
                 cur.execute(
                     "SELECT 1 FROM alert_outbox WHERE dedup_key = %s LIMIT 1",
@@ -3661,7 +3523,7 @@ class PostgresTelemetryActor(DataActor):
         cur: Any,
         account_snapshot: Mapping[str, Any] | None = None,
     ) -> None:
-        if not ProtectiveOcoMonitor._table_exists(cur, "trading_accounts"):
+        if not pg_table_exists(cur, "trading_accounts"):
             return
         snap = dict(account_snapshot or {})
         cur.execute(
@@ -3681,7 +3543,7 @@ class PostgresTelemetryActor(DataActor):
         pos_cb = 0.0
         pos_upnl = 0.0
         pos_rpnl = 0.0
-        if ProtectiveOcoMonitor._table_exists(cur, "trading_positions"):
+        if pg_table_exists(cur, "trading_positions"):
             cur.execute(
                 """
                 SELECT
@@ -3745,7 +3607,7 @@ class PostgresTelemetryActor(DataActor):
         else:
             net_outflow = 0.0
             net_mv = 0.0
-            if ProtectiveOcoMonitor._table_exists(cur, "order_fills"):
+            if pg_table_exists(cur, "order_fills"):
                 cur.execute(
                     """
                     SELECT

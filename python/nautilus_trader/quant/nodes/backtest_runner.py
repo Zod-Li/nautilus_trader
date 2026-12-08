@@ -1253,18 +1253,8 @@ class IsomorphicBacktestRunner:
                 collared_twap._primary_by_timer.clear()
                 collared_twap._primaries_by_symbol.clear()
             if telemetry_actor is not None:
-                telemetry_actor._cached_cache = None
-                telemetry_actor._cached_clock = None
-                telemetry_actor._cancel_symbol_entries_callback = None
-                telemetry_actor.attach_plan_gate_backend(None)
-                telemetry_actor._plan_repo = None
-                if (
-                    hasattr(telemetry_actor, "_oco_monitor")
-                    and telemetry_actor._oco_monitor is not None
-                ):
-                    telemetry_actor._oco_monitor._on_entry_freeze_callback = None
-                    telemetry_actor._oco_monitor._entry_freeze_callbacks.clear()
                 telemetry_actor.close()
+                telemetry_actor.detach_runtime_dependencies()
             if snapshot_backend is not None:
                 snapshot_backend.close()
             engine.dispose()
