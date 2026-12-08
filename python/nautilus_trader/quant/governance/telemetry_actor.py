@@ -271,6 +271,23 @@ def _derive_default_quote_stale_ms() -> int:
     return max(1, int(round(DEFAULT_QUOTE_STALE_SECS * 1000.0)))
 
 
+def _read_cached_order_status_and_vid(cache: Any | None, cid: str) -> tuple[str, str]:
+    if cache is None or not cid:
+        return "", ""
+    try:
+        cached_order = cache.order(ClientOrderId(cid))
+        if cached_order is None:
+            return "", ""
+        raw_status = str(getattr(cached_order, "status", "") or "").upper()
+        cached_status = raw_status.rsplit(".", 1)[-1] if "." in raw_status else raw_status
+        raw_vid = getattr(cached_order, "venue_order_id", None)
+        cached_vid = str(raw_vid) if raw_vid is not None and str(raw_vid) not in ("", "None") else ""
+        return cached_status, cached_vid
+    except Exception as exc:
+        logger.warning("Failed reading cached order %s in _is_local_initialized_parent_update: %s", cid, exc, exc_info=True)
+        return "", ""
+
+
 class PostgresTelemetryActorConfig(DataActorConfig):
     """Configuration for `PostgresTelemetryActor`."""
 
@@ -1653,22 +1670,12 @@ class PostgresTelemetryActor(DataActor):
             "CLOSED",
         }:
             return meta
-        cid = str(meta.get("client_order_id") or "")
-        cum_filled = sum(
-            (q for q, _ in self._fills_by_cid.get(cid, {}).values()),
-            Decimal(0),
-        )
-        order_filled = max(
-            _to_decimal(meta.get("filled_qty"), "0"),
-            cum_filled,
-        )
+        cum_filled = sum((q for q, _ in self._fills_by_cid.get(cid, {}).values()), Decimal(0))
+        order_filled = max(_to_decimal(meta.get("filled_qty"), "0"), cum_filled)
         total_qty = _to_decimal(meta.get("quantity"), "0")
         leaves_attr = getattr(order, "leaves_qty", None)
         leaves_qty = (
-            min(
-                _to_decimal(leaves_attr, "0"),
-                max(Decimal(0), total_qty - order_filled),
-            )
+            min(_to_decimal(leaves_attr, "0"), max(Decimal(0), total_qty - order_filled))
             if leaves_attr is not None
             else max(Decimal(0), total_qty - order_filled)
         )
@@ -2292,35 +2299,10 @@ class PostgresTelemetryActor(DataActor):
         if ev_vid is not None and str(ev_vid) not in ("", "None"):
             return False
         cid = str(meta.get("client_order_id") or getattr(event, "client_order_id", "") or "")
-        cached_status = ""
-        cached_vid = ""
-        cache = self._safe_cache()
-        if cache is not None and cid:
-            try:
-                cached_order = cache.order(ClientOrderId(cid))
-                if cached_order is not None:
-                    raw_status = str(getattr(cached_order, "status", "") or "").upper()
-                    cached_status = (
-                        raw_status.rsplit(".", 1)[-1] if "." in raw_status else raw_status
-                    )
-                    raw_vid = getattr(cached_order, "venue_order_id", None)
-                    cached_vid = (
-                        str(raw_vid)
-                        if raw_vid is not None and str(raw_vid) not in ("", "None")
-                        else ""
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Failed reading cached order %s in _is_local_initialized_parent_update: %s",
-                    cid,
-                    exc,
-                    exc_info=True,
-                )
+        cached_status, cached_vid = _read_cached_order_status_and_vid(self._safe_cache(), cid)
         if cached_status == "INITIALIZED":
             return True
-        if not cached_vid and not meta.get("venue_order_id") and cached_status in ("", "INITIALIZED"):
-            return True
-        return False
+        return bool(not cached_vid and not meta.get("venue_order_id") and cached_status in ("", "INITIALIZED"))
 
     def on_order_updated(self, event: OrderUpdated) -> None:
         meta = self._resolve_order_metadata(event)
@@ -2459,42 +2441,29 @@ class PostgresTelemetryActor(DataActor):
             else:
                 legs[cid or vid] = leaves_qty
             total_remaining_cov = sum(legs.values(), Decimal(0))
-            stop_px = (
-                meta.get("trigger_price")
-                or meta.get("limit_price")
-                or meta.get("stop_loss_price")
-                or Decimal(0)
-            )
+            stop_px = meta.get("trigger_price") or meta.get("limit_price") or meta.get("stop_loss_price") or Decimal(0)
+            stop_dec = _to_decimal(stop_px, "0")
             if new_pos_qty == Decimal(0):
                 legs.clear()
-                self._oco_monitor.close_coverage_on_flat(
-                    sym, _to_decimal(stop_px, "0"), vid or cid
-                )
+                self._oco_monitor.close_coverage_on_flat(sym, stop_dec, vid or cid)
             else:
-                self._oco_monitor.register_protective_order(
-                    OcoRegistrationRequest(
-                        symbol=sym,
-                        covered_qty=total_remaining_cov,
-                        stop_price=_to_decimal(stop_px, "0"),
-                        broker_order_id=vid or cid,
-                        status="ACTIVE",
-                    )
-                )
+                self._oco_monitor.register_protective_order(OcoRegistrationRequest(
+                    symbol=sym, covered_qty=total_remaining_cov,
+                    stop_price=stop_dec, broker_order_id=vid or cid, status="ACTIVE",
+                ))
         elif bool(meta.get("is_reduce_only", False)) or str(
             meta.get("intent") or ""
         ).strip().upper() in {"EXIT", "FLATTEN", "CLOSE"}:
-            sym = meta["symbol"]
-            self._oco_monitor.apply_exit_fill_reduction(sym, last_qty)
+            self._oco_monitor.apply_exit_fill_reduction(meta["symbol"], last_qty)
 
         session_trading_date = self._trading_date
-        meta_snapshot = dict(meta)
-        meta_obj = _snapshot_from_meta_dict(meta_snapshot)
+        updated_meta = _snapshot_from_meta_dict(dict(meta))
         fill_reason = f"Order fill {last_qty} @ {last_px} (cum={cum_qty})"
         tca_request = OrderTcaUpsertRequest(
             order_id=order_id,
             client_order_id=cid,
-            meta=meta_obj,
-            side=meta_snapshot["side"],
+            meta=updated_meta,
+            side=updated_meta.side,
             liquidity_side=liquidity_side,
             fill_ts_ns=ts_event_ns,
             fallback_cum_qty=cum_qty,
@@ -2508,7 +2477,7 @@ class PostgresTelemetryActor(DataActor):
             shadow_fee_policy=self._shadow_fee_policy,
         )
         fill_request = OrderEventUpsertRequest(
-            meta=meta_obj,
+            meta=updated_meta,
             status=order_status,
             event_id=event_id,
             event_type="ORDER_FILLED",
@@ -2526,23 +2495,23 @@ class PostgresTelemetryActor(DataActor):
         self._pg_store.submit_fill_and_tca(fill_request, tca_request, last_qty, last_px)
         self._emit_execution_event(
             event_type="order_filled",
-            symbol=meta_snapshot["symbol"],
+            symbol=updated_meta.symbol,
             event_id=event_id,
             payload={
                 "event_id": event_id,
                 "trade_id": trade_id,
                 "client_order_id": cid,
                 "venue_order_id": vid,
-                "symbol": meta_snapshot["symbol"],
-                "side": meta_snapshot["side"],
-                "order_type": meta_snapshot.get("order_type", "MARKET"),
+                "symbol": updated_meta.symbol,
+                "side": updated_meta.side,
+                "order_type": updated_meta.order_type or "MARKET",
                 "qty": float(total_qty),
                 "last_qty": float(last_qty),
                 "last_px": float(last_px),
                 "cum_qty": float(cum_qty),
                 "filled_avg_price": float(avg_px),
                 "status": order_status,
-                "strategy_id": meta_snapshot.get("strategy_id", ""),
+                "strategy_id": updated_meta.strategy_id,
             },
         )
         self._processed_event_ids.add(event_id)
@@ -2794,7 +2763,7 @@ class PostgresTelemetryActor(DataActor):
             if meta_cid and meta_cid in self._order_meta:
                 self._order_meta[meta_cid]["status"] = norm_st
 
-        meta_snapshot = dict(meta)
+        eff_meta = _snapshot_from_meta_dict(dict(meta))
         alert_req = (
             AlertOutboxRequest(
                 event_type=alert_spec["event_type"],
@@ -2808,7 +2777,7 @@ class PostgresTelemetryActor(DataActor):
         )
         self._pg_store.submit_order_and_plan_event(
             OrderEventUpsertRequest(
-                meta=_snapshot_from_meta_dict(meta_snapshot),
+                meta=eff_meta,
                 status=status,
                 event_id=event_id,
                 event_type=plan_event_type,
@@ -2816,28 +2785,27 @@ class PostgresTelemetryActor(DataActor):
                 filled_qty=None,
                 filled_avg_price=None,
                 last_event_name=plan_event_type,
-                venue_order_id=str(meta_snapshot.get("venue_order_id") or ""),
+                venue_order_id=eff_meta.venue_order_id,
                 session_trading_date=self._trading_date,
                 alert=alert_req,
             )
         )
-        limit_px = meta_snapshot.get("limit_price")
         self._emit_execution_event(
             event_type=plan_event_type,
-            symbol=meta_snapshot["symbol"],
+            symbol=eff_meta.symbol,
             event_id=event_id,
             payload={
                 "event_id": event_id,
-                "client_order_id": meta_snapshot["client_order_id"],
-                "venue_order_id": meta_snapshot.get("venue_order_id", ""),
-                "symbol": meta_snapshot["symbol"],
-                "side": meta_snapshot["side"],
-                "order_type": meta_snapshot.get("order_type", "MARKET"),
-                "qty": float(_to_decimal(meta_snapshot.get("quantity"), "0")),
-                "limit_price": float(limit_px) if limit_px is not None else None,
+                "client_order_id": eff_meta.client_order_id,
+                "venue_order_id": eff_meta.venue_order_id,
+                "symbol": eff_meta.symbol,
+                "side": eff_meta.side,
+                "order_type": eff_meta.order_type or "MARKET",
+                "qty": float(eff_meta.quantity),
+                "limit_price": float(eff_meta.limit_price) if eff_meta.limit_price is not None else None,
                 "status": status,
                 "reason": reason,
-                "strategy_id": meta_snapshot.get("strategy_id", ""),
+                "strategy_id": eff_meta.strategy_id,
             },
         )
         self._processed_event_ids.add(event_id)
