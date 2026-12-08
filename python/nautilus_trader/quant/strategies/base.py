@@ -14,7 +14,6 @@ from typing import Mapping
 from typing import Sequence
 from typing import Tuple
 
-from nautilus_trader.common import OrderFactory
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientOrderId
@@ -23,9 +22,7 @@ from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
-from nautilus_trader.quant.contracts.execution_seams import CancelDispatchOutcome
 from nautilus_trader.quant.contracts.execution_seams import CancelFailureContext
-from nautilus_trader.quant.contracts.execution_seams import CancelThreadContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
 from nautilus_trader.quant.contracts.execution_seams import PositionLifecycleKind
@@ -38,8 +35,6 @@ from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
-from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
-from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoList
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
@@ -64,7 +59,6 @@ from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_post_su
 from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_tick_size_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import snapshot_cache_prices_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import sum_position_signed_qty
-from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionAction
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionCheckInput
 from nautilus_trader.quant.strategies.chandelier_ratchet import ChandelierTrailingRatchet
@@ -193,7 +187,6 @@ class BaseArchetypeStrategy(Strategy):
         self._risk_envelope: PlanRiskEnvelope | None = config.stop_ratchet.plan_risk_envelope
         self._feature_window = BarFeatureWindow(config.entry_policy, config.stop_ratchet)
         self._ratchet = ChandelierTrailingRatchet(self)
-        self._submitted_order_ids: List[str] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._telemetry_actor_ref: Any | None = None
         self._in_warmup: bool = False
         self._warmup_loader: Callable[[], Sequence[Bar]] | None = None
@@ -202,18 +195,7 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_thesis_exit: bool = False
         self._pending_thesis_exit_reason: str = "THESIS_INVALIDATED_EXIT"
         self._tracked_signed_qty_by_inst: Dict[str, Decimal] = {}
-        self._order_side_by_cid: Dict[str, Tuple[str, OrderSide]] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
-        self._submitted_orders_by_cid: Dict[str, Any] = _BoundedFifoDict(MAX_TRACKED_ORDER_HISTORY)
-        self._submitted_orders_audit: List[Any] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
-        self._cancel_tracker = SafeCancelOrderTracker(on_cancel_failure=self._on_cancel_failure_freeze)
-        self._canceled_order_ids_audit: List[str] = self._cancel_tracker.terminal_canceled_audit
-        self._managed_client_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_fill_keys: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._pending_cross_thread_submits: List[Any] = []
-        self._pending_cross_thread_cancels: List[Any] = []
-        self._in_cancel_order_call, self._in_submit_order_call = False, False
-        self._pending_reentrant_orders: List[Any] = []
-        self._pending_reentrant_cancels: List[Any] = []
         self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._entry_filled_qty: float = 0.0
@@ -412,79 +394,11 @@ class BaseArchetypeStrategy(Strategy):
 
     @property
     def submitted_order_ids(self) -> List[str]:
-        return list(self._submitted_order_ids)
+        return self._transport.submitted_order_ids
 
     @property
     def submitted_orders(self) -> List[Any]:
-        return [
-            self._submitted_orders_by_cid[cid]
-            for cid in self._submitted_order_ids
-            if cid in self._submitted_orders_by_cid
-        ]
-
-    def _get_order_factory(self) -> OrderFactory:
-        return self._transport.get_order_factory()
-
-    def _drain_reentrant_after_submit(self) -> None:
-        if self._pending_reentrant_cancels:
-            pending_cancels = list(self._pending_reentrant_cancels)
-            self._pending_reentrant_cancels.clear()
-            for queued_cancel in pending_cancels:
-                self._cancel_single_order_safely(queued_cancel)
-        if not self._in_cancel_order_call and self._pending_reentrant_orders:
-            pending_orders = list(self._pending_reentrant_orders)
-            self._pending_reentrant_orders.clear()
-            for queued_order in pending_orders:
-                self._submit_order_safely(queued_order)
-
-    def _submit_order_safely(self, order: Any) -> None:
-        cid = str(order.client_order_id)
-        self._managed_client_order_ids.add(cid)
-        self._submitted_orders_by_cid[cid] = order
-        if order not in self._submitted_orders_audit:
-            self._submitted_orders_audit.append(order)
-        if not self._is_owner_thread():
-            self._pending_cross_thread_submits.append(order)
-            return
-        if self._in_cancel_order_call or self._in_submit_order_call:
-            self._pending_reentrant_orders.append(order)
-            return
-        self._transport.sync_engine_handles()
-        prev_in_submit, self._in_submit_order_call = self._in_submit_order_call, True
-        try:
-            self.submit_order(order)
-        except RuntimeError as exc:
-            msg = str(exc).lower()
-            if "already borrowed" in msg:
-                self._pending_reentrant_orders.append(order)
-                return
-            if "not registered" not in msg:
-                raise
-        finally:
-            self._in_submit_order_call = prev_in_submit
-            if not self._in_submit_order_call:
-                self._drain_reentrant_after_submit()
-
-    def _flush_cross_thread_orders(self) -> None:
-        if not self._is_owner_thread():
-            return
-        if (
-            self._pending_cross_thread_cancels
-            or self._pending_cross_thread_submits
-        ) and (
-            self._thesis_invalidated
-            or self._safe_exit_machine.has_any_active
-        ):
-            sym = self._symbol_from_instrument_id(
-                self._archetype_config.instrument_id
-            )
-            self._governance.begin_safe_exit(sym)
-        while self._pending_cross_thread_cancels:
-            order_or_cid = self._pending_cross_thread_cancels.pop(0)
-            self._cancel_single_order_safely(order_or_cid)
-        while self._pending_cross_thread_submits:
-            order = self._pending_cross_thread_submits.pop(0)
-            self._submit_order_safely(order)
+        return self._transport.submitted_orders
 
     @property
     def protective_stop_order_ids(self) -> List[str]:
@@ -624,7 +538,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def flush_cross_thread_orders(self) -> None:
         """Flush queued cross-thread submit and cancel commands on the owner thread."""
-        self._flush_cross_thread_orders()
+        self._transport.flush_cross_thread_orders()
 
     def get_open_protective_stop_orders(self, instrument_id: InstrumentId | None = None) -> tuple[Any, ...]:
         """Return currently open/in-flight protective stop orders for `instrument_id`."""
@@ -689,16 +603,15 @@ class BaseArchetypeStrategy(Strategy):
         if plan_id:
             exec_params["plan_id"] = str(plan_id)
         order_tags = list(dict.fromkeys([reason_tag, *(str(t) for t in request.tags[1:] if t)]))
-        order = self._get_order_factory().market(
+        order = self._transport.get_order_factory().market(
             instrument_id=request.instrument_id, order_side=request.order_side, quantity=qty_obj,
             time_in_force=TimeInForce.DAY, reduce_only=True, exec_algorithm_id=None, exec_algorithm_params=exec_params, tags=order_tags,
         )
         cid = str(order.client_order_id)
         self._safe_exit_machine.register_in_flight_exit_cid(request.instrument_id, cid)
-        self._order_side_by_cid[cid] = (str(request.instrument_id), request.order_side)
-        self._submitted_order_ids.append(cid)
+        self._transport.record_submitted_order(cid, request.instrument_id, request.order_side)
         self._record_exit_tca(cid, request, qty_obj, ref_px, (plan_id, item_id))
-        self._submit_order_safely(order)
+        self._transport.submit_order_safely(order)
         return cid
 
     def cancel_stop_by_cid(self, cid: str) -> None:
@@ -707,7 +620,7 @@ class BaseArchetypeStrategy(Strategy):
         if not clean_cid:
             return
         order_obj = self._stop_manager.registry.stop_order_for(clean_cid) or ClientOrderId(clean_cid)
-        self._cancel_single_order_safely(order_obj)
+        self._transport.cancel_single_order_safely(order_obj)
 
     def remove_tracked_stop(self, cid: str, instrument_id: InstrumentId) -> None:
         """`SafeExitHostPort`: remove `cid` from internal protective stop ledgers."""
@@ -861,7 +774,7 @@ class BaseArchetypeStrategy(Strategy):
             return None
         qty_obj = self.format_quantity(spec.quantity, spec.instrument_id)
         trig_px = self.format_price(spec.trigger_price, spec.instrument_id)
-        stop_order = self._get_order_factory().stop_market(
+        stop_order = self._transport.get_order_factory().stop_market(
             instrument_id=spec.instrument_id,
             order_side=spec.order_side,
             quantity=qty_obj,
@@ -878,11 +791,10 @@ class BaseArchetypeStrategy(Strategy):
         qty_dec = Decimal(str(qty_obj.as_decimal())) if hasattr(qty_obj, "as_decimal") else _to_decimal(qty_obj, "0")
         px_dec = Decimal(str(trig_px.as_decimal())) if hasattr(trig_px, "as_decimal") else _to_decimal(trig_px, "0")
         receipt = StopOrderSubmitReceipt(client_order_id=stop_cid, formatted_qty=qty_dec, formatted_stop_price=px_dec, order=stop_order)
-        self._submitted_order_ids.append(stop_cid)
-        self._order_side_by_cid[stop_cid] = (str(spec.instrument_id), spec.order_side)
+        self._transport.record_submitted_order(stop_cid, spec.instrument_id, spec.order_side)
         if spec.on_built is not None:
             spec.on_built(receipt)
-        self._submit_order_safely(stop_order)
+        self._transport.submit_order_safely(stop_order)
         if self._is_order_denied_or_rejected(stop_cid):
             return None
         return receipt
@@ -895,7 +807,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def dispatch_cancel_order(self, order_or_cid: object) -> None:
         """`ProtectiveStopHostPort`: safely enqueue or submit cancel for `order_or_cid`."""
-        self._cancel_single_order_safely(order_or_cid)
+        self._transport.cancel_single_order_safely(order_or_cid)
 
     def schedule_ack_timeout(self, timer_name: str, delay_secs: float, callback: Callable[[object], None]) -> None:
         """`ProtectiveStopHostPort`: schedule Broker-ACK modify timeout timer on strategy clock."""
@@ -909,23 +821,12 @@ class BaseArchetypeStrategy(Strategy):
 
     def list_open_and_inflight_orders(self, instrument_id: InstrumentId) -> tuple[object, ...]:
         """`ProtectiveStopHostPort`: return non-canceled open and inflight orders from cache."""
-        if not self._is_owner_thread():
-            return ()
         target_inst = instrument_id or self._archetype_config.instrument_id
-        try:
-            open_orders = list(self.cache.orders_open(instrument_id=target_inst) or [])
-            inflight_orders = list(self.cache.orders_inflight(instrument_id=target_inst) or [])
-        except Exception:
-            return ()
-        return tuple(o for o in open_orders + inflight_orders if str(getattr(o, "client_order_id", "") or "") not in self._canceled_order_ids_audit)
+        return self._transport.list_open_and_inflight_orders(target_inst)
 
     def lookup_order(self, cid_or_order: object) -> object | None:
         """`ProtectiveStopHostPort` / `EntryHostPort`: look up live order in cache or standalone map."""
-        found = self._transport.lookup_order_in_cache(cid_or_order)
-        if found is not None or self._is_trader_registered() or cid_or_order is None:
-            return found
-        cid_str = str(getattr(cid_or_order, "client_order_id", cid_or_order) or "")
-        return self._submitted_orders_by_cid.get(cid_str) if cid_str else None
+        return self._transport.lookup_order(cid_or_order)
 
     def cancel_open_entries_and_freeze_mode(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: latch exit-only mode and cancel pending entry orders."""
@@ -1084,7 +985,7 @@ class BaseArchetypeStrategy(Strategy):
         init_pos = abs(self._open_position_signed_qty(order_spec.instrument_id))
         qty_obj = self._format_quantity(order_spec.quantity, order_spec.instrument_id)
         limit_px_obj = self._format_price(order_spec.limit_price, order_spec.instrument_id)
-        order = self._get_order_factory().limit(
+        order = self._transport.get_order_factory().limit(
             instrument_id=order_spec.instrument_id,
             order_side=order_spec.order_side,
             quantity=qty_obj,
@@ -1098,10 +999,9 @@ class BaseArchetypeStrategy(Strategy):
         cid = str(order.client_order_id)
         if order_spec.stop_loss_price is not None and order_spec.stop_loss_price > 0.0:
             self.register_pending_entry_stop(cid, PendingEntryStopSpec(instrument_id=order_spec.instrument_id, entry_side=order_spec.order_side, target_qty_dec=order_spec.quantity, stop_loss_price=float(order_spec.stop_loss_price), parent_entry_cid=cid, initial_pos_qty_dec=init_pos))
-        self._order_side_by_cid[cid] = (str(order_spec.instrument_id), order_spec.order_side)
-        self._submitted_order_ids.append(cid)
+        self._transport.record_submitted_order(cid, order_spec.instrument_id, order_spec.order_side)
         self._record_entry_tca(cid, order_spec, limit_px_obj)
-        self._submit_order_safely(order)
+        self._transport.submit_order_safely(order)
         return self._build_entry_submit_outcome(cid, order, order_spec, init_pos)
 
     def register_pending_entry_stop(self, entry_cid: str, spec: PendingEntryStopSpec) -> None:
@@ -1426,7 +1326,7 @@ class BaseArchetypeStrategy(Strategy):
         if not self._feature_window.ingest_execution_bar(bar) or self._in_warmup:
             return
         if self._is_owner_thread():
-            self._flush_cross_thread_orders()
+            self._transport.flush_cross_thread_orders()
         bar_ts = self._extract_bar_ts_ns(bar)
         self._expire_stale_unfilled_entry_orders(now_ts_ns=bar_ts)
         if self._run_bar_protection_and_ratchet(bar) or self._is_halted_and_flat(self._bar_instrument_id(bar)):
@@ -1457,7 +1357,7 @@ class BaseArchetypeStrategy(Strategy):
     def _record_primary_bar(self, bar: Bar) -> BarIngestionOutcome:
         self._transport.sync_engine_handles()
         if not self._in_warmup and self._is_owner_thread():
-            self._flush_cross_thread_orders()
+            self._transport.flush_cross_thread_orders()
         phase = BarFeedPhase.WARMUP if self._in_warmup else BarFeedPhase.LIVE
         outcome = self._feature_window.ingest_primary_bar(bar, feed_phase=phase)
         if outcome is BarIngestionOutcome.APPENDED and not self._in_warmup:
@@ -1546,80 +1446,6 @@ class BaseArchetypeStrategy(Strategy):
             alert_event_type="CANCEL_ORDER_FAILURE",
         )
 
-    def _should_skip_initialized_cancel(self, cid_str: str) -> bool:
-        if not (self._is_trader_registered() and cid_str):
-            return False
-        tracked_ord = self._submitted_orders_by_cid.get(cid_str) or self._stop_manager.registry.stop_order_for(cid_str)
-        try:
-            cached_ord = self.cache.order(ClientOrderId(cid_str))
-            return bool(
-                cached_ord is not None
-                and normalized_order_status(cached_ord) == "INITIALIZED"
-                and (
-                    self._stop_manager.is_tracked_stop(cid_str)
-                    or (tracked_ord is not None and normalized_order_status(tracked_ord) != "INITIALIZED")
-                )
-            )
-        except (AttributeError, KeyError, RuntimeError) as exc:
-            logger.debug("Cancel order cache pre-check skipped (%s): %s", cid_str, exc)
-            return False
-
-    def _prepare_cancel_dispatch(self, order_or_cid: Any, cid_str: str) -> bool:
-        if not self._is_owner_thread():
-            self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OFF_THREAD)
-            self._pending_cross_thread_cancels.append(order_or_cid)
-            return False
-        if self._in_submit_order_call and self._is_trader_registered():
-            self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_IN_SUBMIT)
-            self._pending_reentrant_cancels.append(order_or_cid)
-            return False
-        outcome = self._cancel_tracker.request_cancel(cid_str, context=CancelThreadContext.OWNER_READY)
-        if outcome in (CancelDispatchOutcome.ALREADY_TERMINAL, CancelDispatchOutcome.FAILED_FROZEN):
-            return False
-        return not self._should_skip_initialized_cancel(cid_str)
-
-    @staticmethod
-    def _resolve_cancel_order_arg(order_or_cid: Any, cid_str: str) -> Any:
-        cid_val = getattr(order_or_cid, "client_order_id", order_or_cid)
-        if isinstance(cid_val, ClientOrderId):
-            return cid_val
-        return ClientOrderId(cid_str) if cid_str else order_or_cid
-
-    def _drain_after_cancel_call(self, cid_str: str) -> None:
-        if cid_str and self._is_trader_registered() and self.cache is not None:
-            cached = self.cache.order(ClientOrderId(cid_str))
-            if cached is not None and normalized_order_status(cached) == "CANCELED":
-                self.on_order_canceled(cached)
-        if self._pending_reentrant_orders:
-            pending = list(self._pending_reentrant_orders)
-            self._pending_reentrant_orders.clear()
-            for queued_order in pending:
-                self._submit_order_safely(queued_order)
-
-    def _cancel_single_order_safely(self, order_or_cid: Any) -> None:
-        cid_str = str(getattr(order_or_cid, "client_order_id", order_or_cid) or "")
-        if not self._prepare_cancel_dispatch(order_or_cid, cid_str):
-            return
-        prev_in_cancel, self._in_cancel_order_call = self._in_cancel_order_call, True
-        reentrant_borrowed = False
-        try:
-            self.cancel_order(self._resolve_cancel_order_arg(order_or_cid, cid_str))
-        except RuntimeError as exc:
-            if "already borrowed" in str(exc).lower():
-                reentrant_borrowed = True
-            else:
-                self._cancel_tracker.record_failure(symbol=self._symbol_from_instrument_id(), client_order_id=cid_str, reason=str(exc))
-                raise
-        except Exception as exc:
-            self._cancel_tracker.record_failure(symbol=self._symbol_from_instrument_id(), client_order_id=cid_str, reason=str(exc))
-            raise
-        finally:
-            self._in_cancel_order_call = prev_in_cancel
-            if reentrant_borrowed:
-                self._pending_reentrant_cancels.append(order_or_cid)
-            elif not self._in_cancel_order_call:
-                self._drain_after_cancel_call(cid_str)
-
     def on_order_accepted(self, event: Any) -> None:
         self._stop_manager.on_order_accepted(event)
 
@@ -1677,9 +1503,7 @@ class BaseArchetypeStrategy(Strategy):
         return (FillCompleteness.FULL if is_full else FillCompleteness.PARTIAL), leaves_dec
 
     def _resolve_fill_meta(self, cid: str, event: Any) -> tuple[str, OrderSide | None]:
-        tracked = self._order_side_by_cid.get(cid)
-        if tracked is None and "-E" in cid:
-            tracked = self._order_side_by_cid.get(cid.rsplit("-E", 1)[0])
+        tracked = self._transport.lookup_order_side(cid)
         if tracked is not None:
             return tracked
         ev_inst = self._event_get(event, "instrument_id", None) or self._archetype_config.instrument_id
@@ -1758,17 +1582,14 @@ class BaseArchetypeStrategy(Strategy):
         self.on_order_filled(event, _is_partial_call=True)
 
     def _is_order_denied_or_rejected(self, cid: str) -> bool:
-        if self._transport.is_order_denied_or_rejected(cid):
-            return True
-        order_obj = self._submitted_orders_by_cid.get(cid)
-        return order_obj is not None and normalized_order_status(order_obj) in _TERMINAL_FAILURE_STATUSES
+        return self._transport.is_order_denied_or_rejected(cid)
 
     def _clear_ratchet_if_flat_after_terminal(
         self, cid: str, base_cid: str, norm_status: str, removed_keys: tuple[str, ...]
     ) -> None:
         if norm_status not in _TERMINAL_FAILURE_STATUSES or self._safe_exit_machine.is_active_exit_cid(cid):
             return
-        t_meta = self._order_side_by_cid.get(cid) or self._order_side_by_cid.get(base_cid)
+        t_meta = self._transport.lookup_order_side(cid) or self._transport.lookup_order_side(base_cid)
         term_inst = (
             InstrumentId.from_str(t_meta[0])
             if t_meta is not None
@@ -1823,7 +1644,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_order_canceled(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
-        self._cancel_tracker.mark_terminal_canceled(cid)
+        self._transport.mark_terminal_canceled(cid)
         was_stop = self._stop_manager.is_tracked_stop(cid)
         self._stop_manager.on_order_canceled(event)
         self._on_order_terminal(event, "CANCELED", was_stop=was_stop)
@@ -1863,7 +1684,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_order_expired(self, event: Any) -> None:
         cid = str(self._event_get(event, "client_order_id", "") or "")
-        self._cancel_tracker.mark_terminal_canceled(cid)
+        self._transport.mark_terminal_canceled(cid)
         self._handle_terminal_order_event(event, "EXPIRED")
 
     def _sync_tracked_position_from_event(self, event: Any) -> None:
@@ -2109,7 +1930,7 @@ class BaseArchetypeStrategy(Strategy):
         self, reference_price: float = 0.0
     ) -> bool:
         if self._is_owner_thread():
-            self._flush_cross_thread_orders()
+            self._transport.flush_cross_thread_orders()
         if not self._thesis_invalidated:
             return False
         target_inst = self._archetype_config.instrument_id
