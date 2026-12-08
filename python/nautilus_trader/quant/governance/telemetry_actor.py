@@ -29,8 +29,6 @@ from typing import Tuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-import psycopg2
-
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import DataActorConfig
 from nautilus_trader.model import ActorId
@@ -63,7 +61,6 @@ from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
-from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
 from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
@@ -88,6 +85,7 @@ from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_repository import OrderTcaUpsertRequest
+from nautilus_trader.quant.governance.telemetry_pg_store import AlertOutboxRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import OrderEventUpsertRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import PositionUpsertRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import TelemetryPgStore
@@ -949,7 +947,12 @@ class PostgresTelemetryActor(DataActor):
                     updated_by="nautilus:telemetry_actor:on_start",
                     log_error_context="msgbus subscribe failure",
                 )
-                self._record_subscribe_failure_alert(reason, exc)
+                TelemetryPgStore.record_subscribe_failure_alert(
+                    self._dsn,
+                    reason,
+                    str(exc),
+                    self._resolve_session_date(),
+                )
                 raise
         if not subscribed:
             msgbus = getattr(self, "msgbus", None)
@@ -959,33 +962,6 @@ class PostgresTelemetryActor(DataActor):
         self.reconcile_startup_reservations()
         self.sync_plan_expiry_timers()
         self._flush_backend_mutations()
-
-    def _record_subscribe_failure_alert(self, reason: str, exc: Exception) -> None:
-        dsn_str = str(getattr(self, "_dsn", "") or "").strip()
-        if not dsn_str.startswith(("postgresql://", "postgres://")):
-            return
-        try:
-            session_date = self._resolve_session_date()
-            dedup_key = f"telemetry_msgbus_subscribe_failed:{session_date.isoformat()}"
-            with psycopg2.connect(dsn_str, connect_timeout=2) as conn, conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO alert_outbox (
-                        event_type, severity, source, title, body, payload, dedup_key, status
-                    ) VALUES (
-                        'TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED', 'CRITICAL', 'nautilus:telemetry_actor',
-                        %s, %s, %s::jsonb, %s, 'PENDING'
-                    )
-                    """,
-                    (
-                        "TelemetryActor Typed MessageBus Subscription Failed",
-                        reason,
-                        json.dumps({"reason": reason, "error": str(exc)}),
-                        dedup_key,
-                    ),
-                )
-        except Exception as alert_exc:
-            logger.error("Failed persisting TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED alert: %s", alert_exc)
 
     def _flush_backend_mutations(self) -> int:
         if self._plan_gate_backend is None:
@@ -1171,45 +1147,6 @@ class PostgresTelemetryActor(DataActor):
                         exc,
                     )
 
-    def _persist_item_expired(
-        self,
-        item_id: UUID,
-        *,
-        valid_until_ns: int | None = None,
-    ) -> None:
-        if not self._persist_to_db or self._async_writer is None:
-            return
-        plan_repo = self._plan_repo
-        extra_payload: Dict[str, Any] | None = None
-        if valid_until_ns is not None and valid_until_ns > 0:
-            extra_payload = {
-                "valid_until_ns": int(valid_until_ns),
-                "finalize_at_ns": compute_wall_clock_expiry_finalize_ns(int(valid_until_ns)),
-                "grace_secs": BAR_FINALIZATION_GRACE_SECS,
-            }
-
-        def _expire_task(cur: Any) -> None:
-            if plan_repo is not None:
-                plan_repo.update_item_status_in_tx(
-                    cur,
-                    item_id,
-                    "EXPIRED",
-                    actor="system:telemetry_actor",
-                    reason="VALID_UNTIL_EXPIRED",
-                    extra_payload=extra_payload,
-                )
-            else:
-                PlanContractRepository.update_item_status_in_tx(
-                    cur,
-                    item_id,
-                    "EXPIRED",
-                    actor="system:telemetry_actor",
-                    reason="VALID_UNTIL_EXPIRED",
-                    extra_payload=extra_payload,
-                )
-
-        self._async_writer.submit(_expire_task)
-
     def _escalate_expiry_cancel_failure(
         self,
         symbol: str,
@@ -1224,49 +1161,13 @@ class PostgresTelemetryActor(DataActor):
             updated_by=f"nautilus:telemetry_actor:{context}",
             log_error_context=f"expiry cancel failure for {norm_sym} ({context})",
         )
-        if self._persist_to_db and self._async_writer is not None:
-            session_date = self._resolve_session_date()
-            dedup_key = f"expiry_cancel_failed:{norm_sym}:{context}:{session_date.isoformat()}"
-            title = f"Expired entry cancellation failed for {norm_sym}"
-            body = reason
-            payload_json = json.dumps(
-                {
-                    "symbol": norm_sym,
-                    "context": context,
-                    "error": str(exc),
-                    "entry_freeze": True,
-                }
-            )
-
-            def _alert_task(cur: Any) -> None:
-                if not pg_table_exists(cur, "alert_outbox"):
-                    return
-                cur.execute(
-                    "SELECT 1 FROM alert_outbox WHERE dedup_key = %s LIMIT 1",
-                    (dedup_key,),
-                )
-                if cur.fetchone() is None:
-                    cur.execute(
-                        """
-                        INSERT INTO alert_outbox (
-                            event_type, severity, source, title, body, payload, dedup_key, status
-                        ) VALUES (
-                            'EXPIRY_CANCEL_FAILED', 'CRITICAL', 'nautilus:telemetry_actor', %s, %s, %s::jsonb, %s, 'PENDING'
-                        )
-                        """,
-                        (title, body, payload_json, dedup_key),
-                    )
-
-            try:
-                self._async_writer.submit(_alert_task)
-            except Exception as writer_exc:
-                logger.error(
-                    "Failed enqueuing expiry cancel alert for %s (%s): %s",
-                    norm_sym,
-                    context,
-                    writer_exc,
-                    exc_info=True,
-                )
+        self._pg_store.submit_expiry_cancel_alert(
+            norm_sym,
+            context,
+            reason,
+            self._resolve_session_date(),
+            error_detail=str(exc),
+        )
 
     def _handle_plan_item_expiry(
         self,
@@ -1304,7 +1205,9 @@ class PostgresTelemetryActor(DataActor):
             self._schedule_pending_expiry_reconcile(norm_sym)
         else:
             self._pending_expiry_by_symbol.pop(norm_sym, None)
-            self._persist_item_expired(item_id, valid_until_ns=valid_until_ns)
+            self._pg_store.submit_item_expired(
+                item_id, self._plan_repo, valid_until_ns=valid_until_ns
+            )
 
     def _schedule_pending_expiry_reconcile(self, symbol: str) -> None:
         norm_sym = _normalize_symbol(symbol)
@@ -1375,7 +1278,9 @@ class PostgresTelemetryActor(DataActor):
                         clk.cancel_timer(rec_name)
                 except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
                     logger.debug("Reconcile timer cancel skipped (%s): %s", rec_name, exc)
-            self._persist_item_expired(item_id, valid_until_ns=vu_ns)
+            self._pg_store.submit_item_expired(
+                item_id, self._plan_repo, valid_until_ns=vu_ns
+            )
 
     def flush(self, timeout_secs: float = 5.0) -> None:
         self.sync_from_cache()
@@ -3417,78 +3322,33 @@ class PostgresTelemetryActor(DataActor):
             if meta_cid and meta_cid in self._order_meta:
                 self._order_meta[meta_cid]["status"] = norm_st
 
-        session_trading_date = self._trading_date
         meta_snapshot = dict(meta)
-
-        def _task(cur: Any) -> None:
-            self._upsert_order_row_in_tx(
-                cur=cur,
-                meta=meta_snapshot,
+        alert_req = (
+            AlertOutboxRequest(
+                event_type=alert_spec["event_type"],
+                severity=alert_spec["severity"],
+                title=alert_spec["title"],
+                body=alert_spec["body"],
+                dedup_key=alert_spec["dedup_key"],
+            )
+            if alert_spec is not None
+            else None
+        )
+        self._pg_store.submit_order_and_plan_event(
+            OrderEventUpsertRequest(
+                meta=_snapshot_from_meta_dict(meta_snapshot),
                 status=status,
+                event_id=event_id,
+                event_type=plan_event_type,
+                reason=reason,
                 filled_qty=None,
                 filled_avg_price=None,
-                raw_response={
-                    "last_event": plan_event_type,
-                    "event_id": event_id,
-                    "reason": reason,
-                    "venue_order_id": meta_snapshot.get("venue_order_id", ""),
-                },
-                session_trading_date=session_trading_date,
+                last_event_name=plan_event_type,
+                venue_order_id=str(meta_snapshot.get("venue_order_id") or ""),
+                session_trading_date=self._trading_date,
+                alert=alert_req,
             )
-            self._insert_plan_event_in_tx(
-                cur=cur,
-                symbol=meta_snapshot["symbol"],
-                event_type=plan_event_type,
-                actor=f"nautilus:telemetry:{meta_snapshot.get('strategy_id') or 'actor'}",
-                reason=reason,
-                event_id=event_id,
-                payload={
-                    "event_id": event_id,
-                    "client_order_id": meta_snapshot["client_order_id"],
-                    "venue_order_id": meta_snapshot.get("venue_order_id", ""),
-                    "symbol": meta_snapshot["symbol"],
-                    "side": meta_snapshot["side"],
-                    "quantity": str(meta_snapshot["quantity"]),
-                    "status": status,
-                    "reason": reason,
-                },
-                session_trading_date=session_trading_date,
-            )
-            if alert_spec is not None:
-                dedup_key = alert_spec["dedup_key"]
-                cur.execute(
-                    "SELECT 1 FROM alert_outbox WHERE dedup_key = %s LIMIT 1",
-                    (dedup_key,),
-                )
-                if cur.fetchone() is None:
-                    cur.execute(
-                        """
-                        INSERT INTO alert_outbox (
-                            event_type, severity, source, title, body, payload, dedup_key, status
-                        ) VALUES (
-                            %s, %s, 'nautilus:telemetry_actor', %s, %s, %s::jsonb, %s, 'PENDING'
-                        )
-                        """,
-                        (
-                            alert_spec["event_type"],
-                            alert_spec["severity"],
-                            alert_spec["title"],
-                            alert_spec["body"],
-                            json.dumps(
-                                {
-                                    "event_id": event_id,
-                                    "client_order_id": meta_snapshot["client_order_id"],
-                                    "symbol": meta_snapshot["symbol"],
-                                    "status": status,
-                                    "reason": reason,
-                                }
-                            ),
-                            dedup_key,
-                        ),
-                    )
-
-        if self._persist_to_db and self._async_writer is not None:
-            self._async_writer.submit(_task)
+        )
         limit_px = meta_snapshot.get("limit_price")
         self._emit_execution_event(
             event_type=plan_event_type,
