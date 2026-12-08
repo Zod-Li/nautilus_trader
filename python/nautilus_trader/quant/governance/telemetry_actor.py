@@ -82,6 +82,8 @@ from nautilus_trader.quant.governance.execution_event_bus import ExecutionEvent
 from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionEventPublisher
 from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
+from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
+from nautilus_trader.quant.governance.order_meta_cache import positive_ns
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
 from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
@@ -93,6 +95,8 @@ from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import OrderTcaRecord
+from nautilus_trader.quant.governance.tca_repository import OrderExecutionTcaRepository
+from nautilus_trader.quant.governance.tca_repository import OrderTcaUpsertRequest
 
 
 logger = logging.getLogger(__name__)
@@ -126,6 +130,46 @@ def _to_decimal(value: Any, default: str = "0") -> Decimal:
         return Decimal(token)
     except Exception:
         return Decimal(default)
+
+
+def _meta_text(meta: Mapping[str, Any], *keys: str, default: str = "") -> str:
+    for key in keys:
+        text = str(meta.get(key) or "").strip()
+        if text:
+            return text
+    return default
+
+
+def _meta_opt_dec(meta: Mapping[str, Any], key: str) -> Decimal | None:
+    val = meta.get(key)
+    return _to_decimal(val, "0") if val is not None else None
+
+
+def _snapshot_from_meta_dict(meta: Mapping[str, Any]) -> OrderMetadataSnapshot:
+    return OrderMetadataSnapshot(
+        client_order_id=_meta_text(meta, "client_order_id"),
+        venue_order_id=_meta_text(meta, "venue_order_id"),
+        strategy_id=_meta_text(meta, "strategy_id"),
+        instrument_id=_meta_text(meta, "instrument_id"),
+        symbol=_meta_text(meta, "symbol"),
+        side=_meta_text(meta, "side"),
+        order_type=_meta_text(meta, "order_type"),
+        status=_meta_text(meta, "status", default="INITIALIZED"),
+        quantity=_to_decimal(meta.get("quantity"), "0"),
+        filled_qty=_to_decimal(meta.get("filled_qty"), "0"),
+        leaves_qty=_to_decimal(meta.get("leaves_qty"), "0"),
+        limit_price=_meta_opt_dec(meta, "limit_price"),
+        trigger_price=_meta_opt_dec(meta, "trigger_price"),
+        stop_loss_price=_meta_opt_dec(meta, "stop_loss_price"),
+        reduce_only_intent=bool(meta.get("is_reduce_only", False)),
+        parent_order_id=_meta_text(meta, "parent_order_id"),
+        plan_id=_meta_text(meta, "plan_id") or None,
+        plan_item_id=_meta_text(meta, "plan_item_id", "item_id") or None,
+        intent=_meta_text(meta, "intent"),
+        signal_ts_ns=positive_ns(meta.get("signal_ts_ns")),
+        gate_admitted_ts_ns=positive_ns(meta.get("gate_admitted_ts_ns")),
+        broker_ack_ts_ns=positive_ns(meta.get("broker_ack_ts_ns")),
+    )
 
 
 def _normalize_symbol(raw_symbol_or_instrument: Any) -> str:
@@ -3466,8 +3510,23 @@ class PostgresTelemetryActor(DataActor):
         session_trading_date = self._trading_date
         meta_snapshot = dict(meta)
         tca_record_snapshot = self.tca_registry.get(cid) if cid else None
-        fallback_cum_qty = cum_qty
-        fallback_cum_notional = cum_notional
+        tca_request = OrderTcaUpsertRequest(
+            order_id=order_id,
+            client_order_id=cid,
+            meta=_snapshot_from_meta_dict(meta_snapshot),
+            side=meta_snapshot["side"],
+            liquidity_side=liquidity_side,
+            fill_ts_ns=ts_event_ns,
+            fallback_cum_qty=cum_qty,
+            fallback_cum_notional=cum_notional,
+            tca_record=tca_record_snapshot,
+            environment=self._environment,
+            broker=self._broker,
+            market=self._market,
+            quote_stale_ms=self._quote_stale_ms,
+            primary_fee_policy=self._fee_policy,
+            shadow_fee_policy=self._shadow_fee_policy,
+        )
 
         def _task(cur: Any) -> None:
             cur.execute(
@@ -3533,18 +3592,7 @@ class PostgresTelemetryActor(DataActor):
                 },
                 session_trading_date=session_trading_date,
             )
-            self._upsert_order_execution_tca_in_tx(
-                cur=cur,
-                order_id=order_id,
-                cid=cid,
-                meta=meta_snapshot,
-                side=meta_snapshot["side"],
-                liquidity_side=liquidity_side,
-                fill_ts_ns=ts_event_ns,
-                fallback_cum_qty=fallback_cum_qty,
-                fallback_cum_notional=fallback_cum_notional,
-                tca_record=tca_record_snapshot,
-            )
+            OrderExecutionTcaRepository.upsert_in_tx(cur, tca_request)
             self._insert_plan_event_in_tx(
                 cur=cur,
                 symbol=meta_snapshot["symbol"],
