@@ -57,7 +57,6 @@ from quant_kernel.contracts import resolve_fee_policy
 
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
-from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
@@ -82,10 +81,11 @@ from nautilus_trader.quant.governance.protective_stop_tracker import ProtectiveS
 from nautilus_trader.quant.governance.protective_stop_tracker import StopLegReplaceRequest
 from nautilus_trader.quant.governance.startup_reconciler import StartupReconcileConfig
 from nautilus_trader.quant.governance.startup_reconciler import StartupReservationReconciler
-from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
-from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
+from nautilus_trader.quant.governance.startup_reconciler import TerminalEntryReleaseRequest
+from nautilus_trader.quant.governance.startup_reconciler import release_terminal_entry_reservation
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
-from nautilus_trader.quant.governance.tca_repository import OrderTcaUpsertRequest
+from nautilus_trader.quant.governance.tca_repository import TcaExecutionContext
+from nautilus_trader.quant.governance.tca_repository import record_stop_tca_context
 from nautilus_trader.quant.governance.telemetry_pg_store import AlertOutboxRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import OrderEventUpsertRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import PositionUpsertRequest
@@ -407,6 +407,11 @@ class PostgresTelemetryActor(DataActor):
         self._execution_publisher, self._owns_execution_publisher = _build_execution_publisher(
             effective_config, execution_publisher
         )
+        self._tca_ctx = TcaExecutionContext(
+            environment=self._environment, broker=self._broker, market=self._market,
+            quote_stale_ms=self._quote_stale_ms, primary_fee_policy=self._fee_policy,
+            shadow_fee_policy=self._shadow_fee_policy, tca_registry=self.tca_registry,
+        )
 
     def _emit_execution_event(
         self,
@@ -663,19 +668,7 @@ class PostgresTelemetryActor(DataActor):
 
     def record_stop_tca(self, request: StopTcaRecordRequest) -> None:
         """Record decision + arrival TCA anchors for a protective stop submission."""
-        cid = str(request.client_order_id or "").strip()
-        if not cid:
-            return
-        self.tca_registry.record_decision(
-            cid,
-            DecisionTcaContext(
-                signal_ts_ns=request.signal_ts_ns if request.signal_ts_ns > 0 else None,
-                intent="PROTECTIVE_STOP", plan_id=request.plan_id, plan_item_id=request.plan_item_id,
-                archetype_id=request.archetype_id, parent_original_qty=request.qty,
-                stop_trigger_price=request.stop_price, order_type="STOP_MARKET",
-            ),
-        )
-        self.tca_registry.record_arrival(cid, ArrivalTcaContext(order_type="STOP_MARKET", effective_liquidity_role="EFFECTIVE_TAKER"))
+        record_stop_tca_context(self.tca_registry, request)
 
     def update_stop_tca_trigger(self, client_order_id: str, stop_price: Decimal) -> None:
         """Update tracked protective stop trigger price in `tca_registry`."""
@@ -1077,57 +1070,23 @@ class PostgresTelemetryActor(DataActor):
                 return
 
     def _release_entry_reservation_on_terminal(
-        self,
-        meta: OrderMetadataSnapshot,
-        terminal_reason: str,
+        self, meta: OrderMetadataSnapshot, terminal_reason: str,
     ) -> None:
-        if meta.is_protective_stop:
-            return
-        if meta.reduce_only_intent or meta.intent.strip().upper() in EXIT_INTENT_TAGS:
+        if meta.is_protective_stop or meta.reduce_only_intent or meta.intent.strip().upper() in EXIT_INTENT_TAGS:
             return
         cid = meta.client_order_id.strip()
         sym = _normalize_symbol(meta.symbol or meta.instrument_id)
-        if not cid or not sym:
-            return
-        if cid in self._released_entry_cids:
+        if not cid or not sym or cid in self._released_entry_cids:
             return
         self._released_entry_cids.add(cid)
-
-        fills_sum = self._meta_cache.cumulative_filled_qty(cid)
-        cached_order_filled = Decimal(0)
-        cache = self._safe_cache()
-        if cache is not None:
-            try:
-                ord_obj = cache.order(ClientOrderId(cid))
-                if ord_obj is not None:
-                    cached_order_filled = _to_decimal(
-                        getattr(ord_obj, "filled_qty", None), "0"
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Failed reading cached order %s for reservation release (%s): %s",
-                    cid,
-                    sym,
-                    exc,
-                    exc_info=True,
-                )
-        cum_filled = max(meta.filled_qty, fills_sum, cached_order_filled)
-
-        if self._plan_gate_backend is not None:
-            if self._plan_gate_backend.has_admitted_reservation(cid):
-                self._plan_gate_backend.reconcile_terminal_order(
-                    client_order_id=cid,
-                    symbol=sym,
-                    filled_qty=cum_filled,
-                )
-                self._startup_entry_reservations.pop(cid, None)
-            elif cid in self._startup_entry_reservations:
-                startup_sym, startup_qty = self._startup_entry_reservations.pop(cid)
-                unfilled = max(Decimal(0), startup_qty - cum_filled)
-                if unfilled > Decimal(0):
-                    self._plan_gate_backend.release_reservation(
-                        ReleaseReservationRequest(symbol=startup_sym, quantity=unfilled, reason=terminal_reason)
-                    )
+        release_terminal_entry_reservation(
+            TerminalEntryReleaseRequest(
+                meta=meta, terminal_reason=terminal_reason,
+                fills_sum=self._meta_cache.cumulative_filled_qty(cid), cache=self._safe_cache(),
+            ),
+            self._plan_gate_backend,
+            self._startup_entry_reservations,
+        )
 
     def on_order_initialized(self, event: OrderInitialized) -> None:
         self._meta_cache.resolve_event_metadata(event, self._safe_cache())
@@ -1242,19 +1201,6 @@ class PostgresTelemetryActor(DataActor):
     def on_order_rejected(self, event: OrderRejected) -> None:
         self._handle_terminal_order_event(event, _REJECTED_SPEC)
 
-    def _build_fill_tca_request(
-        self, meta: OrderMetadataSnapshot, order_id: str, liquidity_side: str, ts_event_ns: int, fill_summary: Any,
-    ) -> OrderTcaUpsertRequest:
-        cid = meta.client_order_id
-        return OrderTcaUpsertRequest(
-            order_id=order_id, client_order_id=cid, meta=meta, side=meta.side,
-            liquidity_side=liquidity_side, fill_ts_ns=ts_event_ns,
-            fallback_cum_qty=fill_summary.cum_qty, fallback_cum_notional=fill_summary.cum_notional,
-            tca_record=self.tca_registry.get(cid) if cid else None,
-            environment=self._environment, broker=self._broker, market=self._market,
-            quote_stale_ms=self._quote_stale_ms, primary_fee_policy=self._fee_policy, shadow_fee_policy=self._shadow_fee_policy,
-        )
-
     def _emit_order_event(
         self, event_type: str, meta: OrderMetadataSnapshot, event_id: str, status: str, extra: Dict[str, Any],
     ) -> None:
@@ -1291,7 +1237,7 @@ class PostgresTelemetryActor(DataActor):
             self._stop_tracker.handle_stop_fill(updated_meta, last_qty, cum_qty, cache=self._safe_cache())
         elif updated_meta.is_explicit_exit:
             self._oco_monitor.apply_exit_fill_reduction(updated_meta.symbol, last_qty)
-        tca_req = self._build_fill_tca_request(updated_meta, cid or vid, liquidity_side, ts_event_ns, fill_summary)
+        tca_req = self._tca_ctx.build_upsert_request(updated_meta, cid or vid, liquidity_side, ts_event_ns, fill_summary)
         fill_req = OrderEventUpsertRequest(
             meta=updated_meta, status=order_status, event_id=event_id, event_type="ORDER_FILLED",
             reason=f"Order fill {last_qty} @ {last_px} (cum={cum_qty})", filled_qty=cum_qty,

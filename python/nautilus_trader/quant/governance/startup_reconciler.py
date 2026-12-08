@@ -16,11 +16,14 @@ from zoneinfo import ZoneInfo
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
+from nautilus_trader.model import ClientOrderId
 from nautilus_trader.quant.contracts.execution_seams import EXIT_INTENT_TAGS
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import PlanGateBackend
+from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import SymbolReservationReconcileRequest
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
 from nautilus_trader.quant.governance.order_meta_cache import is_protective_stop_order_type
 from nautilus_trader.quant.governance.order_meta_cache import normalize_order_type_str
 from nautilus_trader.quant.governance.order_meta_cache import normalize_side_str
@@ -412,4 +415,58 @@ class StartupReservationReconciler:
         return StartupReconcileOutcome(reconciled_symbols=tuple(reconciled_syms), unadmitted_entry_orders=unadmitted)
 
 
-__all__ = ["StartupReconcileConfig", "StartupReconcileOutcome", "StartupReservationReconciler", "is_entry_order_obj"]
+@dataclass(frozen=True, slots=True)
+class TerminalEntryReleaseRequest:
+    """Strongly typed payload for releasing unfilled entry reservations on terminal order state."""
+
+    meta: OrderMetadataSnapshot
+    terminal_reason: str
+    fills_sum: Decimal
+    cache: Any | None
+
+
+def _read_cached_order_filled_qty(cache: Any | None, cid: str, sym: str) -> Decimal:
+    if cache is None:
+        return Decimal(0)
+    try:
+        ord_obj = cache.order(ClientOrderId(cid))
+        return to_decimal(getattr(ord_obj, "filled_qty", None), "0") if ord_obj is not None else Decimal(0)
+    except Exception as exc:
+        logger.warning("Failed reading cached order %s for reservation release (%s): %s", cid, sym, exc, exc_info=True)
+        return Decimal(0)
+
+
+def release_terminal_entry_reservation(
+    request: TerminalEntryReleaseRequest,
+    plan_gate: PlanGateBackend | None,
+    startup_reservations: dict[str, tuple[str, Decimal]],
+) -> None:
+    """Release unfilled admitted or startup-reconciled entry reservation on terminal order state."""
+    if plan_gate is None:
+        return
+    cid = request.meta.client_order_id.strip()
+    sym = normalize_symbol(request.meta.symbol or request.meta.instrument_id)
+    cached_filled = _read_cached_order_filled_qty(request.cache, cid, sym)
+    cum_filled = max(request.meta.filled_qty, request.fills_sum, cached_filled)
+    if plan_gate.has_admitted_reservation(cid):
+        plan_gate.reconcile_terminal_order(client_order_id=cid, symbol=sym, filled_qty=cum_filled)
+        startup_reservations.pop(cid, None)
+        return
+    if cid not in startup_reservations:
+        return
+    startup_sym, startup_qty = startup_reservations.pop(cid)
+    unfilled = max(Decimal(0), startup_qty - cum_filled)
+    if unfilled > Decimal(0):
+        plan_gate.release_reservation(
+            ReleaseReservationRequest(symbol=startup_sym, quantity=unfilled, reason=request.terminal_reason)
+        )
+
+
+__all__ = [
+    "StartupReconcileConfig",
+    "StartupReconcileOutcome",
+    "StartupReservationReconciler",
+    "TerminalEntryReleaseRequest",
+    "is_entry_order_obj",
+    "release_terminal_entry_reservation",
+]

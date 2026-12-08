@@ -9,12 +9,16 @@ from typing import Any
 
 from quant_kernel.contracts import ExecutionFeePolicy
 
+from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
 from nautilus_trader.quant.governance.order_meta_cache import to_decimal
 from nautilus_trader.quant.governance.tca_calculator import ComputedOrderTca
 from nautilus_trader.quant.governance.tca_calculator import ExistingTcaRowSnapshot
 from nautilus_trader.quant.governance.tca_calculator import OrderExecutionTcaCalculator
 from nautilus_trader.quant.governance.tca_calculator import TcaCalculationInput
+from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
+from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
+from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.tca_context import OrderTcaRecord
 
 
@@ -224,4 +228,69 @@ class OrderExecutionTcaRepository:
         cur.execute(_UPSERT_TCA_SQL, _computed_tca_to_params(computed))
 
 
-__all__ = ["OrderExecutionTcaRepository", "OrderTcaUpsertRequest"]
+def record_stop_tca_context(tca_registry: OrderTcaContextRegistry, request: StopTcaRecordRequest) -> None:
+    """Record decision and arrival TCA anchors for a protective stop submission."""
+    cid = str(request.client_order_id or "").strip()
+    if not cid:
+        return
+    tca_registry.record_decision(
+        cid,
+        DecisionTcaContext(
+            signal_ts_ns=request.signal_ts_ns if request.signal_ts_ns > 0 else None,
+            intent="PROTECTIVE_STOP",
+            plan_id=request.plan_id,
+            plan_item_id=request.plan_item_id,
+            archetype_id=request.archetype_id,
+            parent_original_qty=request.qty,
+            stop_trigger_price=request.stop_price,
+            order_type="STOP_MARKET",
+        ),
+    )
+    tca_registry.record_arrival(
+        cid,
+        ArrivalTcaContext(order_type="STOP_MARKET", effective_liquidity_role="EFFECTIVE_TAKER"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TcaExecutionContext:
+    """Immutable TCA execution context binding environment profiles and anchor registry."""
+
+    environment: str
+    broker: str
+    market: str
+    quote_stale_ms: int
+    primary_fee_policy: ExecutionFeePolicy
+    shadow_fee_policy: ExecutionFeePolicy
+    tca_registry: OrderTcaContextRegistry
+
+    def build_upsert_request(
+        self, meta: OrderMetadataSnapshot, order_id: str, liquidity_side: str, ts_event_ns: int, fill_summary: Any,
+    ) -> OrderTcaUpsertRequest:
+        """Build an `OrderTcaUpsertRequest` for a fill event from this execution context."""
+        cid = meta.client_order_id
+        return OrderTcaUpsertRequest(
+            order_id=order_id,
+            client_order_id=cid,
+            meta=meta,
+            side=meta.side,
+            liquidity_side=liquidity_side,
+            fill_ts_ns=ts_event_ns,
+            fallback_cum_qty=fill_summary.cum_qty,
+            fallback_cum_notional=fill_summary.cum_notional,
+            tca_record=self.tca_registry.get(cid) if cid else None,
+            environment=self.environment,
+            broker=self.broker,
+            market=self.market,
+            quote_stale_ms=self.quote_stale_ms,
+            primary_fee_policy=self.primary_fee_policy,
+            shadow_fee_policy=self.shadow_fee_policy,
+        )
+
+
+__all__ = [
+    "OrderExecutionTcaRepository",
+    "OrderTcaUpsertRequest",
+    "TcaExecutionContext",
+    "record_stop_tca_context",
+]
