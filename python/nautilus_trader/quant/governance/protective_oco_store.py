@@ -93,6 +93,14 @@ class ProtectiveOrderCoverage:
     status: str = "ACTIVE"
     item_id: UUID | None = None
 
+    def to_event_payload(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol, "broker_order_id": self.broker_order_id,
+            "qty": float(self.covered_qty), "stop_price": float(self.stop_price),
+            "take_profit_price": float(self.take_profit_price) if self.take_profit_price is not None else None,
+            "status": self.status,
+        }
+
 
 @dataclass(frozen=True)
 class OcoCheckResult:

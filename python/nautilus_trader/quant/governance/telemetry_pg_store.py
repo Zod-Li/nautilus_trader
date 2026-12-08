@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -22,6 +23,7 @@ from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
+from nautilus_trader.quant.governance.order_meta_cache import normalize_symbol
 from nautilus_trader.quant.governance.order_meta_cache import positive_ns
 from nautilus_trader.quant.governance.order_meta_cache import to_decimal
 from nautilus_trader.quant.governance.protective_oco_store import pg_table_exists
@@ -163,6 +165,42 @@ class PositionUpsertRequest:
     realized_pnl: Decimal = Decimal(0)
     last_bar_ts: int = 0
 
+    @classmethod
+    def from_lifecycle_event(cls, event: Any, plan_event_type: str, session_trading_date: date | None) -> PositionUpsertRequest:
+        sym = normalize_symbol(_pick_snap_text(event, "instrument_id", "") or _pick_snap_text(event, "symbol", ""))
+        pos_id, avg_px = _pick_snap_text(event, "position_id", ""), to_decimal(getattr(event, "avg_px_open", None), "0")
+        side_raw = (_pick_snap_text(event, "entry", "") or _pick_snap_text(event, "side", "LONG")).upper()
+        qty = Decimal(0) if plan_event_type == "POSITION_CLOSED" else abs(to_decimal(getattr(event, "quantity", None), "0"))
+        return cls(
+            symbol=sym, qty=qty, avg_entry_price=avg_px, side="short" if ("SHORT" in side_raw or "SELL" in side_raw) else "long",
+            event_id=_pick_snap_text(event, "event_id", f"{plan_event_type}:{pos_id}:{sym}"), event_type=plan_event_type,
+            session_trading_date=session_trading_date, reason=f"{plan_event_type} for {sym} qty={qty} avg_px={avg_px}",
+            strategy_id=_pick_snap_text(event, "strategy_id", ""), position_id=pos_id,
+            realized_pnl=to_decimal(getattr(event, "realized_pnl", None), "0"), last_bar_ts=int(getattr(event, "ts_event", 0) or 0),
+        )
+
+    @classmethod
+    def from_cache_snapshot(cls, pos: Any, session_trading_date: date | None) -> PositionUpsertRequest:
+        sym = normalize_symbol(_pick_snap_text(pos, "instrument_id", "") or _pick_snap_text(pos, "symbol", ""))
+        is_closed = bool(getattr(pos, "is_closed", False))
+        ev_type = "POSITION_CLOSED" if is_closed else ("POSITION_OPENED" if int(getattr(pos, "event_count", 1) or 1) <= 1 else "POSITION_CHANGED")
+        qty = Decimal(0) if is_closed else abs(to_decimal(getattr(pos, "quantity", None), "0"))
+        pos_id, avg_px, ts_last = _pick_snap_text(pos, "id", ""), to_decimal(getattr(pos, "avg_px_open", None), "0"), int(getattr(pos, "ts_last", 0) or 0)
+        return cls(
+            symbol=sym, qty=qty, avg_entry_price=avg_px, side="short" if "SHORT" in _pick_snap_text(pos, "side", "LONG").upper() else "long",
+            event_id=f"pos_snap:{pos_id}:{qty}:{is_closed}:{ts_last}", event_type=ev_type, session_trading_date=session_trading_date,
+            reason=f"{ev_type} for {sym} qty={qty} avg_px={avg_px}", strategy_id=_pick_snap_text(pos, "strategy_id", ""),
+            position_id=pos_id, realized_pnl=to_decimal(getattr(pos, "realized_pnl", None), "0"), last_bar_ts=ts_last,
+        )
+
+    def to_synthetic_open_snapshot(self, pos: Any) -> PositionUpsertRequest:
+        open_qty = abs(to_decimal(getattr(pos, "peak_qty", None), "0"))
+        ts_opened = int(getattr(pos, "ts_opened", 0) or self.last_bar_ts or 0)
+        return replace(
+            self, qty=open_qty, event_id=f"pos_open_snap:{self.position_id}:{ts_opened}", event_type="POSITION_OPENED",
+            reason=f"POSITION_OPENED for {self.symbol} qty={open_qty} avg_px={self.avg_entry_price}", realized_pnl=Decimal(0), last_bar_ts=ts_opened,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class OrderEventUpsertRequest:
@@ -237,10 +275,7 @@ def _query_position_aggregates(cur: Any, cfg: TelemetryStoreConfig) -> tuple[flo
         return 0.0, 0.0, 0.0, 0.0
     cur.execute(_SELECT_POS_AGG_SQL, (cfg.broker, cfg.environment))
     row = cur.fetchone() or {}
-    return (
-        float(row.get("pos_mv") or 0.0), float(row.get("pos_cb") or 0.0),
-        float(row.get("pos_upnl") or 0.0), float(row.get("pos_rpnl") or 0.0),
-    )
+    return (float(row.get("pos_mv") or 0.0), float(row.get("pos_cb") or 0.0), float(row.get("pos_upnl") or 0.0), float(row.get("pos_rpnl") or 0.0))
 
 
 def _query_fill_flow(cur: Any, cfg: TelemetryStoreConfig) -> tuple[float, float]:
@@ -283,7 +318,7 @@ def _resolve_cash_and_totals(
     return init_cap, cash, mv, cb, rpnl
 
 
-def _pick_snap_text(snap: AccountSnapshot | None, attr: str, fallback: str) -> str:
+def _pick_snap_text(snap: Any, attr: str, fallback: str) -> str:
     val = getattr(snap, attr, None) if snap is not None else None
     return str(val) if val else fallback
 
@@ -513,11 +548,7 @@ class TelemetryPgStore:
         """Persist `EXPIRED` plan item status transition asynchronously."""
         extra: dict[str, Any] | None = None
         if valid_until_ns is not None and valid_until_ns > 0:
-            extra = {
-                "valid_until_ns": int(valid_until_ns),
-                "finalize_at_ns": compute_wall_clock_expiry_finalize_ns(int(valid_until_ns)),
-                "grace_secs": BAR_FINALIZATION_GRACE_SECS,
-            }
+            extra = {"valid_until_ns": int(valid_until_ns), "finalize_at_ns": compute_wall_clock_expiry_finalize_ns(int(valid_until_ns)), "grace_secs": BAR_FINALIZATION_GRACE_SECS}
         updater = plan_repo if plan_repo is not None else PlanContractRepository
 
         def _task(cur: Any) -> None:
@@ -557,10 +588,7 @@ class TelemetryPgStore:
             dedup_key = f"telemetry_msgbus_subscribe_failed:{session_date.isoformat()}"
             payload = json.dumps({"reason": reason, "error": error_text})
             with psycopg2.connect(dsn_str, connect_timeout=2) as conn, conn.cursor() as cur:
-                cur.execute(
-                    _INSERT_ALERT_SQL,
-                    ("TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED", "CRITICAL", "TelemetryActor Typed MessageBus Subscription Failed", reason, payload, dedup_key),
-                )
+                cur.execute(_INSERT_ALERT_SQL, ("TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED", "CRITICAL", "TelemetryActor Typed MessageBus Subscription Failed", reason, payload, dedup_key))
         except Exception as exc:
             logger.error("Failed persisting TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED alert: %s", exc)
 

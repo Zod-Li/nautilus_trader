@@ -269,30 +269,27 @@ class PostgresTelemetryActorConfig(DataActorConfig):
 _ACTIVE_TELEMETRY_ACTORS: weakref.WeakSet[PostgresTelemetryActor] = weakref.WeakSet()
 
 
-def find_active_telemetry_actor(
-    cache: Any | None = None,
-    clock: Any | None = None,
-) -> PostgresTelemetryActor | None:
+def _actor_matches_handles(actor: PostgresTelemetryActor, cache: Any | None, clock: Any | None) -> bool:
+    if not actor._safe_is_registered():
+        return False
+    actor._refresh_runtime_handles()
+    if (cache is not None and actor._safe_cache() is cache) or (clock is not None and actor._safe_clock() is clock):
+        return True
+    if cache is not None and callable(getattr(cache, "get", None)):
+        try:
+            return cache.get(actor._cache_identity_key) == actor._cache_identity_bytes
+        except (AttributeError, KeyError, RuntimeError) as exc:
+            logger.debug("Telemetry actor cache identity probe skipped: %s", exc)
+    return False
+
+
+def find_active_telemetry_actor(cache: Any | None = None, clock: Any | None = None) -> PostgresTelemetryActor | None:
     """Finds a live, registered `PostgresTelemetryActor` sharing the exact kernel `cache` or `clock`."""
     if cache is None and clock is None:
         return None
-    candidates = list(_ACTIVE_TELEMETRY_ACTORS)
-    for actor in reversed(candidates):
-        if not actor._safe_is_registered():
-            continue
-        actor._refresh_runtime_handles()
-        actor_cache = actor._safe_cache()
-        actor_clock = actor._safe_clock()
-        if (cache is not None and actor_cache is cache) or (
-            clock is not None and actor_clock is clock
-        ):
+    for actor in reversed(list(_ACTIVE_TELEMETRY_ACTORS)):
+        if _actor_matches_handles(actor, cache, clock):
             return actor
-        if cache is not None and callable(getattr(cache, "get", None)):
-            try:
-                if cache.get(actor._cache_identity_key) == actor._cache_identity_bytes:
-                    return actor
-            except (AttributeError, KeyError, RuntimeError) as exc:
-                logger.debug("Telemetry actor cache identity probe skipped: %s", exc)
     return None
 
 
@@ -413,42 +410,16 @@ class PostgresTelemetryActor(DataActor):
             shadow_fee_policy=self._shadow_fee_policy, tca_registry=self.tca_registry,
         )
 
-    def _emit_execution_event(
-        self,
-        event_type: str,
-        symbol: str,
-        payload: Dict[str, Any],
-        event_id: str = "",
-    ) -> None:
-        pub = getattr(self, "_execution_publisher", None)
-        if pub is None:
+    def _emit_execution_event(self, event_type: str, symbol: str, payload: Dict[str, Any], event_id: str = "") -> None:
+        if (pub := getattr(self, "_execution_publisher", None)) is None:
             return
         try:
-            pub.publish(
-                ExecutionEvent(
-                    event_type=normalize_execution_event_type(event_type),
-                    symbol=symbol,
-                    broker=self._broker,
-                    environment=self._environment,
-                    market=self._market,
-                    payload=payload,
-                    event_id=event_id,
-                )
-            )
+            pub.publish(ExecutionEvent(event_type=normalize_execution_event_type(event_type), symbol=symbol, broker=self._broker, environment=self._environment, market=self._market, payload=payload, event_id=event_id))
         except Exception as exc:
             logger.warning("Execution event publish failed (%s): %s", event_type, exc)
 
     def _on_oco_protective_event(self, coverage: ProtectiveOrderCoverage, event_type: str) -> None:
-        tp_px = float(coverage.take_profit_price) if coverage.take_profit_price is not None else None
-        self._emit_execution_event(
-            event_type=event_type,
-            symbol=coverage.symbol,
-            payload={
-                "symbol": coverage.symbol, "broker_order_id": coverage.broker_order_id,
-                "qty": float(coverage.covered_qty), "stop_price": float(coverage.stop_price),
-                "take_profit_price": tp_px, "status": coverage.status,
-            },
-        )
+        self._emit_execution_event(event_type=event_type, symbol=coverage.symbol, payload=coverage.to_event_payload())
 
     def _latch_backend_freeze(
         self, *, reason: str, updated_by: str, log_error_context: str | None = None,
@@ -621,27 +592,22 @@ class PostgresTelemetryActor(DataActor):
                 self._cached_cache is not None or self._cached_clock is not None
             )
 
-    def _safe_cache(self) -> Any | None:
+    def _read_owner_handle(self, attr: str, cache_field: str) -> Any | None:
         if not self._is_owner_thread():
             return None
         try:
-            c = self.cache
-            if c is not None:
-                self._cached_cache = c
-            return c
+            val = getattr(self, attr)
+            if val is not None:
+                setattr(self, cache_field, val)
+            return val
         except Exception:
-            return self._cached_cache
+            return getattr(self, cache_field)
+
+    def _safe_cache(self) -> Any | None:
+        return self._read_owner_handle("cache", "_cached_cache")
 
     def _safe_clock(self) -> Any | None:
-        if not self._is_owner_thread():
-            return None
-        try:
-            clk = self.clock
-            if clk is not None:
-                self._cached_clock = clk
-            return clk
-        except Exception:
-            return self._cached_clock
+        return self._read_owner_handle("clock", "_cached_clock")
 
     @property
     def dsn(self) -> str:
@@ -1255,15 +1221,13 @@ class PostgresTelemetryActor(DataActor):
         self._flush_backend_mutations()
 
     def on_position_opened(self, event: PositionOpened) -> None:
-        self._handle_position_lifecycle_event(event, "POSITION_OPENED", is_closed=False)
+        self._handle_position_lifecycle_event(event, "POSITION_OPENED")
 
     def on_position_changed(self, event: PositionChanged) -> None:
-        self._handle_position_lifecycle_event(
-            event, "POSITION_CHANGED", is_closed=False
-        )
+        self._handle_position_lifecycle_event(event, "POSITION_CHANGED")
 
     def on_position_closed(self, event: PositionClosed) -> None:
-        self._handle_position_lifecycle_event(event, "POSITION_CLOSED", is_closed=True)
+        self._handle_position_lifecycle_event(event, "POSITION_CLOSED")
 
     def _submit_position_upsert_request(self, req: PositionUpsertRequest) -> None:
         self._pg_store.submit_position_upsert(req)
@@ -1286,20 +1250,9 @@ class PostgresTelemetryActor(DataActor):
             self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=Decimal(0))
 
     def _should_verify_oco_immediately(self, symbol: str, qty: Decimal, ts_event: int) -> bool:
-        cov = self._oco_monitor.get_coverage(symbol)
-        already_covered = (
-            cov is not None
-            and cov.status in ("ACTIVE", "REPLACING")
-            and bool(str(cov.broker_order_id or "").strip())
-            and cov.covered_qty >= qty
-            and cov.stop_price > Decimal(0)
-        )
-        return (
-            already_covered
-            or not self._is_started
-            or not self._safe_is_registered()
-            or not self._schedule_oco_verify_timer(symbol, qty, ts_event)
-        )
+        if self._oco_monitor.has_adequate_coverage(symbol, qty) or not self._is_started or not self._safe_is_registered():
+            return True
+        return not self._schedule_oco_verify_timer(symbol, qty, ts_event)
 
     def _sync_open_position_oco_coverage(
         self, symbol: str, qty: Decimal, *, defer_ts_ns: int | None = None,
@@ -1318,89 +1271,46 @@ class PostgresTelemetryActor(DataActor):
         else:
             self._oco_monitor.sync_position_qty(symbol, qty)
 
-    def _handle_position_lifecycle_event(
-        self, event: Any, plan_event_type: str, is_closed: bool,
-    ) -> None:
-        symbol = _normalize_symbol(str(getattr(event, "instrument_id", "") or "") or getattr(event, "symbol", ""))
-        strategy_id = str(getattr(event, "strategy_id", "") or "")
-        pos_id = str(getattr(event, "position_id", "") or "")
-        event_id = str(getattr(event, "event_id", "") or f"{plan_event_type}:{pos_id}:{symbol}")
-        if event_id in self._processed_event_ids:
+    def _handle_position_lifecycle_event(self, event: Any, plan_event_type: str) -> None:
+        req = PositionUpsertRequest.from_lifecycle_event(event, plan_event_type, self._trading_date)
+        if req.event_id in self._processed_event_ids:
             return
-        side_raw = str(getattr(event, "entry", None) or getattr(event, "side", "LONG")).upper()
-        side = "short" if ("SHORT" in side_raw or "SELL" in side_raw) else "long"
-        qty = Decimal(0) if is_closed else abs(_to_decimal(getattr(event, "quantity", None), "0"))
-        avg_px_open = _to_decimal(getattr(event, "avg_px_open", None), "0")
-        realized_pnl = _to_decimal(getattr(event, "realized_pnl", None), "0")
-        ts_event = int(getattr(event, "ts_event", 0) or 0)
-        self._processed_event_ids.add(f"pos_snap:{pos_id}:{qty}:{is_closed}:{ts_event}")
-        if plan_event_type == "POSITION_OPENED" and pos_id:
-            self._opened_position_ids.add(pos_id)
-        self._submit_position_upsert_request(
-            PositionUpsertRequest(
-                symbol=symbol, qty=qty, avg_entry_price=avg_px_open, side=side, event_id=event_id,
-                event_type=plan_event_type, session_trading_date=self._trading_date,
-                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
-                strategy_id=strategy_id, position_id=pos_id, realized_pnl=realized_pnl, last_bar_ts=ts_event,
-            )
-        )
-        self._oco_monitor.record_position_qty_sync(symbol, qty)
+        is_closed = plan_event_type == "POSITION_CLOSED"
+        self._processed_event_ids.add(f"pos_snap:{req.position_id}:{req.qty}:{is_closed}:{req.last_bar_ts}")
+        if plan_event_type == "POSITION_OPENED" and req.position_id:
+            self._opened_position_ids.add(req.position_id)
+        self._submit_position_upsert_request(req)
+        self._oco_monitor.record_position_qty_sync(req.symbol, req.qty)
         if is_closed:
-            self._stop_tracker.clear_pending_for_symbol(symbol)
-            self._close_position_oco_coverage(symbol)
+            self._stop_tracker.clear_pending_for_symbol(req.symbol)
+            self._close_position_oco_coverage(req.symbol)
             if self._plan_gate_backend is not None and hasattr(self._plan_gate_backend, "release_closed_position_capacity"):
-                self._plan_gate_backend.release_closed_position_capacity(symbol)
+                self._plan_gate_backend.release_closed_position_capacity(req.symbol)
         else:
-            self._sync_open_position_oco_coverage(symbol, qty, defer_ts_ns=ts_event)
+            self._sync_open_position_oco_coverage(req.symbol, req.qty, defer_ts_ns=req.last_bar_ts)
         self._flush_backend_mutations()
 
     def _sync_position_snapshot(self, pos: Any) -> None:
-        symbol = _normalize_symbol(str(getattr(pos, "instrument_id", "") or "") or getattr(pos, "symbol", ""))
-        if not symbol:
+        req = PositionUpsertRequest.from_cache_snapshot(pos, self._trading_date)
+        if not req.symbol:
             return
-        is_closed = bool(getattr(pos, "is_closed", False))
-        qty = Decimal(0) if is_closed else abs(_to_decimal(getattr(pos, "quantity", None), "0"))
-        pos_id, ts_last = str(getattr(pos, "id", "") or ""), int(getattr(pos, "ts_last", 0) or 0)
-        synth_event_id = f"pos_snap:{pos_id}:{qty}:{is_closed}:{ts_last}"
-        if synth_event_id in self._processed_event_ids:
-            if not is_closed:
-                self._oco_monitor.record_position_qty_sync(symbol, qty)
-                self._oco_monitor.sync_position_qty(symbol, qty)
+        if req.event_id in self._processed_event_ids:
+            if req.event_type != "POSITION_CLOSED":
+                self._oco_monitor.record_position_qty_sync(req.symbol, req.qty)
+                self._oco_monitor.sync_position_qty(req.symbol, req.qty)
             return
-        self._oco_monitor.record_position_qty_sync(symbol, qty)
-        if is_closed:
-            self._close_position_oco_coverage(symbol)
-        ev_cnt = int(getattr(pos, "event_count", 1) or 1)
-        plan_event_type = "POSITION_CLOSED" if is_closed else ("POSITION_OPENED" if ev_cnt <= 1 else "POSITION_CHANGED")
-        avg_px_open = _to_decimal(getattr(pos, "avg_px_open", None), "0")
-        realized_pnl = _to_decimal(getattr(pos, "realized_pnl", None), "0")
-        strategy_id = str(getattr(pos, "strategy_id", "") or "")
-        side = "short" if "SHORT" in str(getattr(pos, "side", "LONG")).upper() else "long"
-        if is_closed and pos_id and pos_id not in self._opened_position_ids:
-            self._opened_position_ids.add(pos_id)
-            open_qty = abs(_to_decimal(getattr(pos, "peak_qty", None), "0"))
-            ts_opened = int(getattr(pos, "ts_opened", 0) or ts_last or 0)
-            self._submit_position_upsert_request(
-                PositionUpsertRequest(
-                    symbol=symbol, qty=open_qty, avg_entry_price=avg_px_open, side=side,
-                    event_id=f"pos_open_snap:{pos_id}:{ts_opened}", event_type="POSITION_OPENED",
-                    session_trading_date=self._trading_date,
-                    reason=f"POSITION_OPENED for {symbol} qty={open_qty} avg_px={avg_px_open}",
-                    strategy_id=strategy_id, position_id=pos_id, realized_pnl=Decimal(0), last_bar_ts=ts_opened,
-                )
-            )
-        elif plan_event_type == "POSITION_OPENED" and pos_id:
-            self._opened_position_ids.add(pos_id)
-        self._submit_position_upsert_request(
-            PositionUpsertRequest(
-                symbol=symbol, qty=qty, avg_entry_price=avg_px_open, side=side, event_id=synth_event_id,
-                event_type=plan_event_type, session_trading_date=self._trading_date,
-                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
-                strategy_id=strategy_id, position_id=pos_id, realized_pnl=realized_pnl, last_bar_ts=ts_last,
-            )
-        )
-        if not is_closed:
-            self._sync_open_position_oco_coverage(symbol, qty, defer_ts_ns=None)
+        self._oco_monitor.record_position_qty_sync(req.symbol, req.qty)
+        if req.event_type == "POSITION_CLOSED":
+            self._close_position_oco_coverage(req.symbol)
+            if req.position_id and req.position_id not in self._opened_position_ids:
+                self._opened_position_ids.add(req.position_id)
+                self._submit_position_upsert_request(req.to_synthetic_open_snapshot(pos))
+            self._submit_position_upsert_request(req)
+            return
+        if req.event_type == "POSITION_OPENED" and req.position_id:
+            self._opened_position_ids.add(req.position_id)
+        self._submit_position_upsert_request(req)
+        self._sync_open_position_oco_coverage(req.symbol, req.qty, defer_ts_ns=None)
 
     def _upsert_order_and_plan_event(
         self, meta: OrderMetadataSnapshot, status: str, plan_event_type: str,

@@ -245,6 +245,11 @@ class ProtectiveOcoMonitor:
         """Return in-memory protective OCO coverage snapshot for `symbol`."""
         return self._coverage_by_symbol.get(_normalize_symbol(symbol))
 
+    def has_adequate_coverage(self, symbol: str, qty: Decimal) -> bool:
+        """Return True when active protective coverage meets `qty` with a positive stop price."""
+        cov = self.get_coverage(symbol)
+        return cov is not None and _is_active_coverage(cov) and cov.covered_qty >= qty and cov.stop_price > Decimal(0)
+
     def get_position_qty(self, symbol: str) -> Decimal:
         """Return last recorded unsigned open position quantity for `symbol`."""
         return self._positions_qty.get(_normalize_symbol(symbol), Decimal(0))
