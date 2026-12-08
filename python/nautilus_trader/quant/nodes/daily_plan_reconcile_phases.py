@@ -12,10 +12,12 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from typing import Any
 
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.models import _to_decimal
 from nautilus_trader.quant.nodes.live_node_runtime_helpers import emit_critical_instrument_alert
 from nautilus_trader.quant.nodes.live_node_runtime_helpers import trip_critical_freeze
 from nautilus_trader.quant.nodes.live_node_types import InstrumentCriticalAlert
@@ -321,71 +323,41 @@ def handle_thesis_invalidated_exit(
     return PhaseTransitionOutcome(decision=decision, newly_mounted=needs_mount)
 
 
-def handle_renewed_active(
-    ctx: ReconcileExecutionContext,
-    inputs: PhaseSymbolInputs,
-) -> PhaseTransitionOutcome:
+def handle_renewed_active(ctx: ReconcileExecutionContext, inputs: PhaseSymbolInputs) -> PhaseTransitionOutcome:
     """Execute State-2 `RENEWED_ACTIVE` carry-over renewal with monotonic `STOP_DRIFT` tightening."""
     new_item = inputs.planned_item
     if new_item is None:
         raise ValueError(f"handle_renewed_active requires planned_item for {inputs.symbol}")
-
     sym, pos_qty, strat = inputs.symbol, inputs.position_qty, inputs.strategy
     if _can_reuse_open_strategy(ctx, inputs, new_item) and strat is not None:
         if strat.open_position_signed_qty() == Decimal(0):
             strat.set_tracked_position_signed_qty(pos_qty)
-        renewed_env = strat.apply_renewed_plan_item(new_item)
-        newly_mounted = False
+        renewed_env, newly_mounted = strat.apply_renewed_plan_item(new_item), False
     else:
-        renewed_env = _resolve_renewed_envelope(inputs, new_item)
-        newly_mounted = True
+        renewed_env, newly_mounted = _resolve_renewed_envelope(inputs, new_item), True
         if ctx.reload_stop_mode is not ReloadStopMode.DEFER_TO_OWNER_LOOP:
             strat = _mount_carry_over_strategy(ctx, sym, replace(new_item, risk_envelope=renewed_env), pos_qty)
-
     apply_instrument_degradation_flags(strat, ctx.resolved_instruments.get(sym))
     carried_reserved = max(new_item.filled_qty, abs(pos_qty))
     renewed_item = replace(new_item, risk_envelope=renewed_env, filled_qty=carried_reserved)
-    pyramid_enabled = bool(renewed_item.sizing_trace.get("pyramid_enabled", False))
-    effective_reserved_qty = (
-        carried_reserved if pyramid_enabled else max(carried_reserved, renewed_env.approved_qty_cap)
-    )
+    effective_reserved_qty = carried_reserved if bool(renewed_item.sizing_trace.get("pyramid_enabled", False)) else max(carried_reserved, renewed_env.approved_qty_cap)
     _upsert_runtime_plan_item(ctx, sym, renewed_item, effective_reserved_qty)
-
     decision = SymbolRolloverDecision(
-        symbol=sym,
-        state=RolloverLifecycleState.RENEWED_ACTIVE,
-        previous_position_qty=pos_qty,
-        plan_item=renewed_item,
-        effective_stop_price=renewed_env.initial_stop_price,
-        warmup_bars_fed=0,
-        safe_exit_triggered=False,
-        rationale=(
-            f"{sym} carries open position ({pos_qty}) and is renewed in "
-            f"{ctx.trading_date.isoformat()} plan -> RENEWED_ACTIVE "
-            f"(monotonic stop={renewed_env.initial_stop_price})"
-        ),
+        symbol=sym, state=RolloverLifecycleState.RENEWED_ACTIVE, previous_position_qty=pos_qty,
+        plan_item=renewed_item, effective_stop_price=renewed_env.initial_stop_price, warmup_bars_fed=0, safe_exit_triggered=False,
+        rationale=f"{sym} carries open position ({pos_qty}) and is renewed in {ctx.trading_date.isoformat()} plan -> RENEWED_ACTIVE (monotonic stop={renewed_env.initial_stop_price})",
     )
     return PhaseTransitionOutcome(decision=decision, newly_mounted=newly_mounted)
 
 
-def _mount_missing_carry_over_if_needed(
-    ctx: ReconcileExecutionContext,
-    inputs: PhaseSymbolInputs,
-) -> BaseArchetypeStrategy | None:
+def _mount_missing_carry_over_if_needed(ctx: ReconcileExecutionContext, inputs: PhaseSymbolInputs) -> BaseArchetypeStrategy | None:
     sym, strat, prior_item = inputs.symbol, inputs.strategy, inputs.prior_item
-    if (
-        (strat is None or sym in ctx.stopped_symbols)
-        and prior_item is not None
-        and ctx.reload_stop_mode is not ReloadStopMode.DEFER_TO_OWNER_LOOP
-    ):
+    if (strat is None or sym in ctx.stopped_symbols) and prior_item is not None and ctx.reload_stop_mode is not ReloadStopMode.DEFER_TO_OWNER_LOOP:
         return _mount_carry_over_strategy(ctx, sym, prior_item, inputs.position_qty)
     return strat
 
 
-def handle_carry_over_exit_only(
-    ctx: ReconcileExecutionContext,
-    inputs: PhaseSymbolInputs,
-) -> PhaseTransitionOutcome:
+def handle_carry_over_exit_only(ctx: ReconcileExecutionContext, inputs: PhaseSymbolInputs) -> PhaseTransitionOutcome:
     """Execute State-3 `CARRY_OVER_EXIT_ONLY` exit-only transition (`approved_qty_cap=0`, monotonic stop)."""
     sym, pos_qty, prior_item = inputs.symbol, inputs.position_qty, inputs.prior_item
     strat = _mount_missing_carry_over_if_needed(ctx, inputs)
@@ -394,31 +366,22 @@ def handle_carry_over_exit_only(
         base_contract = prior_item or build_fallback_carry_over_contract(sym, strat, pos_qty)
     except ValueError as contract_exc:
         return _handle_missing_state3_contract(ctx, inputs, strat, contract_exc)
-
     strat_tightest: Decimal | None = None
     if strat is not None:
         strat.enter_carry_over_exit_only_mode()
         strat_tightest = strat.current_tightest_stop_price()
-
     base_env = base_contract.risk_envelope
     eff_stop, carry_tp = resolve_monotonic_stop_and_tp(
-        base_env.side,
-        strat_tightest if strat_tightest is not None and strat_tightest > Decimal(0) else Decimal(0),
-        base_env.initial_stop_price,
-        base_env.take_profit_price,
+        base_env.side, strat_tightest if strat_tightest is not None and strat_tightest > Decimal(0) else Decimal(0),
+        base_env.initial_stop_price, base_env.take_profit_price,
     )
     carry_env = replace(base_env, initial_stop_price=eff_stop, take_profit_price=carry_tp, approved_qty_cap=Decimal(0))
     carry_over_item = replace(base_contract, risk_envelope=carry_env, status="EXPIRED", filled_qty=abs(pos_qty))
     _upsert_runtime_plan_item(ctx, sym, carry_over_item, abs(pos_qty))
-
     decision = SymbolRolloverDecision(
         symbol=sym, state=RolloverLifecycleState.CARRY_OVER_EXIT_ONLY, previous_position_qty=pos_qty,
         plan_item=carry_over_item, effective_stop_price=eff_stop, warmup_bars_fed=0, safe_exit_triggered=False,
-        rationale=(
-            f"{sym} carries open position ({pos_qty}) and is absent from "
-            f"{ctx.trading_date.isoformat()} plan -> CARRY_OVER_EXIT_ONLY "
-            f"(new entries blocked, protective stop={eff_stop} active)"
-        ),
+        rationale=f"{sym} carries open position ({pos_qty}) and is absent from {ctx.trading_date.isoformat()} plan -> CARRY_OVER_EXIT_ONLY (new entries blocked, protective stop={eff_stop} active)",
     )
     return PhaseTransitionOutcome(decision=decision, newly_mounted=False)
 
@@ -532,10 +495,42 @@ def resolve_reconcile_reload_needed(
     )
 
 
+def _apply_explicit_open_positions(
+    strategies_by_symbol: Mapping[str, Any], pos_by_symbol: dict[str, Decimal], open_positions_by_symbol: Mapping[str, Any],
+) -> None:
+    for raw_sym, raw_qty in open_positions_by_symbol.items():
+        norm_sym, qty_dec = str(raw_sym).strip().upper(), _to_decimal(raw_qty, "0")
+        strat = strategies_by_symbol.get(norm_sym)
+        if qty_dec != Decimal(0):
+            pos_by_symbol[norm_sym] = qty_dec
+            if strat is not None and strat.open_position_signed_qty() == Decimal(0):
+                strat.set_tracked_position_signed_qty(qty_dec)
+        else:
+            pos_by_symbol.pop(norm_sym, None)
+            if strat is not None:
+                strat.set_tracked_position_signed_qty(Decimal(0))
+
+
+def snapshot_prior_items_and_positions(
+    strategies_by_symbol: Mapping[str, Any], plan_items_by_symbol: Mapping[str, PlanItemContract],
+    backend: Any, vetoed_set: set[str], open_positions_by_symbol: Mapping[str, Any] | None,
+) -> tuple[dict[str, PlanItemContract], dict[str, Decimal]]:
+    """Snapshot prior plan items and signed open positions across strategies, backend, and overrides."""
+    prior_items = dict(plan_items_by_symbol)
+    if backend is not None and hasattr(backend, "get_plan_item"):
+        for sym in set(strategies_by_symbol) | vetoed_set:
+            if sym not in prior_items and (existing := backend.get_plan_item(sym)) is not None:
+                prior_items[sym] = existing
+    pos_by_symbol = {sym: qty for sym, strat in strategies_by_symbol.items() if (qty := strat.open_position_signed_qty()) != Decimal(0)}
+    if open_positions_by_symbol is not None:
+        _apply_explicit_open_positions(strategies_by_symbol, pos_by_symbol, open_positions_by_symbol)
+    return prior_items, pos_by_symbol
+
+
 __all__ = [
     "PhaseSymbolInputs", "PhaseTransitionOutcome", "ReconcileExecutionContext", "apply_instrument_degradation_flags",
     "build_fallback_carry_over_contract", "handle_carry_over_exit_only", "handle_flat_retire", "handle_new_active",
     "handle_renewed_active", "handle_thesis_invalidated_exit", "partition_vetoes_and_plan_items",
     "prioritize_active_rollover_symbols", "reconcile_symbol_lifecycle", "resolve_monotonic_stop_and_tp",
-    "resolve_reconcile_reload_needed",
+    "resolve_reconcile_reload_needed", "snapshot_prior_items_and_positions",
 ]
