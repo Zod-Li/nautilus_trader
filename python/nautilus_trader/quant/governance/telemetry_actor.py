@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 import weakref
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -97,6 +98,68 @@ Actor = DataActor
 ActorConfig = DataActorConfig
 
 DEFAULT_TELEMETRY_ACTOR_ID = "POSTGRES_TELEMETRY"
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveOrderSpec:
+    status: str
+    plan_event_type: str
+    event_prefix: str
+    reason: str
+    zero_leaves_reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _TerminalOrderSpec:
+    status: str
+    plan_event_type: str
+    event_prefix: str
+    stop_reason_tpl: str
+    exit_reason_tpl: str
+    release_reason_tpl: str
+    fixed_reason: str = ""
+    fallback_reason: str = ""
+    alert_event_type: str = ""
+    alert_title_prefix: str = ""
+    alert_dedup_prefix: str = ""
+
+
+_SUBMITTED_SPEC = _ActiveOrderSpec(
+    status="SUBMITTED", plan_event_type="ORDER_SUBMITTED", event_prefix="sub",
+    reason="Order submitted to execution client", zero_leaves_reason="ORDER_SUBMITTED_ZERO_LEAVES",
+)
+_ACCEPTED_SPEC = _ActiveOrderSpec(
+    status="ACCEPTED", plan_event_type="ORDER_ACCEPTED", event_prefix="acc",
+    reason="Order accepted by venue", zero_leaves_reason="ORDER_ACCEPTED_ZERO_LEAVES",
+)
+_DENIED_SPEC = _TerminalOrderSpec(
+    status="DENIED", plan_event_type="ORDER_DENIED", event_prefix="den",
+    stop_reason_tpl="Protective stop order {cid} was DENIED: {reason}",
+    exit_reason_tpl="Safe exit order {cid} was DENIED while position open: {reason}",
+    release_reason_tpl="ORDER_DENIED: {reason}", fallback_reason="ORDER_DENIED",
+    alert_event_type="ORDER_DENIED", alert_title_prefix="Order denied",
+    alert_dedup_prefix="telemetry_order_denied",
+)
+_CANCELED_SPEC = _TerminalOrderSpec(
+    status="CANCELED", plan_event_type="ORDER_CANCELED", event_prefix="can",
+    stop_reason_tpl="Protective stop order {cid} was CANCELED while position open",
+    exit_reason_tpl="Safe exit order {cid} was CANCELED while position open",
+    release_reason_tpl="ORDER_CANCELED", fixed_reason="Order canceled",
+)
+_EXPIRED_SPEC = _TerminalOrderSpec(
+    status="EXPIRED", plan_event_type="ORDER_EXPIRED", event_prefix="exp",
+    stop_reason_tpl="Protective stop order {cid} EXPIRED while position open",
+    exit_reason_tpl="Safe exit order {cid} EXPIRED while position open",
+    release_reason_tpl="ORDER_EXPIRED", fixed_reason="Order expired",
+)
+_REJECTED_SPEC = _TerminalOrderSpec(
+    status="REJECTED", plan_event_type="ORDER_REJECTED", event_prefix="rej",
+    stop_reason_tpl="Protective stop order {cid} was REJECTED: {reason}",
+    exit_reason_tpl="Safe exit order {cid} was REJECTED while position open: {reason}",
+    release_reason_tpl="ORDER_REJECTED: {reason}", fallback_reason="ORDER_REJECTED",
+    alert_event_type="BROKER_ORDER_REJECTED", alert_title_prefix="Venue rejected order",
+    alert_dedup_prefix="telemetry_order_rejected",
+)
 
 
 def _to_decimal(value: Any, default: str = "0") -> Decimal:
@@ -2198,23 +2261,18 @@ class PostgresTelemetryActor(DataActor):
         elif leaves_qty <= Decimal(0):
             self._invalidate_stop_leg(meta, reason=zero_leaves_reason)
 
-    def on_order_submitted(self, event: OrderSubmitted) -> None:
+    def _handle_active_order_event(self, event: Any, spec: _ActiveOrderSpec) -> None:
         meta = self._resolve_order_metadata(event)
-        event_id = str(getattr(event, "event_id", "") or f"sub:{meta['client_order_id']}")
+        cid = meta["client_order_id"]
+        event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
         if event_id in self._processed_event_ids:
             return
         self._upsert_order_and_plan_event(
-            meta=meta,
-            status="SUBMITTED",
-            plan_event_type="ORDER_SUBMITTED",
-            event_id=event_id,
-            reason="Order submitted to execution client",
+            meta=meta, status=spec.status, plan_event_type=spec.plan_event_type,
+            event_id=event_id, reason=spec.reason,
         )
         if _is_protective_stop_meta(meta):
-            self._sync_protective_stop_leg_from_meta(
-                meta,
-                zero_leaves_reason="ORDER_SUBMITTED_ZERO_LEAVES",
-            )
+            self._sync_protective_stop_leg_from_meta(meta, zero_leaves_reason=spec.zero_leaves_reason)
         elif not bool(meta.get("is_reduce_only", False)) and str(meta.get("intent") or "").strip().upper() not in EXIT_INTENT_TAGS:
             self._expiry_coordinator.trigger_pending_cancel_for_entry(
                 meta.get("symbol") or meta.get("instrument_id") or "",
@@ -2223,30 +2281,11 @@ class PostgresTelemetryActor(DataActor):
             )
         self._flush_backend_mutations()
 
+    def on_order_submitted(self, event: OrderSubmitted) -> None:
+        self._handle_active_order_event(event, _SUBMITTED_SPEC)
+
     def on_order_accepted(self, event: OrderAccepted) -> None:
-        meta = self._resolve_order_metadata(event)
-        event_id = str(getattr(event, "event_id", "") or f"acc:{meta['client_order_id']}")
-        if event_id in self._processed_event_ids:
-            return
-        self._upsert_order_and_plan_event(
-            meta=meta,
-            status="ACCEPTED",
-            plan_event_type="ORDER_ACCEPTED",
-            event_id=event_id,
-            reason="Order accepted by venue",
-        )
-        if _is_protective_stop_meta(meta):
-            self._sync_protective_stop_leg_from_meta(
-                meta,
-                zero_leaves_reason="ORDER_ACCEPTED_ZERO_LEAVES",
-            )
-        elif not bool(meta.get("is_reduce_only", False)) and str(meta.get("intent") or "").strip().upper() not in EXIT_INTENT_TAGS:
-            self._expiry_coordinator.trigger_pending_cancel_for_entry(
-                meta.get("symbol") or meta.get("instrument_id") or "",
-                self._safe_cache(),
-                self._safe_clock(),
-            )
-        self._flush_backend_mutations()
+        self._handle_active_order_event(event, _ACCEPTED_SPEC)
 
     def _is_local_initialized_parent_update(self, event: Any, meta: Dict[str, Any]) -> bool:
         ev_vid = getattr(event, "venue_order_id", None)
@@ -2326,133 +2365,47 @@ class PostgresTelemetryActor(DataActor):
                 reason=failure_reason,
             )
 
-    def on_order_denied(self, event: OrderDenied) -> None:
+    def _handle_terminal_order_event(self, event: Any, spec: _TerminalOrderSpec) -> None:
         meta = self._resolve_order_metadata(event)
-        reason = str(getattr(event, "reason", "ORDER_DENIED") or "ORDER_DENIED")
-        event_id = str(getattr(event, "event_id", "") or f"den:{meta['client_order_id']}")
+        cid, sym = meta["client_order_id"], meta["symbol"]
+        reason = spec.fixed_reason or str(getattr(event, "reason", spec.fallback_reason) or spec.fallback_reason)
+        event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
         if event_id in self._processed_event_ids:
             return
+        alert_spec = (
+            {
+                "event_type": spec.alert_event_type, "severity": "WARN",
+                "title": f"{spec.alert_title_prefix} for {sym} ({cid})",
+                "body": reason, "dedup_key": f"{spec.alert_dedup_prefix}:{cid}:{event_id}",
+            }
+            if spec.alert_event_type
+            else None
+        )
         self._upsert_order_and_plan_event(
-            meta=meta,
-            status="DENIED",
-            plan_event_type="ORDER_DENIED",
-            event_id=event_id,
-            reason=reason,
-            alert_spec={
-                "event_type": "ORDER_DENIED",
-                "severity": "WARN",
-                "title": f"Order denied for {meta['symbol']} ({meta['client_order_id']})",
-                "body": reason,
-                "dedup_key": f"telemetry_order_denied:{meta['client_order_id']}:{event_id}",
-            },
+            meta=meta, status=spec.status, plan_event_type=spec.plan_event_type,
+            event_id=event_id, reason=reason, alert_spec=alert_spec,
         )
         if _is_protective_stop_meta(meta):
-            self._invalidate_stop_leg(
-                meta=meta,
-                reason=f"Protective stop order {meta['client_order_id']} was DENIED: {reason}",
-            )
+            self._invalidate_stop_leg(meta=meta, reason=spec.stop_reason_tpl.format(cid=cid, reason=reason))
         else:
             self._handle_safe_exit_failure_if_applicable(
-                meta=meta,
-                failure_reason=f"Safe exit order {meta['client_order_id']} was DENIED while position open: {reason}",
+                meta=meta, failure_reason=spec.exit_reason_tpl.format(cid=cid, reason=reason),
             )
-            self._release_entry_reservation_on_terminal(meta, f"ORDER_DENIED: {reason}")
-        self._expiry_coordinator.on_entry_order_terminal(
-            meta["symbol"], self._safe_cache(), self._safe_clock()
-        )
+            self._release_entry_reservation_on_terminal(meta, spec.release_reason_tpl.format(reason=reason))
+        self._expiry_coordinator.on_entry_order_terminal(sym, self._safe_cache(), self._safe_clock())
         self._flush_backend_mutations()
+
+    def on_order_denied(self, event: OrderDenied) -> None:
+        self._handle_terminal_order_event(event, _DENIED_SPEC)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
-        meta = self._resolve_order_metadata(event)
-        event_id = str(getattr(event, "event_id", "") or f"can:{meta['client_order_id']}")
-        if event_id in self._processed_event_ids:
-            return
-        self._upsert_order_and_plan_event(
-            meta=meta,
-            status="CANCELED",
-            plan_event_type="ORDER_CANCELED",
-            event_id=event_id,
-            reason="Order canceled",
-        )
-        if _is_protective_stop_meta(meta):
-            self._invalidate_stop_leg(
-                meta=meta,
-                reason=f"Protective stop order {meta['client_order_id']} was CANCELED while position open",
-            )
-        else:
-            self._handle_safe_exit_failure_if_applicable(
-                meta=meta,
-                failure_reason=f"Safe exit order {meta['client_order_id']} was CANCELED while position open",
-            )
-            self._release_entry_reservation_on_terminal(meta, "ORDER_CANCELED")
-        self._expiry_coordinator.on_entry_order_terminal(
-            meta["symbol"], self._safe_cache(), self._safe_clock()
-        )
-        self._flush_backend_mutations()
+        self._handle_terminal_order_event(event, _CANCELED_SPEC)
 
     def on_order_expired(self, event: OrderExpired) -> None:
-        meta = self._resolve_order_metadata(event)
-        event_id = str(getattr(event, "event_id", "") or f"exp:{meta['client_order_id']}")
-        if event_id in self._processed_event_ids:
-            return
-        self._upsert_order_and_plan_event(
-            meta=meta,
-            status="EXPIRED",
-            plan_event_type="ORDER_EXPIRED",
-            event_id=event_id,
-            reason="Order expired",
-        )
-        if _is_protective_stop_meta(meta):
-            self._invalidate_stop_leg(
-                meta=meta,
-                reason=f"Protective stop order {meta['client_order_id']} EXPIRED while position open",
-            )
-        else:
-            self._handle_safe_exit_failure_if_applicable(
-                meta=meta,
-                failure_reason=f"Safe exit order {meta['client_order_id']} EXPIRED while position open",
-            )
-            self._release_entry_reservation_on_terminal(meta, "ORDER_EXPIRED")
-        self._expiry_coordinator.on_entry_order_terminal(
-            meta["symbol"], self._safe_cache(), self._safe_clock()
-        )
-        self._flush_backend_mutations()
+        self._handle_terminal_order_event(event, _EXPIRED_SPEC)
 
     def on_order_rejected(self, event: OrderRejected) -> None:
-        meta = self._resolve_order_metadata(event)
-        reason = str(getattr(event, "reason", "ORDER_REJECTED") or "ORDER_REJECTED")
-        event_id = str(getattr(event, "event_id", "") or f"rej:{meta['client_order_id']}")
-        if event_id in self._processed_event_ids:
-            return
-        self._upsert_order_and_plan_event(
-            meta=meta,
-            status="REJECTED",
-            plan_event_type="ORDER_REJECTED",
-            event_id=event_id,
-            reason=reason,
-            alert_spec={
-                "event_type": "BROKER_ORDER_REJECTED",
-                "severity": "WARN",
-                "title": f"Venue rejected order for {meta['symbol']} ({meta['client_order_id']})",
-                "body": reason,
-                "dedup_key": f"telemetry_order_rejected:{meta['client_order_id']}:{event_id}",
-            },
-        )
-        if _is_protective_stop_meta(meta):
-            self._invalidate_stop_leg(
-                meta=meta,
-                reason=f"Protective stop order {meta['client_order_id']} was REJECTED: {reason}",
-            )
-        else:
-            self._handle_safe_exit_failure_if_applicable(
-                meta=meta,
-                failure_reason=f"Safe exit order {meta['client_order_id']} was REJECTED while position open: {reason}",
-            )
-            self._release_entry_reservation_on_terminal(meta, f"ORDER_REJECTED: {reason}")
-        self._expiry_coordinator.on_entry_order_terminal(
-            meta["symbol"], self._safe_cache(), self._safe_clock()
-        )
-        self._flush_backend_mutations()
+        self._handle_terminal_order_event(event, _REJECTED_SPEC)
 
     def on_order_filled(self, event: OrderFilled) -> None:
         meta = self._resolve_order_metadata(event)
