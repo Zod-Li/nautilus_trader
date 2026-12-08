@@ -20,14 +20,12 @@ from typing import Tuple
 from zoneinfo import ZoneInfo
 
 from nautilus_trader.common import OrderFactory
-from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
-from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.quant.contracts.execution_seams import CancelDispatchOutcome
@@ -52,15 +50,22 @@ from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORD
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoList
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
-from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
-from nautilus_trader.quant.governance.tca_context import build_arrival_context_from_cache
-from nautilus_trader.quant.governance.tca_context import capture_top_of_book
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeedPhase
 from nautilus_trader.quant.strategies.bar_feature_window import BarIngestionOutcome
 from nautilus_trader.quant.strategies.bar_feature_window import BarStreamKind
 from nautilus_trader.quant.strategies.bar_feature_window import DualTrackBarExtremes
+from nautilus_trader.quant.strategies.cache_price_and_tca import EntryTcaRecordInput
+from nautilus_trader.quant.strategies.cache_price_and_tca import ExitTcaRecordInput
+from nautilus_trader.quant.strategies.cache_price_and_tca import QuoteBreachContext
+from nautilus_trader.quant.strategies.cache_price_and_tca import check_fresh_quote_breach_from_cache
+from nautilus_trader.quant.strategies.cache_price_and_tca import extract_filled_qty_for_submission
+from nautilus_trader.quant.strategies.cache_price_and_tca import quote_reference_price
+from nautilus_trader.quant.strategies.cache_price_and_tca import record_entry_tca
+from nautilus_trader.quant.strategies.cache_price_and_tca import record_exit_tca
+from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_post_submit_px_ts
+from nautilus_trader.quant.strategies.cache_price_and_tca import snapshot_cache_prices_from_cache
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionAction
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionCheckInput
@@ -605,6 +610,17 @@ class BaseArchetypeStrategy(Strategy):
         target_inst = instrument_id or self._archetype_config.instrument_id
         return str(target_inst).strip().upper().split(".", 1)[0]
 
+    def _owner_cache(self) -> Any | None:
+        if not self._is_owner_thread():
+            return None
+        try:
+            return getattr(self, "cache", None)
+        except RuntimeError:
+            return None
+
+    def _registered_owner_cache(self) -> Any | None:
+        return self._owner_cache() if self._is_trader_registered() else None
+
     def _lookup_instrument_price_meta(
         self, target_inst: InstrumentId, default_inc: str = "0"
     ) -> tuple[int, Decimal | None] | None:
@@ -802,39 +818,16 @@ class BaseArchetypeStrategy(Strategy):
         tca_reg = self._resolve_tca_registry()
         if tca_reg is None:
             return
-        plan_id, item_id = plan_ids
-        try:
-            now_ns = self._capture_clock_ns()
-            cache = getattr(self, "cache", None)
-            snap = capture_top_of_book(cache, request.instrument_id, now_ns=now_ns)
-            qty_dec = qty_obj.as_decimal() if hasattr(qty_obj, "as_decimal") else _to_decimal(qty_obj, "0")
-            ref_dec = Decimal(f"{ref_px:.6f}") if ref_px > 0.0 else None
-            bid, ask, mid, sp_bps, q_ts = (
-                (snap.bid_px, snap.ask_px, snap.mid_px, snap.spread_bps, snap.quote_ts_ns)
-                if snap is not None
-                else (None, None, None, None, None)
-            )
-            tca_reg.record_decision(
-                cid,
-                DecisionTcaContext(
-                    signal_ts_ns=now_ns if now_ns > 0 else None,
-                    decision_bid=bid,
-                    decision_ask=ask,
-                    decision_mid=mid,
-                    decision_spread_bps=sp_bps,
-                    decision_quote_ts_ns=q_ts,
-                    reference_price=ref_dec,
-                    intent="EXIT",
-                    plan_id=str(plan_id) if plan_id else None,
-                    plan_item_id=str(item_id) if item_id else None,
-                    archetype_id=self._archetype_config.ARCHETYPE_ID.value,
-                    parent_original_qty=qty_dec,
-                    order_type="MARKET",
-                ),
-            )
-            tca_reg.record_arrival(cid, build_arrival_context_from_cache(cache, request.instrument_id, now_ns=now_ns, side=request.order_side, order_type="MARKET"))
-        except Exception as exc:
-            logger.warning("Best-effort exit TCA recording failed for %s (%s): %s", request.instrument_id, cid, exc)
+        record_exit_tca(
+            tca_reg,
+            self._owner_cache(),
+            ExitTcaRecordInput(
+                cid=cid, request=request, qty_obj=qty_obj, ref_px=ref_px,
+                plan_id=plan_ids[0], item_id=plan_ids[1],
+                archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                now_ns=self._capture_clock_ns(),
+            ),
+        )
 
     def submit_market_exit(self, request: MarketExitOrderRequest) -> str:
         """`SafeExitHostPort`: submit a reduce-only market exit order."""
@@ -996,59 +989,13 @@ class BaseArchetypeStrategy(Strategy):
         """`ProtectiveStopHostPort`: return True when thesis invalidation exit is pending."""
         return bool(self._thesis_invalidated or self._pending_thesis_exit)
 
-    def _collect_cached_bar_types(self, inst_id: InstrumentId) -> List[Any]:
-        candidates: List[Any] = []
-        if inst_id == self._archetype_config.instrument_id:
-            candidates.extend((self._archetype_config.bar_type, getattr(self._archetype_config, "execution_bar_type", None)))
-        if hasattr(self.cache, "bar_types"):
-            for agg_src in (AggregationSource.EXTERNAL, AggregationSource.INTERNAL):
-                try:
-                    candidates.extend(self.cache.bar_types(agg_src, instrument_id=inst_id) or ())
-                except Exception:
-                    continue
-        return list(dict.fromkeys(bt for bt in candidates if bt is not None))
-
-    def _resolve_latest_bar_ts_for_quote(self, inst_id: InstrumentId) -> int:
-        latest_ts = max(int(self._last_exec_bar_ts_ns or 0), int(self._last_bar_ts_ns or 0)) if inst_id == self._archetype_config.instrument_id else 0
-        if not hasattr(self.cache, "bar"):
-            return latest_ts
-        for bt in self._collect_cached_bar_types(inst_id):
-            try:
-                lb = self.cache.bar(bt)
-            except Exception:
-                continue
-            if lb is not None:
-                lb_ts = int(getattr(lb, "ts_event", 0) or getattr(lb, "ts_init", 0) or 0)
-                latest_ts = max(latest_ts, lb_ts)
-        return latest_ts
-
-    def _cached_quote(self, inst_id: InstrumentId) -> Any | None:
-        if not (self._is_owner_thread() and self._is_trader_registered()):
-            return None
-        try:
-            return self.cache.quote(inst_id) if hasattr(self.cache, "quote") else None
-        except Exception:
-            return None
-
-    def _read_fresh_cached_quote(self, inst_id: InstrumentId, fill_ts_ns: int) -> Any | None:
-        qt = self._cached_quote(inst_id)
-        if qt is None:
-            return None
-        qt_ts = int(getattr(qt, "ts_event", 0) or getattr(qt, "ts_init", 0) or 0)
-        anchor_ts = int(fill_ts_ns or 0) or self._resolve_latest_bar_ts_for_quote(inst_id)
-        return qt if min(qt_ts, anchor_ts) > 0 and qt_ts >= anchor_ts else None
-
     def check_fresh_quote_breach(self, instrument_id: InstrumentId, fill_px: float, fill_ts_ns: int, side: PlanSide) -> float:
         """`ProtectiveStopHostPort`: tighten `fill_px` only against strictly fresh live QuoteTick."""
-        eff_market_px = float(fill_px)
-        qt = self._read_fresh_cached_quote(instrument_id, fill_ts_ns)
-        if qt is None:
-            return eff_market_px
-        is_long = side == PlanSide.LONG
-        live_px = self._extract_price_float(getattr(qt, "bid_price" if is_long else "ask_price", None))
-        if live_px <= 0.0:
-            return eff_market_px
-        return min(eff_market_px, live_px) if is_long else max(eff_market_px, live_px)
+        is_primary = instrument_id == self._archetype_config.instrument_id
+        primary_bts = (self._archetype_config.bar_type, getattr(self._archetype_config, "execution_bar_type", None)) if is_primary else ()
+        fallback_ts = max(int(self._last_exec_bar_ts_ns or 0), int(self._last_bar_ts_ns or 0)) if is_primary else 0
+        ctx = QuoteBreachContext(fill_px=fill_px, fill_ts_ns=fill_ts_ns, side=side, fallback_bar_ts_ns=fallback_ts)
+        return check_fresh_quote_breach_from_cache(self._registered_owner_cache(), instrument_id, ctx, primary_bts)
 
     def format_price(self, raw_price: float, instrument_id: InstrumentId) -> Price:
         """`ProtectiveStopHostPort`: format price to instrument precision & Rule 612."""
@@ -1259,108 +1206,14 @@ class BaseArchetypeStrategy(Strategy):
         """`EntryHostPort`: return True when re-entry on the same bar as a stop exit is blocked."""
         return bool(self._last_stop_exit_ts_ns > 0 and last_bar_ts_ns > 0 and last_bar_ts_ns <= self._last_stop_exit_ts_ns)
 
-    @staticmethod
-    def _extract_cache_obj_ts_ns(obj: Any) -> int:
-        if obj is None:
-            return 0
-        try:
-            raw_init = int(getattr(obj, "ts_init", 0) or 0)
-        except (TypeError, ValueError):
-            raw_init = 0
-        try:
-            raw_ev = int(getattr(obj, "ts_event", 0) or 0)
-        except (TypeError, ValueError):
-            raw_ev = 0
-        return max(0, raw_init, raw_ev)
-
-    def _read_cache_bar_candidate(self, cache_obj: Any, bar_type: BarType, target_inst: InstrumentId, scope: InstrumentScope) -> tuple[float, int] | None:
-        try:
-            cb = cache_obj.bar(bar_type)
-        except Exception:
-            return None
-        if cb is None:
-            return None
-        cb_bt = getattr(cb, "bar_type", None)
-        cb_inst = getattr(cb_bt, "instrument_id", None) if cb_bt is not None else None
-        if (cb_inst is not None and str(cb_inst) != str(target_inst)) or (cb_inst is None and scope is not InstrumentScope.PRIMARY):
-            return None
-        bar_close = self._extract_price_float(getattr(cb, "close", None))
-        return (bar_close, self._extract_cache_obj_ts_ns(cb)) if bar_close > 0.0 else None
-
-    @staticmethod
-    def _is_fresher_cache_bar(best_close: float, best_ts: int, best_exec: bool, cand: tuple[float, int, bool]) -> bool:
-        return best_close <= 0.0 or cand[1] > best_ts or (cand[1] == best_ts and cand[2] and not best_exec)
-
-    def _snapshot_cache_bars(self, cache_obj: Any, target_inst: InstrumentId, scope: InstrumentScope) -> tuple[float, int, bool]:
-        if cache_obj is None or not hasattr(cache_obj, "bar"):
-            return 0.0, 0, False
-        primary_bt = self._archetype_config.bar_type
-        exec_bt = getattr(self._archetype_config, "execution_bar_type", None)
-        candidates: List[Tuple[BarType, bool]] = [(primary_bt, False)]
-        if exec_bt is not None and exec_bt != primary_bt:
-            candidates.append((exec_bt, True))
-        best_close, best_ts, best_exec = 0.0, 0, False
-        for bt, is_exec in candidates:
-            parsed = self._read_cache_bar_candidate(cache_obj, bt, target_inst, scope)
-            if parsed is not None and self._is_fresher_cache_bar(best_close, best_ts, best_exec, (parsed[0], parsed[1], is_exec)):
-                best_close, best_ts, best_exec = parsed[0], parsed[1], is_exec
-        return best_close, best_ts, best_exec
-
-    def _snapshot_cache_quote(self, cache_obj: Any, target_inst: InstrumentId) -> tuple[float, float, int, float]:
-        bid, ask, qts, pref_px = 0.0, 0.0, 0, 0.0
-        if hasattr(cache_obj, "quote"):
-            try:
-                qt = cache_obj.quote(target_inst)
-            except Exception:
-                qt = None
-            if qt is not None:
-                qts = self._extract_cache_obj_ts_ns(qt)
-                bid = self._extract_price_float(getattr(qt, "bid_price", None))
-                ask = self._extract_price_float(getattr(qt, "ask_price", None))
-        if hasattr(cache_obj, "price"):
-            pref_pt = PriceType.BID if self._archetype_config.plan_side == PlanSide.LONG else PriceType.ASK
-            try:
-                pref_px = max(0.0, self._extract_price_float(cache_obj.price(target_inst, pref_pt)))
-            except Exception:
-                pref_px = 0.0
-        return bid, ask, qts, pref_px
-
-    def _snapshot_cache_trade(self, cache_obj: Any, target_inst: InstrumentId) -> tuple[float, int]:
-        trade_px, trade_ts = 0.0, 0
-        for attr in ("trade_tick", "trade"):
-            fn = getattr(cache_obj, attr, None)
-            if not callable(fn):
-                continue
-            try:
-                tt = fn(target_inst)
-            except Exception:
-                tt = None
-            if tt is not None:
-                trade_ts = self._extract_cache_obj_ts_ns(tt)
-                break
-        if hasattr(cache_obj, "price"):
-            try:
-                trade_px = max(0.0, self._extract_price_float(cache_obj.price(target_inst, PriceType.LAST)))
-            except Exception:
-                trade_px = 0.0
-        return trade_px, trade_ts
-
     def snapshot_cache_prices(self, instrument_id: InstrumentId) -> LatestCachePriceSnapshot:
         """`EntryHostPort`: read latest bar, quote, and trade tick price snapshot from cache."""
         target_inst = instrument_id or self._archetype_config.instrument_id
-        cache_obj = None
-        if self._is_owner_thread() and self._is_trader_registered():
-            try:
-                cache_obj = self.cache
-            except RuntimeError:
-                cache_obj = None
-        if cache_obj is None:
-            return LatestCachePriceSnapshot()
         scope = InstrumentScope.PRIMARY if str(target_inst) == str(self._archetype_config.instrument_id) else InstrumentScope.AUXILIARY
-        bc, bts, bex = self._snapshot_cache_bars(cache_obj, target_inst, scope)
-        bid, ask, qts, pref = self._snapshot_cache_quote(cache_obj, target_inst)
-        lpx, tts = self._snapshot_cache_trade(cache_obj, target_inst)
-        return LatestCachePriceSnapshot(bc, bts, bex, bid, ask, qts, pref, lpx, tts)
+        bar_pair = (self._archetype_config.bar_type, getattr(self._archetype_config, "execution_bar_type", None))
+        return snapshot_cache_prices_from_cache(
+            self._registered_owner_cache(), target_inst, bar_pair, scope, self._archetype_config.plan_side
+        )
 
     def list_open_entry_orders(self, instrument_id: InstrumentId) -> tuple[object, ...]:
         """`EntryHostPort`: return open/inflight non-reduce-only, non-stop, non-rejected entry orders."""
@@ -1378,57 +1231,20 @@ class BaseArchetypeStrategy(Strategy):
             return int(armed_obj.armed_ts_ns)
         return None
 
-    def _build_decision_tca_context(self, order_spec: LimitEntryBuildSpec, snap: Any, limit_dec: Decimal, sig_ts: int | None) -> DecisionTcaContext:
-        params = order_spec.exec_algorithm_params or {}
-        ref_f = float(params.get("reference_price") or 0.0)
-        bid, ask, mid, sp_bps, q_ts = (snap.bid_px, snap.ask_px, snap.mid_px, snap.spread_bps, snap.quote_ts_ns) if snap is not None else (None, None, None, None, None)
-        exec_spec = self._resolve_execution_spec()
-        return DecisionTcaContext(
-            signal_ts_ns=sig_ts,
-            armed_ts_ns=self._armed_ts_ns_for_tca(),
-            decision_bid=bid,
-            decision_ask=ask,
-            decision_mid=mid,
-            decision_spread_bps=sp_bps,
-            decision_quote_ts_ns=q_ts,
-            reference_price=Decimal(f"{ref_f:.6f}") if ref_f > 0.0 else None,
-            intent="ENTRY",
-            plan_id=str(params.get("plan_id") or "") or None,
-            plan_item_id=str(params.get("item_id") or "") or None,
-            archetype_id=self._archetype_config.ARCHETYPE_ID.value,
-            exec_algorithm=exec_spec.exec_algorithm.value,
-            trigger_policy=exec_spec.trigger_policy.value,
-            parent_original_qty=order_spec.quantity,
-            order_type="LIMIT",
-            limit_price=limit_dec,
-        )
-
     def _record_entry_tca(self, cid: str, order_spec: LimitEntryBuildSpec, limit_px_obj: Price) -> None:
         tca_reg = self._resolve_tca_registry()
         if tca_reg is None:
             return
-        try:
-            now_ns = self._capture_clock_ns()
-            cache = getattr(self, "cache", None)
-            snap = capture_top_of_book(cache, order_spec.instrument_id, now_ns=now_ns)
-            sig_ts = int(order_spec.exec_algorithm_params.get("signal_ts_ns", 0)) if order_spec.exec_algorithm_params else 0
-            eff_sig_ts = sig_ts or now_ns or None
-            limit_dec = limit_px_obj.as_decimal() if hasattr(limit_px_obj, "as_decimal") else Decimal(str(limit_px_obj))
-            tca_reg.record_decision(cid, self._build_decision_tca_context(order_spec, snap, limit_dec, eff_sig_ts))
-            if order_spec.exec_algorithm_id is None:
-                arr_ts = now_ns if now_ns else (sig_ts or 0)
-                tca_reg.record_arrival(cid, build_arrival_context_from_cache(cache, order_spec.instrument_id, now_ns=arr_ts, side=order_spec.order_side, order_type="LIMIT", limit_price=limit_dec))
-        except Exception as exc:
-            logger.warning("Best-effort entry TCA recording failed for %s (%s): %s", order_spec.instrument_id, cid, exc)
-
-    def _resolve_submit_fill_qty(self, live_order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal, status_str: str) -> Decimal:
-        filled = _to_decimal(getattr(live_order, "filled_qty", 0), "0")
-        if filled > Decimal(0):
-            return filled
-        pos_delta = max(Decimal(0), abs(self._open_position_signed_qty(order_spec.instrument_id)) - init_pos)
-        if pos_delta > Decimal(0):
-            return pos_delta
-        return order_spec.quantity if status_str == "FILLED" else Decimal(0)
+        record_entry_tca(
+            tca_reg,
+            self._owner_cache(),
+            EntryTcaRecordInput(
+                cid=cid, order_spec=order_spec, limit_px_obj=limit_px_obj,
+                armed_ts_ns=self._armed_ts_ns_for_tca(),
+                archetype_id=self._archetype_config.ARCHETYPE_ID.value,
+                exec_spec=self._resolve_execution_spec(), now_ns=self._capture_clock_ns(),
+            ),
+        )
 
     def _build_entry_submit_outcome(self, cid: str, order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal) -> EntrySubmitOutcome:
         live_order = self._lookup_order_in_cache(cid) or order
@@ -1439,9 +1255,11 @@ class BaseArchetypeStrategy(Strategy):
         if is_denied_rej or status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
             self._stop_manager.clear_pending_entry_stop(cid)
             return EntrySubmitOutcome(status=EntrySubmissionStatus.REJECTED_OR_FAILED, client_order_id=cid, failure_reason=status_str or "DENIED_OR_REJECTED")
-        eff_fill = self._resolve_submit_fill_qty(live_order, order_spec, init_pos, status_str)
+        filled = _to_decimal(getattr(live_order, "filled_qty", 0), "0")
+        pos_delta = Decimal(0) if filled > Decimal(0) else max(Decimal(0), abs(self._open_position_signed_qty(order_spec.instrument_id)) - init_pos)
+        eff_fill = extract_filled_qty_for_submission(live_order, order_spec.quantity, pos_delta, status_str)
         if status_str == "FILLED" or eff_fill > Decimal(0):
-            sync_px, ts_last = self._resolve_post_submit_px_ts(live_order)
+            sync_px, ts_last = resolve_post_submit_px_ts(live_order)
             return EntrySubmitOutcome(status=EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL, client_order_id=cid, filled_qty=eff_fill, avg_fill_px=sync_px, fill_ts_ns=ts_last)
         return EntrySubmitOutcome(status=EntrySubmissionStatus.SUBMITTED_OPEN, client_order_id=cid)
 
@@ -1680,17 +1498,12 @@ class BaseArchetypeStrategy(Strategy):
         self._stop_manager.reset_all()
         self.release_runtime_handles()
 
-    def _quote_reference_price(self, tick: Any) -> float:
-        bid_px = self._extract_price_float(getattr(tick, "bid_price", None))
-        ask_px = self._extract_price_float(getattr(tick, "ask_price", None))
-        return 0.5 * (bid_px + ask_px) if (bid_px > 0.0 and ask_px > 0.0) else max(bid_px, ask_px, 0.0)
-
     def on_quote(self, tick: Any) -> None:
         if tick is None or self._in_warmup or not (self._thesis_invalidated and self._pending_thesis_exit):
             return
         tick_ts = int(getattr(tick, "ts_event", 0) or getattr(tick, "ts_init", 0) or 0)
         if tick_ts == 0 or self._is_rth_open_ts(tick_ts):
-            self._check_and_execute_pending_thesis_exit_at_price(self._quote_reference_price(tick))
+            self._check_and_execute_pending_thesis_exit_at_price(quote_reference_price(tick))
 
     @staticmethod
     def _extract_price_float(raw_px: Any) -> float:
@@ -2793,12 +2606,6 @@ class BaseArchetypeStrategy(Strategy):
         """Executes any pending `THESIS_INVALIDATED_EXIT` on the incoming RTH bar if not already exited."""
         close_px = float(bar.close.as_double()) if hasattr(bar, "close") else 0.0
         return self._check_and_execute_pending_thesis_exit_at_price(close_px)
-
-    def _resolve_post_submit_px_ts(self, live_order: Any) -> tuple[float | None, int | None]:
-        px = self._extract_price_float(getattr(live_order, "avg_px", None))
-        ts_raw = getattr(live_order, "ts_last", None)
-        ts_val = int((ts_raw if ts_raw is not None else getattr(live_order, "ts_init", 0)) or 0)
-        return (px if px > 0.0 else None), (ts_val if ts_val > 0 else None)
 
     @staticmethod
     def _is_emergency_exit_reason(reason: str) -> bool:
