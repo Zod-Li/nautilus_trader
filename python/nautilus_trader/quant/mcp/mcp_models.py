@@ -1,0 +1,538 @@
+"""Strongly typed immutable domain models and protocol boundary codecs for `nautilus_trader.quant.mcp`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
+from dataclasses import asdict
+from dataclasses import dataclass
+from dataclasses import field
+from datetime import date
+from decimal import Decimal
+from enum import StrEnum
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import PortfolioState
+from quant_kernel.contracts import SystemConfig
+
+from nautilus_trader.adapters.datainfra import DataInfraConfig
+from nautilus_trader.model import Bar
+from nautilus_trader.model import Equity
+from nautilus_trader.quant.contracts.execution_seams import CapitalSnapshotQuery
+from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
+from nautilus_trader.quant.contracts.models import ExecutionSpec
+from nautilus_trader.quant.contracts.models import MarketableLimitCollar
+from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
+from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
+from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics
+from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
+from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
+from nautilus_trader.quant.nodes.backtest_runner import StressFalsifier
+from nautilus_trader.quant.nodes.live_node import SipFeederSubscriptionClient
+
+
+if TYPE_CHECKING:
+    from nautilus_trader.quant.mcp.portfolio_loader import HttpControlPlaneCapitalProvider
+
+REQUIRED_ATTESTATION_KEYS: tuple[str, ...] = (
+    "macro_catalyst_summary",
+    "quant_research_summary",
+    "adversarial_risk_summary",
+    "portfolio_chair_decision",
+)
+
+
+class BacktestExecutionMode(StrEnum):
+    """Execution mode replacing `walk_forward: bool` on backtest tools."""
+
+    SINGLE_PASS = "SINGLE_PASS"
+    WALK_FORWARD = "WALK_FORWARD"
+
+
+def _opt(raw: Mapping[str, object], key: str, cast: Callable[[object], object]) -> object:
+    val = raw.get(key)
+    return cast(val) if val is not None else None
+
+
+def _opt_dict(raw: Mapping[str, object], key: str) -> dict[str, object] | None:
+    val = raw.get(key)
+    return dict(val) if isinstance(val, Mapping) else None
+
+
+def _opt_dec(raw: Mapping[str, object], key: str) -> Decimal | None:
+    val = raw.get(key)
+    return Decimal(str(val)) if val is not None and str(val).strip() else None
+
+
+def _clean_str(raw: Mapping[str, object], key: str) -> str:
+    return str(raw.get(key, "") or "").strip()
+
+
+def _extract_raw_envelope_mapping(risk_envelope: PlanRiskEnvelope | Mapping[str, object]) -> dict[str, object]:
+    if isinstance(risk_envelope, PlanRiskEnvelope):
+        raw: dict[str, object] = dict(risk_envelope.to_dict())
+        for attr in ("limit_collar_pct", "limit_collar_atr"):
+            if (val := getattr(risk_envelope, attr, None)) is not None:
+                raw[attr] = val
+        return raw
+    if isinstance(risk_envelope, Mapping):
+        return dict(risk_envelope)
+    to_dict = getattr(risk_envelope, "to_dict", None)
+    return dict(to_dict()) if callable(to_dict) else dict(risk_envelope)
+
+
+def _canonicalize_collar(raw: Mapping[str, object]) -> dict[str, str] | None:
+    collar = raw.get("collar")
+    cmap: Mapping[str, object] = collar.to_dict() if isinstance(collar, MarketableLimitCollar) else (collar if isinstance(collar, Mapping) else {})
+    pct_val = raw.get("limit_collar_pct", cmap.get("limit_collar_pct", raw.get("max_slippage_bps", cmap.get("max_slippage_bps"))))
+    atr_val = raw.get("limit_collar_atr", cmap.get("limit_collar_atr", raw.get("max_atr_fraction", cmap.get("max_atr_fraction"))))
+    if pct_val is None and atr_val is None and collar is None:
+        return None
+    return {"limit_collar_pct": str(Decimal(str(pct_val if pct_val is not None else "0"))), "limit_collar_atr": str(Decimal(str(atr_val if atr_val is not None else "0")))}
+
+
+def _canonicalize_exec_spec(raw_exec_spec: object) -> dict[str, object] | None:
+    if isinstance(raw_exec_spec, ExecutionSpec):
+        return dict(raw_exec_spec.to_dict())
+    if isinstance(raw_exec_spec, Mapping) and raw_exec_spec:
+        return dict(ExecutionSpec.from_dict(raw_exec_spec).to_dict())
+    return None
+
+
+def canonicalize_risk_envelope(risk_envelope: PlanRiskEnvelope | Mapping[str, object]) -> dict[str, object]:
+    """Canonicalize a `PlanRiskEnvelope` or mapping for stable SHA-256 fingerprinting."""
+    raw = _extract_raw_envelope_mapping(risk_envelope)
+    side_val = raw.get("side", "LONG")
+    side_str = side_val.value if isinstance(side_val, PlanSide) else str(side_val).strip().upper()
+    daily_atr, tp_val = _opt_dec(raw, "daily_atr_14"), raw.get("take_profit_price")
+    return {
+        "side": side_str, "target_qty": str(Decimal(str(raw.get("target_qty", "0")))), "approved_qty_cap": str(Decimal(str(raw.get("approved_qty_cap", "0")))),
+        "target_notional_usd": str(Decimal(str(raw.get("target_notional_usd", "0")))), "max_risk_budget_usd": str(Decimal(str(raw.get("max_risk_budget_usd", "0")))),
+        "initial_stop_price": str(Decimal(str(raw.get("initial_stop_price", "0")))), "take_profit_price": str(Decimal(str(tp_val))) if tp_val is not None else None,
+        "collar": _canonicalize_collar(raw), "daily_atr_14": str(daily_atr) if daily_atr is not None else None, "execution_spec": _canonicalize_exec_spec(raw.get("execution_spec")),
+    }
+
+
+def compute_strategy_fingerprint(symbol: str, strategy_config: ArchetypeStrategyConfig, risk_envelope: PlanRiskEnvelope | Mapping[str, object] | None = None) -> str:
+    """Compute a canonical SHA-256 fingerprint for `(symbol, strategy_config[, risk_envelope])`."""
+    canonical: dict[str, object] = {"symbol": symbol.strip().upper(), "strategy_config": strategy_config.to_dict()}
+    if risk_envelope is not None:
+        canonical["risk_envelope"] = canonicalize_risk_envelope(risk_envelope)
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class McpServerConfig:
+    """Immutable infrastructure configuration converging the 17-param `NautilusMcpServer.__init__`."""
+
+    dsn: str | None = None
+    datainfra_config: DataInfraConfig | None = None
+    capital_basis_usd: Decimal | None = None
+    venue_name: str = "ALPACA"
+    environment: str | None = None
+    auth_token: str | None = None
+    sip_feeder_url: str | None = None
+    live_healthz_url: str | None = None
+    live_healthz_timeout_secs: float = 1.5
+    max_verified_cache_entries: int = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class McpServerDeps:
+    """Optional runtime/test collaborator dependencies for `NautilusMcpServer`."""
+
+    backtest_runner: IsomorphicBacktestRunner | None = None
+    stress_falsifier: StressFalsifier | None = None
+    system_config: SystemConfig | None = None
+    bar_provider: Callable[[str, str, int], Sequence[Bar]] | None = None
+    equity_provider: Callable[[str], Equity] | None = None
+    portfolio_state_provider: HttpControlPlaneCapitalProvider | Callable[[CapitalSnapshotQuery], PortfolioState] | None = None
+    sip_feeder_client: SipFeederSubscriptionClient | None = None
+    intraday_defense_status_provider: Callable[[], Mapping[str, object]] | None = None
+    config_port: ConfigCenterPort | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlPlaneSnapshotRequest:
+    """Strongly typed `:8090/api/v1/capital/snapshot` request replacing `dsn_and_timeout` tuple."""
+
+    base_url: str
+    api_token: str
+    trading_date_iso: str
+    market: str = "US_EQUITY"
+    dsn: str | None = None
+    timeout_secs: float = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioExposureQuery:
+    trading_date: date | None = None
+    market: str = "US_EQUITY"
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioExposureSnapshot:
+    complete: bool
+    equity_usd: float
+    cash_usd: float
+    open_buy_usd: float
+    gross_exposure_usd: float
+    symbol_exposure_usd: Mapping[str, float]
+    sector_exposure_usd: Mapping[str, float]
+    venue_equity_usd: Mapping[str, float] = field(default_factory=dict)
+    venue_cash_usd: Mapping[str, float] = field(default_factory=dict)
+    venue_open_buy_usd: Mapping[str, float] = field(default_factory=dict)
+
+    def to_portfolio_state(self, *, committed_by_symbol: Mapping[str, float] | None = None, committed_by_sector: Mapping[str, float] | None = None, committed_by_venue: Mapping[str, float] | None = None, new_risk_used_today_usd: float = 0.0) -> PortfolioState:
+        return PortfolioState(
+            complete=self.complete, equity_usd=self.equity_usd, gross_exposure_usd=self.gross_exposure_usd,
+            venue_equity_usd=dict(self.venue_equity_usd) if self.venue_equity_usd else {"alpaca": self.equity_usd},
+            venue_cash_usd=dict(self.venue_cash_usd) if self.venue_cash_usd else {"alpaca": self.cash_usd},
+            venue_open_buy_usd=dict(self.venue_open_buy_usd) if self.venue_open_buy_usd else {"alpaca": self.open_buy_usd},
+            symbol_exposure_usd=dict(self.symbol_exposure_usd), sector_exposure_usd=dict(self.sector_exposure_usd),
+            committed_usd_by_symbol=dict(committed_by_symbol or {}), committed_usd_by_sector=dict(committed_by_sector or {}),
+            committed_usd_by_venue=dict(committed_by_venue or {}), new_risk_used_today_usd=float(new_risk_used_today_usd),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        d = asdict(self)
+        for k in ("venue_equity_usd", "venue_cash_usd", "venue_open_buy_usd"):
+            d.pop(k, None)
+        return d
+
+
+@dataclass(frozen=True, slots=True)
+class BarsSummaryRequest:
+    symbols: tuple[str, ...]
+    lookback_days: int = 60
+    bar_timeframe: str = "15m"
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> BarsSummaryRequest:
+        raw_syms = raw.get("symbols")
+        syms = tuple(str(s) for s in raw_syms) if isinstance(raw_syms, Sequence) and not isinstance(raw_syms, (str, bytes)) else ()
+        return cls(symbols=syms, lookback_days=int(raw.get("lookback_days", 60)), bar_timeframe=str(raw.get("bar_timeframe", "15m")))
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolBarsQuery:
+    symbol: str
+    bar_timeframe: str
+    lookback_days: int = 60
+    start_ns: int | None = None
+    end_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestBarsRequest:
+    strategy_config: ArchetypeStrategyConfig
+    start_date: str | None = None
+    end_date: str | None = None
+    lookback_days: int = 60
+    execution_spec: ExecutionSpec | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DailyAtrRequest:
+    symbol: str
+    raw_envelope: Mapping[str, object] | None = None
+    raw_item: Mapping[str, object] | None = None
+    lookback_days: int = 60
+    end_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolBarsSummary:
+    symbol: str
+    status: str
+    bar_count: int
+    bar_timeframe: str = ""
+    last_close: float = 0.0
+    window_min_low: float = 0.0
+    window_max_high: float = 0.0
+    return_volatility: float = 0.0
+    current_atr: float = 0.0
+    daily_atr_14: float | None = None
+    daily_atr_quantiles: Mapping[str, float] | None = None
+    atr_quantiles: Mapping[str, float] = field(default_factory=dict)
+    return_quantiles: Mapping[str, float] = field(default_factory=dict)
+    abs_return_quantiles: Mapping[str, float] = field(default_factory=dict)
+    return_autocorr_lag1: float = 0.0
+    ou_half_life_days: float = 0.0
+    variance_ratio_5d: float = 1.0
+    empirical_half_life_bars: int = 5
+    swing_mfe_atr_quantiles: Mapping[str, float] = field(default_factory=dict)
+    swing_mae_atr_quantiles: Mapping[str, float] = field(default_factory=dict)
+    estimated_spread_bps: float = 0.0
+    median_bar_volume: float = 0.0
+    median_dollar_volume_usd: float = 0.0
+    first_ts_init_ns: int = 0
+    last_ts_init_ns: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        if self.status != "OK":
+            return {"symbol": self.symbol, "bar_count": self.bar_count, "status": self.status}
+        d = asdict(self)
+        d.update({"atr_timeframe": self.bar_timeframe, "empirical_autocorr_lag1": self.return_autocorr_lag1})
+        for k, src, q in (("empirical_mae_q75_atr_mult", self.swing_mae_atr_quantiles, "p75"), ("empirical_mae_q90_atr_mult", self.swing_mae_atr_quantiles, "p90"), ("empirical_mfe_q75_atr_mult", self.swing_mfe_atr_quantiles, "p75"), ("empirical_mfe_q90_atr_mult", self.swing_mfe_atr_quantiles, "p90")):
+            d[k] = float(src.get(q, 0.0))
+        return d
+
+
+@dataclass(frozen=True, slots=True)
+class BarsSummaryResponse:
+    lookback_days: int
+    bar_timeframe: str
+    summaries: Mapping[str, SymbolBarsSummary]
+
+    def to_dict(self) -> dict[str, object]:
+        return {"lookback_days": int(self.lookback_days), "bar_timeframe": self.bar_timeframe, "summaries": {s: i.to_dict() for s, i in self.summaries.items()}}
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestToolRequest:
+    symbol: str
+    archetype_id: str
+    params: Mapping[str, object]
+    start_date: str | None = None
+    end_date: str | None = None
+    risk_envelope: Mapping[str, object] | None = None
+    execution_spec: Mapping[str, object] | None = None
+    execution_mode: BacktestExecutionMode = BacktestExecutionMode.SINGLE_PASS
+    lookback_days: int = 60
+    effective_trials: int | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> BacktestToolRequest:
+        mode = BacktestExecutionMode.WALK_FORWARD if bool(raw.get("walk_forward", False)) else BacktestExecutionMode.SINGLE_PASS
+        return cls(
+            symbol=str(raw["symbol"]), archetype_id=str(raw["archetype_id"]), params=_opt_dict(raw, "params") or {},
+            start_date=_opt(raw, "start_date", str), end_date=_opt(raw, "end_date", str),  # type: ignore[arg-type]
+            risk_envelope=_opt_dict(raw, "risk_envelope"), execution_spec=_opt_dict(raw, "execution_spec"),
+            execution_mode=mode, lookback_days=int(raw.get("lookback_days", 60)), effective_trials=_opt(raw, "effective_trials", int),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestToolResult:
+    backtest_attestation_id: str
+    strategy_fingerprint: str
+    effective_trials: int
+    metrics: IsomorphicBacktestMetrics
+
+    def to_dict(self) -> dict[str, object]:
+        return {"backtest_attestation_id": self.backtest_attestation_id, "strategy_fingerprint": self.strategy_fingerprint, "effective_trials": int(self.effective_trials), "metrics": self.metrics.to_dict()}
+
+
+@dataclass(frozen=True, slots=True)
+class StressFalsificationToolRequest:
+    symbol: str
+    archetype_id: str
+    params: Mapping[str, object]
+    risk_envelope: Mapping[str, object]
+    execution_spec: Mapping[str, object] | None = None
+    conditional_event_windows: Sequence[object] | None = None
+    lookback_days: int = 60
+    effective_trials: int | None = None
+    calibrated_friction: Mapping[str, object] | None = None
+    verified_alpha_expectancy_pct: float | str | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> StressFalsificationToolRequest:
+        cond = raw.get("conditional_event_windows")
+        wins = list(cond) if isinstance(cond, Sequence) and not isinstance(cond, (str, bytes)) else None
+        return cls(
+            symbol=str(raw["symbol"]), archetype_id=str(raw["archetype_id"]),
+            params=_opt_dict(raw, "params") or {}, risk_envelope=_opt_dict(raw, "risk_envelope") or {},
+            execution_spec=_opt_dict(raw, "execution_spec"), conditional_event_windows=wins,
+            lookback_days=int(raw.get("lookback_days", 60)), effective_trials=_opt(raw, "effective_trials", int),  # type: ignore[arg-type]
+            calibrated_friction=_opt_dict(raw, "calibrated_friction"), verified_alpha_expectancy_pct=raw.get("verified_alpha_expectancy_pct"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StressFalsificationToolResult:
+    symbol: str
+    archetype_id: str
+    strategy_fingerprint: str
+    backtest_attestation_id: str
+    passed: bool
+    falsification_token: str
+    daily_atr_14: Decimal | None
+    execution_spec: ExecutionSpec
+    report: StressFalsificationReport
+
+    def to_dict(self) -> dict[str, object]:
+        return {"symbol": self.symbol, "archetype_id": self.archetype_id, "strategy_fingerprint": self.strategy_fingerprint, "backtest_attestation_id": self.backtest_attestation_id, "passed": self.passed, "falsification_token": self.falsification_token, "daily_atr_14": str(self.daily_atr_14) if self.daily_atr_14 is not None else None, "execution_spec": self.execution_spec.to_dict(), "report": self.report.to_dict()}
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedCandidateInput:
+    symbol: str
+    archetype_id: str
+    params: Mapping[str, object]
+    risk_envelope: Mapping[str, object]
+    execution_spec: Mapping[str, object] | None = None
+    daily_atr_14: Decimal | None = None
+    conviction: float | None = None
+    sector: str = ""
+    falsification_token: str = ""
+    backtest_metrics: Mapping[str, object] | None = None
+    synthesis_rationale: str = ""
+    calibration_rationale: str = ""
+    red_team_rationale: str = ""
+    macro_regime: str = ""
+    m_regime: float | None = None
+    circuit_multiplier: float | None = None
+    alpha_diversification_scale: float | None = None
+    scaled_by_m_regime: bool = False
+    scaled_by_headroom: bool = False
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> ValidatedCandidateInput:
+        return cls(
+            symbol=_clean_str(raw, "symbol").upper(), archetype_id=_clean_str(raw, "archetype_id"),
+            params=_opt_dict(raw, "params") or {}, risk_envelope=_opt_dict(raw, "risk_envelope") or {},
+            execution_spec=_opt_dict(raw, "execution_spec"), daily_atr_14=_opt_dec(raw, "daily_atr_14"),
+            conviction=_opt(raw, "conviction", float), sector=_clean_str(raw, "sector").upper(),  # type: ignore[arg-type]
+            falsification_token=_clean_str(raw, "falsification_token"), backtest_metrics=_opt_dict(raw, "backtest_metrics"),
+            synthesis_rationale=_clean_str(raw, "synthesis_rationale"), calibration_rationale=_clean_str(raw, "calibration_rationale"),
+            red_team_rationale=_clean_str(raw, "red_team_rationale"), macro_regime=_clean_str(raw, "macro_regime"),
+            m_regime=_opt(raw, "m_regime", float), circuit_multiplier=_opt(raw, "circuit_multiplier", float),  # type: ignore[arg-type]
+            alpha_diversification_scale=_opt(raw, "alpha_diversification_scale", float),  # type: ignore[arg-type]
+            scaled_by_m_regime=bool(raw.get("_env_already_scaled_by_m_regime", raw.get("scaled_by_m_regime", False))),
+            scaled_by_headroom=bool(raw.get("_env_already_scaled_by_headroom", raw.get("scaled_by_headroom", False))),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CommitteeAttestationInput:
+    macro_catalyst_summary: str
+    quant_research_summary: str
+    adversarial_risk_summary: str
+    portfolio_chair_decision: str
+    all_candidates_vetoed: bool = False
+    k_max: int | None = None
+    m_regime: float | None = None
+    macro_regime: str = ""
+    zero_item_reason_code: str | None = None
+    carry_over_decisions: tuple[Mapping[str, object], ...] = ()
+    raw_payload: Mapping[str, object] = field(default_factory=dict)
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> CommitteeAttestationInput:
+        if not isinstance(raw, Mapping):
+            raise McpPlanLockRejectedError("committee_attestation must be a dictionary")
+        raw_co = tuple(dict(d) for d in (raw.get("carry_over_decisions") or ()) if isinstance(d, Mapping))
+        raw_reason = _opt(raw, "zero_item_reason_code", str)
+        return cls(
+            macro_catalyst_summary=_clean_str(raw, "macro_catalyst_summary"), quant_research_summary=_clean_str(raw, "quant_research_summary"),
+            adversarial_risk_summary=_clean_str(raw, "adversarial_risk_summary"), portfolio_chair_decision=_clean_str(raw, "portfolio_chair_decision"),
+            all_candidates_vetoed=bool(raw.get("all_candidates_vetoed", False)), k_max=_opt(raw, "k_max", int), m_regime=_opt(raw, "m_regime", float),  # type: ignore[arg-type]
+            macro_regime=_clean_str(raw, "macro_regime").upper(), zero_item_reason_code=str(raw_reason).strip() if raw_reason is not None else None,
+            carry_over_decisions=raw_co, raw_payload=dict(raw),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CompileAndLockPlanRequest:
+    plan_date: date
+    validated_items: tuple[ValidatedCandidateInput, ...]
+    committee_attestation: CommitteeAttestationInput
+    market: str = "US_EQUITY"
+    plan_id: UUID | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> CompileAndLockPlanRequest:
+        raw_date, raw_pid, raw_att = raw["plan_date"], raw.get("plan_id"), raw["committee_attestation"]
+        resolved_date = raw_date if isinstance(raw_date, date) else date.fromisoformat(str(raw_date).strip()[:10])
+        resolved_pid = raw_pid if isinstance(raw_pid, UUID) else (UUID(str(raw_pid)) if raw_pid is not None else None)
+        att = raw_att if isinstance(raw_att, CommitteeAttestationInput) else CommitteeAttestationInput.from_mapping(raw_att)  # type: ignore[arg-type]
+        items = tuple(item if isinstance(item, ValidatedCandidateInput) else ValidatedCandidateInput.from_mapping(item) for item in (raw.get("validated_items") or ()))  # type: ignore[arg-type]
+        return cls(plan_date=resolved_date, validated_items=items, committee_attestation=att, market=str(raw.get("market") or "US_EQUITY").strip().upper(), plan_id=resolved_pid)
+
+
+@dataclass(frozen=True, slots=True)
+class SizingDecisionRecord:
+    target_qty: Decimal
+    approved_qty_cap: Decimal
+    target_notional_usd: Decimal
+    max_risk_budget_usd: Decimal
+    binding_constraint: str | None
+    sizing_trace: Mapping[str, object]
+
+    def to_dict(self) -> dict[str, object]:
+        return {"target_qty": str(self.target_qty), "approved_qty_cap": str(self.approved_qty_cap), "target_notional_usd": str(self.target_notional_usd), "max_risk_budget_usd": str(self.max_risk_budget_usd), "binding_constraint": self.binding_constraint, "sizing_trace": dict(self.sizing_trace)}
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledTradingPlanResult:
+    status: str
+    plan_status: str
+    all_candidates_vetoed: bool
+    zero_item_reason_code: str | None
+    carry_over_decisions: tuple[Mapping[str, object], ...]
+    sip_feeder_subscriptions: Mapping[str, object]
+    plan_id: UUID
+    market: str
+    trading_date: date
+    capital_basis_usd: Decimal
+    locked_items: tuple[PlanItemContract, ...]
+    sizing_decisions: Mapping[str, SizingDecisionRecord]
+    committee_attestation: Mapping[str, object]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status, "plan_status": self.plan_status, "all_candidates_vetoed": self.all_candidates_vetoed, "zero_item_reason_code": self.zero_item_reason_code,
+            "carry_over_decisions": [dict(d) for d in self.carry_over_decisions], "sip_feeder_subscriptions": dict(self.sip_feeder_subscriptions),
+            "plan_id": str(self.plan_id), "market": self.market, "trading_date": self.trading_date.isoformat(), "capital_basis_usd": str(self.capital_basis_usd),
+            "locked_item_count": len(self.locked_items), "items": [_serialize_plan_item(item, self.plan_id) for item in self.locked_items],
+            "sizing_decisions": {sym: rec.to_dict() for sym, rec in self.sizing_decisions.items()}, "committee_attestation": dict(self.committee_attestation),
+        }
+
+
+def _serialize_plan_item(item: PlanItemContract, plan_id: UUID) -> dict[str, object]:
+    env = item.risk_envelope
+    return {
+        "item_id": str(item.item_id), "plan_id": str(plan_id), "symbol": item.symbol, "venue": item.venue, "strategy_id": item.strategy_id,
+        "strategy_config": item.strategy_config.to_dict(), "target_qty": str(env.target_qty), "approved_qty_cap": str(env.approved_qty_cap),
+        "target_notional_usd": str(env.target_notional_usd), "max_risk_budget_usd": str(env.max_risk_budget_usd), "initial_stop_price": str(env.initial_stop_price),
+        "take_profit_price": str(env.take_profit_price) if env.take_profit_price is not None else None,
+        "daily_atr_14": str(item.daily_atr_14) if item.daily_atr_14 is not None else None,
+        "execution_spec": item.execution_spec.to_dict() if item.execution_spec is not None else None,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class IntradayDefenseTelemetry:
+    online: bool = False
+    kafka_connected: bool = False
+    macro_windows_loaded: bool = False
+    active_freeze_reasons: tuple[str, ...] = ()
+    last_event_utc: str | None = None
+    exits_triggered: int = 0
+    errors_count: int = 0
+    extra: Mapping[str, object] = field(default_factory=dict)
+
+    @classmethod
+    def offline(cls, *, last_error: str | None = None) -> IntradayDefenseTelemetry:
+        extra: dict[str, object] = {"last_error": last_error} if last_error is not None else {}
+        return cls(errors_count=1 if last_error is not None else 0, extra=extra)
+
+    @classmethod
+    def healthz_unreachable(cls, last_error: str) -> IntradayDefenseTelemetry:
+        return cls(errors_count=1, extra={"live_healthz_reachable": False, "last_error": last_error})
+
+    def to_dict(self) -> dict[str, object]:
+        d = asdict(self)
+        d.pop("extra", None)
+        d["active_freeze_reasons"] = list(self.active_freeze_reasons)
+        d.update(self.extra)
+        return d

@@ -24,6 +24,8 @@ from nautilus_trader.quant.contracts.execution_seams import McpAuthDecision
 from nautilus_trader.quant.contracts.execution_seams import McpServerSecurityConfig
 from nautilus_trader.quant.contracts.execution_seams import TrialCountQuery
 from nautilus_trader.quant.contracts.execution_seams import ValidatedPortfolioExposure
+from nautilus_trader.quant.mcp.mcp_models import ControlPlaneSnapshotRequest
+from nautilus_trader.quant.mcp.mcp_models import PortfolioExposureSnapshot
 from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
 from nautilus_trader.quant.mcp.schemas import McpSecurityViolationError
 
@@ -117,12 +119,7 @@ class CapitalSnapshotValidator:
 
     def validate_and_extract(self, snapshot: PortfolioState) -> ValidatedPortfolioExposure:
         """Validate completeness and finite positive equity on `PortfolioState`."""
-        if (
-            isinstance(snapshot, Mapping)
-            or not hasattr(snapshot, "complete")
-            or not hasattr(snapshot, "venue_cash_usd")
-            or not hasattr(snapshot, "gross_exposure_usd")
-        ):
+        if not isinstance(snapshot, PortfolioState):
             raise McpPlanLockRejectedError(f"Expected PortfolioState snapshot, got {type(snapshot).__name__}")
         if not bool(snapshot.complete):
             raise McpPlanLockRejectedError(
@@ -202,8 +199,8 @@ def _fetch_control_plane_json(
         return json.loads(resp.read().decode("utf-8"))
 
 
-def normalize_control_plane_snapshot(payload: Mapping[str, Any], dsn: str | None) -> Dict[str, Any]:
-    """Normalize `/api/v1/capital/snapshot` JSON into `PortfolioState` field values."""
+def normalize_control_plane_snapshot(payload: Mapping[str, object], dsn: str | None) -> PortfolioExposureSnapshot:
+    """Normalize `/api/v1/capital/snapshot` JSON into `PortfolioExposureSnapshot`."""
     venues = [v for v in (payload.get("venues") or ()) if isinstance(v, Mapping)]
     totals = payload.get("totals") if isinstance(payload.get("totals"), Mapping) else {}
     venue_eq, venue_cash, venue_open_buy = _parse_venue_balances(venues)
@@ -215,29 +212,30 @@ def normalize_control_plane_snapshot(payload: Mapping[str, Any], dsn: str | None
     for sym, mv in sym_exp.items():
         sec = sec_map.get(sym, "UNCLASSIFIED")
         sec_exp[sec] = sec_exp.get(sec, 0.0) + mv
-    return {
-        "complete": bool(payload.get("complete", False)),
-        "equity_usd": float(totals.get("equity_usd") or sum(venue_eq.values())),
-        "venue_equity_usd": venue_eq,
-        "venue_cash_usd": venue_cash,
-        "venue_open_buy_usd": venue_open_buy,
-        "gross_exposure_usd": float(totals.get("gross_exposure_usd") or sum(sym_exp.values())),
-        "symbol_exposure_usd": sym_exp,
-        "sector_exposure_usd": sec_exp,
-    }
+    return PortfolioExposureSnapshot(
+        complete=bool(payload.get("complete", False)),
+        equity_usd=float(totals.get("equity_usd") or sum(venue_eq.values())),
+        cash_usd=sum(venue_cash.values()),
+        open_buy_usd=sum(venue_open_buy.values()),
+        gross_exposure_usd=float(totals.get("gross_exposure_usd") or sum(sym_exp.values())),
+        symbol_exposure_usd=sym_exp,
+        sector_exposure_usd=sec_exp,
+        venue_equity_usd=venue_eq,
+        venue_cash_usd=venue_cash,
+        venue_open_buy_usd=venue_open_buy,
+    )
 
 
-def fetch_and_parse_control_plane_snapshot(
-    base_url: str,
-    api_token: str,
-    trading_date_iso: str,
-    market: str,
-    dsn_and_timeout: tuple[str | None, float],
-) -> Dict[str, Any]:
-    """Query `:8090/api/v1/capital/snapshot` and normalize fields for `PortfolioState` construction."""
-    dsn, timeout_secs = dsn_and_timeout
-    payload = _fetch_control_plane_json(base_url, api_token, trading_date_iso, market, timeout_secs)
-    return normalize_control_plane_snapshot(payload, dsn)
+def fetch_and_parse_control_plane_snapshot(request: ControlPlaneSnapshotRequest) -> PortfolioExposureSnapshot:
+    """Query `:8090/api/v1/capital/snapshot` and return normalized `PortfolioExposureSnapshot`."""
+    payload = _fetch_control_plane_json(
+        request.base_url,
+        request.api_token,
+        request.trading_date_iso,
+        request.market,
+        request.timeout_secs,
+    )
+    return normalize_control_plane_snapshot(payload, request.dsn)
 
 
 class TrialCountLedger:
