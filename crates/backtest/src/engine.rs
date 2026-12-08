@@ -1680,50 +1680,22 @@ impl BacktestEngine {
         ts_now: UnixNanos,
         clocks: &[Rc<RefCell<dyn Clock>>],
     ) -> anyhow::Result<()> {
+        // Process events with ts_event < ts_now while keeping venue inflight
+        // arrivals ordered strictly before later timer callbacks.
+        let ts_before = ts_now.saturating_sub(DurationNanos::new(1));
+
+        if let Some(ts_event) = self.drain_timers_and_inflight_until(clocks, ts_before)? {
+            self.last_ns = ts_event;
+            return Ok(());
+        }
+
         for clock in clocks {
             Self::advance_clock_on_accumulator(&mut self.accumulator, clock, ts_now, false);
         }
 
-        // Process events with ts_event < ts_now
-        let ts_before = ts_now.saturating_sub(DurationNanos::new(1));
-
-        let mut shutdown_at: Option<UnixNanos> = None;
-
-        while let Some(ts_event) = self
-            .accumulator
-            .peek_next_time()
-            .filter(|ts_event| *ts_event <= ts_before)
-        {
-            let settlement_scope = self.run_timer_handlers_at(clocks, ts_event, ts_now)?;
-
-            if self.kernel.is_shutdown_requested() {
-                self.accumulator.clear();
-                shutdown_at = Some(ts_event);
-                break;
-            }
-
-            self.finalize_timestamp(clocks, ts_event, settlement_scope)?;
-
-            if self.kernel.is_shutdown_requested() {
-                self.accumulator.clear();
-                shutdown_at = Some(ts_event);
-                break;
-            }
-
-            for clock in clocks {
-                Self::advance_clock_on_accumulator(&mut self.accumulator, clock, ts_now, false);
-            }
-        }
-
-        // On a mid-drain shutdown, anchor state at the firing timer's ts so
-        // post-run settlement and backtest_end reflect the graceful stop
-        if let Some(ts_event) = shutdown_at {
-            self.last_ns = ts_event;
-        } else {
-            self.last_ns = ts_now;
-            Self::set_all_clocks_time(clocks, ts_now);
-            logging_clock_set_static_time(ts_now.as_u64());
-        }
+        self.last_ns = ts_now;
+        Self::set_all_clocks_time(clocks, ts_now);
+        logging_clock_set_static_time(ts_now.as_u64());
 
         Ok(())
     }
@@ -1740,40 +1712,65 @@ impl BacktestEngine {
         }
 
         let last_ns = self.last_ns;
+        let shutdown_at = self.drain_timers_and_inflight_until(clocks, ts_now)?;
 
-        for clock in clocks {
-            Self::advance_clock_on_accumulator(&mut self.accumulator, clock, ts_now, false);
-        }
-
-        while let Some(ts_event) = self
-            .accumulator
-            .peek_next_time()
-            .filter(|ts_event| *ts_event <= ts_now)
-        {
-            let settlement_scope = self.run_timer_handlers_at(clocks, ts_event, ts_now)?;
-
-            if self.kernel.is_shutdown_requested() {
-                self.accumulator.clear();
-                break;
-            }
-
-            self.finalize_timestamp(clocks, ts_event, settlement_scope)?;
-
-            if self.kernel.is_shutdown_requested() {
-                self.accumulator.clear();
-                break;
-            }
-
-            for clock in clocks {
-                Self::advance_clock_on_accumulator(&mut self.accumulator, clock, ts_now, false);
-            }
-        }
-
-        if !self.kernel.is_shutdown_requested() {
+        if shutdown_at.is_none() && !self.kernel.is_shutdown_requested() {
             self.last_ns = last_ns;
         }
 
         Ok(())
+    }
+
+    fn drain_timers_and_inflight_until(
+        &mut self,
+        clocks: &[Rc<RefCell<dyn Clock>>],
+        ts_limit: UnixNanos,
+    ) -> anyhow::Result<Option<UnixNanos>> {
+        while let Some(ts_timer) = self.next_scheduled_timer_ts(clocks, ts_limit) {
+            if let Some(ts_inflight) = self.next_inflight_command_ts().filter(|ts| *ts <= ts_timer)
+            {
+                let settle_ts = ts_inflight.max(self.last_ns);
+                self.last_ns = settle_ts;
+                Self::set_all_clocks_time(clocks, settle_ts);
+                logging_clock_set_static_time(settle_ts.as_u64());
+                self.finalize_timestamp(clocks, settle_ts, SettlementScope::All)?;
+                if self.kernel.is_shutdown_requested() {
+                    self.accumulator.clear();
+                    return Ok(Some(settle_ts));
+                }
+                continue;
+            }
+
+            for clock in clocks {
+                let clock_ts = clock.borrow().timestamp_ns();
+                if clock_ts <= ts_limit {
+                    let target_ts = ts_timer.max(clock_ts);
+                    Self::advance_clock_on_accumulator(&mut self.accumulator, clock, target_ts, false);
+                }
+            }
+
+            if let Some(ts_event) = self
+                .accumulator
+                .peek_next_time()
+                .filter(|ts| *ts <= ts_timer)
+            {
+                let settlement_scope = self.run_timer_handlers_at(clocks, ts_event, ts_event)?;
+
+                if self.kernel.is_shutdown_requested() {
+                    self.accumulator.clear();
+                    return Ok(Some(ts_event));
+                }
+
+                self.finalize_timestamp(clocks, ts_event, settlement_scope)?;
+
+                if self.kernel.is_shutdown_requested() {
+                    self.accumulator.clear();
+                    return Ok(Some(ts_event));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     fn process_next_timer(&mut self, clocks: &[Rc<RefCell<dyn Clock>>]) -> anyhow::Result<bool> {
@@ -2051,6 +2048,41 @@ impl BacktestEngine {
         let mut clocks = vec![self.kernel.clock.clone()];
         clocks.extend(self.kernel.trader.borrow().get_component_clocks());
         clocks
+    }
+
+    fn next_inflight_command_ts(&self) -> Option<UnixNanos> {
+        self.venues
+            .values()
+            .filter_map(|v| v.borrow().next_inflight_command_ts())
+            .min()
+    }
+
+    fn next_scheduled_timer_ts(
+        &self,
+        clocks: &[Rc<RefCell<dyn Clock>>],
+        ts_limit: UnixNanos,
+    ) -> Option<UnixNanos> {
+        let mut min_ts = self
+            .accumulator
+            .peek_next_time()
+            .filter(|ts| *ts <= ts_limit);
+        for clock in clocks {
+            let clock_ref = clock.borrow();
+            if clock_ref.timestamp_ns() > ts_limit {
+                continue;
+            }
+            for name in clock_ref.timer_names() {
+                if let Some(next_time) = clock_ref.next_time_ns(name)
+                    && next_time <= ts_limit
+                {
+                    min_ts = Some(match min_ts {
+                        Some(cur) => cur.min(next_time),
+                        None => next_time,
+                    });
+                }
+            }
+        }
+        min_ts
     }
 
     fn max_inflight_command_ts(&self) -> Option<UnixNanos> {

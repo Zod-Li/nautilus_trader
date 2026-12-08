@@ -823,6 +823,11 @@ impl SimulatedExchange {
     /// delay so trailing commands (those emitted on the final data tick or
     /// in `on_stop`) settle before the engines stop.
     #[must_use]
+    pub fn next_inflight_command_ts(&self) -> Option<UnixNanos> {
+        self.inflight_queue.peek().map(|c| c.timestamp)
+    }
+
+    #[must_use]
     pub fn max_inflight_command_ts(&self) -> Option<UnixNanos> {
         self.inflight_queue.iter().map(|c| c.timestamp).max()
     }

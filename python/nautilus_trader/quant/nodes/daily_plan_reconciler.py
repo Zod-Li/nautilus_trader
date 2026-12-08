@@ -60,8 +60,11 @@ def _bind_assembler_resolver(assembler: Any) -> _types.ResolveInstrumentsFn | No
 
 
 def _is_obj_running(obj: Any) -> bool:
-    val = getattr(obj, "is_running", False)
-    return bool(val() if callable(val) else val)
+    try:
+        val = getattr(obj, "is_running", False)
+        return bool(val() if callable(val) else val)
+    except RuntimeError:
+        return False
 
 
 class DailyPlanReconciler:
@@ -99,14 +102,22 @@ class DailyPlanReconciler:
     def _init_node_handles(self) -> None:
         if self._node is None:
             return
-        self._node_has_trader = hasattr(self._node, "trader")
+        try:
+            self._node_has_trader = hasattr(self._node, "trader")
+        except RuntimeError as exc:
+            logger.debug("Deferring node.trader inspection: %s", exc)
+            self._node_has_trader = False
         if self._node_cache is None:
             try:
                 self._node_cache = getattr(self._node, "cache", None)
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Deferring node.cache inspection: %s", exc)
         if self._node_handle is None and not self._node_has_trader and callable(getattr(self._node, "handle", None)):
-            self._node_handle = self._node.handle()
+            try:
+                self._node_handle = self._node.handle()
+            except RuntimeError as exc:
+                logger.debug("Deferring node.handle inspection: %s", exc)
+                self._node_handle = None
 
     @classmethod
     def from_bundle(
@@ -236,7 +247,12 @@ class DailyPlanReconciler:
         if self._node is None:
             return
         sym = strat.symbol_root() if hasattr(strat, "symbol_root") else str(getattr(strat, "id", strat))
-        trader = getattr(self._node, "trader", None)
+        trader_exc: RuntimeError | None = None
+        try:
+            trader = getattr(self._node, "trader", None)
+        except RuntimeError as exc:
+            trader = None
+            trader_exc = exc
         if trader is not None:
             self._mount_on_trader(trader, strat, sym)
         elif hasattr(self._node, "add_strategy"):
@@ -244,6 +260,8 @@ class DailyPlanReconciler:
                 self._node.add_strategy(strat)
             except Exception as exc:
                 self._handle_dynamic_mount_failure(strat, exc)
+        elif trader_exc is not None:
+            self._handle_dynamic_mount_failure(strat, trader_exc)
         if self._backend is not None:
             self._backend.register_plan_sync_callback(strat.on_plan_item_sync_delta)
 
