@@ -43,8 +43,6 @@ from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
-from nautilus_trader.quant.contracts.models import quantize_price_rule_612
-from nautilus_trader.quant.contracts.models import rule_612_tick_size
 from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
 from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
@@ -60,12 +58,20 @@ from nautilus_trader.quant.strategies.cache_price_and_tca import EntryTcaRecordI
 from nautilus_trader.quant.strategies.cache_price_and_tca import ExitTcaRecordInput
 from nautilus_trader.quant.strategies.cache_price_and_tca import QuoteBreachContext
 from nautilus_trader.quant.strategies.cache_price_and_tca import check_fresh_quote_breach_from_cache
+from nautilus_trader.quant.strategies.cache_price_and_tca import extract_event_price_and_ts
 from nautilus_trader.quant.strategies.cache_price_and_tca import extract_filled_qty_for_submission
+from nautilus_trader.quant.strategies.cache_price_and_tca import format_price_from_cache
+from nautilus_trader.quant.strategies.cache_price_and_tca import format_quantity_from_cache
+from nautilus_trader.quant.strategies.cache_price_and_tca import is_cached_order_fully_filled
+from nautilus_trader.quant.strategies.cache_price_and_tca import normalized_order_status
+from nautilus_trader.quant.strategies.cache_price_and_tca import query_cache_order_keys
 from nautilus_trader.quant.strategies.cache_price_and_tca import quote_reference_price
 from nautilus_trader.quant.strategies.cache_price_and_tca import record_entry_tca
 from nautilus_trader.quant.strategies.cache_price_and_tca import record_exit_tca
 from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_post_submit_px_ts
+from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_tick_size_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import snapshot_cache_prices_from_cache
+from nautilus_trader.quant.strategies.cache_price_and_tca import sum_position_signed_qty
 from nautilus_trader.quant.strategies.cancel_tracker import SafeCancelOrderTracker
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionAction
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionCheckInput
@@ -621,36 +627,14 @@ class BaseArchetypeStrategy(Strategy):
     def _registered_owner_cache(self) -> Any | None:
         return self._owner_cache() if self._is_trader_registered() else None
 
-    def _lookup_instrument_price_meta(
-        self, target_inst: InstrumentId, default_inc: str = "0"
-    ) -> tuple[int, Decimal | None] | None:
-        if not self._is_owner_thread():
-            return None
-        try:
-            inst = self.cache.instrument(target_inst)
-        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-            logger.debug("Instrument price metadata lookup skipped (%s): %s", target_inst, exc)
-            return None
-        if inst is None:
-            return None
-        prec = int(getattr(inst, "price_precision", 2) or 2)
-        px_inc = getattr(inst, "price_increment", None)
-        if px_inc is None:
-            return prec, None
-        tick_dec = Decimal(str(px_inc.as_decimal())) if hasattr(px_inc, "as_decimal") else _to_decimal(px_inc, default_inc)
-        return prec, (tick_dec if tick_dec > Decimal(0) else None)
-
     def _resolve_tick_size(self, instrument_id: InstrumentId | None = None) -> Decimal:
         target_inst = instrument_id or self._archetype_config.instrument_id
-        meta = self._lookup_instrument_price_meta(target_inst, "0.01")
-        if meta is not None and meta[1] is not None:
-            return meta[1]
         ref_px = (
             self._risk_envelope.reference_price
             if self._risk_envelope is not None and self._risk_envelope.reference_price > Decimal(0)
             else (Decimal(f"{self._closes[-1]:.6f}") if self._closes else Decimal("1.00"))
         )
-        return rule_612_tick_size(ref_px)
+        return resolve_tick_size_from_cache(self._owner_cache(), target_inst, ref_px)
 
     def _resolve_entry_stop_price(
         self,
@@ -800,7 +784,7 @@ class BaseArchetypeStrategy(Strategy):
         cached = self._lookup_order_in_cache(self._stop_manager.registry.stop_order_for(clean_cid) or clean_cid)
         if cached is None:
             return ("FILLED", Decimal(0)) if clean_cid in self._filled_order_ids else ("", Decimal(0))
-        status_str = self._normalized_order_status(cached)
+        status_str = normalized_order_status(cached)
         if clean_cid in self._filled_order_ids and not status_str:
             status_str = "FILLED"
         filled_dec = _to_decimal(getattr(cached, "filled_qty", 0), "0")
@@ -999,13 +983,13 @@ class BaseArchetypeStrategy(Strategy):
 
     def format_price(self, raw_price: float, instrument_id: InstrumentId) -> Price:
         """`ProtectiveStopHostPort`: format price to instrument precision & Rule 612."""
-        clamped_px = max(0.0, float(raw_price))
-        return self._format_price(clamped_px, instrument_id)
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        return format_price_from_cache(self._owner_cache(), max(0.0, float(raw_price)), target_inst)
 
     def format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId) -> Quantity:
         """`ProtectiveStopHostPort`: format quantity to instrument lot precision."""
         target_inst = instrument_id or self._archetype_config.instrument_id
-        return self._format_quantity(raw_qty, target_inst)
+        return format_quantity_from_cache(self._owner_cache(), raw_qty, target_inst)
 
     def _build_stop_market_params(self, spec: StopOrderSubmitSpec) -> dict[str, str]:
         stop_params = {
@@ -1062,7 +1046,7 @@ class BaseArchetypeStrategy(Strategy):
         cached = self._lookup_order_in_cache(order_or_cid)
         if cached is not None and (
             bool(getattr(cached, "is_closed", False))
-            or self._normalized_order_status(cached) in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED")
+            or normalized_order_status(cached) in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED")
         ):
             return ModifyDispatchStatus.ORDER_NOT_LIVE
         mod_res = self._modify_order_safely(order_or_cid, quantity=quantity, trigger_price=trigger_price)
@@ -1248,7 +1232,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def _build_entry_submit_outcome(self, cid: str, order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal) -> EntrySubmitOutcome:
         live_order = self._lookup_order_in_cache(cid) or order
-        status_str = self._normalized_order_status(live_order)
+        status_str = normalized_order_status(live_order)
         is_denied_rej = self._is_order_denied_or_rejected(cid)
         if is_denied_rej and not {(cid, "DENIED"), (cid, "REJECTED")}.intersection(self._processed_terminal_events):
             self.on_order_denied(live_order)
@@ -1505,20 +1489,6 @@ class BaseArchetypeStrategy(Strategy):
         if tick_ts == 0 or self._is_rth_open_ts(tick_ts):
             self._check_and_execute_pending_thesis_exit_at_price(quote_reference_price(tick))
 
-    @staticmethod
-    def _extract_price_float(raw_px: Any) -> float:
-        if raw_px is None:
-            return 0.0
-        if hasattr(raw_px, "as_double"):
-            try:
-                return float(raw_px.as_double())
-            except (AttributeError, TypeError, ValueError) as exc:
-                logger.debug("Price as_double conversion failed: %s", exc)
-        try:
-            return float(raw_px)
-        except Exception:
-            return 0.0
-
     def _is_instrument_halted(
         self, instrument_id: InstrumentId | None = None
     ) -> bool:
@@ -1718,18 +1688,6 @@ class BaseArchetypeStrategy(Strategy):
     ) -> None:
         self._entry_dispatcher.expire_stale_entries(now_ts_ns)
 
-    @staticmethod
-    def _sum_position_signed_qty(positions: Sequence[Any]) -> Decimal:
-        total = Decimal(0)
-        for pos in positions:
-            qty = _to_decimal(getattr(pos, "quantity", 0))
-            side_str = str(getattr(pos, "side", "LONG")).upper()
-            if "SHORT" in side_str:
-                total -= qty
-            elif "LONG" in side_str:
-                total += qty
-        return total
-
     def _cache_positions_list(self, method_name: str, target_inst: InstrumentId) -> list[Any]:
         try:
             return list(getattr(self.cache, method_name)(instrument_id=target_inst) or [])
@@ -1742,7 +1700,7 @@ class BaseArchetypeStrategy(Strategy):
         if not self._is_owner_thread():
             return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
         if positions := self._cache_positions_list("positions_open", target_inst):
-            total = self._sum_position_signed_qty(positions)
+            total = sum_position_signed_qty(positions)
             if total == Decimal(0):
                 self._tracked_signed_qty_by_inst.pop(inst_key, None)
             else:
@@ -1760,24 +1718,8 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id or self._archetype_config.instrument_id
         )
 
-    def _format_quantity(
-        self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None
-    ) -> Quantity:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        dec_qty = _to_decimal(raw_qty, "1")
-        if self._is_owner_thread():
-            try:
-                inst = self.cache.instrument(target_inst)
-                if inst is not None:
-                    prec = int(getattr(inst, "size_precision", 0) or 0)
-                    if prec <= 0:
-                        return Quantity.from_int(max(1, int(round(float(dec_qty)))))
-                    return Quantity(float(dec_qty), prec)
-            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                logger.debug("Instrument quantity precision lookup skipped (%s): %s", target_inst, exc)
-        if dec_qty == dec_qty.to_integral_value():
-            return Quantity.from_int(max(1, int(dec_qty)))
-        return Quantity.from_str(str(dec_qty))
+    def _format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None) -> Quantity:
+        return format_quantity_from_cache(self._owner_cache(), raw_qty, instrument_id or self._archetype_config.instrument_id)
 
     def _current_position_qty(
         self, instrument_id: InstrumentId | None = None
@@ -1794,38 +1736,7 @@ class BaseArchetypeStrategy(Strategy):
         return 0.0
 
     def _format_price(self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None) -> Price:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        val = float(raw_price)
-        val_dec = Decimal(f"{max(0.0, val):.6f}")
-        if (meta := self._lookup_instrument_price_meta(target_inst, "0")) is not None:
-            prec, tick_dec = meta
-            if tick_dec is not None:
-                return Price.from_str(f"{quantize_price_rule_612(val_dec, tick_size=tick_dec):.{prec}f}")
-            return Price(round(val, prec), prec)
-        q_dec = quantize_price_rule_612(val_dec)
-        prec = 4 if q_dec < Decimal("1.00") else 2
-        return Price.from_str(f"{q_dec:.{prec}f}")
-
-    @staticmethod
-    def _normalized_order_status(order: Any) -> str:
-        status_str = str(getattr(order, "status", "") or "").upper()
-        if "." in status_str:
-            status_str = status_str.rsplit(".", 1)[-1]
-        return status_str
-
-    @staticmethod
-    def _query_cache_order_keys(cache_obj: Any, cid_or_order: Any, cid_str: str) -> Any | None:
-        if cache_obj is None or not hasattr(cache_obj, "order"):
-            return None
-        for key in (getattr(cid_or_order, "client_order_id", None), ClientOrderId(cid_str), cid_str):
-            if key is None:
-                continue
-            try:
-                if (found := cache_obj.order(key)) is not None:
-                    return found
-            except Exception:
-                continue
-        return None
+        return format_price_from_cache(self._owner_cache(), raw_price, instrument_id or self._archetype_config.instrument_id)
 
     def _lookup_order_in_cache(self, cid_or_order: Any) -> Any | None:
         if cid_or_order is None or not self._is_trader_registered():
@@ -1837,7 +1748,7 @@ class BaseArchetypeStrategy(Strategy):
             cache_obj = self.cache
         except RuntimeError:
             return None
-        return self._query_cache_order_keys(cache_obj, cid_or_order, cid_str)
+        return query_cache_order_keys(cache_obj, cid_or_order, cid_str)
 
     def _modify_order_safely(
         self,
@@ -1902,10 +1813,10 @@ class BaseArchetypeStrategy(Strategy):
             cached_ord = self.cache.order(ClientOrderId(cid_str))
             return bool(
                 cached_ord is not None
-                and self._normalized_order_status(cached_ord) == "INITIALIZED"
+                and normalized_order_status(cached_ord) == "INITIALIZED"
                 and (
                     self._stop_manager.is_tracked_stop(cid_str)
-                    or (tracked_ord is not None and self._normalized_order_status(tracked_ord) != "INITIALIZED")
+                    or (tracked_ord is not None and normalized_order_status(tracked_ord) != "INITIALIZED")
                 )
             )
         except (AttributeError, KeyError, RuntimeError) as exc:
@@ -1936,7 +1847,7 @@ class BaseArchetypeStrategy(Strategy):
     def _drain_after_cancel_call(self, cid_str: str) -> None:
         if cid_str and self._is_trader_registered() and self.cache is not None:
             cached = self.cache.order(ClientOrderId(cid_str))
-            if cached is not None and self._normalized_order_status(cached) == "CANCELED":
+            if cached is not None and normalized_order_status(cached) == "CANCELED":
                 self.on_order_canceled(cached)
         if self._pending_reentrant_orders:
             pending = list(self._pending_reentrant_orders)
@@ -2010,25 +1921,13 @@ class BaseArchetypeStrategy(Strategy):
         self._processed_fill_keys.add(fill_key)
         return False
 
-    @staticmethod
-    def _is_cached_order_fully_filled(cached: Any) -> bool:
-        if bool(getattr(cached, "is_closed", False)):
-            return True
-        co_qty = _to_decimal(getattr(cached, "quantity", None), "0")
-        if co_qty <= Decimal(0):
-            return False
-        co_filled = _to_decimal(getattr(cached, "filled_qty", None), "0")
-        raw_leaves = getattr(cached, "leaves_qty", None)
-        co_leaves = _to_decimal(raw_leaves.as_decimal() if hasattr(raw_leaves, "as_decimal") else raw_leaves, "1") if raw_leaves is not None else max(Decimal(0), co_qty - co_filled)
-        return co_leaves <= Decimal(0) or co_filled >= co_qty
-
     def _resolve_fill_completeness(self, cid: str, event: Any, is_partial_call: bool) -> tuple[FillCompleteness, Decimal | None]:
         leaves_obj = getattr(event, "leaves_qty", None)
         leaves_dec = _to_decimal(leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj, "0") if leaves_obj is not None else None
         if leaves_dec is not None:
             is_full = leaves_dec <= Decimal(0)
         elif (cached := self._lookup_order_in_cache(cid)) is not None:
-            is_full = self._is_cached_order_fully_filled(cached)
+            is_full = is_cached_order_fully_filled(cached)
         else:
             ev_status = str(self._event_get(event, "status", "") or "").strip().upper()
             is_full = not (is_partial_call or bool(self._event_get(event, "is_partial", False)) or ev_status == "PARTIALLY_FILLED")
@@ -2090,12 +1989,6 @@ class BaseArchetypeStrategy(Strategy):
             self._handle_active_exit_fill(cid, event, leaves_dec)
         return False
 
-    def _extract_event_price_and_ts(self, event: Any) -> tuple[float | None, int | None]:
-        px = self._extract_price_float(self._event_get(event, "last_px", None))
-        ts_raw = self._event_get(event, "ts_event", None)
-        ts = int((ts_raw if ts_raw is not None else self._event_get(event, "ts_init", None)) or 0)
-        return (px if px > 0.0 else None), (ts if ts > 0 else None)
-
     def _route_fill_to_entry_sync(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> None:
         self._entry_dispatcher.on_entry_fill_progress(cid, fill_qty, completeness)
         found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
@@ -2107,7 +2000,7 @@ class BaseArchetypeStrategy(Strategy):
         new_cov = min(spec.target_qty_dec, projected) if spec.target_qty_dec > Decimal(0) else projected
         if new_cov > spec.covered_qty_dec or spec.target_qty_dec <= Decimal(0):
             self._entry_filled_qty = max(self._entry_filled_qty, float(new_cov if new_cov > Decimal(0) else spec.target_qty_dec))
-        ev_fill_px, ev_ts = self._extract_event_price_and_ts(event)
+        ev_fill_px, ev_ts = extract_event_price_and_ts(event)
         self._stop_manager.on_entry_fill(EntryFillStopSyncRequest(fill_cid=cid, fill_qty=eff_fill, fill_price=ev_fill_px, fill_ts_ns=ev_ts, completeness=completeness))
 
     def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
@@ -2132,7 +2025,7 @@ class BaseArchetypeStrategy(Strategy):
         order_obj = self._submitted_orders_by_cid.get(cid)
         cached = self._lookup_order_in_cache(cid if order_obj is None else order_obj)
         eff_obj = cached if cached is not None else order_obj
-        return eff_obj is not None and self._normalized_order_status(eff_obj) in _TERMINAL_FAILURE_STATUSES
+        return eff_obj is not None and normalized_order_status(eff_obj) in _TERMINAL_FAILURE_STATUSES
 
     @staticmethod
     def _is_open_sibling_order(sib: Any, cid: str, prefix: str) -> bool:
@@ -2269,7 +2162,7 @@ class BaseArchetypeStrategy(Strategy):
             return
         rem_signed = self._open_position_signed_qty(matched_inst)
         if rem_signed != Decimal(0):
-            ev_px, ev_ts = self._extract_event_price_and_ts(event)
+            ev_px, ev_ts = extract_event_price_and_ts(event)
             self._stop_manager.on_exit_residual_uncovered(matched_inst, rem_signed, ev_px, ev_ts)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
