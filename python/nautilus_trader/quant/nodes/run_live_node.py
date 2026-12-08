@@ -53,7 +53,12 @@ from nautilus_trader.quant.nodes.live_node import build_live_node_from_config_po
 from nautilus_trader.quant.nodes.live_node import create_live_config_loader
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
 from nautilus_trader.quant.nodes.live_node import validate_paper_live_isolation
+from nautilus_trader.quant.nodes.live_node_types import LiveNodeAssemblerConfig
+from nautilus_trader.quant.nodes.live_node_types import LiveNodeAssemblerDeps
+from nautilus_trader.quant.nodes.live_node_types import LiveNodeBuildOptions
+from nautilus_trader.quant.nodes.live_node_types import LiveReconcileStopPolicy
 from nautilus_trader.quant.nodes.live_node_types import PlanRolloverListenerConfig
+from nautilus_trader.quant.nodes.live_node_types import SipFeederConfigPolicy
 from nautilus_trader.quant.nodes.plan_rollover_listener import DailyPlanRolloverListener
 
 
@@ -233,39 +238,77 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _drive_cycle_execution(
+    bundle: Any,
+    reconciler: DailyPlanReconciler,
+    rollover_listener: DailyPlanRolloverListener,
+    intraday_defense: Any,
+) -> None:
+    if hasattr(bundle.node, "run_async") and callable(bundle.node.run_async):
+        async def _drive_live_node(
+            _reconciler: DailyPlanReconciler = reconciler,
+            _listener: DailyPlanRolloverListener = rollover_listener,
+            _defense: object = intraday_defense,
+            _td: date = bundle.trading_date,
+            _node: object = bundle.node,
+        ) -> None:
+            _reconciler.bind_event_loop(asyncio.get_running_loop())
+            _defense.start(trading_date=_td)
+            _listener.start_background_listener()
+            await _node.run_async()  # type: ignore[attr-defined]
+
+        asyncio.run(_drive_live_node())
+    else:
+        intraday_defense.start(trading_date=bundle.trading_date)
+        rollover_listener.start_background_listener()
+        bundle.node.run()
+
+
+def _cleanup_cycle_resources(
+    bundle: Any,
+    reconciler: DailyPlanReconciler,
+    rollover_listener: DailyPlanRolloverListener,
+    intraday_defense: Any,
+    health_state: LiveHealthState | None,
+) -> None:
+    if health_state is not None:
+        health_state.clear_defense_provider()
+    rollover_listener.stop()
+    reconciler.bind_intraday_defense(None)
+    intraday_defense.stop()
+    if hasattr(bundle.plan_gate_backend, "register_external_freeze_guard"):
+        bundle.plan_gate_backend.register_external_freeze_guard(None)  # type: ignore[attr-defined]
+    reconciler.close()
+    bundle.plan_gate_backend.close()
+    bundle.telemetry_actor.close()
+    bundle.node.dispose()
+
+
 def _run_live_node_cycle(
     *,
     assembler: NautilusLiveNodeAssembler,
-    dsn: str,
     active_trading_date: date,
     listen_timeout_secs: float,
     dry_run_build: bool,
     health_state: LiveHealthState | None = None,
 ) -> tuple[bool, date | None]:
+    dsn = assembler.dsn
     bundle = assembler.build_live_node(
-        trading_date=active_trading_date,
-        listen_timeout_secs=listen_timeout_secs,
-        submit_protective_stop=True,
+        active_trading_date,
+        options=LiveNodeBuildOptions(
+            listen_timeout_secs=listen_timeout_secs,
+            protective_stop=LiveReconcileStopPolicy.SUBMIT_GTC_STOP,
+        ),
     )
     logger.info(
         "Built LiveNode for trading_date=%s items=%d strategies=%d venues=%s",
-        bundle.trading_date.isoformat(),
-        len(bundle.plan_items),
-        len(bundle.strategies),
-        bundle.routed_venues,
+        bundle.trading_date.isoformat(), len(bundle.plan_items), len(bundle.strategies), bundle.routed_venues,
     )
     market_name = os.environ.get("TRADING_MARKET", "US_EQUITY")
-    reconciler = bundle.reconciler or DailyPlanReconciler.from_bundle(
-        bundle,
-        assembler=assembler,
+    reconciler = bundle.reconciler or DailyPlanReconciler.from_bundle(bundle, assembler=assembler)
+    intraday_defense = getattr(bundle, "intraday_catalyst_defense", None) or build_intraday_catalyst_defense_for_bundle(
+        bundle, reconciler=reconciler, dsn=dsn,
     )
-    intraday_defense = getattr(bundle, "intraday_catalyst_defense", None)
-    if intraday_defense is None:
-        intraday_defense = build_intraday_catalyst_defense_for_bundle(
-            bundle,
-            reconciler=reconciler,
-            dsn=dsn,
-        )
     reconciler.bind_intraday_defense(intraday_defense)
     rollover_listener = DailyPlanRolloverListener(
         reconciler,
@@ -273,11 +316,8 @@ def _run_live_node_cycle(
         repository=assembler.repository,
         on_rollover_callback=lambda report: logger.info(
             "Completed daily TradingPlan rollover for %s: new=%s renewed=%s carry_over=%s invalidated=%s",
-            report.trading_date.isoformat(),
-            report.new_active_symbols,
-            report.renewed_active_symbols,
-            report.carry_over_exit_only_symbols,
-            report.thesis_invalidated_exit_symbols,
+            report.trading_date.isoformat(), report.new_active_symbols, report.renewed_active_symbols,
+            report.carry_over_exit_only_symbols, report.thesis_invalidated_exit_symbols,
         ),
     )
     try:
@@ -285,42 +325,12 @@ def _run_live_node_cycle(
             return False, None
         if health_state is not None:
             health_state.bind_cycle(
-                trading_date=bundle.trading_date,
-                intraday_defense_provider=intraday_defense.status_snapshot,
+                trading_date=bundle.trading_date, intraday_defense_provider=intraday_defense.status_snapshot,
             )
-        if hasattr(bundle.node, "run_async") and callable(bundle.node.run_async):
-            async def _drive_live_node(
-                _reconciler: DailyPlanReconciler = reconciler,
-                _listener: DailyPlanRolloverListener = rollover_listener,
-                _defense: object = intraday_defense,
-                _td: date = bundle.trading_date,
-                _node: object = bundle.node,
-            ) -> None:
-                _reconciler.bind_event_loop(asyncio.get_running_loop())
-                _defense.start(trading_date=_td)
-                _listener.start_background_listener()
-                await _node.run_async()  # type: ignore[attr-defined]
-
-            asyncio.run(_drive_live_node())
-        else:
-            intraday_defense.start(trading_date=bundle.trading_date)
-            rollover_listener.start_background_listener()
-            bundle.node.run()
-        reload_required = bool(getattr(reconciler, "node_reload_required", False))
-        next_trading_date = reconciler.trading_date or active_trading_date
-        return reload_required, next_trading_date
+        _drive_cycle_execution(bundle, reconciler, rollover_listener, intraday_defense)
+        return bool(getattr(reconciler, "node_reload_required", False)), reconciler.trading_date or active_trading_date
     finally:
-        if health_state is not None:
-            health_state.clear_defense_provider()
-        rollover_listener.stop()
-        reconciler.bind_intraday_defense(None)
-        intraday_defense.stop()
-        if hasattr(bundle.plan_gate_backend, "register_external_freeze_guard"):
-            bundle.plan_gate_backend.register_external_freeze_guard(None)  # type: ignore[attr-defined]
-        reconciler.close()
-        bundle.plan_gate_backend.close()
-        bundle.telemetry_actor.close()
-        bundle.node.dispose()
+        _cleanup_cycle_resources(bundle, reconciler, rollover_listener, intraday_defense, health_state)
 
 
 def _start_live_config_port(dsn: str) -> tuple[ConfigCenterPort, ConfigSnapshot]:
@@ -343,6 +353,31 @@ def _start_healthz_server(args: argparse.Namespace, health_state: LiveHealthStat
     return srv
 
 
+def _run_live_node_loop(
+    assembler: NautilusLiveNodeAssembler,
+    trading_date: date,
+    args: argparse.Namespace,
+    health_state: LiveHealthState,
+) -> None:
+    active_trading_date = trading_date
+    while True:
+        reload_required, next_trading_date = _run_live_node_cycle(
+            assembler=assembler,
+            active_trading_date=active_trading_date,
+            listen_timeout_secs=args.listen_timeout_secs,
+            dry_run_build=args.dry_run_build,
+            health_state=health_state,
+        )
+        if not reload_required:
+            return
+        active_trading_date = next_trading_date or active_trading_date
+        gc.collect()
+        logger.info(
+            "Reloading LiveNode bundle for trading_date=%s after dynamic strategy rollover",
+            active_trading_date.isoformat(),
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -363,38 +398,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_port, initial_snap = _start_live_config_port(dsn)
         healthz_http_server = _start_healthz_server(args, health_state)
 
+        sip_policy = (
+            SipFeederConfigPolicy.REQUIRE_CONFIGURED
+            if trading_mode in ("LIVE", "PAPER")
+            else SipFeederConfigPolicy.OPTIONAL
+        )
         assembler = NautilusLiveNodeAssembler(
-            dsn=dsn,
-            datainfra_config=build_datainfra_config_from_env(),
-            alpaca_config=alpaca_config,
-            environment=env_mode,
-            market=os.environ.get("TRADING_MARKET", "US_EQUITY"),
-            warmup_on_build=not args.dry_run_build,
-            sip_feeder_url=os.environ.get("SIP_FEEDER_URL", ""),
-            require_sip_feeder_configured=trading_mode in ("LIVE", "PAPER"),
-            system_config=initial_snap.config,
-            resolve_instruments_via_alpaca=True,
+            LiveNodeAssemblerConfig(
+                dsn=dsn,
+                datainfra_config=build_datainfra_config_from_env(),
+                alpaca_config=alpaca_config,
+                environment=env_mode,
+                market=os.environ.get("TRADING_MARKET", "US_EQUITY"),
+                warmup_on_build=not args.dry_run_build,
+                sip_feeder_url=os.environ.get("SIP_FEEDER_URL", ""),
+                sip_config_policy=sip_policy,
+                resolve_instruments_via_alpaca=True,
+            ),
+            deps=LiveNodeAssemblerDeps(system_config=initial_snap.config),
         )
         assembler.bind_config_port(config_port)
-        active_trading_date = trading_date
-        while True:
-            reload_required, next_trading_date = _run_live_node_cycle(
-                assembler=assembler,
-                dsn=dsn,
-                active_trading_date=active_trading_date,
-                listen_timeout_secs=args.listen_timeout_secs,
-                dry_run_build=args.dry_run_build,
-                health_state=health_state,
-            )
-            if reload_required:
-                active_trading_date = next_trading_date or active_trading_date
-                gc.collect()
-                logger.info(
-                    "Reloading LiveNode bundle for trading_date=%s after dynamic strategy rollover",
-                    active_trading_date.isoformat(),
-                )
-                continue
-            break
+        _run_live_node_loop(assembler, trading_date, args, health_state)
     finally:
         if config_port is not None:
             config_port.stop()

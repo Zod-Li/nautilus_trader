@@ -49,7 +49,6 @@ from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.adapters.alpaca import AlpacaExecClientConfig
 from nautilus_trader.adapters.datainfra import DataInfraConfig
-from nautilus_trader.common import CacheConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveDataEngineConfig
 from nautilus_trader.live import LiveExecutionEngineConfig
@@ -136,14 +135,23 @@ from nautilus_trader.quant.strategies.base import StrategyProtectiveStopPolicy
 from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
 
 
-def _build_contract_options(
-    use_limit_orders: bool,
-    submit_protective_stop: bool,
+def _build_contract_options_from_live_opts(
+    opts: LiveNodeBuildOptions,
     execution_delay_bars: int = 0,
 ) -> StrategyContractBuildOptions:
+    pricing_mode = (
+        OrderPricingMode.COLLARED_LIMIT
+        if opts.order_submission is OrderSubmissionPolicy.LIMIT_COLLARED
+        else OrderPricingMode.MARKET_NO_COLLAR
+    )
+    stop_policy = (
+        StrategyProtectiveStopPolicy.REQUIRED
+        if opts.protective_stop is LiveReconcileStopPolicy.SUBMIT_GTC_STOP
+        else StrategyProtectiveStopPolicy.DISABLED
+    )
     return StrategyContractBuildOptions(
-        pricing_mode=OrderPricingMode.COLLARED_LIMIT if use_limit_orders else OrderPricingMode.MARKET_NO_COLLAR,
-        stop_policy=StrategyProtectiveStopPolicy.REQUIRED if submit_protective_stop else StrategyProtectiveStopPolicy.DISABLED,
+        pricing_mode=pricing_mode,
+        stop_policy=stop_policy,
         execution_delay_bars=execution_delay_bars,
     )
 
@@ -355,13 +363,26 @@ def build_live_node_from_config_port(dsn: str, config_port: ConfigCenterPort) ->
     env_mode = Environment.LIVE if trading_mode == "LIVE" else Environment.SANDBOX
     raw_td = os.environ.get("TRADING_DATE", "").strip()
     td = date.fromisoformat(raw_td[:10]) if raw_td else datetime.now(ZoneInfo("America/New_York")).date()
+    sip_policy = (
+        SipFeederConfigPolicy.REQUIRE_CONFIGURED
+        if trading_mode in ("LIVE", "PAPER")
+        else SipFeederConfigPolicy.OPTIONAL
+    )
     assembler = NautilusLiveNodeAssembler(
-        dsn=dsn, alpaca_config=build_alpaca_config_from_env(trading_mode), environment=env_mode,
-        market=os.environ.get("TRADING_MARKET", "US_EQUITY"), system_config=snap.config,
-        require_sip_feeder_configured=trading_mode in ("LIVE", "PAPER"),
+        LiveNodeAssemblerConfig(
+            dsn=dsn,
+            alpaca_config=build_alpaca_config_from_env(trading_mode),
+            environment=env_mode,
+            market=os.environ.get("TRADING_MARKET", "US_EQUITY"),
+            sip_config_policy=sip_policy,
+        ),
+        deps=LiveNodeAssemblerDeps(system_config=snap.config),
     )
     assembler.bind_config_port(config_port)
-    return assembler.build_live_node(trading_date=td, submit_protective_stop=True)
+    return assembler.build_live_node(
+        td,
+        options=LiveNodeBuildOptions(protective_stop=LiveReconcileStopPolicy.SUBMIT_GTC_STOP),
+    )
 
 
 def _build_live_risk_engine_config(items: Sequence[PlanItemContract], *, system_config: SystemConfig | None = None) -> LiveRiskEngineConfig:
@@ -373,87 +394,219 @@ def _build_live_risk_engine_config(items: Sequence[PlanItemContract], *, system_
     return LiveRiskEngineConfig(max_notional_per_order=None, max_order_submit_rate=f"{submit_limit}/00:01:00", max_order_modify_rate=f"{modify_limit}/00:01:00")
 
 
+def _coerce_trading_date(trading_date: date | str) -> date:
+    if isinstance(trading_date, str):
+        return date.fromisoformat(trading_date[:10])
+    return trading_date
+
+
+def _format_clickhouse_url(ch_url: str, ch_user: str, ch_pw: str) -> str:
+    from urllib.parse import quote
+
+    if not ch_url:
+        ch_host = os.environ.get("CH_HOST", "127.0.0.1").strip()
+        ch_port = _first_env_val(("CH_HTTP_PORT", "CH_PORT"), "8123")
+        if ch_user:
+            return f"http://{ch_host}:{ch_port}/?user={quote(ch_user)}&password={quote(ch_pw)}"
+        return f"http://{ch_host}:{ch_port}"
+    if ch_user and "user=" not in ch_url and "@" not in ch_url:
+        sep = "&" if "?" in ch_url else "?"
+        return f"{ch_url}{sep}user={quote(ch_user)}&password={quote(ch_pw)}"
+    return ch_url
+
+
+def _resolve_item_venue(item: PlanItemContract, default_venue: str = "ALPACA") -> str:
+    inst_id = item.strategy_config.instrument_id
+    if "." in inst_id:
+        return inst_id.split(".", 1)[1].strip().upper()
+    return item.venue or default_venue
+
+
+def _build_offline_instrument_entry(
+    sym: str,
+    item: PlanItemContract,
+    cached_rows: Mapping[str, Dict[str, Any]],
+) -> ResolvedInstrumentEntry:
+    venue_str = _resolve_item_venue(item)
+    ref_px = float(item.risk_envelope.reference_price or 0.0)
+    ref_opt = ref_px if ref_px > 0.0 else None
+    if sym in cached_rows:
+        eq = equity_from_metadata_record(cached_rows[sym], venue_str, ref_price=ref_opt)
+        borrow_up = borrow_update_from_cache_row(sym, cached_rows[sym])
+    else:
+        eq = _create_default_equity(sym, venue_str, ref_price=ref_opt)
+        borrow_up = None
+    return ResolvedInstrumentEntry(symbol=sym, instrument=eq, status="RESOLVED_OFFLINE", borrow_update=borrow_up)
+
+
+def _merge_carry_over_item(existing_it: PlanItemContract, co_item: PlanItemContract) -> PlanItemContract:
+    co_st = str(
+        getattr(co_item, "carry_over_status", None)
+        or co_item.sizing_trace.get("carry_over_status")
+        or ""
+    ).strip().upper()
+    if co_item.risk_envelope.side != existing_it.risk_envelope.side or co_st == "THESIS_INVALIDATED_EXIT":
+        inv_trace = dict(co_item.sizing_trace)
+        inv_trace["carry_over_status"] = "THESIS_INVALIDATED_EXIT"
+        return replace(
+            co_item,
+            risk_envelope=replace(co_item.risk_envelope, approved_qty_cap=Decimal(0)),
+            status="EXPIRED",
+            carry_over_status="THESIS_INVALIDATED_EXIT",
+            sizing_trace=inv_trace,
+        )
+    co_stop = co_item.risk_envelope.initial_stop_price
+    cur_stop = existing_it.risk_envelope.initial_stop_price
+    if co_stop > Decimal(0):
+        tight_stop = (
+            max(cur_stop, co_stop)
+            if existing_it.risk_envelope.side == PlanSide.LONG
+            else (min(cur_stop, co_stop) if cur_stop > Decimal(0) else co_stop)
+        )
+    else:
+        tight_stop = cur_stop
+    merged_trace = dict(existing_it.sizing_trace)
+    merged_trace.setdefault("carry_over_status", "RENEWED_ACTIVE")
+    if "carry_over_position_qty" not in merged_trace:
+        raw_co_q = co_item.sizing_trace.get("carry_over_position_qty")
+        merged_trace["carry_over_position_qty"] = str(raw_co_q) if raw_co_q is not None else str(co_item.filled_qty)
+    tightened_tp = BaseArchetypeStrategy._clear_crossed_take_profit(
+        existing_it.risk_envelope.side, tight_stop, existing_it.risk_envelope.take_profit_price,
+    )
+    return replace(
+        existing_it,
+        risk_envelope=replace(existing_it.risk_envelope, initial_stop_price=tight_stop, take_profit_price=tightened_tp),
+        sizing_trace=merged_trace,
+        filled_qty=max(existing_it.filled_qty, co_item.filled_qty),
+    )
+
+
+def _resolve_signed_carry_over_qty(
+    raw_co_qty: Any,
+    raw_co_side: str,
+    side: PlanSide,
+) -> Decimal:
+    signed = _to_decimal(raw_co_qty, "carry_over_position_qty")
+    if raw_co_side == "SHORT" or (raw_co_side != "LONG" and signed > Decimal(0) and side == PlanSide.SHORT):
+        return -abs(signed)
+    if raw_co_side == "LONG":
+        return abs(signed)
+    return signed
+
+
+def _compute_carry_over_qty_state(item: PlanItemContract) -> tuple[str, Decimal, Decimal]:
+    co_status = str(
+        getattr(item, "carry_over_status", None) or item.sizing_trace.get("carry_over_status") or ""
+    ).strip().upper()
+    raw_co_qty = item.sizing_trace.get("carry_over_position_qty")
+    raw_co_side = str(item.sizing_trace.get("carry_over_position_side") or "").strip().upper()
+    side = item.risk_envelope.side
+    if raw_co_qty is not None:
+        signed = _resolve_signed_carry_over_qty(raw_co_qty, raw_co_side, side)
+        return co_status, signed, abs(signed)
+    if co_status in ("CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT"):
+        abs_q = max(item.filled_qty, item.risk_envelope.target_qty)
+        signed = abs_q if side == PlanSide.LONG else -abs_q
+        return co_status, signed, abs(signed)
+    if co_status == "RENEWED_ACTIVE" or item.filled_qty > Decimal(0):
+        signed = item.filled_qty if side == PlanSide.LONG else -item.filled_qty
+        return co_status, signed, abs(signed)
+    return co_status, Decimal(0), Decimal(0)
+
+
+def _sync_runtime_plan_item(
+    pg_backend: Any,
+    item: PlanItemContract,
+    co_status: str,
+    abs_pos_qty: Decimal,
+) -> None:
+    if not hasattr(pg_backend, "upsert_runtime_plan_item"):
+        return
+    if (
+        co_status == "RENEWED_ACTIVE"
+        and abs_pos_qty > Decimal(0)
+        and not bool(item.sizing_trace.get("pyramid_enabled", False))
+    ):
+        init_reserved = max(item.filled_qty, abs_pos_qty, item.risk_envelope.approved_qty_cap)
+    else:
+        init_reserved = max(item.filled_qty, abs_pos_qty)
+    pg_backend.upsert_runtime_plan_item(item, reserved_qty=init_reserved)
+
+
+def _prioritize_active_symbols(active_items: Sequence[PlanItemContract]) -> List[str]:
+    co_items = [it.symbol for it in active_items if is_carry_over_item(it)]
+    new_items = [it.symbol for it in active_items if not is_carry_over_item(it)]
+    return co_items + new_items
+
+
+def _register_node_components(
+    node: Any,
+    collared_twap: CollaredTwapExecAlgorithm,
+    telemetry_actor: PostgresTelemetryActor,
+) -> None:
+    node.add_exec_algorithm(collared_twap)
+    node.add_actor(telemetry_actor)
+    trader = getattr(node, "trader", None)
+    if trader is None:
+        return
+    for method_name, comp in (("add_exec_algorithm", collared_twap), ("add_actor", telemetry_actor)):
+        fn = getattr(trader, method_name, None)
+        if not callable(fn):
+            continue
+        try:
+            fn(comp)
+        except Exception as exc:
+            logger.debug("Optional trader.%s skipped (already registered on node): %s", method_name, exc)
+
+
 class NautilusLiveNodeAssembler:
     """Builds and wires a production `LiveNode` from PostgreSQL `LOCKED` `PlanItemContract` items."""
 
     def __init__(
         self,
-        dsn: str | None = None,
-        datainfra_config: DataInfraConfig | None = None,
-        alpaca_config: AlpacaExecClientConfig | None = None,
-        extra_exec_clients: Sequence[ExtraVenueClientSpec] | None = None,
-        node_name: str = "nautilus-live-node",
-        trader_id: str = "TRADER-LIVE-001",
-        environment: Environment | None = None,
-        market: str = "US_EQUITY",
-        reconciliation_enabled: bool = True,
-        reconciliation_lookback_mins: int = 1440,
-        open_check_interval_secs: float | None = None,
-        position_check_interval_secs: float | None = None,
-        cache_config: CacheConfig | None = None,
-        historical_bar_loader: Callable[[str, str, int], Sequence[Bar]] | None = None,
-        warmup_on_build: bool | None = None,
-        sip_feeder_url: str | None = None,
-        sip_feeder_client: SipFeederSubscriptionClient | None = None,
-        system_config: SystemConfig | None = None,
-        fee_schedule: IbkrProFeeSchedule | None = None,
-        instrument_loader: Callable[..., List[Equity]] | None = None,
-        resolve_instruments_via_alpaca: bool | None = None,
-        require_sip_feeder_configured: bool | None = None,
+        config: LiveNodeAssemblerConfig | None = None,
+        *,
+        deps: LiveNodeAssemblerDeps | None = None,
     ) -> None:
+        cfg = config or LiveNodeAssemblerConfig()
+        d = deps or LiveNodeAssemblerDeps()
         resolved_mode = resolve_trading_mode()
-        self._dsn = resolve_database_dsn(dsn)
-        self._explicit_datainfra_config = datainfra_config
-        self._datainfra_config = datainfra_config or self._build_default_datainfra_config()
-        self._alpaca_config = alpaca_config
-        self._extra_exec_clients = tuple(extra_exec_clients or ())
-        self._node_name = str(node_name or "nautilus-live-node").strip()
-        self._trader_id = str(trader_id or "TRADER-LIVE-001").strip()
+        self._dsn = resolve_database_dsn(cfg.dsn)
+        self._explicit_datainfra_config = cfg.datainfra_config
+        self._datainfra_config = cfg.datainfra_config or self._build_default_datainfra_config()
+        self._alpaca_config = cfg.alpaca_config
+        self._extra_exec_clients = tuple(cfg.extra_exec_clients)
+        self._node_name = str(cfg.node_name or "nautilus-live-node").strip()
+        self._trader_id = str(cfg.trader_id or "TRADER-LIVE-001").strip()
         self._environment = (
-            environment
-            if environment is not None
-            else (
-                Environment.LIVE
-                if resolved_mode == "LIVE"
-                else Environment.SANDBOX
-            )
+            cfg.environment
+            if cfg.environment is not None
+            else (Environment.LIVE if resolved_mode == "LIVE" else Environment.SANDBOX)
         )
-        self._market = str(market or "US_EQUITY").strip().upper()
-        self._reconciliation_enabled = bool(reconciliation_enabled)
-        self._reconciliation_lookback_mins = max(60, int(reconciliation_lookback_mins))
-        default_reconcile_secs = float(
-            os.environ.get("NAUTILUS_RECONCILE_INTERVAL_SECS", "30.0") or 30.0
-        )
+        self._market = str(cfg.market or "US_EQUITY").strip().upper()
+        self._reconciliation_enabled = bool(cfg.reconciliation_enabled)
+        self._reconciliation_lookback_mins = max(60, int(cfg.reconciliation_lookback_mins))
+        default_reconcile_secs = float(os.environ.get("NAUTILUS_RECONCILE_INTERVAL_SECS", "30.0") or 30.0)
         self._open_check_interval_secs = (
-            float(open_check_interval_secs)
-            if open_check_interval_secs is not None
-            else default_reconcile_secs
+            float(cfg.open_check_interval_secs) if cfg.open_check_interval_secs is not None else default_reconcile_secs
         )
         self._position_check_interval_secs = (
-            float(position_check_interval_secs)
-            if position_check_interval_secs is not None
-            else default_reconcile_secs
+            float(cfg.position_check_interval_secs) if cfg.position_check_interval_secs is not None else default_reconcile_secs
         )
-        self._cache_config = cache_config
-        self._historical_bar_loader = historical_bar_loader
+        self._cache_config = cfg.cache_config
+        self._historical_bar_loader = d.historical_bar_loader
         self._warmup_on_build = (
-            bool(warmup_on_build)
-            if warmup_on_build is not None
-            else bool(historical_bar_loader is not None)
+            bool(cfg.warmup_on_build) if cfg.warmup_on_build is not None else (d.historical_bar_loader is not None)
         )
-        self._sip_feeder_client = sip_feeder_client or SipFeederSubscriptionClient(
-            base_url=sip_feeder_url,
-            config_policy=(
-                SipFeederConfigPolicy.REQUIRE_CONFIGURED
-                if require_sip_feeder_configured
-                else SipFeederConfigPolicy.OPTIONAL
-            ),
+        self._sip_feeder_client = d.sip_feeder_client or SipFeederSubscriptionClient(
+            base_url=cfg.sip_feeder_url,
+            config_policy=cfg.sip_config_policy,
         )
-        self._system_config = system_config
+        self._system_config = d.system_config
         self._config_port: ConfigCenterPort | None = None
-        self._fee_schedule = fee_schedule or IbkrProFeeSchedule()
-        self._instrument_loader = instrument_loader
-        self._resolve_instruments_via_alpaca = resolve_instruments_via_alpaca
+        self._fee_schedule = d.fee_schedule or IbkrProFeeSchedule()
+        self._instrument_loader = d.instrument_loader
+        self._resolve_instruments_via_alpaca = cfg.resolve_instruments_via_alpaca
         self._repo = PlanContractRepository(dsn=self._dsn)
 
     def bind_config_port(self, config_port: ConfigCenterPort) -> ConfigCenterPort:
@@ -462,114 +615,137 @@ class NautilusLiveNodeAssembler:
         self._system_config = resolve_live_system_config(config_port, self._system_config)
         return config_port
 
-    def resolve_instruments_for_items(
-        self,
-        items: Sequence[PlanItemContract],
-        persistence: InstrumentPersistencePolicy = InstrumentPersistencePolicy.PERSIST_METADATA,
-        trading_date: date | None = None,
-    ) -> Dict[str, ResolvedInstrumentEntry]:
-        """
-        Resolves Alpaca `Equity` instruments (plus `instrument_metadata_cache` persistence/fallback).
-
-        - `NEW_ENTRY` failure/untradable -> status=`INSTRUMENT_UNRESOLVED`, `CANCELLED` in PG + `CRITICAL` alert,
-          isolated so valid symbols proceed.
-        - `CARRY_OVER` transient API error -> restore from `instrument_metadata_cache`, status=`DEGRADED_CACHED_INSTRUMENT`.
-        - `CARRY_OVER` confirmed venue halt/untradable (`ValueError`) -> status=`VENUE_HALTED_FROZEN` + `CRITICAL` alert,
-          preserving reconciliation `Equity` in cache while freezing auto-modifies.
-        """
-        if not items:
-            return {}
-        persist_to_db = persistence is InstrumentPersistencePolicy.PERSIST_METADATA
-        items_by_sym: Dict[str, PlanItemContract] = {item.symbol: item for item in items}
-
+    def _should_use_alpaca_resolver(self) -> bool:
         if self._instrument_loader is not None:
-            use_alpaca = True
-        elif self._resolve_instruments_via_alpaca is not None:
-            use_alpaca = bool(self._resolve_instruments_via_alpaca)
-        else:
-            api_key = str(getattr(self._alpaca_config, "api_key", "") or "")
-            masked_key_id = str(getattr(self._alpaca_config, "masked_key_id", "") or "")
-            use_alpaca = self._alpaca_config is not None and bool(api_key or masked_key_id)
+            return True
+        if self._resolve_instruments_via_alpaca is not None:
+            return bool(self._resolve_instruments_via_alpaca)
+        api_key = str(getattr(self._alpaca_config, "api_key", "") or "")
+        masked_key_id = str(getattr(self._alpaca_config, "masked_key_id", "") or "")
+        return self._alpaca_config is not None and bool(api_key or masked_key_id)
 
-        syms = sorted(items_by_sym.keys())
-        cached_rows: Dict[str, Dict[str, Any]] = {}
-        if persist_to_db and self._repo is not None:
-            try:
-                cached_rows = self._repo.load_instrument_metadata_cache(syms)
-            except Exception as exc:
-                logger.warning("Failed loading instrument_metadata_cache: %s", exc)
+    def _load_cached_metadata(self, syms: Sequence[str], persist_to_db: bool) -> Dict[str, Dict[str, Any]]:
+        if not persist_to_db or self._repo is None:
+            return {}
+        try:
+            return self._repo.load_instrument_metadata_cache(syms)
+        except Exception as exc:
+            logger.warning("Failed loading instrument_metadata_cache: %s", exc)
+            return {}
 
-        resolved: Dict[str, ResolvedInstrumentEntry] = {}
-        if not use_alpaca:
-            for sym in syms:
-                item = items_by_sym[sym]
-                venue_str = (
-                    item.strategy_config.instrument_id.split(".", 1)[1].strip().upper()
-                    if "." in item.strategy_config.instrument_id
-                    else (item.venue or "ALPACA")
-                )
-                ref_px = float(item.risk_envelope.reference_price or 0.0)
-                if sym in cached_rows:
-                    eq = equity_from_metadata_record(
-                        cached_rows[sym],
-                        venue_str,
-                        ref_price=ref_px if ref_px > 0.0 else None,
-                    )
-                    borrow_up = borrow_update_from_cache_row(sym, cached_rows[sym])
-                else:
-                    eq = _create_default_equity(
-                        sym,
-                        venue_str,
-                        ref_price=ref_px if ref_px > 0.0 else None,
-                    )
-                    borrow_up = None
-                resolved[sym] = ResolvedInstrumentEntry(
-                    symbol=sym,
-                    instrument=eq,
-                    status="RESOLVED_OFFLINE",
-                    borrow_update=borrow_up,
-                )
-            return resolved
-
-        loader = self._instrument_loader or load_alpaca_catalog_entries_for_live_node
+    def _load_live_catalog_batch(
+        self,
+        loader: Callable[..., Any],
+        syms: Sequence[str],
+        items_by_sym: Mapping[str, PlanItemContract],
+        venue_default: str,
+    ) -> Dict[str, tuple[Equity, BorrowEligibilityUpdate | None, Dict[str, Any] | None]]:
         ref_prices = {
             sym: float(items_by_sym[sym].risk_envelope.reference_price)
             for sym in syms
             if items_by_sym[sym].risk_envelope.reference_price > Decimal(0)
         }
-        venue_default = items_by_sym[syms[0]].venue or "ALPACA"
         live_map: Dict[str, tuple[Equity, BorrowEligibilityUpdate | None, Dict[str, Any] | None]] = {}
         try:
-            batch_eqs = loader(
-                syms,
-                config=self._alpaca_config,
-                ref_prices=ref_prices,
-                venue=venue_default,
-            )
+            batch_eqs = loader(syms, config=self._alpaca_config, ref_prices=ref_prices, venue=venue_default)
             for raw_obj in batch_eqs or ():
                 eq, borrow_up, meta = extract_catalog_entry_parts(raw_obj)
                 eq_sym = str(eq.id.symbol).split(".", 1)[0].strip().upper()
                 if eq_sym:
                     live_map[eq_sym] = (eq, borrow_up, meta)
         except Exception as batch_exc:
-            logger.warning(
-                "Batch Alpaca instrument resolution failed (%s); isolating per symbol",
-                batch_exc,
-            )
+            logger.warning("Batch Alpaca instrument resolution failed (%s); isolating per symbol", batch_exc)
+        return live_map
 
+    def _handle_carry_over_instrument_error(
+        self,
+        item: PlanItemContract,
+        exc: Exception,
+        cached_rows: Mapping[str, Dict[str, Any]],
+        alert_context: tuple[bool, date | None],
+    ) -> ResolvedInstrumentEntry:
+        persist_to_db, trading_date = alert_context
+        sym = item.symbol
+        venue_str = _resolve_item_venue(item)
+        ref_px = float(item.risk_envelope.reference_price or 0.0)
+        ref_opt = ref_px if ref_px > 0.0 else None
+        eq = (
+            equity_from_metadata_record(cached_rows[sym], venue_str, ref_price=ref_opt)
+            if sym in cached_rows
+            else _create_default_equity(sym, venue_str, ref_price=ref_opt)
+        )
+        if isinstance(exc, ValueError):
+            if persist_to_db:
+                emit_critical_instrument_alert(
+                    self._dsn,
+                    InstrumentCriticalAlert(
+                        event_type="VENUE_HALTED_FROZEN",
+                        symbol=sym,
+                        title=f"Carry-over instrument {sym} untradable/halted at venue",
+                        body=str(exc),
+                        payload={"symbol": sym, "item_id": str(item.item_id), "trading_date": str(trading_date or ""), "reason": str(exc)},
+                    ),
+                )
+            return ResolvedInstrumentEntry(symbol=sym, instrument=eq, status="VENUE_HALTED_FROZEN", reason=str(exc))
+        logger.warning("Carry-over %s using DEGRADED_CACHED_INSTRUMENT after transient API error: %s", sym, exc)
+        return ResolvedInstrumentEntry(symbol=sym, instrument=eq, status="DEGRADED_CACHED_INSTRUMENT", reason=str(exc))
+
+    def _handle_new_entry_instrument_error(
+        self,
+        item: PlanItemContract,
+        exc: Exception,
+        persist_to_db: bool,
+        trading_date: date | None,
+    ) -> ResolvedInstrumentEntry:
+        sym = item.symbol
+        if persist_to_db and self._repo is not None:
+            try:
+                self._repo.update_item_status(
+                    item.item_id, "CANCELLED", actor="nautilus:live_node", reason=f"INSTRUMENT_UNRESOLVED: {exc}",
+                )
+            except Exception as status_exc:
+                logger.warning("Failed updating %s status to CANCELLED: %s", sym, status_exc)
+        if persist_to_db:
+            emit_critical_instrument_alert(
+                self._dsn,
+                InstrumentCriticalAlert(
+                    event_type="INSTRUMENT_UNRESOLVED",
+                    symbol=sym,
+                    title=f"NEW_ENTRY instrument {sym} failed Alpaca resolution",
+                    body=str(exc),
+                    payload={"symbol": sym, "item_id": str(item.item_id), "trading_date": str(trading_date or ""), "reason": str(exc)},
+                ),
+            )
+        return ResolvedInstrumentEntry(symbol=sym, instrument=None, status="INSTRUMENT_UNRESOLVED", reason=str(exc))
+
+    def resolve_instruments_for_items(
+        self,
+        items: Sequence[PlanItemContract],
+        persistence: InstrumentPersistencePolicy = InstrumentPersistencePolicy.PERSIST_METADATA,
+        trading_date: date | None = None,
+    ) -> Dict[str, ResolvedInstrumentEntry]:
+        """Resolves Alpaca `Equity` instruments (plus `instrument_metadata_cache` persistence/fallback)."""
+        if not items:
+            return {}
+        persist_to_db = persistence is InstrumentPersistencePolicy.PERSIST_METADATA
+        items_by_sym: Dict[str, PlanItemContract] = {item.symbol: item for item in items}
+        syms = sorted(items_by_sym.keys())
+        cached_rows = self._load_cached_metadata(syms, persist_to_db)
+        if not self._should_use_alpaca_resolver():
+            return {sym: _build_offline_instrument_entry(sym, items_by_sym[sym], cached_rows) for sym in syms}
+
+        loader = self._instrument_loader or load_alpaca_catalog_entries_for_live_node
+        venue_default = items_by_sym[syms[0]].venue or "ALPACA"
+        live_map = self._load_live_catalog_batch(loader, syms, items_by_sym, venue_default)
+        resolved: Dict[str, ResolvedInstrumentEntry] = {}
         upserts: List[Dict[str, Any]] = []
         for sym in syms:
-            item = items_by_sym[sym]
-            venue_str = (
-                item.strategy_config.instrument_id.split(".", 1)[1].strip().upper()
-                if "." in item.strategy_config.instrument_id
-                else (item.venue or venue_default)
-            )
-            ref_px = float(item.risk_envelope.reference_price or 0.0)
             if sym in live_map:
                 record_live_catalog_item(sym, live_map[sym], upserts, resolved, ResolvedInstrumentEntry)
                 continue
-
+            item = items_by_sym[sym]
+            venue_str = _resolve_item_venue(item, venue_default)
+            ref_px = float(item.risk_envelope.reference_price or 0.0)
             try:
                 single_eqs = loader(
                     [sym], config=self._alpaca_config, ref_prices=({sym: ref_px} if ref_px > 0.0 else {}), venue=venue_str,
@@ -578,92 +754,11 @@ class NautilusLiveNodeAssembler:
                     raise ValueError(f"Alpaca returned empty instrument list for {sym}")
                 record_live_catalog_item(sym, extract_catalog_entry_parts(single_eqs[0]), upserts, resolved, ResolvedInstrumentEntry)
             except Exception as exc:
-                is_confirmed_untradable = isinstance(exc, ValueError)
-                if is_carry_over_item(item):
-                    if sym in cached_rows:
-                        eq = equity_from_metadata_record(
-                            cached_rows[sym],
-                            venue_str,
-                            ref_price=ref_px if ref_px > 0.0 else None,
-                        )
-                    else:
-                        eq = _create_default_equity(
-                            sym,
-                            venue_str,
-                            ref_price=ref_px if ref_px > 0.0 else None,
-                        )
-                    if is_confirmed_untradable:
-                        if persist_to_db:
-                            emit_critical_instrument_alert(
-                                self._dsn,
-                                InstrumentCriticalAlert(
-                                    event_type="VENUE_HALTED_FROZEN",
-                                    symbol=sym,
-                                    title=f"Carry-over instrument {sym} untradable/halted at venue",
-                                    body=str(exc),
-                                    payload={
-                                        "symbol": sym,
-                                        "item_id": str(item.item_id),
-                                        "trading_date": str(trading_date or ""),
-                                        "reason": str(exc),
-                                    },
-                                ),
-                            )
-                        resolved[sym] = ResolvedInstrumentEntry(
-                            symbol=sym,
-                            instrument=eq,
-                            status="VENUE_HALTED_FROZEN",
-                            reason=str(exc),
-                        )
-                    else:
-                        logger.warning(
-                            "Carry-over %s using DEGRADED_CACHED_INSTRUMENT after transient API error: %s",
-                            sym,
-                            exc,
-                        )
-                        resolved[sym] = ResolvedInstrumentEntry(
-                            symbol=sym,
-                            instrument=eq,
-                            status="DEGRADED_CACHED_INSTRUMENT",
-                            reason=str(exc),
-                        )
-                else:
-                    if persist_to_db and self._repo is not None:
-                        try:
-                            self._repo.update_item_status(
-                                item.item_id,
-                                "CANCELLED",
-                                actor="nautilus:live_node",
-                                reason=f"INSTRUMENT_UNRESOLVED: {exc}",
-                            )
-                        except Exception as status_exc:
-                            logger.warning(
-                                "Failed updating %s status to CANCELLED: %s",
-                                sym,
-                                status_exc,
-                            )
-                    if persist_to_db:
-                        emit_critical_instrument_alert(
-                            self._dsn,
-                            InstrumentCriticalAlert(
-                                event_type="INSTRUMENT_UNRESOLVED",
-                                symbol=sym,
-                                title=f"NEW_ENTRY instrument {sym} failed Alpaca resolution",
-                                body=str(exc),
-                                payload={
-                                    "symbol": sym,
-                                    "item_id": str(item.item_id),
-                                    "trading_date": str(trading_date or ""),
-                                    "reason": str(exc),
-                                },
-                            ),
-                        )
-                    resolved[sym] = ResolvedInstrumentEntry(
-                        symbol=sym,
-                        instrument=None,
-                        status="INSTRUMENT_UNRESOLVED",
-                        reason=str(exc),
-                    )
+                resolved[sym] = (
+                    self._handle_carry_over_instrument_error(item, exc, cached_rows, (persist_to_db, trading_date))
+                    if is_carry_over_item(item)
+                    else self._handle_new_entry_instrument_error(item, exc, persist_to_db, trading_date)
+                )
 
         if upserts and persist_to_db and self._repo is not None:
             try:
@@ -674,62 +769,17 @@ class NautilusLiveNodeAssembler:
 
     @staticmethod
     def _build_default_datainfra_config() -> DataInfraConfig:
-        from urllib.parse import quote
-
-        ch_url = (
-            os.environ.get("DATAINFRA_CLICKHOUSE_URL")
-            or os.environ.get("CLICKHOUSE_URL")
-            or os.environ.get("CLICKHOUSE_HTTP_URL")
-            or ""
-        ).strip()
-        ch_user = (
-            os.environ.get("DATAINFRA_CLICKHOUSE_USER")
-            or os.environ.get("CLICKHOUSE_USER")
-            or os.environ.get("CH_USER")
-            or ""
-        ).strip()
-        ch_pw = (
-            os.environ.get("DATAINFRA_CLICKHOUSE_PASSWORD")
-            or os.environ.get("CLICKHOUSE_PASSWORD")
-            or os.environ.get("CH_PASSWORD")
-            or ""
-        ).strip()
-        if not ch_url:
-            ch_host = os.environ.get("CH_HOST", "127.0.0.1").strip()
-            ch_port = (os.environ.get("CH_HTTP_PORT") or os.environ.get("CH_PORT") or "8123").strip()
-            if ch_user:
-                ch_url = f"http://{ch_host}:{ch_port}/?user={quote(ch_user)}&password={quote(ch_pw)}"
-            else:
-                ch_url = f"http://{ch_host}:{ch_port}"
-        elif ch_user and "user=" not in ch_url and "@" not in ch_url:
-            sep = "&" if "?" in ch_url else "?"
-            ch_url = f"{ch_url}{sep}user={quote(ch_user)}&password={quote(ch_pw)}"
-        ch_db = (
-            os.environ.get("DATAINFRA_CLICKHOUSE_DATABASE")
-            or os.environ.get("CLICKHOUSE_DATABASE")
-            or os.environ.get("CH_DB")
-            or "quant_market_data"
-        ).strip()
-        brokers_raw = (
-            os.environ.get("DATAINFRA_KAFKA_BROKERS")
-            or os.environ.get("KAFKA_BROKERS")
-            or "127.0.0.1:9092"
-        )
-        brokers = [b.strip() for b in brokers_raw.split(",") if b.strip()]
-        cal_url = (
-            os.environ.get("DATAINFRA_CALENDAR_SERVICE_URL")
-            or os.environ.get("CALENDAR_SERVICE_URL")
-            or "http://127.0.0.1:8012"
-        ).strip()
-        venue = (
-            os.environ.get("DATAINFRA_DEFAULT_VENUE")
-            or os.environ.get("DEFAULT_VENUE")
-            or "ALPACA"
-        ).strip().upper()
+        ch_url = _first_env_val(("DATAINFRA_CLICKHOUSE_URL", "CLICKHOUSE_URL", "CLICKHOUSE_HTTP_URL"))
+        ch_user = _first_env_val(("DATAINFRA_CLICKHOUSE_USER", "CLICKHOUSE_USER", "CH_USER"))
+        ch_pw = _first_env_val(("DATAINFRA_CLICKHOUSE_PASSWORD", "CLICKHOUSE_PASSWORD", "CH_PASSWORD"))
+        ch_db = _first_env_val(("DATAINFRA_CLICKHOUSE_DATABASE", "CLICKHOUSE_DATABASE", "CH_DB"), "quant_market_data")
+        brokers_raw = _first_env_val(("DATAINFRA_KAFKA_BROKERS", "KAFKA_BROKERS"), "127.0.0.1:9092")
+        cal_url = _first_env_val(("DATAINFRA_CALENDAR_SERVICE_URL", "CALENDAR_SERVICE_URL"), "http://127.0.0.1:8012")
+        venue = _first_env_val(("DATAINFRA_DEFAULT_VENUE", "DEFAULT_VENUE"), "ALPACA").upper()
         return DataInfraConfig(
-            clickhouse_url=ch_url,
+            clickhouse_url=_format_clickhouse_url(ch_url, ch_user, ch_pw),
             clickhouse_database=ch_db,
-            kafka_brokers=brokers,
+            kafka_brokers=[b.strip() for b in brokers_raw.split(",") if b.strip()],
             kafka_group_id=os.environ.get("KAFKA_GROUP_ID", "nautilus-datainfra-live"),
             calendar_service_url=cal_url,
             default_venue=venue,
@@ -790,97 +840,28 @@ class NautilusLiveNodeAssembler:
         self,
         trading_date: date,
         locked_items: Sequence[PlanItemContract],
-        *,
-        allow_db_query: bool = True,
     ) -> List[PlanItemContract]:
         combined = list(locked_items)
-        if not allow_db_query:
-            return combined
-        load_co_fn = getattr(
-            self._repo, "load_carry_over_items_for_open_positions", None
-        )
+        load_co_fn = getattr(self._repo, "load_carry_over_items_for_open_positions", None)
         if not callable(load_co_fn):
             return combined
         existing_idx_by_sym = {it.symbol: idx for idx, it in enumerate(combined)}
         existing_syms = set(existing_idx_by_sym.keys())
         resolved_env = "LIVE" if self._environment == Environment.LIVE else "PAPER"
-        try:
-            carry_over = load_co_fn(
-                trading_date=trading_date,
-                market=self._market,
-                excluded_symbols=set(),
-                broker="alpaca",
-                environment=resolved_env,
-            )
-        except TypeError:
-            try:
-                carry_over = load_co_fn(
-                    trading_date=trading_date,
-                    market=self._market,
-                    excluded_symbols=set(),
-                )
-            except TypeError:
-                carry_over = load_co_fn(trading_date, self._market, set())
+        carry_over = load_co_fn(
+            trading_date=trading_date,
+            market=self._market,
+            excluded_symbols=set(),
+            broker="alpaca",
+            environment=resolved_env,
+        )
         for co_item in carry_over or ():
             if co_item.symbol not in existing_syms:
                 combined.append(co_item)
                 existing_syms.add(co_item.symbol)
             else:
                 idx = existing_idx_by_sym[co_item.symbol]
-                existing_it = combined[idx]
-                co_st = str(
-                    getattr(co_item, "carry_over_status", None)
-                    or co_item.sizing_trace.get("carry_over_status")
-                    or ""
-                ).strip().upper()
-                if (
-                    co_item.risk_envelope.side != existing_it.risk_envelope.side
-                    or co_st == "THESIS_INVALIDATED_EXIT"
-                ):
-                    inv_trace = dict(co_item.sizing_trace)
-                    inv_trace["carry_over_status"] = "THESIS_INVALIDATED_EXIT"
-                    combined[idx] = replace(
-                        co_item,
-                        risk_envelope=replace(
-                            co_item.risk_envelope,
-                            approved_qty_cap=Decimal(0),
-                        ),
-                        status="EXPIRED",
-                        carry_over_status="THESIS_INVALIDATED_EXIT",
-                        sizing_trace=inv_trace,
-                    )
-                    continue
-                co_stop = co_item.risk_envelope.initial_stop_price
-                cur_stop = existing_it.risk_envelope.initial_stop_price
-                if co_stop > Decimal(0):
-                    if existing_it.risk_envelope.side == PlanSide.LONG:
-                        tight_stop = max(cur_stop, co_stop)
-                    else:
-                        tight_stop = min(cur_stop, co_stop) if cur_stop > Decimal(0) else co_stop
-                else:
-                    tight_stop = cur_stop
-                merged_trace = dict(existing_it.sizing_trace)
-                merged_trace.setdefault("carry_over_status", "RENEWED_ACTIVE")
-                if "carry_over_position_qty" not in merged_trace:
-                    raw_co_q = co_item.sizing_trace.get("carry_over_position_qty")
-                    merged_trace["carry_over_position_qty"] = (
-                        str(raw_co_q) if raw_co_q is not None else str(co_item.filled_qty)
-                    )
-                tightened_tp = BaseArchetypeStrategy._clear_crossed_take_profit(
-                    existing_it.risk_envelope.side,
-                    tight_stop,
-                    existing_it.risk_envelope.take_profit_price,
-                )
-                combined[idx] = replace(
-                    existing_it,
-                    risk_envelope=replace(
-                        existing_it.risk_envelope,
-                        initial_stop_price=tight_stop,
-                        take_profit_price=tightened_tp,
-                    ),
-                    sizing_trace=merged_trace,
-                    filled_qty=max(existing_it.filled_qty, co_item.filled_qty),
-                )
+                combined[idx] = _merge_carry_over_item(combined[idx], co_item)
         return combined
 
     def load_warmup_bars_for_strategy(
@@ -915,6 +896,29 @@ class NautilusLiveNodeAssembler:
         )
         return strategy.warmup_historical_bars(resolved_bars)
 
+    def _wait_pg_notify_and_load(self, td: date, listen_timeout_secs: float) -> List[PlanItemContract] | None:
+        conn = psycopg2.connect(self._dsn, connect_timeout=5)
+        try:
+            conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+            with conn.cursor() as cur:
+                cur.execute(f"LISTEN {PLAN_LOCKED_NOTIFY_CHANNEL};")
+                rechecked = self._repo.load_locked_plan_items(trading_date=td, market=self._market)
+                if rechecked or self._has_locked_plan(td):
+                    return self._hydrate_carry_over_items(td, rechecked)
+                deadline = time.monotonic() + float(listen_timeout_secs)
+                while (remaining := deadline - time.monotonic()) > 0.0:
+                    ready, _, _ = select.select([conn], [], [], remaining)
+                    if not ready:
+                        return None
+                    conn.poll()
+                    conn.notifies.clear()
+                    notified_items = self._repo.load_locked_plan_items(trading_date=td, market=self._market)
+                    if notified_items or self._has_locked_plan(td):
+                        return self._hydrate_carry_over_items(td, notified_items)
+        finally:
+            conn.close()
+        return None
+
     def load_locked_plan_items_or_wait(
         self,
         trading_date: date | str,
@@ -925,60 +929,18 @@ class NautilusLiveNodeAssembler:
         or waits via PG `LISTEN nautilus_plan_locked`. Returns immediately (including `[]`) when a
         `LOCKED` 0-item `LOCKED_NO_TRADE` plan is present in `trading_plans`.
         """
-        td = (
-            date.fromisoformat(str(trading_date)[:10])
-            if isinstance(trading_date, str)
-            else trading_date
-        )
-        existing = self._repo.load_locked_plan_items(
-            trading_date=td,
-            market=self._market,
-        )
+        td = _coerce_trading_date(trading_date)
+        existing = self._repo.load_locked_plan_items(trading_date=td, market=self._market)
         if existing or self._has_locked_plan(td):
-            return self._hydrate_carry_over_items(td, existing, allow_db_query=True)
-
+            return self._hydrate_carry_over_items(td, existing)
         if listen_timeout_secs <= 0.0:
             raise EmptyPlanStartupError(
                 f"No LOCKED TradingPlan items found in PostgreSQL for market={self._market} "
                 f"trading_date={td.isoformat()} (fail-closed)"
             )
-
-        conn = psycopg2.connect(self._dsn, connect_timeout=5)
-        try:
-            conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-            with conn.cursor() as cur:
-                cur.execute(f"LISTEN {PLAN_LOCKED_NOTIFY_CHANNEL};")
-                rechecked = self._repo.load_locked_plan_items(
-                    trading_date=td,
-                    market=self._market,
-                )
-                if rechecked or self._has_locked_plan(td):
-                    return self._hydrate_carry_over_items(
-                        td, rechecked, allow_db_query=True
-                    )
-
-                deadline = time.monotonic() + float(listen_timeout_secs)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        break
-                    ready, _, _ = select.select([conn], [], [], remaining)
-                    if not ready:
-                        break
-                    conn.poll()
-                    while conn.notifies:
-                        _ = conn.notifies.pop(0)
-                    notified_items = self._repo.load_locked_plan_items(
-                        trading_date=td,
-                        market=self._market,
-                    )
-                    if notified_items or self._has_locked_plan(td):
-                        return self._hydrate_carry_over_items(
-                            td, notified_items, allow_db_query=True
-                        )
-        finally:
-            conn.close()
-
+        awaited = self._wait_pg_notify_and_load(td, listen_timeout_secs)
+        if awaited is not None:
+            return awaited
         raise PlanWaitTimeoutError(
             f"Timed out waiting ({listen_timeout_secs:.1f}s) on LISTEN {PLAN_LOCKED_NOTIFY_CHANNEL} "
             f"for LOCKED TradingPlan on {td.isoformat()} (fail-closed)"
@@ -1007,61 +969,34 @@ class NautilusLiveNodeAssembler:
         if pg_backend is not None:
             pg_backend.register_plan_sync_callback(strategy.on_plan_item_sync_delta)
 
-    def build_live_node(
+    def _resolve_initial_active_items(
         self,
-        trading_date: date | str,
-        *,
-        plan_items: Sequence[PlanItemContract] | None = None,
-        plan_gate_backend: Any | None = None,
-        persist_telemetry_to_db: bool = True,
-        listen_timeout_secs: float = 0.0,
-        use_limit_orders: bool = True,
-        submit_protective_stop: bool = True,
-        enforce_protective_oco_on_position_events: bool = True,
-        warmup_bars_by_symbol: Mapping[str, Sequence[Bar]] | None = None,
-        warmup_strategies: bool | None = None,
-        perform_warmup: bool | None = None,
-    ) -> AssembledLiveNodeBundle:
-        """Constructs a `LiveNode` wired with `DataInfra`, `Alpaca`, Rust `PreTradeRiskGate`, `CollaredTwapExecAlgorithm`, `TelemetryActor`, and `Strategy`s."""
-        td = (
-            date.fromisoformat(str(trading_date)[:10])
-            if isinstance(trading_date, str)
-            else trading_date
-        )
-        if plan_items is not None:
-            locked_items = list(plan_items)
+        td: date,
+        opts: LiveNodeBuildOptions,
+    ) -> tuple[List[PlanItemContract], Dict[str, ResolvedInstrumentEntry], Dict[str, str]]:
+        if opts.plan_items is not None:
+            locked_items = list(opts.plan_items)
             if not locked_items and not self._has_locked_plan(td):
-                raise EmptyPlanStartupError(
-                    "LiveNode cannot start with an empty PlanItemContract list"
-                )
+                raise EmptyPlanStartupError("LiveNode cannot start with an empty PlanItemContract list")
         else:
             locked_items = self.load_locked_plan_items_or_wait(
-                trading_date=td,
-                listen_timeout_secs=listen_timeout_secs,
+                trading_date=td, listen_timeout_secs=opts.listen_timeout_secs,
             )
-
-        resolved_instruments = self.resolve_instruments_for_items(
-            locked_items,
-            persistence=(InstrumentPersistencePolicy.PERSIST_METADATA if persist_telemetry_to_db else InstrumentPersistencePolicy.READ_ONLY_MEMORY),
-            trading_date=td,
+        persistence = (
+            InstrumentPersistencePolicy.PERSIST_METADATA
+            if opts.telemetry_persistence is TelemetryPersistenceMode.PERSIST_TO_DB
+            else InstrumentPersistencePolicy.READ_ONLY_MEMORY
         )
-        instrument_statuses = {
-            sym: entry.status for sym, entry in resolved_instruments.items()
-        }
+        resolved = self.resolve_instruments_for_items(locked_items, persistence=persistence, trading_date=td)
+        statuses = {sym: entry.status for sym, entry in resolved.items()}
         active_items = [
-            item
-            for item in locked_items
-            if (
-                resolved_instruments.get(item.symbol) is None
-                or resolved_instruments[item.symbol].status != "INSTRUMENT_UNRESOLVED"
-            )
+            it for it in locked_items
+            if resolved.get(it.symbol) is None or resolved[it.symbol].status != "INSTRUMENT_UNRESOLVED"
         ]
+        return active_items, resolved, statuses
 
-        builder = LiveNode.builder(
-            self._node_name,
-            TraderId(self._trader_id),
-            self._environment,
-        )
+    def _create_live_node_builder(self, active_items: Sequence[PlanItemContract]) -> Any:
+        builder = LiveNode.builder(self._node_name, TraderId(self._trader_id), self._environment)
         builder.with_data_engine_config(LiveDataEngineConfig())
         builder.with_exec_engine_config(
             LiveExecutionEngineConfig(
@@ -1070,45 +1005,168 @@ class NautilusLiveNodeAssembler:
             )
         )
         self._system_config = resolve_live_system_config(self._config_port, self._system_config)
-        builder.with_risk_engine_config(
-            _build_live_risk_engine_config(
-                active_items,
-                system_config=self._system_config,
-            )
-        )
+        builder.with_risk_engine_config(_build_live_risk_engine_config(active_items, system_config=self._system_config))
         builder.with_reconciliation(self._reconciliation_enabled)
         builder.with_reconciliation_lookback_mins(self._reconciliation_lookback_mins)
         if self._cache_config is not None:
             builder.with_cache_config(self._cache_config)
+        return builder
 
-        pg_backend: PostgresPlanGateBackend | None = (
-            plan_gate_backend
-            if plan_gate_backend is not None
-            else PostgresPlanGateBackend(dsn=self._dsn, trading_date=td, market=self._market)
+    def _build_oco_monitor(self, pg_backend: Any, persist_mode: TelemetryPersistenceMode) -> Any:
+        persist_to_db = persist_mode is TelemetryPersistenceMode.PERSIST_TO_DB
+        oco_monitor = build_protective_oco_monitor(
+            OcoMonitorConfig(
+                broker="alpaca",
+                persistence=PersistenceMode.PERSIST if persist_to_db else PersistenceMode.MEMORY_ONLY,
+            ),
+            store_config=ProtectiveOcoStoreConfig(dsn=self._dsn, broker="alpaca") if persist_to_db else None,
+            on_entry_freeze_callback=lambda sym, reason: pg_backend.latch_entry_freeze(
+                FreezeLatchRequest(
+                    reason=str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {sym}",
+                    updated_by=f"nautilus:protective_oco_monitor:{sym}",
+                )
+            ),
         )
+        if hasattr(pg_backend, "register_oco_monitor"):
+            pg_backend.register_oco_monitor(oco_monitor)
+        return oco_monitor
+
+    def _build_twap_and_telemetry(
+        self,
+        td: date,
+        active_items: Sequence[PlanItemContract],
+        pg_backend: Any,
+        oco_monitor: Any,
+        opts: LiveNodeBuildOptions,
+    ) -> tuple[CollaredTwapExecAlgorithm, PostgresTelemetryActor]:
+        first_spec = getattr(active_items[0], "execution_spec", None) if active_items else None
+        first_collar = _resolve_initial_collar(active_items, self._system_config)
+        tca_registry = OrderTcaContextRegistry()
+        twap_config = CollaredTwapExecAlgorithmConfig(
+            exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
+            horizon_secs=float(getattr(first_spec, "twap_horizon_secs", 900) or 900.0),
+            interval_secs=float(getattr(first_spec, "twap_interval_secs", 60) or 60.0),
+            quote_stale_secs=float(getattr(first_spec, "quote_stale_secs", DEFAULT_QUOTE_STALE_SECS) or DEFAULT_QUOTE_STALE_SECS),
+            default_collar_pct=Decimal(str(first_collar.limit_collar_pct)),
+            default_collar_atr=Decimal(str(first_collar.limit_collar_atr)),
+            fee_schedule=self._fee_schedule,
+            tca_registry=tca_registry,
+            log_events=True,
+            log_commands=True,
+        )
+        collared_twap = CollaredTwapExecAlgorithm(config=twap_config)
+        persist_to_db = opts.telemetry_persistence is TelemetryPersistenceMode.PERSIST_TO_DB
+        env_label = "LIVE" if self._environment == Environment.LIVE else "PAPER"
+        telemetry_actor = PostgresTelemetryActor(
+            PostgresTelemetryActorConfig(
+                dsn=self._dsn if persist_to_db else None,
+                market=self._market,
+                trading_date=td,
+                environment=env_label,
+                broker_profile=os.getenv("EXECUTION_BROKER_PROFILE", "ALPACA_REG_ONLY"),
+                shadow_broker_profile="IBKR_PRO_FIXED",
+                quote_stale_ms=max(1, int(round(twap_config.quote_stale_secs * 1000.0))),
+                persist_to_db=persist_to_db,
+                enforce_protective_oco_on_position_events=opts.oco_enforcement is OcoPositionEnforcementPolicy.ENFORCE_FAIL_CLOSED,
+                kafka_brokers=os.environ.get("KAFKA_BROKERS", "").strip() or None,
+                kafka_execution_topic=os.environ.get("KAFKA_EXECUTION_TOPIC", "exec.nautilus.events"),
+            ),
+            oco_monitor=oco_monitor,
+            plan_gate_backend=pg_backend,
+            plan_repo=self._repo,
+            cancel_symbol_entries_callback=collared_twap.cancel_symbol_entries,
+            tca_registry=tca_registry,
+        )
+        return collared_twap, telemetry_actor
+
+    def _should_bind_warmup_loader(self, should_warmup: bool, warmup_bars: Any) -> bool:
+        return any(
+            (
+                should_warmup,
+                self._historical_bar_loader is not None,
+                self._explicit_datainfra_config is not None,
+                bool(warmup_bars),
+            )
+        )
+
+    def _apply_strategy_warmup(
+        self,
+        strategy: BaseArchetypeStrategy,
+        symbol: str,
+        opts: LiveNodeBuildOptions,
+        telemetry_actor: PostgresTelemetryActor,
+    ) -> None:
+        if hasattr(strategy, "bind_telemetry_actor"):
+            strategy.bind_telemetry_actor(telemetry_actor)
+        should_warmup = bool(opts.warmup_strategies) if opts.warmup_strategies is not None else self._warmup_on_build
+        warmup_bars = opts.warmup_bars_by_symbol
+        if hasattr(strategy, "bind_warmup_loader") and self._should_bind_warmup_loader(should_warmup, warmup_bars):
+            weak_strat, weak_self = weakref.ref(strategy), weakref.ref(self)
+            strategy.bind_warmup_loader(
+                lambda ws=weak_strat, wa=weak_self: (
+                    wa().load_warmup_bars_for_strategy(ws()) if wa() is not None and ws() is not None else []
+                )
+            )
+        if warmup_bars and symbol in warmup_bars:
+            self.warmup_strategy_from_catalog(strategy, bars=warmup_bars[symbol])
+        elif should_warmup:
+            self.warmup_strategy_from_catalog(strategy)
+
+    def _apply_strategy_carry_over_and_halt(
+        self,
+        strategy: BaseArchetypeStrategy,
+        item: PlanItemContract,
+        co_state: tuple[str, Decimal, Decimal],
+        inst_status: str,
+        td: date,
+    ) -> None:
+        co_status, signed_co_qty, _ = co_state
+        if signed_co_qty != Decimal(0):
+            strategy.set_tracked_position_signed_qty(signed_co_qty)
+            self._hydrate_swing_strategy(strategy, item.symbol, td)
+        if co_status == "THESIS_INVALIDATED_EXIT":
+            strategy.trigger_thesis_invalidated_exit(execute_immediately=False, reason_tag="THESIS_INVALIDATED_EXIT")
+        elif co_status == "CARRY_OVER_EXIT_ONLY":
+            strategy.enter_carry_over_exit_only_mode()
+        if inst_status == "DEGRADED_CACHED_INSTRUMENT" and co_status != "THESIS_INVALIDATED_EXIT":
+            strategy.enter_carry_over_exit_only_mode()
+        elif inst_status == "VENUE_HALTED_FROZEN":
+            strategy.mark_instrument_halted()
+            if co_status != "THESIS_INVALIDATED_EXIT":
+                strategy.enter_carry_over_exit_only_mode()
+
+    def build_live_node(
+        self,
+        trading_date: date | str,
+        *,
+        options: LiveNodeBuildOptions | None = None,
+    ) -> AssembledLiveNodeBundle:
+        """Constructs a `LiveNode` wired with `DataInfra`, `Alpaca`, Rust `PreTradeRiskGate`, `CollaredTwapExecAlgorithm`, `TelemetryActor`, and `Strategy`s."""
+        opts = options or LiveNodeBuildOptions()
+        td = _coerce_trading_date(trading_date)
+        persist_mode = opts.telemetry_persistence
+        active_items, resolved_instruments, instrument_statuses = self._resolve_initial_active_items(td, opts)
+        builder = self._create_live_node_builder(active_items)
+
+        pg_backend: Any = opts.plan_gate_backend or PostgresPlanGateBackend(dsn=self._dsn, trading_date=td, market=self._market)
         guard_coordinator = LiveGuardCoordinator(
-            guard_sink=pg_backend, freeze_port=pg_backend, dsn=self._dsn if persist_telemetry_to_db else None,
+            guard_sink=pg_backend,
+            freeze_port=pg_backend,
+            dsn=self._dsn if persist_mode is TelemetryPersistenceMode.PERSIST_TO_DB else None,
         )
         route_alpaca = should_route_broker_exec(self._alpaca_config, self._system_config, "alpaca")
-        node = None
-        collared_twap: CollaredTwapExecAlgorithm | None = None
-        telemetry_actor: PostgresTelemetryActor | None = None
+        node = collared_twap = telemetry_actor = None
         try:
             node, routed_venues = wire_and_build_node_clients(
                 builder, self._datainfra_config, self._alpaca_config if route_alpaca else None,
                 self._extra_exec_clients, guard_coordinator,
             )
-            node_handle = (
-                node.handle() if not hasattr(node, "trader") and hasattr(node, "handle") and callable(node.handle) else None
-            )
-            env_label = "LIVE" if self._environment == Environment.LIVE else "PAPER"
+            node_handle = node.handle() if not hasattr(node, "trader") and hasattr(node, "handle") and callable(node.handle) else None
             cache_obj = verify_rust_live_node_contract(node)
             verify_plan_instruments_ready(
                 cache_obj, active_items, resolved_instruments,
                 readiness_context=InstrumentReadinessContext(
-                    pg_backend=pg_backend,
-                    dsn=self._dsn,
-                    trading_date=td,
+                    pg_backend=pg_backend, dsn=self._dsn, trading_date=td,
                     venue=str(getattr(self._datainfra_config, "default_venue", "ALPACA") or "ALPACA"),
                 ),
             )
@@ -1117,235 +1175,27 @@ class NautilusLiveNodeAssembler:
                 guard_coordinator, active_items, resolved_instruments,
                 self._alpaca_config if "ALPACA" in routed_venues else None,
             )
-
-            oco_monitor = build_protective_oco_monitor(
-                OcoMonitorConfig(
-                    broker="alpaca",
-                    persistence=(
-                        PersistenceMode.PERSIST
-                        if persist_telemetry_to_db
-                        else PersistenceMode.MEMORY_ONLY
-                    ),
-                ),
-                store_config=(
-                    ProtectiveOcoStoreConfig(dsn=self._dsn, broker="alpaca")
-                    if persist_telemetry_to_db
-                    else None
-                ),
-                on_entry_freeze_callback=lambda sym, reason: pg_backend.latch_entry_freeze(
-                    FreezeLatchRequest(
-                        reason=str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {sym}",
-                        updated_by=f"nautilus:protective_oco_monitor:{sym}",
-                    )
-                ),
-            )
-            if hasattr(pg_backend, "register_oco_monitor"):
-                try:
-                    pg_backend.register_oco_monitor(oco_monitor)
-                except Exception:
-                    pass
-            first_spec = getattr(active_items[0], "execution_spec", None) if active_items else None
-            first_collar = _resolve_initial_collar(
-                active_items,
-                self._system_config,
-            )
-            tca_registry = OrderTcaContextRegistry()
-            twap_config = CollaredTwapExecAlgorithmConfig(
-                exec_algorithm_id=COLLARED_TWAP_EXEC_ALGORITHM_ID,
-                horizon_secs=float(getattr(first_spec, "twap_horizon_secs", 900) or 900.0),
-                interval_secs=float(getattr(first_spec, "twap_interval_secs", 60) or 60.0),
-                quote_stale_secs=float(
-                    getattr(first_spec, "quote_stale_secs", DEFAULT_QUOTE_STALE_SECS)
-                    or DEFAULT_QUOTE_STALE_SECS
-                ),
-                default_collar_pct=Decimal(str(first_collar.limit_collar_pct)),
-                default_collar_atr=Decimal(str(first_collar.limit_collar_atr)),
-                fee_schedule=self._fee_schedule,
-                tca_registry=tca_registry,
-                log_events=True,
-                log_commands=True,
-            )
-            collared_twap = CollaredTwapExecAlgorithm(config=twap_config)
-            telemetry_actor = PostgresTelemetryActor(
-                PostgresTelemetryActorConfig(
-                    dsn=self._dsn if persist_telemetry_to_db else None,
-                    market=self._market,
-                    trading_date=td,
-                    environment=env_label,
-                    broker_profile=os.getenv("EXECUTION_BROKER_PROFILE", "ALPACA_REG_ONLY"),
-                    shadow_broker_profile="IBKR_PRO_FIXED",
-                    quote_stale_ms=max(1, int(round(twap_config.quote_stale_secs * 1000.0))),
-                    persist_to_db=bool(persist_telemetry_to_db),
-                    enforce_protective_oco_on_position_events=bool(
-                        enforce_protective_oco_on_position_events
-                    ),
-                    kafka_brokers=os.environ.get("KAFKA_BROKERS", "").strip() or None,
-                    kafka_execution_topic=os.environ.get(
-                        "KAFKA_EXECUTION_TOPIC", "exec.nautilus.events"
-                    ),
-                ),
-                oco_monitor=oco_monitor,
-                plan_gate_backend=pg_backend,
-                plan_repo=self._repo,
-                cancel_symbol_entries_callback=collared_twap.cancel_symbol_entries,
-                tca_registry=tca_registry,
-            )
+            oco_monitor = self._build_oco_monitor(pg_backend, persist_mode)
+            collared_twap, telemetry_actor = self._build_twap_and_telemetry(td, active_items, pg_backend, oco_monitor, opts)
             telemetry_actor.bind_live_guard_coordinator(guard_coordinator)
-            node.add_exec_algorithm(collared_twap)
-            node.add_actor(telemetry_actor)
-            if hasattr(node, "trader") and getattr(node, "trader", None) is not None:
-                if hasattr(node.trader, "add_exec_algorithm"):
-                    try:
-                        node.trader.add_exec_algorithm(collared_twap)
-                    except Exception:
-                        pass
-                if hasattr(node.trader, "add_actor"):
-                    try:
-                        node.trader.add_actor(telemetry_actor)
-                    except Exception:
-                        pass
+            _register_node_components(node, collared_twap, telemetry_actor)
 
-            should_warmup = (
-                bool(warmup_strategies)
-                if warmup_strategies is not None
-                else (
-                    bool(perform_warmup)
-                    if perform_warmup is not None
-                    else self._warmup_on_build
-                )
-            )
             strategies: List[BaseArchetypeStrategy] = []
+            contract_opts = _build_contract_options_from_live_opts(opts)
             for item in active_items:
-                co_status = str(
-                    getattr(item, "carry_over_status", None)
-                    or item.sizing_trace.get("carry_over_status")
-                    or ""
-                ).strip().upper()
-                raw_co_qty = item.sizing_trace.get("carry_over_position_qty")
-                raw_co_side = str(
-                    item.sizing_trace.get("carry_over_position_side") or ""
-                ).strip().upper()
-                has_carry_over_pos = (
-                    co_status in ("RENEWED_ACTIVE", "CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT")
-                    or raw_co_qty is not None
-                    or item.filled_qty > Decimal(0)
+                co_status, signed_co_qty, abs_pos_qty = _compute_carry_over_qty_state(item)
+                _sync_runtime_plan_item(pg_backend, item, co_status, abs_pos_qty)
+                strategy = instantiate_strategy_from_contract(item, options=contract_opts)
+                self._apply_strategy_warmup(strategy, item.symbol, opts, telemetry_actor)
+                if abs_pos_qty > Decimal(0):
+                    oco_monitor.record_position_qty_sync(item.symbol, abs_pos_qty)
+                self._apply_strategy_carry_over_and_halt(
+                    strategy, item, (co_status, signed_co_qty, abs_pos_qty), instrument_statuses.get(item.symbol, ""), td,
                 )
-                signed_co_qty = Decimal(0)
-                if has_carry_over_pos:
-                    if raw_co_qty is not None:
-                        signed_co_qty = _to_decimal(
-                            raw_co_qty, "carry_over_position_qty"
-                        )
-                        if raw_co_side == "SHORT":
-                            signed_co_qty = -abs(signed_co_qty)
-                        elif raw_co_side == "LONG":
-                            signed_co_qty = abs(signed_co_qty)
-                        elif signed_co_qty > Decimal(0) and item.risk_envelope.side == PlanSide.SHORT:
-                            signed_co_qty = -abs(signed_co_qty)
-                    elif co_status in ("CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT"):
-                        abs_co_qty = max(
-                            item.filled_qty, item.risk_envelope.target_qty
-                        )
-                        signed_co_qty = (
-                            abs_co_qty
-                            if item.risk_envelope.side == PlanSide.LONG
-                            else -abs_co_qty
-                        )
-                    else:
-                        signed_co_qty = (
-                            item.filled_qty
-                            if item.risk_envelope.side == PlanSide.LONG
-                            else -item.filled_qty
-                        )
-                abs_pos_qty = abs(signed_co_qty)
-                if hasattr(pg_backend, "upsert_runtime_plan_item"):
-                    if (
-                        co_status == "RENEWED_ACTIVE"
-                        and abs_pos_qty > Decimal(0)
-                        and not bool(item.sizing_trace.get("pyramid_enabled", False))
-                    ):
-                        init_reserved = max(
-                            item.filled_qty,
-                            abs_pos_qty,
-                            item.risk_envelope.approved_qty_cap,
-                        )
-                    else:
-                        init_reserved = max(item.filled_qty, abs_pos_qty)
-                    pg_backend.upsert_runtime_plan_item(
-                        item,
-                        reserved_qty=init_reserved,
-                    )
-                strategy = instantiate_strategy_from_contract(
-                    item,
-                    options=_build_contract_options(use_limit_orders, submit_protective_stop),
-                )
-                if hasattr(strategy, "bind_telemetry_actor"):
-                    strategy.bind_telemetry_actor(telemetry_actor)
-                if hasattr(strategy, "bind_warmup_loader") and (
-                    should_warmup
-                    or self._historical_bar_loader is not None
-                    or self._explicit_datainfra_config is not None
-                    or bool(warmup_bars_by_symbol)
-                ):
-                    weak_strat = weakref.ref(strategy)
-                    weak_self = weakref.ref(self)
-                    strategy.bind_warmup_loader(
-                        lambda ws=weak_strat, wa=weak_self: (
-                            wa().load_warmup_bars_for_strategy(ws())
-                            if wa() is not None and ws() is not None
-                            else []
-                        )
-                    )
-                if warmup_bars_by_symbol and item.symbol in warmup_bars_by_symbol:
-                    self.warmup_strategy_from_catalog(
-                        strategy,
-                        bars=warmup_bars_by_symbol[item.symbol],
-                    )
-                elif should_warmup:
-                    self.warmup_strategy_from_catalog(strategy)
-
-                if has_carry_over_pos and signed_co_qty != Decimal(0):
-                    strategy.set_tracked_position_signed_qty(signed_co_qty)
-                    if abs_pos_qty > Decimal(0):
-                        oco_monitor.record_position_qty_sync(item.symbol, abs_pos_qty)
-                    self._hydrate_swing_strategy(strategy, item.symbol, td)
-                if co_status in ("CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT"):
-                    if co_status == "THESIS_INVALIDATED_EXIT":
-                        strategy.trigger_thesis_invalidated_exit(execute_immediately=False, reason_tag="THESIS_INVALIDATED_EXIT")
-                    else:
-                        strategy.enter_carry_over_exit_only_mode()
-                inst_status = instrument_statuses.get(item.symbol, "")
-                if inst_status == "DEGRADED_CACHED_INSTRUMENT" and co_status != "THESIS_INVALIDATED_EXIT":
-                    strategy.enter_carry_over_exit_only_mode()
-                elif inst_status == "VENUE_HALTED_FROZEN":
-                    strategy.mark_instrument_halted()
-                    if co_status != "THESIS_INVALIDATED_EXIT":
-                        strategy.enter_carry_over_exit_only_mode()
                 self._mount_built_strategy(node, strategy, item.symbol, pg_backend)
                 strategies.append(strategy)
 
-            co_statuses = ("RENEWED_ACTIVE", "CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT")
-
-            def _is_co(it: PlanItemContract) -> bool:
-                co_tok = str(
-                    getattr(it, "carry_over_status", None)
-                    or it.sizing_trace.get("carry_over_status")
-                    or ""
-                ).strip().upper()
-                return (
-                    co_tok in co_statuses
-                    or it.sizing_trace.get("carry_over_position_qty") is not None
-                    or it.filled_qty > Decimal(0)
-                )
-
-            prioritized_active_syms = [it.symbol for it in active_items if _is_co(it)] + [
-                it.symbol for it in active_items if not _is_co(it)
-            ]
-            self._sync_sip_feeder_subscriptions(
-                active_symbols=prioritized_active_syms,
-                pg_backend=pg_backend,
-            )
-
+            self._sync_sip_feeder_subscriptions(active_symbols=_prioritize_active_symbols(active_items), pg_backend=pg_backend)
             reconciler = DailyPlanReconciler(
                 DailyPlanReconcilerDeps(
                     plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, node=node, node_handle=node_handle,
@@ -1355,27 +1205,25 @@ class NautilusLiveNodeAssembler:
                 ),
                 config=DailyPlanReconcilerConfig(
                     market=self._market, dsn=self._dsn,
-                    order_submission=OrderSubmissionPolicy.LIMIT_COLLARED if use_limit_orders else OrderSubmissionPolicy.MARKET_UNCOLLARED,
-                    protective_stop=LiveReconcileStopPolicy.SUBMIT_GTC_STOP if submit_protective_stop else LiveReconcileStopPolicy.DISABLED,
+                    order_submission=opts.order_submission, protective_stop=opts.protective_stop,
                 ),
             )
             reconciler.bind_live_guard_coordinator(guard_coordinator, routed_alpaca_config=self.routed_alpaca_config)
             weak_rec = weakref.ref(reconciler)
             pg_backend.register_close_callback(lambda: weak_rec().close() if weak_rec() is not None else None)
-
             bundle = AssembledLiveNodeBundle(
                 node=node, trading_date=td, plan_items=tuple(active_items), strategies=tuple(strategies),
                 plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, routed_venues=tuple(routed_venues),
                 exec_algorithm=collared_twap, reconciler=reconciler, instrument_statuses=instrument_statuses,
                 guard_coordinator=guard_coordinator,
             )
-            intraday_defense = self.build_intraday_catalyst_defense(bundle, persist_alerts_to_db=bool(persist_telemetry_to_db))
+            intraday_defense = self.build_intraday_catalyst_defense(bundle, persistence=persist_mode)
             reconciler.bind_intraday_defense(intraday_defense)
             if self._config_port is not None:
                 bind_plan_gate_to_config_port(pg_backend, self._config_port)
             return replace(bundle, intraday_catalyst_defense=intraday_defense)
         except Exception:
-            cleanup_failed_live_node_build(pg_backend, telemetry_actor, collared_twap, node, plan_gate_backend is None)
+            cleanup_failed_live_node_build(pg_backend, telemetry_actor, collared_twap, node, opts.plan_gate_backend is None)
             node = None  # type: ignore[assignment]
             raise
 
@@ -1383,16 +1231,61 @@ class NautilusLiveNodeAssembler:
         self,
         bundle: AssembledLiveNodeBundle,
         *,
-        persist_alerts_to_db: bool = True,
+        persistence: TelemetryPersistenceMode = TelemetryPersistenceMode.PERSIST_TO_DB,
         config: IntradayDefenseConfig | None = None,
     ) -> IntradayCatalystDefenseConsumer:
         """Builds an exit-only `IntradayCatalystDefenseConsumer` wired to `bundle`."""
         return build_intraday_catalyst_defense_for_bundle(
             bundle,
             reconciler=bundle.reconciler,
-            dsn=self._dsn if persist_alerts_to_db else None,
+            dsn=self._dsn if persistence is TelemetryPersistenceMode.PERSIST_TO_DB else None,
             config=config,
         )
+
+
+def _sum_open_positions_qty(open_positions: Sequence[Any]) -> Decimal:
+    total = Decimal(0)
+    for pos in open_positions:
+        qty = _to_decimal(getattr(pos, "quantity", 0), "0")
+        is_short = "SHORT" in str(getattr(pos, "side", "LONG")).upper()
+        total += -qty if is_short else qty
+    return total
+
+
+def _read_cache_position_qty(cache_obj: Any, inst_id: Any) -> Decimal | None:
+    pos_open_fn = getattr(cache_obj, "positions_open", None)
+    if callable(pos_open_fn):
+        try:
+            open_positions = list(pos_open_fn(instrument_id=inst_id) or [])
+        except (AttributeError, RuntimeError):
+            open_positions = []
+        total = _sum_open_positions_qty(open_positions)
+        if open_positions and total != Decimal(0):
+            return total
+    all_pos_fn = getattr(cache_obj, "positions", None)
+    if callable(all_pos_fn):
+        try:
+            return Decimal(0) if list(all_pos_fn(instrument_id=inst_id) or []) else None
+        except (AttributeError, RuntimeError):
+            return None
+    return None
+
+
+def _read_portfolio_net_qty(owner: Any, inst_id: Any) -> Decimal | None:
+    if owner is None:
+        return None
+    try:
+        portfolio = getattr(owner, "portfolio", None)
+    except (AttributeError, RuntimeError):
+        return None
+    net_pos_fn = getattr(portfolio, "net_position", None) if portfolio is not None else None
+    if not callable(net_pos_fn):
+        return None
+    try:
+        net_val = net_pos_fn(inst_id)
+    except (AttributeError, RuntimeError):
+        return None
+    return _to_decimal(net_val, "0") if net_val is not None else None
 
 
 def build_intraday_catalyst_defense_for_bundle(
@@ -1432,10 +1325,7 @@ def build_intraday_catalyst_defense_for_bundle(
                 return strat_map[norm_sym]
         return fallback_strategies.get(norm_sym)
 
-    def _resolve_live_cache_position_qty(
-        inst_id: Any,
-        strategy: Any,
-    ) -> Decimal | None:
+    def _resolve_live_cache_position_qty(inst_id: Any, strategy: Any) -> Decimal | None:
         rec = weak_reconciler() if weak_reconciler is not None else None
         node_obj = node_box[0] if node_box else None
         candidates = (
@@ -1444,49 +1334,14 @@ def build_intraday_catalyst_defense_for_bundle(
             getattr(strategy, "cache", None) if strategy is not None else None,
         )
         for cache_obj in candidates:
-            if cache_obj is None:
-                continue
-            pos_open_fn = getattr(cache_obj, "positions_open", None)
-            if not callable(pos_open_fn):
-                continue
-            try:
-                open_positions = list(pos_open_fn(instrument_id=inst_id) or [])
-            except (AttributeError, RuntimeError):
-                continue
-            if open_positions:
-                total = Decimal(0)
-                for pos in open_positions:
-                    qty = _to_decimal(getattr(pos, "quantity", 0), "0")
-                    side_str = str(getattr(pos, "side", "LONG")).upper()
-                    if "SHORT" in side_str:
-                        total -= qty
-                    else:
-                        total += qty
-                if total != Decimal(0):
-                    return total
-            all_pos_fn = getattr(cache_obj, "positions", None)
-            if callable(all_pos_fn):
-                try:
-                    if list(all_pos_fn(instrument_id=inst_id) or []):
-                        return Decimal(0)
-                except (AttributeError, RuntimeError):
-                    pass
-
+            if cache_obj is not None:
+                qty = _read_cache_position_qty(cache_obj, inst_id)
+                if qty is not None:
+                    return qty
         for owner in (node_obj, strategy):
-            if owner is None:
-                continue
-            try:
-                portfolio = getattr(owner, "portfolio", None)
-            except (AttributeError, RuntimeError):
-                portfolio = None
-            net_pos_fn = getattr(portfolio, "net_position", None) if portfolio is not None else None
-            if callable(net_pos_fn):
-                try:
-                    net_val = net_pos_fn(inst_id)
-                    if net_val is not None:
-                        return _to_decimal(net_val, "0")
-                except (AttributeError, RuntimeError):
-                    continue
+            qty = _read_portfolio_net_qty(owner, inst_id)
+            if qty is not None:
+                return qty
         return None
 
     def _resolve_strategy_owner_loop(rec_obj: Any, strategy: Any) -> Any:
