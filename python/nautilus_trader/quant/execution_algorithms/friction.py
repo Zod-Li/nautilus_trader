@@ -1,19 +1,18 @@
 """
-Nautilus `FeeModel` Adapter for IBKR Pro Fixed US Equity commissions (`W1-05`).
+Nautilus `FeeModel` Adapter delegating to Layer-0 `ExecutionFeePolicy` (`W2-09`).
 
 All pure commission, regulatory fee, market-impact, and fee-policy math lives
 in Layer-0 `quant_kernel.contracts`; this module exposes strictly the
-`BacktestEngine` / `LiveNode` Nautilus `FeeModel` adapter.
+canonical `BrokerProfileFeeModel` Nautilus `FeeModel` adapter.
 """
 
 from __future__ import annotations
 
+import math
 from decimal import ROUND_HALF_EVEN
 from decimal import Decimal
 
-from quant_kernel.contracts import IbkrProFeeSchedule
-from quant_kernel.contracts import PriorFillState
-from quant_kernel.contracts import compute_ibkr_pro_fixed_commission
+from quant_kernel.contracts import ExecutionFeePolicy
 from quant_kernel.contracts import is_sell_side
 
 from nautilus_trader.execution import FeeModel
@@ -27,34 +26,36 @@ from nautilus_trader.model import Quantity
 CENT_QUANT = Decimal("0.01")
 
 
-class IbkrProFixedUsEquityFeeModel(FeeModel):
-    """Nautilus `FeeModel` adapter delegating to `quant_kernel.contracts`."""
+def _extract_decimal(raw: object, default: Decimal = Decimal(0)) -> Decimal:
+    if raw is None:
+        return default
+    if hasattr(raw, "as_decimal"):
+        return raw.as_decimal()  # type: ignore[no-any-return]
+    return Decimal(str(raw))
+
+
+class BrokerProfileFeeModel(FeeModel):
+    """Single canonical Nautilus `FeeModel` delegating to `quant_kernel.contracts.ExecutionFeePolicy`."""
 
     def __init__(
         self,
-        schedule: IbkrProFeeSchedule | None = None,
+        policy: ExecutionFeePolicy,
         *,
-        sec_section_31_rate: Decimal | float | str | None = None,
         fee_multiplier: float = 1.0,
     ) -> None:
-        """Initialize the IBKR Pro Fixed US Equity fee model adapter."""
-        base = schedule or IbkrProFeeSchedule()
-        if sec_section_31_rate is not None:
-            base = IbkrProFeeSchedule(
-                per_share_usd=base.per_share_usd,
-                min_per_order_usd=base.min_per_order_usd,
-                max_notional_pct=base.max_notional_pct,
-                sec_section_31_rate=sec_section_31_rate,  # type: ignore[arg-type]
-                finra_taf_per_share_usd=base.finra_taf_per_share_usd,
-                finra_taf_max_per_order_usd=base.finra_taf_max_per_order_usd,
-            )
-        self._schedule = base
-        self._fee_multiplier = max(0.0, float(fee_multiplier))
+        """Initialize the broker-profile fee model adapter with a Layer-0 fee policy."""
+        if not isinstance(policy, ExecutionFeePolicy):
+            raise TypeError(f"policy must be an ExecutionFeePolicy, got {type(policy).__name__}")
+        mult = float(fee_multiplier)
+        if not math.isfinite(mult) or mult < 0.0:
+            raise ValueError(f"fee_multiplier must be finite and >= 0, got {fee_multiplier}")
+        self._policy = policy
+        self._fee_multiplier = mult
 
     @property
-    def schedule(self) -> IbkrProFeeSchedule:
-        """Return the active IBKR Pro fee schedule."""
-        return self._schedule
+    def policy(self) -> ExecutionFeePolicy:
+        """Return the active Layer-0 `ExecutionFeePolicy`."""
+        return self._policy
 
     @property
     def fee_multiplier(self) -> float:
@@ -68,45 +69,41 @@ class IbkrProFixedUsEquityFeeModel(FeeModel):
         fill_px: Price,
         instrument: object,
     ) -> Money:
-        """Compute Nautilus `Money` commission for an equity fill via Layer-0 kernel."""
-        qty_dec = (
-            fill_quantity.as_decimal()
-            if hasattr(fill_quantity, "as_decimal")
-            else Decimal(str(fill_quantity))
-        )
-        px_dec = (
-            fill_px.as_decimal()
-            if hasattr(fill_px, "as_decimal")
-            else Decimal(str(fill_px))
-        )
-        prior_filled_attr = getattr(order, "filled_qty", None)
-        prior_filled = (
-            prior_filled_attr.as_decimal()
-            if prior_filled_attr is not None and hasattr(prior_filled_attr, "as_decimal")
-            else (
-                Decimal(str(prior_filled_attr))
-                if prior_filled_attr is not None
-                else Decimal(0)
-            )
-        )
-        avg_px_attr = getattr(order, "avg_px", None)
-        prior_avg_px = Decimal(str(avg_px_attr)) if avg_px_attr is not None else None
-        order_side = "SELL" if is_sell_side(getattr(order, "side", OrderSide.BUY)) else "BUY"
+        """Compute incremental Nautilus `Money` commission for an equity fill."""
+        qty_dec = _extract_decimal(fill_quantity)
+        px_dec = _extract_decimal(fill_px)
+        quote_ccy = getattr(instrument, "quote_currency", None) or Currency.from_str("USD")
+        if qty_dec <= Decimal(0) or px_dec <= Decimal(0):
+            return Money.from_decimal(Decimal("0.00"), quote_ccy)
 
-        commission_dec = compute_ibkr_pro_fixed_commission(
-            side=order_side,
-            quantity=qty_dec,
-            fill_px=px_dec,
-            schedule=self._schedule,
-            prior_fill=PriorFillState(
-                prior_filled_qty=prior_filled,
-                prior_avg_px=prior_avg_px,
-            ),
+        prior_q = max(Decimal(0), _extract_decimal(getattr(order, "filled_qty", None)))
+        avg_px_attr = getattr(order, "avg_px", None)
+        prior_px = _extract_decimal(avg_px_attr, px_dec) if avg_px_attr is not None else px_dec
+        if prior_px <= Decimal(0):
+            prior_px = px_dec
+
+        side = "SELL" if is_sell_side(getattr(order, "side", OrderSide.BUY)) else "BUY"
+        prior_total = (
+            self._policy.compute_cumulative_fees(
+                side=side,
+                cumulative_qty=prior_q,
+                avg_fill_px=prior_px,
+            ).total_fee_usd
+            if prior_q > Decimal(0)
+            else Decimal("0.00")
+        )
+        cum_q = prior_q + qty_dec
+        cum_avg_px = ((prior_q * prior_px) + (qty_dec * px_dec)) / cum_q
+        after_total = self._policy.compute_cumulative_fees(
+            side=side,
+            cumulative_qty=cum_q,
+            avg_fill_px=cum_avg_px,
+        ).total_fee_usd
+        commission_dec = max(Decimal("0.00"), after_total - prior_total).quantize(
+            CENT_QUANT, rounding=ROUND_HALF_EVEN
         )
         if self._fee_multiplier != 1.0:
             commission_dec = (
                 commission_dec * Decimal(str(self._fee_multiplier))
             ).quantize(CENT_QUANT, rounding=ROUND_HALF_EVEN)
-
-        quote_ccy = getattr(instrument, "quote_currency", None) or Currency.from_str("USD")
         return Money.from_decimal(commission_dec, quote_ccy)

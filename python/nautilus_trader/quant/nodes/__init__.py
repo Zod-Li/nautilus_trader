@@ -1,16 +1,24 @@
 """Nautilus v2 backtest and live execution nodes (`nautilus_trader.quant.nodes`)."""
 
-from nautilus_trader.quant.nodes.backtest_runner import BARS_PER_TRADING_YEAR
-from nautilus_trader.quant.nodes.backtest_runner import MAX_LIMIT_COLLAR_MISSED_FILL_RATE
-from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics
-from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
-from nautilus_trader.quant.nodes.backtest_runner import StressExperimentResult
-from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
-from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationSuite
-from nautilus_trader.quant.nodes.backtest_runner import StressFalsifier
-from nautilus_trader.quant.nodes.backtest_runner import WalkForwardSummary
-from nautilus_trader.quant.nodes.backtest_runner import compute_per_period_deflated_sharpe_ratio
-from nautilus_trader.quant.nodes.backtest_runner import select_pareto_frontier
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from nautilus_trader.quant.backtest.bar_utils import BARS_PER_TRADING_YEAR
+    from nautilus_trader.quant.backtest.bar_utils import compute_per_period_deflated_sharpe_ratio
+    from nautilus_trader.quant.backtest.bar_utils import select_pareto_frontier
+    from nautilus_trader.quant.backtest.requests import MAX_LIMIT_COLLAR_MISSED_FILL_RATE
+    from nautilus_trader.quant.backtest.requests import IsomorphicBacktestMetrics
+    from nautilus_trader.quant.backtest.requests import StressExperimentResult
+    from nautilus_trader.quant.backtest.requests import StressFalsificationReport
+    from nautilus_trader.quant.backtest.requests import WalkForwardSummary
+    from nautilus_trader.quant.backtest.runner import IsomorphicBacktestRunner
+    from nautilus_trader.quant.backtest.stress_falsifier import StressFalsifier
+    from nautilus_trader.quant.backtest.stress_falsifier import (
+        StressFalsifier as StressFalsificationSuite,
+    )
+
 from nautilus_trader.quant.nodes.daily_plan_reconciler import DailyPlanReconciler
 from nautilus_trader.quant.nodes.intraday_catalyst_defense import FreezeReasonCoordinator
 from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayCatalystClassifier
@@ -37,6 +45,35 @@ from nautilus_trader.quant.nodes.live_node_types import PlanRolloverListenerConf
 from nautilus_trader.quant.nodes.live_node_types import RolloverLifecycleState
 from nautilus_trader.quant.nodes.live_node_types import SymbolRolloverDecision
 from nautilus_trader.quant.nodes.plan_rollover_listener import DailyPlanRolloverListener
+
+
+_BACKTEST_REEXPORTS: dict[str, tuple[str, str]] = {
+    "BARS_PER_TRADING_YEAR": ("nautilus_trader.quant.backtest.bar_utils", "BARS_PER_TRADING_YEAR"),
+    "MAX_LIMIT_COLLAR_MISSED_FILL_RATE": ("nautilus_trader.quant.backtest.requests", "MAX_LIMIT_COLLAR_MISSED_FILL_RATE"),
+    "IsomorphicBacktestMetrics": ("nautilus_trader.quant.backtest.requests", "IsomorphicBacktestMetrics"),
+    "IsomorphicBacktestRunner": ("nautilus_trader.quant.backtest.runner", "IsomorphicBacktestRunner"),
+    "StressExperimentResult": ("nautilus_trader.quant.backtest.requests", "StressExperimentResult"),
+    "StressFalsificationReport": ("nautilus_trader.quant.backtest.requests", "StressFalsificationReport"),
+    "StressFalsificationSuite": ("nautilus_trader.quant.backtest.stress_falsifier", "StressFalsifier"),
+    "StressFalsifier": ("nautilus_trader.quant.backtest.stress_falsifier", "StressFalsifier"),
+    "WalkForwardSummary": ("nautilus_trader.quant.backtest.requests", "WalkForwardSummary"),
+    "compute_per_period_deflated_sharpe_ratio": (
+        "nautilus_trader.quant.backtest.bar_utils",
+        "compute_per_period_deflated_sharpe_ratio",
+    ),
+    "select_pareto_frontier": ("nautilus_trader.quant.backtest.bar_utils", "select_pareto_frontier"),
+}
+
+
+def __getattr__(name: str) -> object:
+    spec = _BACKTEST_REEXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(_import_module(spec[0]), spec[1])
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 __all__ = [

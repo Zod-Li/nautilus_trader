@@ -57,6 +57,7 @@ from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import Bar
 from nautilus_trader.model import Equity
 from nautilus_trader.model import TraderId
+from nautilus_trader.quant.backtest.bar_utils import create_default_equity
 from nautilus_trader.quant.contracts.execution_seams import DEFAULT_QUOTE_STALE_SECS
 from nautilus_trader.quant.contracts.execution_seams import BorrowEligibilityUpdate
 from nautilus_trader.quant.contracts.execution_seams import DeferredPlanGateFreezeAdapter
@@ -82,7 +83,6 @@ from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryAc
 from nautilus_trader.quant.nodes._config_center_wiring import bind_plan_gate_to_config_port
 from nautilus_trader.quant.nodes._config_center_wiring import resolve_live_system_config
 from nautilus_trader.quant.nodes._config_center_wiring import should_route_broker_exec
-from nautilus_trader.quant.nodes.backtest_runner import _create_default_equity
 from nautilus_trader.quant.nodes.daily_plan_reconciler import DailyPlanReconciler
 from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayCatalystDefenseConsumer
 from nautilus_trader.quant.nodes.intraday_catalyst_defense import IntradayDefenseConfig
@@ -422,19 +422,30 @@ def _resolve_item_venue(item: PlanItemContract, default_venue: str = "ALPACA") -
     return item.venue or default_venue
 
 
+def _resolve_item_ref_price(item: PlanItemContract) -> float | None:
+    env = item.risk_envelope
+    for raw in (
+        env.reference_price,
+        (env.target_notional_usd / env.target_qty if env.target_qty > Decimal(0) else None),
+        env.initial_stop_price,
+    ):
+        if raw is not None and (px := float(raw)) > 0.0:
+            return px
+    return None
+
+
 def _build_offline_instrument_entry(
     sym: str,
     item: PlanItemContract,
     cached_rows: Mapping[str, Dict[str, Any]],
 ) -> ResolvedInstrumentEntry:
     venue_str = _resolve_item_venue(item)
-    ref_px = float(item.risk_envelope.reference_price or 0.0)
-    ref_opt = ref_px if ref_px > 0.0 else None
+    ref_opt = _resolve_item_ref_price(item)
     if sym in cached_rows:
         eq = equity_from_metadata_record(cached_rows[sym], venue_str, ref_price=ref_opt)
         borrow_up = borrow_update_from_cache_row(sym, cached_rows[sym])
     else:
-        eq = _create_default_equity(sym, venue_str, ref_price=ref_opt)
+        eq = create_default_equity(sym, venue_str, ref_price=ref_opt)
         borrow_up = None
     return ResolvedInstrumentEntry(symbol=sym, instrument=eq, status="RESOLVED_OFFLINE", borrow_update=borrow_up)
 
@@ -667,12 +678,11 @@ class NautilusLiveNodeAssembler:
         persist_to_db, trading_date = alert_context
         sym = item.symbol
         venue_str = _resolve_item_venue(item)
-        ref_px = float(item.risk_envelope.reference_price or 0.0)
-        ref_opt = ref_px if ref_px > 0.0 else None
+        ref_opt = _resolve_item_ref_price(item)
         eq = (
             equity_from_metadata_record(cached_rows[sym], venue_str, ref_price=ref_opt)
             if sym in cached_rows
-            else _create_default_equity(sym, venue_str, ref_price=ref_opt)
+            else create_default_equity(sym, venue_str, ref_price=ref_opt)
         )
         if isinstance(exc, ValueError):
             if persist_to_db:

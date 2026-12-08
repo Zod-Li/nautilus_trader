@@ -43,7 +43,7 @@ from quant_kernel.contracts import apply_migrations
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.common import Environment
-from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env
+from nautilus_trader.quant.contracts import build_datainfra_config_from_env
 from nautilus_trader.quant.nodes.daily_plan_reconciler import DailyPlanReconciler
 from nautilus_trader.quant.nodes.live_node import TRADING_MODE_ENV_VARS
 from nautilus_trader.quant.nodes.live_node import NautilusLiveNodeAssembler

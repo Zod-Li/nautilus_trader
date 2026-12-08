@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -14,8 +15,22 @@ from zoneinfo import ZoneInfo
 from quant_kernel.contracts import rolling_atr
 
 from nautilus_trader.model import Bar
+from nautilus_trader.quant.backtest.bar_utils import bar_step_ns
 from nautilus_trader.quant.contracts.models import rule_612_tick_size
-from nautilus_trader.quant.nodes.backtest_runner import bar_step_ns
+
+
+class InsufficientMicrostructureDataError(ValueError):
+    """Raised fail-closed when positive reference prices or volume observations are unavailable."""
+
+
+@dataclass(frozen=True, slots=True)
+class MicrostructureImpactEstimate:
+    """Strictly causal empirical microstructure estimate (replaces untyped `Dict[str, float]`)."""
+
+    half_spread_bps: float
+    impact_coefficient_y: float
+    adv_20_shares: float
+    daily_sigma: float
 
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -137,7 +152,9 @@ class CausalMarketMicrostructureEstimator:
             return max(1.0, float(statistics.fmean(day_vols[-20:])))
         bar_vols = _positive_volumes(causal_bars)
         if not causal_bars or not bar_vols:
-            return 100_000.0
+            raise InsufficientMicrostructureDataError(
+                "Cannot estimate ADV-20 without positive volume observations (fail-closed)"
+            )
         return max(1.0, float(statistics.fmean(bar_vols)) * _bars_per_day(causal_bars[0]))
 
     @staticmethod
@@ -206,6 +223,23 @@ class CausalMarketMicrostructureEstimator:
         base_y = float(statistics.median(kyle_ratios)) if kyle_ratios else 1.0
         return max(tick_half_bps * 1e-4, base_y)
 
+    @staticmethod
+    def _resolve_effective_ref_px(causal_bars: list[Bar], ref_px: float | None) -> float:
+        if ref_px is not None:
+            val = float(ref_px)
+            if not math.isfinite(val) or val <= 0.0:
+                raise InsufficientMicrostructureDataError(
+                    f"Microstructure ref_px must be finite and > 0, got {ref_px!r}"
+                )
+            return val
+        for b in reversed(causal_bars):
+            close_val = float(b.close)
+            if math.isfinite(close_val) and close_val > 0.0:
+                return close_val
+        raise InsufficientMicrostructureDataError(
+            "Cannot derive positive reference price from causal bars (fail-closed)"
+        )
+
     @classmethod
     def estimate_market_impact(
         cls,
@@ -213,12 +247,12 @@ class CausalMarketMicrostructureEstimator:
         *,
         bars_1d: Sequence[Bar] | None = None,
         cutoff_ts_ns: int | None = None,
-        ref_px: float = 100.0,
+        ref_px: float | None = None,
         daily_atr_14: Decimal | None = None,
-    ) -> dict[str, float]:
-        """Estimate empirical `(half_spread_bps, impact_coefficient_y, adv_20_shares, daily_sigma)` strictly causally."""
+    ) -> MicrostructureImpactEstimate:
+        """Fail-closed: derives `ref_px` from `causal_bars[-1].close` if omitted; raises on missing price/volume."""
         causal_bars = _filter_sort_bars(primary_bars, cutoff_ts_ns)
-        eff_ref = ref_px if (math.isfinite(ref_px) and ref_px > 0.0) else 100.0
+        eff_ref = cls._resolve_effective_ref_px(causal_bars, ref_px)
         adv_20_shares = cls._estimate_adv_20_shares(causal_bars, bars_1d, cutoff_ts_ns)
         tick_sz = float(rule_612_tick_size(Decimal(f"{max(eff_ref, 0.0):.6f}")))
         tick_half_bps = (tick_sz / (2.0 * max(eff_ref, tick_sz))) * 10_000.0
@@ -227,9 +261,9 @@ class CausalMarketMicrostructureEstimator:
         impact_y = cls._estimate_kyle_impact_y(
             causal_bars, daily_sigma, adv_20_shares, tick_half_bps
         )
-        return {
-            "half_spread_bps": round(float(half_spread_bps), 4),
-            "impact_coefficient_y": round(float(impact_y), 4),
-            "adv_20_shares": round(float(adv_20_shares), 2),
-            "daily_sigma": round(float(daily_sigma), 6),
-        }
+        return MicrostructureImpactEstimate(
+            half_spread_bps=round(float(half_spread_bps), 4),
+            impact_coefficient_y=round(float(impact_y), 4),
+            adv_20_shares=round(float(adv_20_shares), 2),
+            daily_sigma=round(float(daily_sigma), 6),
+        )

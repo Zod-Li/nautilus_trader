@@ -18,6 +18,9 @@ from quant_kernel.contracts import rolling_atr
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.model import Bar
 from nautilus_trader.model import Equity
+from nautilus_trader.quant.backtest.bar_utils import BARS_PER_TRADING_YEAR
+from nautilus_trader.quant.backtest.bar_utils import bar_step_ns
+from nautilus_trader.quant.backtest.bar_utils import sort_bars_deterministic
 from nautilus_trader.quant.contracts.models import TriggerPolicy
 from nautilus_trader.quant.mcp.mcp_models import BacktestBarsRequest
 from nautilus_trader.quant.mcp.mcp_models import BarsSummaryRequest
@@ -26,9 +29,6 @@ from nautilus_trader.quant.mcp.mcp_models import DailyAtrRequest
 from nautilus_trader.quant.mcp.mcp_models import McpServerConfig
 from nautilus_trader.quant.mcp.mcp_models import SymbolBarsQuery
 from nautilus_trader.quant.mcp.mcp_models import SymbolBarsSummary
-from nautilus_trader.quant.nodes.backtest_runner import BARS_PER_TRADING_YEAR
-from nautilus_trader.quant.nodes.backtest_runner import _bar_step_ns
-from nautilus_trader.quant.nodes.backtest_runner import _sort_bars_deterministic
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ def parse_date_to_ns(date_str: str | None, *, end_of_day: bool = False) -> int |
 
 def is_daily_bar(bar: Bar) -> bool:
     """Return True when `bar` represents a 1-day bar."""
-    if _bar_step_ns(bar) == 86_400_000_000_000:
+    if bar_step_ns(bar) == 86_400_000_000_000:
         return True
     bt = str(getattr(bar, "bar_type", "")).upper()
     return "1-DAY" in bt or "-DAY-" in bt or bt == "1D" or bt.endswith("-1D") or "-1D-" in bt
@@ -57,7 +57,7 @@ def is_daily_bar(bar: Bar) -> bool:
 
 def is_minute_bar(bar: Bar) -> bool:
     """Return True when `bar` represents a 1-minute bar."""
-    if _bar_step_ns(bar) == 60_000_000_000:
+    if bar_step_ns(bar) == 60_000_000_000:
         return True
     bt = str(getattr(bar, "bar_type", "")).upper()
     return "1-MINUTE" in bt or "-1M-" in bt or bt.endswith("-1M")
@@ -296,7 +296,7 @@ class DataInfraBarsSummaryService:
         primary = self.load_bars_for_symbol(SymbolBarsQuery(symbol=sym, bar_timeframe=request.strategy_config.bar_timeframe, lookback_days=int(request.lookback_days), start_ns=start_ns, end_ns=end_ns))
         dedup: dict[tuple[str, int], Bar] = {(str(b.bar_type), int(b.ts_init)): b for b in primary}
         self._merge_execution_1m_bars(sym, request, primary, dedup)
-        all_bars = tuple(_sort_bars_deterministic(list(dedup.values())))
+        all_bars = tuple(sort_bars_deterministic(list(dedup.values())))
         equities = self._resolve_equities(sym)
         return all_bars, (equities if equities else None)
 
@@ -306,7 +306,7 @@ class DataInfraBarsSummaryService:
         end_ns = parse_date_to_ns(request.end_date, end_of_day=True)
         if not primary:
             return start_ns, end_ns, _DEFAULT_STEP_NS, 0, 0
-        raw_step = max(_bar_step_ns(b) for b in primary)
+        raw_step = max(bar_step_ns(b) for b in primary)
         step_ns = raw_step if raw_step > 0 else _DEFAULT_STEP_NS
         min_p = min(int(b.ts_init) for b in primary)
         max_p = max(int(b.ts_init) for b in primary)

@@ -24,7 +24,6 @@ from typing import Mapping
 from typing import Sequence
 from typing import Tuple
 from uuid import UUID
-from uuid import uuid5
 
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
@@ -669,47 +668,6 @@ def _build_reconcile_reservation_mutation(
     }
 
 
-def _reanchor_stop_and_take_profit(
-    orig_env: Any, orig_ref_px: Decimal, entry_ref: Decimal, new_max_budget: Decimal, req: PlanGateOrderRequest
-) -> tuple[Decimal, Decimal | None]:
-    eff_stop_dist = max(Decimal("0.01"), abs(orig_ref_px - orig_env.initial_stop_price))
-    if req.atr is not None and req.atr > Decimal(0):
-        eff_stop_dist = max(eff_stop_dist, new_max_budget / max(Decimal(1), req.quantity))
-    is_long = orig_env.side == PlanSide.LONG
-    raw_stop = (entry_ref - eff_stop_dist) if is_long else (entry_ref + eff_stop_dist)
-    new_stop = max(Decimal("0.01") if is_long else Decimal("0.02"), raw_stop.quantize(Decimal("0.01")))
-    if orig_env.take_profit_price is None:
-        return new_stop, None
-    orig_tp_dist = max(Decimal("0.01"), abs(orig_env.take_profit_price - orig_ref_px))
-    if is_long:
-        return new_stop, max(new_stop + Decimal("0.01"), (entry_ref + orig_tp_dist).quantize(Decimal("0.01")))
-    return new_stop, max(Decimal("0.01"), min(new_stop - Decimal("0.01"), (entry_ref - orig_tp_dist).quantize(Decimal("0.01"))))
-
-
-def _compute_reanchored_plan_item(
-    cur_item: PlanItemContract, orig_item: PlanItemContract, req: PlanGateOrderRequest
-) -> PlanItemContract | None:
-    entry_ref = req.reference_price or req.limit_price or Decimal(0)
-    env = orig_item.risk_envelope
-    if entry_ref <= Decimal(0) or env.target_qty <= Decimal(0):
-        return None
-    orig_ref_px = env.target_notional_usd / env.target_qty
-    cur_env = cur_item.risk_envelope
-    cur_ref_px = cur_env.target_notional_usd / cur_env.target_qty if cur_env.target_qty > Decimal(0) else orig_ref_px
-    if abs(entry_ref - orig_ref_px) <= Decimal("0.01") and abs(entry_ref - cur_ref_px) <= Decimal("0.01"):
-        return None
-    new_notional = max(Decimal("0.01"), (entry_ref * env.target_qty).quantize(Decimal("0.01")))
-    new_max_budget = max(Decimal("0.01"), min(env.max_risk_budget_usd, new_notional))
-    new_stop, new_tp = _reanchor_stop_and_take_profit(env, orig_ref_px, entry_ref, new_max_budget, req)
-    return replace(
-        cur_item, filled_qty=Decimal(0),
-        risk_envelope=replace(
-            cur_env, initial_stop_price=new_stop, take_profit_price=new_tp,
-            target_notional_usd=new_notional, max_risk_budget_usd=new_max_budget,
-        ),
-    )
-
-
 def _build_order_denied_mutation(req: PlanGateOrderRequest, dec: PlanGateDecision) -> Dict[str, Any]:
     reason = dec.reason or "PLAN_GATE_DENIED"
     sev = "CRITICAL" if ("ENTRY_FREEZE" in reason or "BACKEND_UNAVAILABLE" in reason) else "WARN"
@@ -1229,12 +1187,10 @@ class InProcessPlanGate:
         self._known_symbols: set[str] = set()
         self._symbol_by_item_id: Dict[str, str] = {}
         self._items_by_symbol: Dict[str, PlanItemContract] = {}
-        self._baseline_items_by_symbol: Dict[str, PlanItemContract] = {}
         self._runtime_items_by_symbol: Dict[str, Tuple[PlanItemContract, Decimal | None]] = {}
         self._evicted_runtime_item_ids: set[str] = set()
         self._plan_sync_callbacks: List[PlanSyncCallback] = []
         self._released_cap_by_symbol: Dict[str, Decimal] = {}
-        self._reentry_cycle_counts: Dict[str, int] = {}
         self._closed_cycle_locked_symbols: set[str] = set()
         self._backend_unavailable_reason: str = ""
         self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
@@ -1245,10 +1201,6 @@ class InProcessPlanGate:
     def reentry_policy(self) -> ReentryPolicy:
         """Read-only intraday same-symbol reentry policy."""
         return self._reentry_policy
-
-    @property
-    def _reanchor_enabled(self) -> bool:
-        return self._reentry_policy is ReentryPolicy.MULTI_CYCLE
 
     def _on_mutations_emitted(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
         """Protected hook invoked after Rust mutations are drained or recorded."""
@@ -1431,11 +1383,9 @@ class InProcessPlanGate:
         if clear_runtime_items:
             with self._sync_lock:
                 self._runtime_items_by_symbol.clear()
-                self._baseline_items_by_symbol.clear()
                 self._evicted_runtime_item_ids.clear()
                 self._released_cap_by_symbol.clear()
                 self._closed_cycle_locked_symbols.clear()
-                self._reentry_cycle_counts.clear()
 
     def upsert_runtime_plan_item(
         self, item: PlanItemContract, *, reserved_qty: Decimal | None = None, preserve_higher_reservation: bool = False
@@ -1454,9 +1404,6 @@ class InProcessPlanGate:
             self._known_symbols.add(norm_sym)
             self._symbol_by_item_id[str(adjusted_item.item_id)] = norm_sym
             self._items_by_symbol[norm_sym] = adjusted_item
-            baseline_item = self._baseline_items_by_symbol.get(norm_sym)
-            if baseline_item is None or baseline_item.item_id != adjusted_item.item_id:
-                self._baseline_items_by_symbol[norm_sym] = adjusted_item
 
     def remove_runtime_plan_item(self, symbol: str) -> None:
         """Removes a runtime `PlanItemContract` overlay for `symbol` and evicts it from `RustPlanGateEngine`."""
@@ -1464,7 +1411,6 @@ class InProcessPlanGate:
         if not norm_sym:
             return
         with self._sync_lock:
-            self._baseline_items_by_symbol.pop(norm_sym, None)
             removed_runtime = self._runtime_items_by_symbol.pop(norm_sym, None)
             removed_item = self._items_by_symbol.pop(norm_sym, None)
             self._known_symbols.discard(norm_sym)
@@ -1621,29 +1567,9 @@ class InProcessPlanGate:
         except Exception as exc:
             logger.debug("Plan gate cleanup in __del__ skipped: %s", exc)
 
-    def _eligible_reanchor_symbol(self, request: PlanGateOrderRequest) -> str:
-        if not self._reanchor_enabled:
-            return ""
-        if request.is_reduce_only or request.is_exit_intent or request.cache_open_entry_qty != Decimal(0):
-            return ""
-        norm_sym = str(request.symbol or "").strip().upper()
-        if not norm_sym or norm_sym not in self._items_by_symbol or self.reserved_qty(norm_sym) != Decimal(0):
-            return ""
-        return norm_sym
-
-    def _maybe_reanchor_multi_cycle_envelope(self, request: PlanGateOrderRequest) -> None:
-        """Re-anchor flat multi-day backtest envelope around current entry price while preserving risk budget."""
-        if not (norm_sym := self._eligible_reanchor_symbol(request)):
-            return
-        cur_item = self._items_by_symbol[norm_sym]
-        orig_item = self._baseline_items_by_symbol.get(norm_sym, cur_item)
-        if (reanchored := _compute_reanchored_plan_item(cur_item, orig_item, request)) is not None:
-            self.upsert_runtime_plan_item(reanchored, reserved_qty=Decimal(0), preserve_higher_reservation=False)
-
     def evaluate_and_reserve(self, request: PlanGateOrderRequest) -> PlanGateDecision:
         if request.is_reduce_only or request.is_exit_intent:
             return PlanGateDecision(allowed=True, reason=None, is_exit_bypass=True)
-        self._maybe_reanchor_multi_cycle_envelope(request)
         stop_policy = (
             RustStopFloorPolicy.CollarTranslatedDistance
             if self._reentry_policy is ReentryPolicy.MULTI_CYCLE
@@ -1713,7 +1639,7 @@ class InProcessPlanGate:
             self._on_mutations_emitted(pending)
 
     def release_closed_position_capacity(self, symbol: UUID | str = "", *, item_id: UUID | str | None = None) -> None:
-        """Releases closed-cycle entry reservation in multi-cycle backtest mode; locks single-cycle quota in live mode."""
+        """Locks single-cycle entry quota after position close (offline re-entry isolated in `BacktestMultiCycleReanchorAdapter`)."""
         raw_sym = str(symbol or "").strip()
         norm_sym = raw_sym.split(".", 1)[0].strip().upper()
         with self._sync_lock:
@@ -1724,25 +1650,10 @@ class InProcessPlanGate:
             item = self._items_by_symbol.get(norm_sym)
             if item is None:
                 return
-            if self._reentry_policy is ReentryPolicy.SINGLE_CYCLE:
-                self._closed_cycle_locked_symbols.add(norm_sym)
-                locked_qty = max(self.reserved_qty(norm_sym), item.filled_qty, item.risk_envelope.approved_qty_cap)
-                self.upsert_runtime_plan_item(item, reserved_qty=locked_qty, preserve_higher_reservation=True)
-                self._items_by_symbol[norm_sym] = item
-                self._rust_engine.drain_pending_mutations(64)
-                return
-            if (cur_res := self.reserved_qty(norm_sym)) > Decimal(0):
-                self._rust_engine.release_reservation(norm_sym, str(cur_res))
-                self._rust_engine.drain_pending_mutations(64)
-            orig_baseline = self._baseline_items_by_symbol.get(norm_sym, item)
-            cycle_idx = self._reentry_cycle_counts.get(norm_sym, 0) + 1
-            self._reentry_cycle_counts[norm_sym] = cycle_idx
-            next_item_id = uuid5(orig_baseline.item_id, f"reentry-cycle-{cycle_idx}")
-            self._symbol_by_item_id.pop(str(item.item_id), None)
-            reverted_status = "ARMED" if str(item.status) == "TRIGGERED" else item.status
-            reset_item = replace(item, item_id=next_item_id, filled_qty=Decimal(0), status=reverted_status)
-            self.upsert_runtime_plan_item(reset_item, reserved_qty=Decimal(0), preserve_higher_reservation=False)
-            self._baseline_items_by_symbol[norm_sym] = replace(orig_baseline, item_id=next_item_id, filled_qty=Decimal(0), status=reverted_status)
+            self._closed_cycle_locked_symbols.add(norm_sym)
+            locked_qty = max(self.reserved_qty(norm_sym), item.filled_qty, item.risk_envelope.approved_qty_cap)
+            self.upsert_runtime_plan_item(item, reserved_qty=locked_qty, preserve_higher_reservation=True)
+            self._items_by_symbol[norm_sym] = item
             self._rust_engine.drain_pending_mutations(64)
 
 
@@ -1771,10 +1682,6 @@ class PostgresPlanGateBackend(InProcessPlanGate):
     @property
     def dsn(self) -> str:
         return self._dsn
-
-    @property
-    def _reanchor_enabled(self) -> bool:
-        return False
 
     def _on_mutations_emitted(self, mutations: Sequence[Mapping[str, Any] | PlanGateMutationRecord]) -> None:
         if self._pg_sync is None:

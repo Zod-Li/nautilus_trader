@@ -6,13 +6,13 @@ from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TW
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithm
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithmConfig
 from nautilus_trader.quant.execution_algorithms.collared_twap import SliceScheduleState
-from nautilus_trader.quant.execution_algorithms.friction import IbkrProFixedUsEquityFeeModel
+from nautilus_trader.quant.execution_algorithms.friction import BrokerProfileFeeModel
 
 
 __all__ = [
     "COLLARED_TWAP_EXEC_ALGORITHM_ID",
+    "BrokerProfileFeeModel",
     "CollaredTwapExecAlgorithm",
     "CollaredTwapExecAlgorithmConfig",
-    "IbkrProFixedUsEquityFeeModel",
     "SliceScheduleState",
 ]

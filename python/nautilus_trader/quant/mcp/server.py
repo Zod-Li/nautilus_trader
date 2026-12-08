@@ -28,6 +28,18 @@ from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.model import Bar
 from nautilus_trader.model import Equity
+from nautilus_trader.quant.backtest.conditional_swing import normalize_event_ts_ns
+from nautilus_trader.quant.contracts import BacktestBarInputs
+from nautilus_trader.quant.contracts import BacktestRunnerConfig
+from nautilus_trader.quant.contracts import BacktestRunRequest
+from nautilus_trader.quant.contracts import ConditionalEventWindow
+from nautilus_trader.quant.contracts import IsomorphicBacktestMetrics
+from nautilus_trader.quant.contracts import IsomorphicBacktestRunner
+from nautilus_trader.quant.contracts import StressFalsificationReport
+from nautilus_trader.quant.contracts import StressFalsificationRequest
+from nautilus_trader.quant.contracts import StressFalsifier
+from nautilus_trader.quant.contracts import WalkForwardRequest
+from nautilus_trader.quant.contracts import build_datainfra_config_from_env
 from nautilus_trader.quant.contracts.execution_seams import McpServerSecurityConfig
 from nautilus_trader.quant.contracts.execution_seams import TrialCountQuery
 from nautilus_trader.quant.contracts.models import PlanItemContract
@@ -71,11 +83,6 @@ from nautilus_trader.quant.nodes._config_center_wiring import validate_mcp_falsi
 from nautilus_trader.quant.nodes.alpha_swing_events import attach_verified_edge_override
 from nautilus_trader.quant.nodes.alpha_swing_gates import MAX_VERIFIED_ALPHA_EXPECTANCY_PCT
 from nautilus_trader.quant.nodes.alpha_swing_panel import query_authoritative_1d_holdout_edge_pg
-from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics
-from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
-from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
-from nautilus_trader.quant.nodes.backtest_runner import StressFalsifier
-from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env
 from nautilus_trader.quant.nodes.live_node import SipFeederSubscriptionClient
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
 from nautilus_trader.quant.strategies.registry import list_strategy_archetype_schemas
@@ -249,17 +256,26 @@ def _extract_calibrated_friction_trace(calibrated_friction: Mapping[str, object]
     return trace
 
 
-def _norm_single_window(w: object) -> object:
+def _first_non_empty(mapping: Mapping[str, object], keys: tuple[str, ...]) -> object:
+    return next((mapping[k] for k in keys if mapping.get(k) is not None), None)
+
+
+def _to_conditional_event_window(w: object, default_symbol: str) -> ConditionalEventWindow:
+    if isinstance(w, ConditionalEventWindow):
+        return w
     if isinstance(w, Mapping):
-        w_start = w.get("start_ts_ns") or w.get("start_ts") or w.get("start") or w.get("tau")
-        w_end = w.get("end_ts_ns") or w.get("end_ts") or w.get("end") or w.get("tau_end")
-        w_sym = w.get("symbol")
-        return (w_sym, w_start, w_end) if w_sym is not None else (w_start, w_end)
-    return tuple(w) if isinstance(w, list) else w
+        w_sym = str(w.get("symbol") or default_symbol).strip().upper()
+        s_raw = _first_non_empty(w, ("start_ts_ns", "start_ts", "start", "tau"))
+        e_raw = _first_non_empty(w, ("end_ts_ns", "end_ts", "end", "tau_end"))
+        return ConditionalEventWindow(symbol=w_sym, start_ts_ns=normalize_event_ts_ns(s_raw), end_ts_ns=normalize_event_ts_ns(e_raw))
+    seq = tuple(w) if isinstance(w, (list, tuple)) else ()
+    sym = str(seq[0] or default_symbol).strip().upper() if len(seq) >= 3 else default_symbol
+    s_idx, e_idx = (1, 2) if len(seq) >= 3 else (0, 1)
+    return ConditionalEventWindow(symbol=sym, start_ts_ns=normalize_event_ts_ns(seq[s_idx]), end_ts_ns=normalize_event_ts_ns(seq[e_idx]))
 
 
-def _normalize_event_windows(windows: Sequence[object]) -> list[object]:
-    return [_norm_single_window(w) for w in windows]
+def _normalize_event_windows(windows: Sequence[object], default_symbol: str) -> tuple[ConditionalEventWindow, ...]:
+    return tuple(_to_conditional_event_window(w, default_symbol) for w in windows)
 
 
 class NautilusMcpServer:
@@ -340,8 +356,15 @@ class NautilusMcpServer:
                 setattr(runner, attr, None)
 
     def _create_isolated_runner(self) -> IsomorphicBacktestRunner:
-        extra: dict[str, object] = {"starting_capital_usd": self._capital_basis_usd} if self._capital_basis_usd is not None else {}
-        return IsomorphicBacktestRunner(dsn=None, datainfra_config=self._datainfra_config, effective_trials=2, venue_name=self._venue_name, **extra)  # type: ignore[arg-type]
+        return IsomorphicBacktestRunner(
+            BacktestRunnerConfig(
+                starting_capital_usd=self._capital_basis_usd or Decimal("100000.00"),
+                dsn=None,
+                datainfra_config=self._datainfra_config,
+                effective_trials=2,
+                venue_name=self._venue_name,
+            )
+        )
 
     def _prune_verified_caches_locked(self) -> None:
         for cache in (self._verified_backtests, self._verified_falsifications, self._verified_falsification_envelopes):
@@ -469,8 +492,16 @@ class NautilusMcpServer:
     ) -> IsomorphicBacktestMetrics:
         bars, equities = data
         if mode is BacktestExecutionMode.WALK_FORWARD:
-            return runner.run_walk_forward(plan_item, bars=bars, equities=equities, effective_trials=eff_trials)
-        return runner.run_backtest(plan_item, bars=bars, equities=equities, effective_trials=eff_trials)
+            return runner.run_walk_forward(
+                WalkForwardRequest(plan_item=plan_item, bars=bars, equities=equities, effective_trials=eff_trials)
+            )
+        return runner.run_backtest(
+            BacktestRunRequest(
+                plan_item=plan_item,
+                inputs=BacktestBarInputs(bars=bars, equities=equities),
+                effective_trials=eff_trials,
+            )
+        )
 
     def run_stress_falsification(self, request: StressFalsificationToolRequest) -> StressFalsificationToolResult:
         """Execute `StressFalsifier` (`2x` friction, `+1 bar` delay, tail gap shock) on candidate."""
@@ -512,16 +543,28 @@ class NautilusMcpServer:
 
     @staticmethod
     def _invoke_stress_falsifier(falsifier: Any, payload: tuple[Any, ...]) -> StressFalsificationReport:
-        sym, strat_cfg, env, plan_item, bars, equities, eff_trials, cond_wins, exec_spec, edge_pct = payload
+        sym, _strat_cfg, _env, plan_item, bars, equities, eff_trials, cond_wins, _exec_spec, edge_pct = payload
+        bar_inputs = BacktestBarInputs(bars=list(bars), equities=list(equities) if equities is not None else None)
         if cond_wins:
             eff_plan = attach_verified_edge_override(plan_item, edge_pct)
-            return falsifier.run_conditional_swing_falsification(
-                symbol=sym, strategy_config=strat_cfg, risk_envelope=env, plan_item=eff_plan,
-                bars_by_symbol={sym: list(bars)}, bars=list(bars), equities=list(equities) if equities is not None else None,
-                conditional_event_windows=_normalize_event_windows(cond_wins),
-                execution_spec=exec_spec, daily_atr_14=env.daily_atr_14, effective_trials=int(eff_trials),
+            return falsifier.run_falsification(
+                StressFalsificationRequest(
+                    plan_item=eff_plan,
+                    inputs=bar_inputs,
+                    bars_by_symbol={sym: list(bars)},
+                    conditional_windows=_normalize_event_windows(cond_wins, sym),
+                    effective_trials=int(eff_trials),
+                    verified_alpha_expectancy_pct=edge_pct,
+                )
             )
-        return falsifier.run_falsification(plan_item, bars=bars, equities=equities, effective_trials=eff_trials, verified_alpha_expectancy_pct=edge_pct)
+        return falsifier.run_falsification(
+            StressFalsificationRequest(
+                plan_item=plan_item,
+                inputs=bar_inputs,
+                effective_trials=int(eff_trials),
+                verified_alpha_expectancy_pct=edge_pct,
+            )
+        )
 
     def _record_falsification_cache(self, fp: str, base_fp: str, env: PlanRiskEnvelope, report: StressFalsificationReport) -> str:
         with self._lock:
@@ -610,13 +653,13 @@ class NautilusMcpServer:
         with self._lock:
             self._cumulative_trials += max(1, int(increment))
             session_trials = self._cumulative_trials
-        runner_base = int(getattr(self._runner, "_effective_trials", 2) or 2)
+        runner_cfg = getattr(self._runner, "config", None)
+        runner_base = int(getattr(runner_cfg, "effective_trials", None) or getattr(self._runner, "_effective_trials", 2) or 2)
         if self._dsn:
-            resolved = TrialCountLedger(self._dsn).resolve_effective_trials(TrialCountQuery(session_trials=session_trials, explicit_trials=explicit_trials, runner_base_trials=runner_base))
-        else:
-            resolved = max(2, int(explicit_trials or 0), session_trials, runner_base)
-        self._runner._effective_trials = resolved
-        return resolved
+            return TrialCountLedger(self._dsn).resolve_effective_trials(
+                TrialCountQuery(session_trials=session_trials, explicit_trials=explicit_trials, runner_base_trials=runner_base)
+            )
+        return max(2, int(explicit_trials or 0), session_trials, runner_base)
 
     def _query_db_trial_count(self) -> int:
         return TrialCountLedger(self._dsn)._query_db_trial_floor(TrialCountQuery()) if self._dsn else 0

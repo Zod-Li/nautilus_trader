@@ -23,17 +23,17 @@ from nautilus_trader.quant.contracts.models import StrategyArchetypeId  # noqa: 
 from nautilus_trader.quant.contracts.models import TriggerPolicy  # noqa: F401
 from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_item  # noqa: F401
 from nautilus_trader.quant.contracts.models import compute_intraday_entry_valid_until  # noqa: F401
-from nautilus_trader.quant.contracts.models import (  # noqa: F401
-    default_limit_collar_atr_for_archetype,
+from nautilus_trader.quant.contracts.models import (
+    default_limit_collar_atr_for_archetype,  # noqa: F401
 )
 from nautilus_trader.quant.contracts.models import quantize_price_rule_612  # noqa: F401
 from nautilus_trader.quant.contracts.models import rule_612_tick_size  # noqa: F401
 from nautilus_trader.quant.contracts.regime_table import LIQ_BUCKET_MEDIAN_QUANTILE  # noqa: F401
-from nautilus_trader.quant.contracts.regime_table import (  # noqa: F401
-    MAX_LIMIT_COLLAR_MISSED_FILL_RATE,
+from nautilus_trader.quant.contracts.regime_table import (
+    MAX_LIMIT_COLLAR_MISSED_FILL_RATE,  # noqa: F401
 )
-from nautilus_trader.quant.contracts.regime_table import (  # noqa: F401
-    MIN_POOLED_REGIME_SAMPLE_TRADES,
+from nautilus_trader.quant.contracts.regime_table import (
+    MIN_POOLED_REGIME_SAMPLE_TRADES,  # noqa: F401
 )
 from nautilus_trader.quant.contracts.regime_table import VOL_BUCKET_LOWER_TERTILE  # noqa: F401
 from nautilus_trader.quant.contracts.regime_table import VOL_BUCKET_UPPER_TERTILE  # noqa: F401
@@ -48,12 +48,12 @@ from nautilus_trader.quant.contracts.regime_table import VolBucket  # noqa: F401
 from nautilus_trader.quant.contracts.regime_table import classify_3x2_regime_bucket  # noqa: F401
 from nautilus_trader.quant.contracts.regime_table import classify_liq_bucket  # noqa: F401
 from nautilus_trader.quant.contracts.regime_table import classify_vol_bucket  # noqa: F401
-from nautilus_trader.quant.contracts.regime_table import (  # noqa: F401
-    compute_composite_vol_quantile,
+from nautilus_trader.quant.contracts.regime_table import (
+    compute_composite_vol_quantile,  # noqa: F401
 )
 from nautilus_trader.quant.contracts.regime_table import records_differ_from_active  # noqa: F401
-from nautilus_trader.quant.contracts.regime_table import (  # noqa: F401
-    resolve_archetype_for_dominant_style,
+from nautilus_trader.quant.contracts.regime_table import (
+    resolve_archetype_for_dominant_style,  # noqa: F401
 )
 from nautilus_trader.quant.contracts.repository import PlanContractRepository  # noqa: F401
 
@@ -65,25 +65,21 @@ if TYPE_CHECKING:
     from nautilus_trader.model import BarType  # noqa: F401
     from nautilus_trader.model import Price  # noqa: F401
     from nautilus_trader.model import Quantity  # noqa: F401
+    from nautilus_trader.quant.backtest import *  # noqa: F403
     from nautilus_trader.quant.contracts.alpha_swing import *  # noqa: F403
     from nautilus_trader.quant.mcp.schemas import ALLOWED_MCP_TOOL_NAMES  # noqa: F401
     from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError  # noqa: F401
     from nautilus_trader.quant.mcp.schemas import McpSecurityViolationError  # noqa: F401
     from nautilus_trader.quant.mcp.schemas import assert_no_code_injection  # noqa: F401
-    from nautilus_trader.quant.mcp.server import build_datainfra_config_from_env  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import StressFalsifier  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import bar_step_ns  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import (  # noqa: F401
-        compute_per_period_deflated_sharpe_ratio,
-    )
-    from nautilus_trader.quant.nodes.backtest_runner import compute_rth_bar_close_ns  # noqa: F401
-    from nautilus_trader.quant.nodes.backtest_runner import sort_bars_deterministic  # noqa: F401
     from nautilus_trader.quant.nodes.live_node import resolve_trading_mode  # noqa: F401
     from nautilus_trader.quant.nodes.microstructure import (
         CausalMarketMicrostructureEstimator,  # noqa: F401
+    )
+    from nautilus_trader.quant.nodes.microstructure import (
+        InsufficientMicrostructureDataError,  # noqa: F401
+    )
+    from nautilus_trader.quant.nodes.microstructure import (
+        MicrostructureImpactEstimate,  # noqa: F401
     )
     from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig  # noqa: F401
     from nautilus_trader.quant.strategies.registry import get_archetype_descriptor  # noqa: F401
@@ -102,14 +98,41 @@ _LAZY_MODS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "query_authoritative_1d_holdout_edge_pg", "resolve_event_window_plan_item",
         "resolve_panel_context_overrides", "run_alpha_swing_panel_calibration", "summarize_cell_calibration_outcome",
     )),
-    ("nautilus_trader.quant.nodes.backtest_runner", (
-        "IsomorphicBacktestMetrics", "IsomorphicBacktestRunner", "StressFalsificationReport", "StressFalsifier",
-        "bar_step_ns", "compute_per_period_deflated_sharpe_ratio", "compute_rth_bar_close_ns", "sort_bars_deterministic",
+    ("nautilus_trader.quant.backtest.requests", (
+        "BacktestBarInputs", "BacktestConfigurationError", "BacktestFrictionOverrides",
+        "BacktestLatencyProfile", "BacktestProtectiveStopPolicy", "BacktestRunArtifacts",
+        "BacktestRunRequest", "BacktestRunnerConfig", "BrokerFeeProfileConfig",
+        "ConditionalEventWindow", "HistoricalDataLoadRequest", "IsomorphicBacktestMetrics",
+        "LatencyMode", "LoadedHistoricalBundle", "MultiCycleReanchorMode", "OrderSubmissionMode",
+        "StressExperimentResult", "StressFalsificationReport", "StressFalsificationRequest",
+        "StressFalsifierConfig", "TradeCycleRecord", "WalkForwardRequest", "WalkForwardSummary",
     )),
-    ("nautilus_trader.quant.nodes.microstructure", ("CausalMarketMicrostructureEstimator",)),
+    ("nautilus_trader.quant.backtest.bar_utils", (
+        "BARS_PER_TRADING_YEAR", "BacktestHeldSessionHydrator", "TIMEFRAME_STEP_NS",
+        "bar_step_ns", "compute_per_period_deflated_sharpe_ratio", "compute_rth_bar_close_ns",
+        "create_default_equity", "select_pareto_frontier", "sort_bars_deterministic",
+    )),
+    ("nautilus_trader.quant.backtest.reanchor_adapter", (
+        "BacktestMultiCycleReanchorAdapter", "build_backtest_plan_gate",
+    )),
+    ("nautilus_trader.quant.backtest.telemetry_bridge", ("BacktestTelemetryWiring",)),
+    ("nautilus_trader.quant.backtest.metrics", (
+        "BacktestMetricsExtractor", "EquityCurveBuilder", "MetricsExtractionContext",
+    )),
+    ("nautilus_trader.quant.backtest.runner", (
+        "IsomorphicBacktestRunner", "build_datainfra_config_from_env",
+    )),
+    ("nautilus_trader.quant.backtest.gap_shock", (
+        "LimitCollarMissedFillEvaluator", "TailAdverseGapInjector",
+    )),
+    ("nautilus_trader.quant.backtest.conditional_swing", ("ConditionalSwingWindowEvaluator",)),
+    ("nautilus_trader.quant.backtest.stress_falsifier", ("StressFalsifier",)),
+    (
+        "nautilus_trader.quant.nodes.microstructure",
+        ("CausalMarketMicrostructureEstimator", "InsufficientMicrostructureDataError", "MicrostructureImpactEstimate"),
+    ),
     ("nautilus_trader.model", ("Bar", "BarType", "Price", "Quantity")),
     ("nautilus_trader.adapters.datainfra", ("DataInfraCatalog", "DataInfraConfig")),
-    ("nautilus_trader.quant.mcp.server", ("build_datainfra_config_from_env",)),
     ("nautilus_trader.quant.mcp.schemas", ("ALLOWED_MCP_TOOL_NAMES", "McpPlanLockRejectedError", "McpSecurityViolationError", "assert_no_code_injection")),
     ("nautilus_trader.quant.strategies.registry", ("get_archetype_descriptor",)),
     ("nautilus_trader.quant.strategies.base", ("BaseArchetypeStrategyConfig",)),
@@ -131,11 +154,13 @@ _DIRECT_EXPORTS: tuple[str, ...] = (
 )
 __all__ = sorted([*_DIRECT_EXPORTS, *_LAZY_SEAM_EXPORTS.keys()])
 
+
 def __getattr__(name: str) -> object:
     spec = _LAZY_SEAM_EXPORTS.get(name)
     if spec is not None:
         return getattr(import_module(spec[0]), spec[1])
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def __dir__() -> list[str]:
     return list(__all__)
