@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 use crate::{
     common::enums::parse_alpaca_order_status,
     error::{AlpacaError, AlpacaResult},
+    fees::{AlpacaRegFeeSchedule, IncrementalFillFeeInput},
     http::models::{
         AlpacaAccountResponse, AlpacaAssetResponse, AlpacaOrderResponse, AlpacaPositionResponse,
     },
@@ -309,6 +310,36 @@ pub fn parse_position_status_report(
     ))
 }
 
+fn populate_order_status_optional_fields(
+    report: &mut OrderStatusReport,
+    order: &AlpacaOrderResponse,
+) -> AlpacaResult<()> {
+    if let Some(limit_px) = order.limit_price {
+        report.price = Some(decimal_to_price(limit_px, DEFAULT_EQUITY_PRICE_PRECISION)?);
+    }
+    if let Some(stop_px) = order.stop_price {
+        report.trigger_price = Some(decimal_to_price(stop_px, DEFAULT_EQUITY_PRICE_PRECISION)?);
+        report.trigger_type = Some(TriggerType::Default);
+    }
+    report.avg_px = order.filled_avg_price;
+    if let Some(order_class) = order.order_class {
+        report.contingency_type = order_class.to_contingency_type();
+    }
+    if let Some(legs) = &order.legs && !legs.is_empty() {
+        let linked_ids: Vec<ClientOrderId> = legs
+            .iter()
+            .filter_map(|leg| (!leg.client_order_id.trim().is_empty()).then(|| ClientOrderId::new_checked(leg.client_order_id.trim()).ok()).flatten())
+            .collect();
+        if !linked_ids.is_empty() {
+            report.linked_order_ids = Some(linked_ids);
+        }
+        if let Ok(list_id) = OrderListId::new_checked(format!("OL-{}", order.id.trim())) {
+            report.order_list_id = Some(list_id);
+        }
+    }
+    Ok(())
+}
+
 /// Converts an [`AlpacaOrderResponse`] into a Nautilus [`OrderStatusReport`].
 ///
 /// # Errors
@@ -323,38 +354,17 @@ pub fn parse_order_status_report(
     let instrument_id = parse_instrument_id(&order.symbol, venue_str)?;
     let venue_order_id = VenueOrderId::new_checked(order.id.trim())
         .map_err(|e| AlpacaError::Parse(format!("invalid VenueOrderId '{}': {e}", order.id)))?;
-
     let client_order_id = if order.client_order_id.trim().is_empty() {
         None
     } else {
-        Some(
-            ClientOrderId::new_checked(order.client_order_id.trim()).map_err(|e| {
-                AlpacaError::Parse(format!(
-                    "invalid ClientOrderId '{}': {e}",
-                    order.client_order_id
-                ))
-            })?,
-        )
+        Some(ClientOrderId::new_checked(order.client_order_id.trim()).map_err(|e| {
+            AlpacaError::Parse(format!("invalid ClientOrderId '{}': {e}", order.client_order_id))
+        })?)
     };
-
-    let order_side = OrderSide::from(order.side);
-    let order_type = OrderType::from(order.order_type);
-    let time_in_force = TimeInForce::from(order.time_in_force);
-    let order_status = parse_alpaca_order_status(&order.status)?;
-
-    let qty_dec = order.qty.unwrap_or(order.filled_qty);
-    let quantity = decimal_to_quantity(qty_dec, DEFAULT_EQUITY_SIZE_PRECISION)?;
+    let quantity = decimal_to_quantity(order.qty.unwrap_or(order.filled_qty), DEFAULT_EQUITY_SIZE_PRECISION)?;
     let filled_qty = decimal_to_quantity(order.filled_qty, DEFAULT_EQUITY_SIZE_PRECISION)?;
-
-    let ts_accepted = order
-        .submitted_at
-        .as_deref()
-        .unwrap_or(&order.created_at);
-    let ts_accepted_ns = parse_rfc3339_to_unix_nanos(ts_accepted)?;
-
-    let ts_last_str = order
-        .filled_at
-        .as_deref()
+    let ts_accepted_ns = parse_rfc3339_to_unix_nanos(order.submitted_at.as_deref().unwrap_or(&order.created_at))?;
+    let ts_last_str = order.filled_at.as_deref()
         .or(order.canceled_at.as_deref())
         .or(order.expired_at.as_deref())
         .or(order.failed_at.as_deref())
@@ -364,58 +374,12 @@ pub fn parse_order_status_report(
     let ts_last_ns = parse_rfc3339_to_unix_nanos(ts_last_str)?;
 
     let mut report = OrderStatusReport::new(
-        account_id,
-        instrument_id,
-        client_order_id,
-        venue_order_id,
-        Some(order_side),
-        order_type,
-        time_in_force,
-        order_status,
-        quantity,
-        filled_qty,
-        ts_accepted_ns,
-        ts_last_ns,
-        ts_init,
-        Some(UUID4::new()),
+        account_id, instrument_id, client_order_id, venue_order_id,
+        Some(OrderSide::from(order.side)), OrderType::from(order.order_type),
+        TimeInForce::from(order.time_in_force), parse_alpaca_order_status(&order.status)?,
+        quantity, filled_qty, ts_accepted_ns, ts_last_ns, ts_init, Some(UUID4::new()),
     );
-
-    if let Some(limit_px) = order.limit_price {
-        report.price = Some(decimal_to_price(limit_px, DEFAULT_EQUITY_PRICE_PRECISION)?);
-    }
-
-    if let Some(stop_px) = order.stop_price {
-        report.trigger_price = Some(decimal_to_price(stop_px, DEFAULT_EQUITY_PRICE_PRECISION)?);
-        report.trigger_type = Some(TriggerType::Default);
-    }
-
-    if let Some(avg_px) = order.filled_avg_price {
-        report.avg_px = Some(avg_px);
-    }
-
-    if let Some(order_class) = order.order_class {
-        report.contingency_type = order_class.to_contingency_type();
-    }
-
-    if let Some(legs) = &order.legs
-        && !legs.is_empty()
-    {
-        let mut linked_ids = Vec::with_capacity(legs.len());
-        for leg in legs {
-            if !leg.client_order_id.trim().is_empty()
-                && let Ok(cid) = ClientOrderId::new_checked(leg.client_order_id.trim())
-            {
-                linked_ids.push(cid);
-            }
-        }
-        if !linked_ids.is_empty() {
-            report.linked_order_ids = Some(linked_ids);
-        }
-        if let Ok(list_id) = OrderListId::new_checked(format!("OL-{}", order.id.trim())) {
-            report.order_list_id = Some(list_id);
-        }
-    }
-
+    populate_order_status_optional_fields(&mut report, order)?;
     Ok(report)
 }
 
@@ -445,6 +409,27 @@ pub fn build_fill_report(
         None,
         None,
     )
+}
+
+fn compute_rest_fill_commission(
+    order: &AlpacaOrderResponse,
+    fill_qty_dec: Decimal,
+    fill_px_dec: Decimal,
+    avg_px_dec: Decimal,
+) -> AlpacaResult<Money> {
+    let prior_cum_qty = (order.filled_qty - fill_qty_dec).max(Decimal::ZERO);
+    let prior_cum_notional = if prior_cum_qty > Decimal::ZERO {
+        (order.filled_qty * avg_px_dec - fill_qty_dec * fill_px_dec).max(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    };
+    AlpacaRegFeeSchedule::default().compute_fill_money(IncrementalFillFeeInput {
+        side: OrderSide::from(order.side),
+        fill_qty: fill_qty_dec,
+        fill_px: fill_px_dec,
+        prior_cum_qty,
+        prior_cum_notional,
+    })
 }
 
 /// Builds a [`FillReport`] from an [`AlpacaOrderResponse`] with an explicit fill slice quantity,
@@ -497,8 +482,8 @@ pub fn build_fill_report_with_qty(
         Some(px) => px,
         None => decimal_to_price(avg_px_dec, price_precision)?,
     };
-    let commission = Money::from_decimal(Decimal::ZERO, Currency::USD())
-        .map_err(|e| AlpacaError::Parse(format!("invalid commission Money: {e}")))?;
+    let commission =
+        compute_rest_fill_commission(order, fill_qty_dec, last_px.as_decimal(), avg_px_dec)?;
     let trade_id = match trade_id_override {
         Some(tid) => tid,
         None => derive_deterministic_fill_trade_id(order.id.trim(), order.filled_qty, false)?,
@@ -542,6 +527,45 @@ pub fn parse_equity_instrument(
     parse_equity_instrument_with_ref_price(asset, venue_str, ts_init, None)
 }
 
+fn validate_tradable_us_equity(asset: &AlpacaAssetResponse) -> AlpacaResult<()> {
+    if !asset.asset_class.trim().eq_ignore_ascii_case("us_equity") {
+        return Err(AlpacaError::Parse(format!("unsupported asset class '{}' for {}", asset.asset_class, asset.symbol)));
+    }
+    if !asset.status.trim().eq_ignore_ascii_case("active") {
+        return Err(AlpacaError::Parse(format!("asset {} is not active (status='{}')", asset.symbol, asset.status)));
+    }
+    if !asset.tradable {
+        return Err(AlpacaError::Parse(format!("asset {} is not tradable", asset.symbol)));
+    }
+    Ok(())
+}
+
+fn resolve_equity_tick_spec(asset: &AlpacaAssetResponse, ref_price: Option<Decimal>) -> AlpacaResult<(u8, Price)> {
+    if let Some(px) = ref_price {
+        if px <= Decimal::ZERO {
+            return Err(AlpacaError::Parse(format!("reference price for {} must be > 0, got {px}", asset.symbol)));
+        }
+        let (prec, inc_dec) = if px < Decimal::ONE { (4_u8, Decimal::new(1, 4)) } else { (DEFAULT_EQUITY_PRICE_PRECISION, Decimal::new(1, 2)) };
+        let inc_px = Price::from_decimal_dp(inc_dec, prec)
+            .map_err(|e| AlpacaError::Parse(format!("invalid Rule 612 price_increment: {e}")))?;
+        return Ok((prec, inc_px));
+    }
+    match asset.price_increment {
+        Some(raw_inc) if raw_inc > Decimal::ZERO => {
+            let inc = raw_inc.normalize();
+            let prec = u8::try_from(inc.scale()).unwrap_or(DEFAULT_EQUITY_PRICE_PRECISION).clamp(1, 9);
+            let px = Price::from_decimal_dp(inc, prec).map_err(|e| AlpacaError::Parse(format!("invalid price_increment: {e}")))?;
+            Ok((prec, px))
+        }
+        _ => {
+            let inc = Decimal::new(1, u32::from(DEFAULT_EQUITY_PRICE_PRECISION));
+            let px = Price::from_decimal_dp(inc, DEFAULT_EQUITY_PRICE_PRECISION)
+                .map_err(|e| AlpacaError::Parse(format!("invalid default price_increment: {e}")))?;
+            Ok((DEFAULT_EQUITY_PRICE_PRECISION, px))
+        }
+    }
+}
+
 /// Converts an [`AlpacaAssetResponse`] into a Nautilus [`InstrumentAny::Equity`] using an
 /// optional reference price to enforce Reg NMS Rule 612 tick increments (`$0.0001` below `$1.00`,
 /// `$0.01` at or above `$1.00`), whole-share `lot_size = 1` / `size_precision = 0`, and
@@ -557,77 +581,18 @@ pub fn parse_equity_instrument_with_ref_price(
     ts_init: UnixNanos,
     ref_price: Option<Decimal>,
 ) -> AlpacaResult<InstrumentAny> {
-    if !asset.asset_class.trim().eq_ignore_ascii_case("us_equity") {
-        return Err(AlpacaError::Parse(format!(
-            "unsupported asset class '{}' for {}",
-            asset.asset_class, asset.symbol
-        )));
-    }
-    if !asset.status.trim().eq_ignore_ascii_case("active") {
-        return Err(AlpacaError::Parse(format!(
-            "asset {} is not active (status='{}')",
-            asset.symbol, asset.status
-        )));
-    }
-    if !asset.tradable {
-        return Err(AlpacaError::Parse(format!(
-            "asset {} is not tradable",
-            asset.symbol
-        )));
-    }
-
+    validate_tradable_us_equity(asset)?;
     let instrument_id = parse_instrument_id(&asset.symbol, venue_str)?;
-    let currency = Currency::USD();
-
-    let (price_precision, price_increment) = if let Some(px) = ref_price {
-        if px <= Decimal::ZERO {
-            return Err(AlpacaError::Parse(format!(
-                "reference price for {} must be > 0, got {px}",
-                asset.symbol
-            )));
-        }
-        let (prec, inc_dec) = if px < Decimal::ONE {
-            (4_u8, Decimal::new(1, 4))
-        } else {
-            (DEFAULT_EQUITY_PRICE_PRECISION, Decimal::new(1, 2))
-        };
-        let inc_px = Price::from_decimal_dp(inc_dec, prec)
-            .map_err(|e| AlpacaError::Parse(format!("invalid Rule 612 price_increment: {e}")))?;
-        (prec, inc_px)
-    } else {
-        match asset.price_increment {
-            Some(raw_inc) if raw_inc > Decimal::ZERO => {
-                let inc = raw_inc.normalize();
-                let prec = u8::try_from(inc.scale())
-                    .unwrap_or(DEFAULT_EQUITY_PRICE_PRECISION)
-                    .clamp(1, 9);
-                let px = Price::from_decimal_dp(inc, prec)
-                    .map_err(|e| AlpacaError::Parse(format!("invalid price_increment: {e}")))?;
-                (prec, px)
-            }
-            _ => {
-                let inc = Decimal::new(1, u32::from(DEFAULT_EQUITY_PRICE_PRECISION));
-                let px = Price::from_decimal_dp(inc, DEFAULT_EQUITY_PRICE_PRECISION).map_err(
-                    |e| AlpacaError::Parse(format!("invalid default price_increment: {e}")),
-                )?;
-                (DEFAULT_EQUITY_PRICE_PRECISION, px)
-            }
-        }
-    };
-
-    let min_qty_dec = asset
-        .min_order_size
-        .filter(|d| *d > Decimal::ZERO)
-        .map_or(Decimal::ONE, |d| d.ceil().max(Decimal::ONE));
+    let (price_precision, price_increment) = resolve_equity_tick_spec(asset, ref_price)?;
+    let min_qty_dec = asset.min_order_size.filter(|d| *d > Decimal::ZERO).map_or(Decimal::ONE, |d| d.ceil().max(Decimal::ONE));
     let min_quantity = Quantity::from_decimal_dp(min_qty_dec, DEFAULT_EQUITY_SIZE_PRECISION)
         .map_err(|e| AlpacaError::Parse(format!("invalid min_quantity: {e}")))?;
     let lot_size = Quantity::from_decimal_dp(Decimal::ONE, DEFAULT_EQUITY_SIZE_PRECISION)
         .map_err(|e| AlpacaError::Parse(format!("invalid lot_size: {e}")))?;
-
     let equity = Equity::builder()
         .instrument_id(instrument_id)
         .raw_symbol(instrument_id.symbol)
-        .currency(currency)
+        .currency(Currency::USD())
         .price_precision(price_precision)
         .price_increment(price_increment)
         .lot_size(lot_size)
@@ -636,6 +601,5 @@ pub fn parse_equity_instrument_with_ref_price(
         .ts_init(ts_init)
         .build()
         .map_err(|e| AlpacaError::Parse(format!("Equity build failed: {e}")))?;
-
     Ok(InstrumentAny::Equity(equity))
 }

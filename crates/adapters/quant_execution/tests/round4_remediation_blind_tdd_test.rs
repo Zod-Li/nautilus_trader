@@ -27,8 +27,8 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 use nautilus_quant_execution::{
-    RustPlanGateEngine, RustPlanGateOrderRequest, RustPlanItemEnvelope,
-    models::RustStopFloorPolicy,
+    RustOrderIntentMode, RustPlanGateEngine, RustPlanGateOrderRequest, RustPlanItemEnvelope,
+    models::{EntryModifyRequest, ModifyMarketContext, ModifyOrderDeltas, RustStopFloorPolicy},
 };
 use nautilus_risk::PreTradeRiskGate;
 use rust_decimal::Decimal;
@@ -93,6 +93,32 @@ fn make_item(
     }
 }
 
+fn make_modify_req(
+    symbol: &str,
+    new_qty: Option<Decimal>,
+    current_qty: Decimal,
+    current_limit_price: Option<Decimal>,
+    stop_loss_price: Option<Decimal>,
+) -> EntryModifyRequest {
+    EntryModifyRequest {
+        symbol: symbol.to_string(),
+        deltas: ModifyOrderDeltas {
+            new_qty,
+            current_qty,
+            new_limit_price: None,
+            current_limit_price,
+            new_trigger_price: None,
+        },
+        market_ctx: ModifyMarketContext {
+            stop_loss_price,
+            reference_price: None,
+            atr: None,
+            evaluation_ts_ns: TS_NOW as i64,
+            evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
+        },
+    }
+}
+
 #[test]
 fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_or_qty_modified() {
     let engine = RustPlanGateEngine::new(false, String::new());
@@ -111,19 +137,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     // 1a. LONG stop <= 0 -> INVALID_STOP_LOSS_PRICE
     for bad_stop in [dec!(0), dec!(-5.00)] {
         let err = engine
-            .validate_entry_modify(
+            .validate_entry_modify(&make_modify_req(
                 "AAPL",
                 None,
                 dec!(10),
-                None,
                 Some(dec!(100.00)),
-                None,
                 Some(bad_stop),
-                None,
-                None,
-                TS_NOW as i64,
-                "2026-10-22T14:30:00Z",
-            )
+            ))
             .expect_err("zero/negative stop must fail");
         assert!(err.contains("INVALID_STOP_LOSS_PRICE"), "got: {err}");
     }
@@ -131,38 +151,26 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     // 1b. LONG stop >= entry_ref -> INVALID_STOP_LOSS_PRICE
     for bad_long_stop in [dec!(100.00), dec!(102.00)] {
         let err = engine
-            .validate_entry_modify(
+            .validate_entry_modify(&make_modify_req(
                 "AAPL",
                 None,
                 dec!(10),
-                None,
                 Some(dec!(100.00)),
-                None,
                 Some(bad_long_stop),
-                None,
-                None,
-                TS_NOW as i64,
-                "2026-10-22T14:30:00Z",
-            )
+            ))
             .expect_err("LONG stop >= entry_ref must fail");
         assert!(err.contains("INVALID_STOP_LOSS_PRICE"), "got: {err}");
     }
 
     // 1c. LONG stop < effective_stop_floor (90.00) -> STOP_LOSS_FLOOR_VIOLATION
     let err_floor = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "AAPL",
             None,
             dec!(10),
-            None,
             Some(dec!(100.00)),
-            None,
             Some(dec!(89.50)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("LONG stop below initial_stop_price must fail");
     assert!(
         err_floor.contains("STOP_LOSS_FLOOR_VIOLATION"),
@@ -173,38 +181,26 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     //     validate_entry_modify enforces StrictPlanInitialStop (90.00), so stop=79.00 (< 90.00)
     //     at current_limit_price=88.00 is rejected with STOP_LOSS_FLOOR_VIOLATION.
     let err_gap_floor = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "AAPL",
             None,
             dec!(10),
-            None,
             Some(dec!(88.00)),
-            None,
             Some(dec!(77.50)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("LONG gap-down stop below initial_stop_price must fail under StrictPlanInitialStop");
     assert!(
         err_gap_floor.contains("STOP_LOSS_FLOOR_VIOLATION"),
         "got: {err_gap_floor}"
     );
     let err_gap_strict = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "AAPL",
             None,
             dec!(10),
-            None,
             Some(dec!(88.00)),
-            None,
             Some(dec!(79.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("validate_entry_modify enforces StrictPlanInitialStop (79.00 < 90.00)");
     assert!(
         err_gap_strict.contains("STOP_LOSS_FLOOR_VIOLATION"),
@@ -212,19 +208,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     );
     assert!(
         engine
-            .validate_entry_modify(
+            .validate_entry_modify(&make_modify_req(
                 "AAPL",
                 None,
                 dec!(10),
-                None,
                 Some(dec!(98.00)),
-                None,
                 Some(dec!(91.00)),
-                None,
-                None,
-                TS_NOW as i64,
-                "2026-10-22T14:30:00Z",
-            )
+            ))
             .is_ok()
     );
 
@@ -245,14 +235,12 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
         order_side: "BUY".to_string(),
         order_type: "LIMIT".to_string(),
         quantity: dec!(5),
-        is_reduce_only: false,
+        intent_mode: RustOrderIntentMode::EntryCollarMarket,
         evaluation_ts_ns: TS_NOW as i64,
         evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
         limit_price: Some(dec!(88.00)),
         reference_price: Some(dec!(88.00)),
         atr: Some(dec!(2.00)),
-        collar_market_order: true,
-        is_exit_intent: false,
         cache_open_entry_qty: dec!(0),
         cache_filled_entry_qty: dec!(0),
         stop_loss_price: Some(dec!(77.50)),
@@ -278,19 +266,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
 
     // 1e. SHORT stop <= 0 / stop <= entry_ref / stop > effective_stop_ceiling
     let err_short_dir = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "TSLA",
             None,
             dec!(10),
-            None,
             Some(dec!(100.00)),
-            None,
             Some(dec!(99.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("SHORT stop <= entry_ref must fail");
     assert!(
         err_short_dir.contains("INVALID_STOP_LOSS_PRICE"),
@@ -298,19 +280,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     );
 
     let err_short_ceil = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "TSLA",
             None,
             dec!(10),
-            None,
             Some(dec!(100.00)),
-            None,
             Some(dec!(111.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("SHORT stop > effective_stop_ceiling must fail");
     assert!(
         err_short_ceil.contains("STOP_LOSS_FLOOR_VIOLATION"),
@@ -320,38 +296,26 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     // SHORT gap-up branch: validate_entry_modify enforces StrictPlanInitialStop (110.00),
     // while CollarTranslatedDistance translates ceiling = 112 + 10 = 122 on evaluate_and_reserve.
     let err_short_gap_ceil = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "TSLA",
             None,
             dec!(10),
-            None,
             Some(dec!(112.00)),
-            None,
             Some(dec!(123.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("SHORT gap-up stop above initial_stop_price must fail under StrictPlanInitialStop");
     assert!(
         err_short_gap_ceil.contains("STOP_LOSS_FLOOR_VIOLATION"),
         "got: {err_short_gap_ceil}"
     );
     let err_short_gap_strict = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "TSLA",
             None,
             dec!(10),
-            None,
             Some(dec!(112.00)),
-            None,
             Some(dec!(120.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("validate_entry_modify enforces StrictPlanInitialStop (120.00 > 110.00)");
     assert!(
         err_short_gap_strict.contains("STOP_LOSS_FLOOR_VIOLATION"),
@@ -359,19 +323,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     );
     assert!(
         engine
-            .validate_entry_modify(
+            .validate_entry_modify(&make_modify_req(
                 "TSLA",
                 None,
                 dec!(10),
-                None,
                 Some(dec!(102.00)),
-                None,
                 Some(dec!(109.00)),
-                None,
-                None,
-                TS_NOW as i64,
-                "2026-10-22T14:30:00Z",
-            )
+            ))
             .is_ok()
     );
 
@@ -388,14 +346,12 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
         order_side: "SELL".to_string(),
         order_type: "LIMIT".to_string(),
         quantity: dec!(5),
-        is_reduce_only: false,
+        intent_mode: RustOrderIntentMode::EntryCollarMarket,
         evaluation_ts_ns: TS_NOW as i64,
         evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
         limit_price: Some(dec!(112.00)),
         reference_price: Some(dec!(112.00)),
         atr: Some(dec!(2.00)),
-        collar_market_order: true,
-        is_exit_intent: false,
         cache_open_entry_qty: dec!(0),
         cache_filled_entry_qty: dec!(0),
         stop_loss_price: Some(dec!(123.00)),
@@ -422,19 +378,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     // 2) Modifying ONLY `new_qty` (new_limit_price=None, new_trigger_price=None)
     //    must STILL validate stop_loss_price & risk budget!
     let err_qty_only_floor = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "AAPL",
             Some(dec!(8)),
             dec!(10),
-            None,
             Some(dec!(100.00)),
-            None,
             Some(dec!(85.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("qty-only modify with stop below floor must fail");
     assert!(
         err_qty_only_floor.contains("STOP_LOSS_FLOOR_VIOLATION"),
@@ -442,19 +392,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     );
 
     let err_qty_only_dir = engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "AAPL",
             Some(dec!(8)),
             dec!(10),
-            None,
             Some(dec!(100.00)),
-            None,
             Some(dec!(101.00)),
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("qty-only modify with LONG stop >= entry_ref must fail");
     assert!(
         err_qty_only_dir.contains("INVALID_STOP_LOSS_PRICE"),
@@ -468,19 +412,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
         false,
     );
     let err_qty_budget = tight_budget_engine
-        .validate_entry_modify(
+        .validate_entry_modify(&make_modify_req(
             "NVDA",
             Some(dec!(8)),
             dec!(10),
-            None,
             Some(dec!(100.00)),
             None,
-            None,
-            None,
-            None,
-            TS_NOW as i64,
-            "2026-10-22T14:30:00Z",
-        )
+        ))
         .expect_err("qty-only modify exceeding risk budget must fail");
     assert!(
         err_qty_budget.contains("RISK_BUDGET_EXCEEDED"),
@@ -488,19 +426,13 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
     );
     assert!(
         tight_budget_engine
-            .validate_entry_modify(
+            .validate_entry_modify(&make_modify_req(
                 "NVDA",
                 Some(dec!(5)),
                 dec!(10),
-                None,
                 Some(dec!(100.00)),
                 None,
-                None,
-                None,
-                None,
-                TS_NOW as i64,
-                "2026-10-22T14:30:00Z",
-            )
+            ))
             .is_ok()
     );
 }
@@ -627,4 +559,80 @@ fn test_round4_d5_p1_9_pretrade_risk_gate_qty_only_modify_command_enforces_stop_
         .check_command(&mod_cmd, &cache, UnixNanos::from(TS_NOW))
         .expect_err("qty-only ModifyOrder with violating stop_loss_price must be denied");
     assert!(err.contains("STOP_LOSS_FLOOR_VIOLATION"), "got: {err}");
+}
+
+#[test]
+fn test_w2_10_rust_order_intent_mode_bijection_and_contradiction_fail_closed() {
+    let valid_cases = [
+        (
+            (false, false, false),
+            RustOrderIntentMode::EntryExplicitLimit,
+            "ENTRY_EXPLICIT_LIMIT",
+            (false, false, false, false),
+        ),
+        (
+            (false, false, true),
+            RustOrderIntentMode::EntryCollarMarket,
+            "ENTRY_COLLAR_MARKET",
+            (false, true, false, false),
+        ),
+        (
+            (false, true, false),
+            RustOrderIntentMode::ExitIntent,
+            "EXIT_INTENT",
+            (true, false, false, true),
+        ),
+        (
+            (true, false, false),
+            RustOrderIntentMode::ReduceOnlyOrder,
+            "REDUCE_ONLY_ORDER",
+            (true, false, true, false),
+        ),
+        (
+            (true, true, false),
+            RustOrderIntentMode::ReduceOnlyExit,
+            "REDUCE_ONLY_EXIT",
+            (true, false, true, true),
+        ),
+    ];
+
+    for (
+        (is_reduce_only, is_exit_intent, collar_market_order),
+        expected_mode,
+        expected_wire,
+        (exp_exit_or_reduce, exp_collar, exp_reduce, exp_exit),
+    ) in valid_cases
+    {
+        let mode =
+            RustOrderIntentMode::from_flags(is_reduce_only, is_exit_intent, collar_market_order)
+                .expect("valid flag combination must map cleanly");
+        assert_eq!(mode, expected_mode);
+        assert_eq!(mode.as_str(), expected_wire);
+        assert_eq!(RustOrderIntentMode::parse_str(expected_wire), Ok(expected_mode));
+        assert_eq!(mode.is_exit_or_reduce_only(), exp_exit_or_reduce);
+        assert_eq!(mode.allows_collar_market_entry(), exp_collar);
+        assert_eq!(mode.is_reduce_only(), exp_reduce);
+        assert_eq!(mode.is_exit_intent(), exp_exit);
+    }
+
+    // Contradictory intent flags (`collar_market_order == true` with reduce-only or exit intent)
+    for (is_reduce_only, is_exit_intent, collar_market_order) in [
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        assert!(
+            RustOrderIntentMode::from_flags(is_reduce_only, is_exit_intent, collar_market_order)
+                .is_err(),
+            "contradictory flags ({is_reduce_only}, {is_exit_intent}, {collar_market_order}) must fail closed"
+        );
+    }
+
+    // Unknown string wire values must fail closed
+    for bad_raw in ["", "INVALID", "entry_explicit_limit", "COLLAR_MARKET"] {
+        assert!(
+            RustOrderIntentMode::parse_str(bad_raw).is_err(),
+            "unknown intent mode {bad_raw:?} must fail closed"
+        );
+    }
 }

@@ -29,17 +29,20 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod arrow_decoder;
+pub mod builder;
 pub mod calendar;
 pub mod calendar_refresh;
 pub mod catalog;
 pub mod clickhouse;
 pub mod config;
+pub mod consumer;
 pub mod data;
 pub mod error;
 pub mod factories;
 pub mod instrument;
 pub mod kafka;
 pub mod mapping;
+pub mod rollup;
 pub mod stream;
 
 #[cfg(feature = "python")]
@@ -50,6 +53,7 @@ pub use arrow_decoder::{
     decode_bars_batches, decode_bars_parquet, decode_parquet_bytes, decode_quotes_arrow_stream,
     decode_quotes_batches, decode_statuses_arrow_stream, decode_statuses_batches,
 };
+pub use builder::DataInfraClientBuilder;
 pub use calendar::{
     CALENDAR_SESSION_STATUS_PATH, CalendarSessionGate, CalendarSessionStatus, CalendarTransport,
     DEFAULT_CALENDAR_MARKET, HttpCalendarTransport,
@@ -62,18 +66,23 @@ pub use clickhouse::{
     build_v_quant_bars_query,
 };
 pub use config::DataInfraConfig;
-pub use data::{DATAINFRA, DataInfraDataClient};
+pub use consumer::{
+    ConsumerLoopContext, ConsumerRunnerState, JitteredReconnectBackoff, SubscriptionRegistry,
+    TracingStreamLifecycleListener,
+};
+pub use data::{DATAINFRA, DataInfraDataClient, WarmupCompleteness};
 pub use error::{DataInfraError, DataInfraResult};
 pub use factories::{DataInfraDataClientConfig, DataInfraDataClientFactory};
 pub use instrument::DataInfraEquityMetadata;
-pub use mapping::{
-    DataInfraTimeframe, bar_type_step_ns, from_bar_type, from_instrument_id,
-    parse_datainfra_bar_type, timeframe_step_ns, to_bar_type, to_instrument_id,
-};
 pub use kafka::{
     CanonicalWireFrame, DEFAULT_SIP_KAFKA_TOPICS, KafkaBrokerEnvelope, KafkaEnvelopePayload,
     KafkaPayloadFrame, KafkaPayloadSource, TcpKafkaPayloadSource,
 };
+pub use mapping::{
+    DataInfraTimeframe, bar_type_step_ns, from_bar_type, from_instrument_id,
+    parse_datainfra_bar_type, timeframe_step_ns, to_bar_type, to_instrument_id,
+};
+pub use rollup::{LiveBarRollupBucket, RollupBarSpec};
 pub use stream::{
     BarStreamVersionTracker, CanonicalBarWire, CanonicalQuoteWire, CanonicalStreamDecoder,
     CanonicalTradingStatusWire, DEFAULT_DECODER_PRICE_PRECISION, DEFAULT_DECODER_SIZE_PRECISION,

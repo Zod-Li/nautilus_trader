@@ -17,24 +17,13 @@
 //! subscriptions (`Bar`, `QuoteTick`, `InstrumentStatus`), `CalendarSessionGate` RTH
 //! session validation, and ClickHouse historical `RequestBars` / `RequestInstrument` backfill.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
-    live::{
-        runner::try_get_data_event_sender,
-        runtime::get_runtime,
-        sender::EventSender,
-    },
+    live::{runtime::get_runtime, sender::EventSender},
     messages::{
         DataEvent, DataResponse,
         data::{
@@ -46,41 +35,25 @@ use nautilus_common::{
         },
     },
 };
-use nautilus_core::{
-    datetime::datetime_to_unix_nanos,
-    nanos::UnixNanos,
-    time::{AtomicTime, get_atomic_clock_realtime},
-};
-use nautilus_model::{
-    data::{Bar, BarType, Data},
-    identifiers::{ClientId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
-};
-use parking_lot::{Mutex, RwLock};
-use tokio::{sync::watch, task::JoinHandle};
+use nautilus_core::{datetime::datetime_to_unix_nanos, nanos::UnixNanos, time::{AtomicTime, get_atomic_clock_realtime}};
+use nautilus_model::{data::{Bar, BarType}, identifiers::{ClientId, InstrumentId, Venue}, instruments::{Instrument, InstrumentAny}};
+use parking_lot::RwLock;
 
 use crate::{
-    arrow_decoder::{PriceAdjustmentMode, f64_to_price, f64_to_quantity},
-    calendar::CalendarSessionGate,
-    calendar_refresh::CalendarRefreshDispatcher,
+    arrow_decoder::PriceAdjustmentMode, builder::DataInfraClientBuilder,
+    calendar::CalendarSessionGate, calendar_refresh::CalendarRefreshDispatcher,
     catalog::block_on_catalog_future,
-    clickhouse::{
-        BarsQueryRequest, ClickHouseArrowTransport, HttpClickHouseArrowTransport,
-        QuotesQueryRequest,
-    },
+    clickhouse::{BarsQueryRequest, ClickHouseArrowTransport, QuotesQueryRequest},
     config::DataInfraConfig,
-    error::{DataInfraError, DataInfraResult},
-    instrument::DataInfraEquityMetadata,
-    kafka::{KafkaPayloadSource, TcpKafkaPayloadSource},
-    mapping::{
-        DataInfraTimeframe, compute_rth_bar_open_ns, compute_rth_bar_open_ns_with_bounds,
-        from_bar_type, from_instrument_id, timeframe_step_ns,
+    consumer::{
+        ConsumerLoopContext, ConsumerRunnerState, ConsumerTaskHandle, StreamDispatchTarget,
+        SubscriptionRegistry, dispatch_stream_event, send_event_via_shared_sender,
     },
-    stream::{
-        CanonicalStreamDecoder, DEFAULT_DECODER_PRICE_PRECISION, DEFAULT_DECODER_SIZE_PRECISION,
-        DEFAULT_VERSION_TRACKER_CAPACITY, DataInfraStreamEvent, FaultEscalatingStreamListener,
-        KafkaStreamSessionCoordinator, StreamDecodeOutcome, StreamLifecycleListener,
-    },
+    error::{DataInfraError, DataInfraResult}, instrument::DataInfraEquityMetadata,
+    kafka::KafkaPayloadSource,
+    mapping::{DataInfraTimeframe, compute_rth_bar_open_ns, compute_rth_bar_open_ns_with_bounds, from_bar_type, from_instrument_id},
+    rollup::compute_bucket_bounds_ns_with_bounds,
+    stream::{DataInfraStreamEvent, KafkaStreamSessionCoordinator},
 };
 
 /// Canonical client name for the `DataInfra` market data adapter.
@@ -95,631 +68,19 @@ pub enum WarmupCompleteness {
     IncompleteClickHouseError,
 }
 
-/// Deterministic jittered exponential backoff for Kafka stream reconnects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JitteredReconnectBackoff {
-    /// Initial reconnect delay in milliseconds.
-    pub base_ms: u64,
-    /// Maximum reconnect delay ceiling in milliseconds.
-    pub max_ms: u64,
-}
-
-impl Default for JitteredReconnectBackoff {
-    fn default() -> Self {
-        Self {
-            base_ms: 50,
-            max_ms: 5_000,
-        }
-    }
-}
-
-impl JitteredReconnectBackoff {
-    /// Computes a deterministic jittered backoff duration for `attempt` (`0`-indexed).
-    #[must_use]
-    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
-        let base = self.base_ms.max(1);
-        let ceiling = self.max_ms.max(base);
-        let shift = attempt.min(10);
-        let exp = base.saturating_mul(1_u64 << shift).min(ceiling);
-        let hash = (u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32;
-        let span = (exp / 2).max(1);
-        let jittered = (exp / 2).saturating_add(hash % span);
-        Duration::from_millis(jittered.clamp(base, ceiling))
-    }
-}
-
-/// Maximum buffered background stream events awaiting an in-flight subscription command.
-const MAX_PENDING_STREAM_EVENTS: usize = 256;
-/// Canonical 1-minute bar duration in nanoseconds (`60s`).
-const M1_STEP_NS: u64 = 60_000_000_000;
-
-fn can_rollup_from_1m(source_bar_type: &BarType, target_bar_type: &BarType) -> bool {
-    if source_bar_type.instrument_id() != target_bar_type.instrument_id() {
-        return false;
-    }
-    let src_step = timeframe_step_ns(source_bar_type);
-    let dst_step = timeframe_step_ns(target_bar_type);
-    src_step == M1_STEP_NS
-        && dst_step > M1_STEP_NS
-        && dst_step <= 86_400_000_000_000
-        && dst_step.is_multiple_of(M1_STEP_NS)
-}
-
-fn rth_day_bounds_ns(bar_open_ns: u64) -> Option<(u64, u64)> {
-    crate::mapping::rth_day_bounds_ns(bar_open_ns)
-}
-
-fn compute_bucket_bounds_ns_with_bounds(
-    target_bar_type: BarType,
-    bar_open_ns: u64,
-    session_bounds: Option<(u64, u64)>,
-) -> (u64, u64) {
-    let step_ns = timeframe_step_ns(&target_bar_type);
-    if step_ns >= 3_600_000_000_000
-        && let Some((rth_open_ns, rth_close_ns)) =
-            session_bounds.or_else(|| rth_day_bounds_ns(bar_open_ns))
-    {
-        if step_ns >= 86_400_000_000_000 {
-            let bucket_open_ns = rth_open_ns;
-            let flush_close_ns = rth_close_ns.max(bucket_open_ns.saturating_add(M1_STEP_NS));
-            return (bucket_open_ns, flush_close_ns);
-        }
-        let bucket_open_ns = if bar_open_ns >= rth_open_ns {
-            rth_open_ns + ((bar_open_ns - rth_open_ns) / step_ns) * step_ns
-        } else {
-            let delta = rth_open_ns - bar_open_ns;
-            let steps_back = delta.div_ceil(step_ns);
-            rth_open_ns.saturating_sub(steps_back * step_ns)
-        };
-        let natural_close_ns = bucket_open_ns.saturating_add(step_ns);
-        let flush_close_ns = if bucket_open_ns >= rth_open_ns && bucket_open_ns < rth_close_ns {
-            natural_close_ns.min(rth_close_ns)
-        } else {
-            natural_close_ns
-        };
-        return (bucket_open_ns, flush_close_ns);
-    }
-    let bucket_open_ns = (bar_open_ns / step_ns) * step_ns;
-    (bucket_open_ns, bucket_open_ns.saturating_add(step_ns))
-}
-
-#[derive(Debug, Default)]
-struct LiveBarRollupBucket {
-    bucket_open_ns: u64,
-    flush_close_ns: u64,
-    minutes: BTreeMap<u64, Bar>,
-    emitted: bool,
-    last_emitted_bar: Option<Bar>,
-    prev_bucket_open_ns: u64,
-    prev_flush_close_ns: u64,
-    prev_minutes: BTreeMap<u64, Bar>,
-    prev_last_emitted_bar: Option<Bar>,
-}
-
-impl LiveBarRollupBucket {
-    fn same_bar_ohlcv(a: &Bar, b: &Bar) -> bool {
-        a.open == b.open
-            && a.high == b.high
-            && a.low == b.low
-            && a.close == b.close
-            && a.volume == b.volume
-    }
-
-    fn seed_historical_1m_bar(
-        &mut self,
-        target_bar_type: BarType,
-        bar: &Bar,
-        session_bounds: Option<(u64, u64)>,
-    ) {
-        let bar_open_ns = bar.ts_event.as_u64().saturating_sub(M1_STEP_NS);
-        let (bucket_open_ns, flush_close_ns) =
-            compute_bucket_bounds_ns_with_bounds(target_bar_type, bar_open_ns, session_bounds);
-        if self.bucket_open_ns == 0 || bucket_open_ns > self.bucket_open_ns {
-            self.bucket_open_ns = bucket_open_ns;
-            self.flush_close_ns = flush_close_ns;
-            self.minutes.clear();
-            self.emitted = false;
-            self.last_emitted_bar = None;
-        }
-        if bucket_open_ns == self.bucket_open_ns {
-            self.minutes.entry(bar_open_ns).or_insert(*bar);
-        }
-    }
-
-    fn build_aggregated_from_map(
-        minutes: &BTreeMap<u64, Bar>,
-        bucket_open_ns: u64,
-        target_bar_type: BarType,
-        step_ns: u64,
-        latest_init_ns: u64,
-        flush_close_ns: u64,
-    ) -> DataInfraResult<Option<Bar>> {
-        let Some((&first_open_ns, first_bar)) = minutes.iter().next() else {
-            return Ok(None);
-        };
-        let (_, last_bar) = minutes
-            .iter()
-            .next_back()
-            .unwrap_or((&first_open_ns, first_bar));
-        let max_price_prec = minutes
-            .values()
-            .map(|b| {
-                b.open
-                    .precision
-                    .max(b.high.precision)
-                    .max(b.low.precision)
-                    .max(b.close.precision)
-            })
-            .max()
-            .unwrap_or(first_bar.open.precision);
-        let open = f64_to_price(first_bar.open.as_f64(), max_price_prec, "open")?;
-        let close = f64_to_price(last_bar.close.as_f64(), max_price_prec, "close")?;
-        let mut high_f64 = first_bar.high.as_f64();
-        let mut low_f64 = first_bar.low.as_f64();
-        let mut total_vol = 0.0_f64;
-        for b in minutes.values() {
-            high_f64 = high_f64.max(b.high.as_f64());
-            low_f64 = low_f64.min(b.low.as_f64());
-            total_vol += b.volume.as_f64();
-        }
-        let high = f64_to_price(high_f64, max_price_prec, "high")?;
-        let low = f64_to_price(low_f64, max_price_prec, "low")?;
-        let volume = f64_to_quantity(total_vol, first_bar.volume.precision, "volume")?;
-        let bucket_close_ns = if flush_close_ns > 0 {
-            flush_close_ns
-        } else {
-            bucket_open_ns.saturating_add(step_ns)
-        };
-        let ts_event = UnixNanos::from(bucket_close_ns);
-        let ts_init = UnixNanos::from(bucket_close_ns.max(latest_init_ns));
-        let bar = Bar::new_checked(
-            target_bar_type,
-            open,
-            high,
-            low,
-            close,
-            volume,
-            ts_event,
-            ts_init,
-        )
-        .map_err(|e| {
-            DataInfraError::ProvenanceViolation(format!(
-                "LiveBarRollupBucket OHLC sanity violation for {target_bar_type}: {e}"
-            ))
-        })?;
-        Ok(Some(bar))
-    }
-
-    fn build_aggregated_bar(
-        &self,
-        target_bar_type: BarType,
-        step_ns: u64,
-        latest_init_ns: u64,
-    ) -> DataInfraResult<Option<Bar>> {
-        Self::build_aggregated_from_map(
-            &self.minutes,
-            self.bucket_open_ns,
-            target_bar_type,
-            step_ns,
-            latest_init_ns,
-            self.flush_close_ns,
-        )
-    }
-
-    fn advance_watermark_ts(
-        &mut self,
-        target_bar_type: BarType,
-        watermark_close_ns: u64,
-    ) -> DataInfraResult<Option<Bar>> {
-        let step_ns = timeframe_step_ns(&target_bar_type);
-        let close_threshold = if self.flush_close_ns > 0 {
-            self.flush_close_ns
-        } else {
-            self.bucket_open_ns.saturating_add(step_ns)
-        };
-        if self.bucket_open_ns != 0
-            && !self.minutes.is_empty()
-            && !self.emitted
-            && watermark_close_ns >= close_threshold
-            && let Some(agg_bar) =
-                self.build_aggregated_bar(target_bar_type, step_ns, watermark_close_ns)?
-        {
-            self.emitted = true;
-            self.last_emitted_bar = Some(agg_bar);
-            return Ok(Some(agg_bar));
-        }
-        Ok(None)
-    }
-
-    fn ingest_1m_bar(
-        &mut self,
-        target_bar_type: BarType,
-        bar: &Bar,
-        session_bounds: Option<(u64, u64)>,
-    ) -> DataInfraResult<Vec<Bar>> {
-        let step_ns = timeframe_step_ns(&target_bar_type);
-        let bar_open_ns = bar.ts_event.as_u64().saturating_sub(M1_STEP_NS);
-        let (bucket_open_ns, flush_close_ns) =
-            compute_bucket_bounds_ns_with_bounds(target_bar_type, bar_open_ns, session_bounds);
-        let mut emitted_bars = Vec::new();
-
-        if self.bucket_open_ns != 0 && bucket_open_ns > self.bucket_open_ns {
-            if !self.emitted
-                && let Some(prev_bar) =
-                    self.build_aggregated_bar(target_bar_type, step_ns, bar.ts_init.as_u64())?
-            {
-                self.last_emitted_bar = Some(prev_bar);
-                emitted_bars.push(prev_bar);
-            }
-            self.prev_bucket_open_ns = self.bucket_open_ns;
-            self.prev_flush_close_ns = self.flush_close_ns;
-            self.prev_minutes = std::mem::take(&mut self.minutes);
-            self.prev_last_emitted_bar = self.last_emitted_bar.take();
-            self.bucket_open_ns = bucket_open_ns;
-            self.flush_close_ns = flush_close_ns;
-            self.emitted = false;
-        } else if self.bucket_open_ns != 0 && bucket_open_ns < self.bucket_open_ns {
-            if bucket_open_ns == self.prev_bucket_open_ns && !self.prev_minutes.is_empty() {
-                self.prev_minutes.insert(bar_open_ns, *bar);
-                if let Some(revised_prev) = Self::build_aggregated_from_map(
-                    &self.prev_minutes,
-                    self.prev_bucket_open_ns,
-                    target_bar_type,
-                    step_ns,
-                    bar.ts_init.as_u64(),
-                    self.prev_flush_close_ns,
-                )? && self
-                    .prev_last_emitted_bar
-                    .as_ref()
-                    .is_none_or(|prev| !Self::same_bar_ohlcv(prev, &revised_prev))
-                {
-                    self.prev_last_emitted_bar = Some(revised_prev);
-                    emitted_bars.push(revised_prev);
-                }
-            }
-            return Ok(emitted_bars);
-        } else if self.bucket_open_ns == 0 {
-            self.bucket_open_ns = bucket_open_ns;
-            self.flush_close_ns = flush_close_ns;
-        }
-
-        self.minutes.insert(bar_open_ns, *bar);
-
-        if self.emitted || bar.ts_event.as_u64() >= self.flush_close_ns {
-            if let Some(agg_bar) =
-                self.build_aggregated_bar(target_bar_type, step_ns, bar.ts_init.as_u64())?
-            {
-                let should_emit = !self.emitted
-                    || self
-                        .last_emitted_bar
-                        .as_ref()
-                        .is_none_or(|prev| !Self::same_bar_ohlcv(prev, &agg_bar));
-                self.emitted = true;
-                self.last_emitted_bar = Some(agg_bar);
-                if should_emit {
-                    emitted_bars.push(agg_bar);
-                }
-            }
-        }
-
-        Ok(emitted_bars)
-    }
-}
-
-/// Default [`StreamLifecycleListener`] for [`DataInfraDataClient`] that logs stream transitions.
-#[derive(Debug, Default)]
-pub struct TracingStreamLifecycleListener;
-
-impl StreamLifecycleListener for TracingStreamLifecycleListener {
-    fn on_stream_connected(&self, endpoint: &str) {
-        log::info!("DataInfra Kafka stream connected: {endpoint}");
-    }
-
-    fn on_stream_disconnected(&self, endpoint: &str, reason: &str) {
-        log::warn!("DataInfra Kafka stream disconnected ({endpoint}): {reason}");
-    }
-
-    fn on_stream_reconnected(&self, endpoint: &str, attempt: u32) {
-        log::info!("DataInfra Kafka stream reconnected ({endpoint}) on attempt {attempt}");
-    }
-
-    fn on_stream_fault(&self, endpoint: &str, reason: &str) { log::error!("DataInfra Kafka stream fault ({endpoint}): {reason}"); }
-}
-
-#[derive(Debug, Default)]
-struct SubscriptionRegistry {
-    bars: RwLock<IndexSet<BarType>>,
-    rollups: Mutex<IndexMap<BarType, LiveBarRollupBucket>>,
-    quotes: RwLock<IndexSet<InstrumentId>>,
-    statuses: RwLock<IndexSet<InstrumentId>>,
-    pending_events: Mutex<Vec<DataInfraStreamEvent>>,
-}
-
-impl SubscriptionRegistry {
-    fn contains_bar(&self, bar_type: &BarType) -> bool {
-        self.bars.read().contains(bar_type)
-    }
-
-    fn matching_rollup_targets(&self, source_bar_type: &BarType) -> Vec<BarType> {
-        self.bars
-            .read()
-            .iter()
-            .copied()
-            .filter(|target| can_rollup_from_1m(source_bar_type, target))
-            .collect()
-    }
-
-    fn ingest_rollup_bar(
-        &self,
-        target_bar_type: BarType,
-        bar: &Bar,
-        session_bounds: Option<(u64, u64)>,
-    ) -> DataInfraResult<Vec<Bar>> {
-        let mut guard = self.rollups.lock();
-        guard
-            .entry(target_bar_type)
-            .or_default()
-            .ingest_1m_bar(target_bar_type, bar, session_bounds)
-    }
-
-    fn seed_rollup_1m_bars(
-        &self,
-        target_bar_type: BarType,
-        bars: &[Bar],
-        session_bounds: Option<(u64, u64)>,
-    ) {
-        if bars.is_empty() {
-            return;
-        }
-        let mut guard = self.rollups.lock();
-        let bucket = guard.entry(target_bar_type).or_default();
-        for bar in bars {
-            bucket.seed_historical_1m_bar(target_bar_type, bar, session_bounds);
-        }
-    }
-
-    fn advance_synthetic_watermarks(
-        &self,
-        symbol: &str,
-        watermark_close_ns: u64,
-    ) -> DataInfraResult<Vec<Bar>> {
-        let targets: Vec<BarType> = self
-            .bars
-            .read()
-            .iter()
-            .copied()
-            .filter(|bt| {
-                bt.instrument_id().symbol.as_str().eq_ignore_ascii_case(symbol)
-                    && timeframe_step_ns(bt) > M1_STEP_NS
-            })
-            .collect();
-        let mut emitted = Vec::new();
-        let mut guard = self.rollups.lock();
-        for target_bt in targets {
-            if let Some(bucket) = guard.get_mut(&target_bt)
-                && let Some(agg_bar) =
-                    bucket.advance_watermark_ts(target_bt, watermark_close_ns)?
-            {
-                emitted.push(agg_bar);
-            }
-        }
-        Ok(emitted)
-    }
-
-    fn subscribe_status(&self, instrument_id: InstrumentId) {
-        self.statuses.write().insert(instrument_id);
-    }
-
-    fn contains_quote(&self, instrument_id: &InstrumentId) -> bool {
-        self.quotes.read().contains(instrument_id)
-    }
-
-    fn contains_status(&self, instrument_id: &InstrumentId) -> bool {
-        self.statuses.read().contains(instrument_id)
-    }
-
-    fn buffer_unsubscribed_event(&self, event: DataInfraStreamEvent) {
-        let mut guard = self.pending_events.lock();
-        if guard.len() >= MAX_PENDING_STREAM_EVENTS {
-            guard.remove(0);
-        }
-        guard.push(event);
-    }
-
-    fn drain_matching_bar(&self, bar_type: &BarType) -> Vec<DataInfraStreamEvent> {
-        let mut guard = self.pending_events.lock();
-        let mut matched = Vec::new();
-        guard.retain(|ev| match ev {
-            DataInfraStreamEvent::Bar(b) | DataInfraStreamEvent::UpdatedBar { bar: b, .. }
-                if &b.bar_type == bar_type || can_rollup_from_1m(&b.bar_type, bar_type) =>
-            {
-                matched.push(ev.clone());
-                false
-            }
-            _ => true,
-        });
-        matched
-    }
-
-    fn drain_matching_quote(&self, instrument_id: &InstrumentId) -> Vec<DataInfraStreamEvent> {
-        let mut guard = self.pending_events.lock();
-        let mut matched = Vec::new();
-        guard.retain(|ev| match ev {
-            DataInfraStreamEvent::Quote(q) if &q.instrument_id == instrument_id => {
-                matched.push(ev.clone());
-                false
-            }
-            _ => true,
-        });
-        matched
-    }
-
-    fn drain_matching_status(&self, instrument_id: &InstrumentId) -> Vec<DataInfraStreamEvent> {
-        let mut guard = self.pending_events.lock();
-        let mut matched = Vec::new();
-        guard.retain(|ev| match ev {
-            DataInfraStreamEvent::TradingStatus(s) if &s.instrument_id == instrument_id => {
-                matched.push(ev.clone());
-                false
-            }
-            _ => true,
-        });
-        matched
-    }
-
-    fn clear_all(&self) {
-        self.bars.write().clear();
-        self.rollups.lock().clear();
-        self.quotes.write().clear();
-        self.statuses.write().clear();
-        self.pending_events.lock().clear();
-    }
-}
-
+/// Internal assembly bundle passed from [`DataInfraClientBuilder`] to [`DataInfraDataClient`].
 #[derive(Debug)]
-struct ConsumerTaskHandle {
-    shutdown_tx: watch::Sender<bool>,
-    join_handle: JoinHandle<()>,
-}
-
-impl ConsumerTaskHandle {
-    fn signal_and_abort(&self) {
-        let _ = self.shutdown_tx.send(true);
-        self.join_handle.abort();
-    }
-
-    fn is_running(&self) -> bool {
-        !self.join_handle.is_finished()
-    }
-}
-
-fn send_event_via_shared_sender(
-    shared_sender: &RwLock<Option<EventSender<DataEvent>>>,
-    event: DataEvent,
-) -> DataInfraResult<()> {
-    let guard = shared_sender.read();
-    let Some(ref sender) = *guard else {
-        return Err(DataInfraError::Transport(
-            "DataInfraDataClient has no bound DataEvent sender".to_string(),
-        ));
-    };
-    sender.send(event).map_err(|e| {
-        DataInfraError::Transport(format!("Failed to send DataEvent to DataEngine: {e}"))
-    })
-}
-
-fn dispatch_stream_event(
-    event: &DataInfraStreamEvent,
-    subscriptions: &SubscriptionRegistry,
-    shared_sender: &RwLock<Option<EventSender<DataEvent>>>,
-    buffer_if_unsubscribed: bool,
-    session_bounds: Option<(u64, u64)>,
-) -> DataInfraResult<bool> {
-    match event {
-        DataInfraStreamEvent::Bar(bar) | DataInfraStreamEvent::UpdatedBar { bar, .. } => {
-            let direct_match = subscriptions.contains_bar(&bar.bar_type);
-            let rollup_targets = subscriptions.matching_rollup_targets(&bar.bar_type);
-            if !direct_match && rollup_targets.is_empty() {
-                if buffer_if_unsubscribed {
-                    subscriptions.buffer_unsubscribed_event(event.clone());
-                }
-                return Ok(false);
-            }
-            let mut dispatched = false;
-            if direct_match {
-                send_event_via_shared_sender(shared_sender, DataEvent::Data(Data::Bar(*bar)))?;
-                dispatched = true;
-            }
-            for target_bar_type in rollup_targets {
-                for agg_bar in
-                    subscriptions.ingest_rollup_bar(target_bar_type, bar, session_bounds)?
-                {
-                    send_event_via_shared_sender(
-                        shared_sender,
-                        DataEvent::Data(Data::Bar(agg_bar)),
-                    )?;
-                    dispatched = true;
-                }
-            }
-            Ok(dispatched)
-        }
-        DataInfraStreamEvent::Quote(quote) => {
-            if !subscriptions.contains_quote(&quote.instrument_id) {
-                if buffer_if_unsubscribed {
-                    subscriptions.buffer_unsubscribed_event(event.clone());
-                }
-                return Ok(false);
-            }
-            send_event_via_shared_sender(shared_sender, DataEvent::Data(Data::Quote(*quote)))?;
-            Ok(true)
-        }
-        DataInfraStreamEvent::TradingStatus(status) => {
-            if !subscriptions.contains_status(&status.instrument_id) {
-                if buffer_if_unsubscribed {
-                    subscriptions.buffer_unsubscribed_event(event.clone());
-                }
-                return Ok(false);
-            }
-            send_event_via_shared_sender(shared_sender, DataEvent::InstrumentStatus(*status))?;
-            Ok(true)
-        }
-    }
-}
-
-struct ConsumerLoopContext {
-    coordinator: Arc<KafkaStreamSessionCoordinator>,
-    subscriptions: Arc<SubscriptionRegistry>,
-    shared_sender: Arc<RwLock<Option<EventSender<DataEvent>>>>,
-    calendar_gate: CalendarSessionGate,
-}
-
-impl ConsumerLoopContext {
-    async fn validate_bar_rth(&self, bar: &Bar) -> bool {
-        let bounds = self.calendar_gate.cached_status().and_then(|s| s.rth_open_ns().zip(s.rth_close_ns())).map(|(o, c)| (o.as_u64(), c.as_u64()));
-        let bar_open_ns = UnixNanos::from(compute_rth_bar_open_ns_with_bounds(&bar.bar_type, bar.ts_event.as_u64(), bounds));
-        if self.calendar_gate.should_refresh_for_bar_open(bar_open_ns) {
-            let at_ts = Some((bar_open_ns.as_u64() / 1_000_000_000) as i64);
-            if let Err(e) = self.calendar_gate.refresh_session_status(at_ts).await {
-                log::warn!("DataInfra consumer calendar refresh failed for {}: {e}", bar.bar_type);
-                return false;
-            }
-        }
-        match self.calendar_gate.is_within_cached_rth(bar_open_ns) {
-            Ok(true) => true,
-            Ok(false) => { log::warn!("DataInfra consumer dropped non-RTH bar {} at {bar_open_ns}", bar.bar_type); false }
-            Err(e) => { log::warn!("DataInfra consumer calendar gate rejected {}: {e}", bar.bar_type); false }
-        }
-    }
-
-    fn process_synthetic(&self, symbol: &str, bar_ts: i64) {
-        let Ok(open_ns) = crate::arrow_decoder::normalize_epoch_to_unix_nanos(bar_ts, "bar_ts") else { return };
-        let Ok(bars) = self.subscriptions.advance_synthetic_watermarks(symbol, open_ns.as_u64().saturating_add(M1_STEP_NS)) else { return };
-        for agg_bar in bars {
-            let _ = send_event_via_shared_sender(&self.shared_sender, DataEvent::Data(Data::Bar(agg_bar)));
-        }
-    }
-
-    async fn process_frame(&self, topic: &str, payload: &[u8]) {
-        let Ok(outcome) = self.coordinator.process_kafka_message(topic, payload) else {
-            log::warn!("DataInfra consumer dropped invalid frame on '{topic}'");
-            return;
-        };
-        match outcome {
-            StreamDecodeOutcome::Emitted(ref event) => {
-                if let DataInfraStreamEvent::Bar(bar) | DataInfraStreamEvent::UpdatedBar { bar, .. } = event
-                    && !self.validate_bar_rth(bar).await
-                {
-                    return;
-                }
-                let bounds = self.calendar_gate.cached_status().and_then(|s| s.rth_open_ns().zip(s.rth_close_ns())).map(|(o, c)| (o.as_u64(), c.as_u64()));
-                if let Err(e) = dispatch_stream_event(event, &self.subscriptions, &self.shared_sender, true, bounds) {
-                    log::error!("DataInfra consumer failed to dispatch DataEvent: {e}");
-                }
-            }
-            StreamDecodeOutcome::FilteredSynthetic { ref symbol, bar_ts } => self.process_synthetic(symbol, bar_ts),
-            _ => {}
-        }
-    }
+pub(crate) struct DataInfraClientParts {
+    pub client_id: ClientId,
+    pub venue: Venue,
+    pub config: DataInfraConfig,
+    pub clickhouse_transport: Arc<dyn ClickHouseArrowTransport>,
+    pub calendar_gate: CalendarSessionGate,
+    pub calendar_refresh: CalendarRefreshDispatcher,
+    pub kafka_source: Arc<dyn KafkaPayloadSource>,
+    pub coordinator: Arc<KafkaStreamSessionCoordinator>,
+    pub data_sender: Option<EventSender<DataEvent>>,
+    pub shared_sender: Arc<RwLock<Option<EventSender<DataEvent>>>>,
 }
 
 /// Real-time and historical [`DataClient`] for `DataInfra` (ClickHouse + Kafka + `calendar-service`).
@@ -763,122 +124,39 @@ impl DataInfraDataClient {
     ///
     /// Returns [`DataInfraError`] if configuration validation or HTTP transport construction fails.
     pub fn new(client_id: ClientId, config: DataInfraConfig) -> DataInfraResult<Self> {
-        config.validate()?;
-        let clickhouse_transport = Arc::new(HttpClickHouseArrowTransport::new(config.clone())?);
-        let calendar_gate = CalendarSessionGate::from_config(&config)?;
-        Self::with_transports(
-            client_id,
-            config,
-            clickhouse_transport,
-            calendar_gate,
-            try_get_data_event_sender(),
-        )
+        Self::builder(client_id, config).build()
     }
 
-    /// Creates a [`DataInfraDataClient`] with explicit ClickHouse, Calendar, and `DataEvent` transports.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataInfraError`] if `config.validate()` fails.
-    pub fn with_transports(
-        client_id: ClientId,
-        config: DataInfraConfig,
-        clickhouse_transport: Arc<dyn ClickHouseArrowTransport>,
-        calendar_gate: CalendarSessionGate,
-        data_sender: Option<EventSender<DataEvent>>,
-    ) -> DataInfraResult<Self> {
-        let listener: Arc<dyn StreamLifecycleListener> = config.stream_fault_callback.clone()
-            .map_or_else(|| Arc::new(TracingStreamLifecycleListener) as Arc<dyn StreamLifecycleListener>, |cb| Arc::new(FaultEscalatingStreamListener::new(cb)));
-        Self::with_transports_and_listener(client_id, config, clickhouse_transport, calendar_gate, data_sender, listener)
+    /// Returns a [`DataInfraClientBuilder`] for customizing transports while preserving fail-closed
+    /// calendar validation on `connect()`.
+    #[must_use]
+    pub fn builder(client_id: ClientId, config: DataInfraConfig) -> DataInfraClientBuilder {
+        DataInfraClientBuilder::new(client_id, config)
     }
 
-    /// Creates a [`DataInfraDataClient`] with explicit transports and a custom [`StreamLifecycleListener`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataInfraError`] if `config.validate()` fails.
-    pub fn with_transports_and_listener(
-        client_id: ClientId,
-        config: DataInfraConfig,
-        clickhouse_transport: Arc<dyn ClickHouseArrowTransport>,
-        calendar_gate: CalendarSessionGate,
-        data_sender: Option<EventSender<DataEvent>>,
-        lifecycle_listener: Arc<dyn StreamLifecycleListener>,
-    ) -> DataInfraResult<Self> {
-        let kafka_source = Arc::new(TcpKafkaPayloadSource::from_config(&config)?);
-        Self::with_transports_and_kafka_source(
-            client_id,
-            config,
-            clickhouse_transport,
-            calendar_gate,
-            kafka_source,
-            data_sender,
-            lifecycle_listener,
-        )
-    }
-
-    /// Creates a [`DataInfraDataClient`] with explicit ClickHouse, Calendar, Kafka stream source,
-    /// `DataEvent` sender, and [`StreamLifecycleListener`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataInfraError`] if `config.validate()` fails.
-    pub fn with_transports_and_kafka_source(
-        client_id: ClientId,
-        config: DataInfraConfig,
-        clickhouse_transport: Arc<dyn ClickHouseArrowTransport>,
-        calendar_gate: CalendarSessionGate,
-        kafka_source: Arc<dyn KafkaPayloadSource>,
-        data_sender: Option<EventSender<DataEvent>>,
-        lifecycle_listener: Arc<dyn StreamLifecycleListener>,
-    ) -> DataInfraResult<Self> {
-        config.validate()?;
-        let venue = Venue::from(config.default_venue.as_str());
-        let decoder = CanonicalStreamDecoder::new(
-            &config.default_venue,
-            DEFAULT_DECODER_PRICE_PRECISION,
-            DEFAULT_DECODER_SIZE_PRECISION,
-            DEFAULT_VERSION_TRACKER_CAPACITY,
-        );
-        let endpoint = config.kafka_brokers.join(",");
-        let coordinator = Arc::new(KafkaStreamSessionCoordinator::new(
-            endpoint,
-            decoder,
-            lifecycle_listener,
-        ));
-        let shared_sender = Arc::new(RwLock::new(data_sender.clone()));
-        let runtime_handle =
-            tokio::runtime::Handle::try_current().unwrap_or_else(|_| get_runtime().handle().clone());
-        let calendar_refresh = CalendarRefreshDispatcher::spawn(calendar_gate.clone(), runtime_handle);
-        Ok(Self {
-            client_id,
-            venue,
-            config,
-            clickhouse_transport,
-            calendar_gate,
-            calendar_refresh,
-            kafka_source,
-            coordinator,
+    pub(crate) fn from_builder_parts(parts: DataInfraClientParts) -> Self {
+        Self {
+            client_id: parts.client_id,
+            venue: parts.venue,
+            config: parts.config,
+            clickhouse_transport: parts.clickhouse_transport,
+            calendar_gate: parts.calendar_gate,
+            calendar_refresh: parts.calendar_refresh,
+            kafka_source: parts.kafka_source,
+            coordinator: parts.coordinator,
             is_connected: Arc::new(AtomicBool::new(false)),
             subscribed_bars: IndexSet::new(),
             subscribed_quotes: IndexSet::new(),
             subscribed_statuses: IndexSet::new(),
             subscriptions: Arc::new(SubscriptionRegistry::default()),
             instruments: IndexMap::new(),
-            data_sender,
-            shared_sender,
+            data_sender: parts.data_sender,
+            shared_sender: parts.shared_sender,
             consumer_task: None,
             warmup_completeness: RwLock::new(IndexMap::new()),
             warmup_degraded: AtomicBool::new(false),
             clock: get_atomic_clock_realtime(),
-        })
-    }
-
-    /// Replaces the [`KafkaPayloadSource`] used by the background stream consumer task.
-    #[must_use]
-    pub fn with_kafka_source(mut self, kafka_source: Arc<dyn KafkaPayloadSource>) -> Self {
-        self.kafka_source = kafka_source;
-        self
+        }
     }
 
     /// Binds or replaces the `DataEvent` channel sender toward `DataEngine`.
@@ -890,60 +168,40 @@ impl DataInfraDataClient {
     /// Returns whether the background Tokio Kafka consumer loop is currently active.
     #[must_use]
     pub fn is_consumer_task_running(&self) -> bool {
-        self.consumer_task
-            .as_ref()
-            .is_some_and(ConsumerTaskHandle::is_running)
+        self.consumer_task.as_ref().is_some_and(ConsumerTaskHandle::is_running)
     }
 
     /// Returns overall mid-bucket ClickHouse warmup completeness across subscribed bars.
     #[must_use]
     pub fn warmup_completeness(&self) -> WarmupCompleteness {
-        if self.warmup_degraded.load(Ordering::Acquire) {
-            WarmupCompleteness::IncompleteClickHouseError
-        } else {
-            WarmupCompleteness::Complete
-        }
+        if self.warmup_degraded.load(Ordering::Acquire) { WarmupCompleteness::IncompleteClickHouseError } else { WarmupCompleteness::Complete }
     }
 
     /// Returns mid-bucket ClickHouse warmup completeness for `bar_type`.
     #[must_use]
     pub fn bar_warmup_completeness(&self, bar_type: &BarType) -> WarmupCompleteness {
-        self.warmup_completeness
-            .read()
-            .get(bar_type)
-            .copied()
-            .unwrap_or(WarmupCompleteness::Complete)
+        self.warmup_completeness.read().get(bar_type).copied().unwrap_or(WarmupCompleteness::Complete)
     }
 
     /// Returns `true` if any mid-bucket ClickHouse `1m` pre-warm query failed.
     #[must_use]
-    pub fn is_warmup_degraded(&self) -> bool {
-        self.warmup_degraded.load(Ordering::Acquire)
-    }
+    pub fn is_warmup_degraded(&self) -> bool { self.warmup_degraded.load(Ordering::Acquire) }
 
     /// Returns a reference to the [`CalendarSessionGate`].
     #[must_use]
-    pub const fn calendar_gate(&self) -> &CalendarSessionGate {
-        &self.calendar_gate
-    }
+    pub const fn calendar_gate(&self) -> &CalendarSessionGate { &self.calendar_gate }
 
     /// Returns a reference to the active [`BarType`] subscriptions.
     #[must_use]
-    pub const fn subscribed_bars(&self) -> &IndexSet<BarType> {
-        &self.subscribed_bars
-    }
+    pub const fn subscribed_bars(&self) -> &IndexSet<BarType> { &self.subscribed_bars }
 
     /// Returns a reference to the active [`QuoteTick`](nautilus_model::data::QuoteTick) subscriptions.
     #[must_use]
-    pub const fn subscribed_quotes(&self) -> &IndexSet<InstrumentId> {
-        &self.subscribed_quotes
-    }
+    pub const fn subscribed_quotes(&self) -> &IndexSet<InstrumentId> { &self.subscribed_quotes }
 
     /// Returns a reference to the active [`InstrumentStatus`](nautilus_model::data::InstrumentStatus) subscriptions.
     #[must_use]
-    pub const fn subscribed_statuses(&self) -> &IndexSet<InstrumentId> {
-        &self.subscribed_statuses
-    }
+    pub const fn subscribed_statuses(&self) -> &IndexSet<InstrumentId> { &self.subscribed_statuses }
 
     /// Registers an [`InstrumentAny`] into the client's local instrument cache and optionally
     /// forwards it to `DataEngine` if a sender is bound.
@@ -955,10 +213,7 @@ impl DataInfraDataClient {
     }
 
     fn authoritative_session_bounds(&self) -> Option<(u64, u64)> {
-        self.calendar_gate
-            .cached_status()
-            .and_then(|s| s.rth_open_ns().zip(s.rth_close_ns()))
-            .map(|(o, c)| (o.as_u64(), c.as_u64()))
+        self.calendar_gate.cached_status().and_then(|s| s.rth_open_ns().zip(s.rth_close_ns())).map(|(o, c)| (o.as_u64(), c.as_u64()))
     }
 
     /// Forwards a pre-decoded [`DataInfraStreamEvent`] into `DataEngine` if its instrument or
@@ -973,14 +228,9 @@ impl DataInfraDataClient {
     pub fn forward_stream_event(&self, event: &DataInfraStreamEvent) -> DataInfraResult<bool> {
         let session_bounds = self.authoritative_session_bounds();
         if let DataInfraStreamEvent::Bar(bar) | DataInfraStreamEvent::UpdatedBar { bar, .. } = event {
-            let bar_open_ns = UnixNanos::from(compute_rth_bar_open_ns_with_bounds(
-                &bar.bar_type,
-                bar.ts_event.as_u64(),
-                session_bounds,
-            ));
+            let bar_open_ns = UnixNanos::from(compute_rth_bar_open_ns_with_bounds(&bar.bar_type, bar.ts_event.as_u64(), session_bounds));
             if self.calendar_gate.should_refresh_for_bar_open(bar_open_ns) {
-                let at_ts = Some((bar_open_ns.as_u64() / 1_000_000_000) as i64);
-                let _ = self.calendar_refresh.try_schedule_refresh(at_ts);
+                let _ = self.calendar_refresh.try_schedule_refresh(Some((bar_open_ns.as_u64() / 1_000_000_000) as i64));
             }
             if !self.calendar_gate.is_within_cached_rth(bar_open_ns)? {
                 return Err(DataInfraError::CalendarGate(format!(
@@ -989,109 +239,47 @@ impl DataInfraDataClient {
                 )));
             }
         }
-        dispatch_stream_event(event, &self.subscriptions, &self.shared_sender, false, session_bounds)
+        let target = StreamDispatchTarget { subscriptions: &self.subscriptions, shared_sender: &self.shared_sender, buffer_if_unsubscribed: false, session_bounds };
+        dispatch_stream_event(event, &target)
+    }
+
+    fn drain_and_forward_events(&self, events: Vec<DataInfraStreamEvent>) {
+        for ev in &events { let _ = self.forward_stream_event(ev); }
     }
 
     fn send_data_event(&self, event: DataEvent) -> DataInfraResult<()> {
         send_event_via_shared_sender(&self.shared_sender, event)
     }
 
-    async fn wait_for_shutdown_or_delay(
-        shutdown_rx: &mut watch::Receiver<bool>,
-        delay: Duration,
-    ) -> bool {
-        tokio::select! {
-            _ = shutdown_rx.changed() => true,
-            () = tokio::time::sleep(delay) => false,
-        }
-    }
-
     fn spawn_consumer_task(&mut self) {
         self.abort_consumer_task();
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let kafka_source = Arc::clone(&self.kafka_source);
-        let ctx = ConsumerLoopContext {
-            coordinator: Arc::clone(&self.coordinator),
-            subscriptions: Arc::clone(&self.subscriptions),
-            shared_sender: Arc::clone(&self.shared_sender),
-            calendar_gate: self.calendar_gate.clone(),
-        };
+        let ctx = ConsumerLoopContext::new(
+            Arc::clone(&self.coordinator),
+            Arc::clone(&self.subscriptions),
+            Arc::clone(&self.shared_sender),
+            self.calendar_gate.clone(),
+        );
         let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| get_runtime().handle().clone());
-        let join_handle = handle.spawn(async move {
-            let (mut faulted, mut reconnect_attempt, mut empty_streak) = (false, 0_u32, 0_u32);
-            let reconnect_backoff = JitteredReconnectBackoff::default();
-            let idle_yield = JitteredReconnectBackoff { base_ms: 5, max_ms: 250 };
-            while !*shutdown_rx.borrow() {
-                let started = Instant::now();
-                let frame_res = tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    res = kafka_source.next_frame() => res,
-                };
-                match frame_res {
-                    Ok(Some(frame)) => {
-                        (reconnect_attempt, empty_streak) = (0, 0);
-                        if faulted { ctx.coordinator.notify_connected(); faulted = false; }
-                        ctx.process_frame(&frame.topic, &frame.payload).await;
-                    }
-                    Ok(None) => {
-                        reconnect_attempt = 0;
-                        if faulted { ctx.coordinator.notify_connected(); faulted = false; }
-                        if started.elapsed() < Duration::from_millis(1) {
-                            if empty_streak == 0 {
-                                tokio::task::yield_now().await;
-                            } else if Self::wait_for_shutdown_or_delay(&mut shutdown_rx, idle_yield.delay_for_attempt(empty_streak - 1)).await {
-                                break;
-                            }
-                            empty_streak = empty_streak.saturating_add(1);
-                        } else {
-                            empty_streak = 0;
-                        }
-                    }
-                    Err(e) => {
-                        empty_streak = 0;
-                        if !faulted { ctx.coordinator.notify_fault(&e.to_string()); faulted = true; }
-                        let delay = reconnect_backoff.delay_for_attempt(reconnect_attempt);
-                        reconnect_attempt = reconnect_attempt.saturating_add(1);
-                        if Self::wait_for_shutdown_or_delay(&mut shutdown_rx, delay).await { break; }
-                    }
-                }
-            }
-            let _ = kafka_source.close().await;
-        });
-        self.consumer_task = Some(ConsumerTaskHandle { shutdown_tx, join_handle });
+        self.consumer_task = Some(ConsumerRunnerState::spawn(Arc::clone(&self.kafka_source), ctx, &handle));
     }
 
     fn abort_consumer_task(&mut self) {
-        if let Some(handle) = self.consumer_task.take() {
-            handle.signal_and_abort();
-        }
+        if let Some(handle) = self.consumer_task.take() { handle.signal_and_abort(); }
     }
 
     async fn stop_consumer_task(&mut self) {
-        if let Some(handle) = self.consumer_task.take() {
-            let _ = handle.shutdown_tx.send(true);
-            handle.join_handle.abort();
-            let _ = handle.join_handle.await;
-        }
+        if let Some(handle) = self.consumer_task.take() { handle.stop_and_await().await; }
         let _ = self.kafka_source.close().await;
     }
 
-    fn resolve_or_create_instrument(
-        &mut self,
-        instrument_id: InstrumentId,
-        ts_init: UnixNanos,
-    ) -> anyhow::Result<InstrumentAny> {
-        if let Some(existing) = self.instruments.get(&instrument_id) {
-            return Ok(existing.clone());
-        }
+    fn resolve_or_create_instrument(&mut self, instrument_id: InstrumentId, ts_init: UnixNanos) -> anyhow::Result<InstrumentAny> {
+        if let Some(existing) = self.instruments.get(&instrument_id) { return Ok(existing.clone()); }
         let (symbol, venue) = from_instrument_id(instrument_id);
-        let metadata = DataInfraEquityMetadata::new(symbol, venue);
-        let equity = metadata.to_equity_any(ts_init)?;
-        let inst = InstrumentAny::Equity(equity);
+        let inst = InstrumentAny::Equity(DataInfraEquityMetadata::new(symbol, venue).to_equity_any(ts_init)?);
         self.instruments.insert(instrument_id, inst.clone());
         Ok(inst)
     }
+
     fn prewarm_mid_bucket_1m(&self, bar_type: BarType, session_bounds: Option<(u64, u64)>, now_ns: UnixNanos) -> WarmupCompleteness {
         let Ok((symbol, venue, tf)) = from_bar_type(&bar_type) else { return WarmupCompleteness::Complete; };
         let Some((rth_open_ns, rth_close_ns)) = session_bounds else { return WarmupCompleteness::Complete; };
@@ -1107,9 +295,7 @@ impl DataInfraDataClient {
         let transport = Arc::clone(&self.clickhouse_transport);
         match block_on_catalog_future(async move { transport.fetch_bars(&req).await }) {
             Ok(hist_1m) => {
-                if !hist_1m.is_empty() {
-                    self.subscriptions.seed_rollup_1m_bars(bar_type, &hist_1m, session_bounds);
-                }
+                if !hist_1m.is_empty() { self.subscriptions.seed_rollup_1m_bars(bar_type, &hist_1m, session_bounds); }
                 self.warmup_completeness.write().insert(bar_type, WarmupCompleteness::Complete);
                 WarmupCompleteness::Complete
             }
@@ -1121,21 +307,43 @@ impl DataInfraDataClient {
             }
         }
     }
+
+    fn trim_and_filter_bars(bars: &mut Vec<Bar>, end_ns: Option<UnixNanos>, limit_u32: Option<u32>, ts_init: UnixNanos) {
+        if end_ns.is_none() {
+            let now_u64 = ts_init.as_u64();
+            bars.retain(|b| {
+                let close_ns = b.ts_event.as_u64();
+                let open_ns = compute_rth_bar_open_ns(&b.bar_type, close_ns);
+                !(open_ns < now_u64 && now_u64 < close_ns)
+            });
+        }
+        bars.sort_by_key(|b| b.ts_init);
+        if let Some(lim) = limit_u32 && bars.len() > lim as usize {
+            bars.drain(0..(bars.len() - lim as usize));
+        }
+    }
+
+    fn fetch_bars_for_type(&self, bar_type: &BarType, bounds: (Option<UnixNanos>, Option<UnixNanos>), limit_u32: Option<u32>, ts_init: UnixNanos) -> anyhow::Result<Vec<Bar>> {
+        let (start_ns, end_ns) = bounds;
+        let (symbol, venue, tf) = from_bar_type(bar_type)?;
+        let mut req = BarsQueryRequest::new(vec![symbol], tf, venue, PriceAdjustmentMode::Adjusted).with_time_range(start_ns, end_ns);
+        if let Some(lim) = limit_u32 {
+            req = req.with_limit_per_symbol(if end_ns.is_none() { lim.saturating_add(2) } else { lim });
+        }
+        let transport = Arc::clone(&self.clickhouse_transport);
+        let mut bars = block_on_catalog_future(async move { transport.fetch_bars(&req).await })?;
+        Self::trim_and_filter_bars(&mut bars, end_ns, limit_u32, ts_init);
+        Ok(bars)
+    }
 }
 
 #[async_trait(?Send)]
 impl DataClient for DataInfraDataClient {
-    fn client_id(&self) -> ClientId {
-        self.client_id
-    }
+    fn client_id(&self) -> ClientId { self.client_id }
 
-    fn venue(&self) -> Option<Venue> {
-        Some(self.venue)
-    }
+    fn venue(&self) -> Option<Venue> { Some(self.venue) }
 
-    fn start(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
+    fn start(&mut self) -> anyhow::Result<()> { Ok(()) }
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.abort_consumer_task();
@@ -1156,17 +364,11 @@ impl DataClient for DataInfraDataClient {
         Ok(())
     }
 
-    fn dispose(&mut self) -> anyhow::Result<()> {
-        self.reset()
-    }
+    fn dispose(&mut self) -> anyhow::Result<()> { self.reset() }
 
-    fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
-    }
+    fn is_connected(&self) -> bool { self.is_connected.load(Ordering::Acquire) }
 
-    fn is_disconnected(&self) -> bool {
-        !self.is_connected()
-    }
+    fn is_disconnected(&self) -> bool { !self.is_connected() }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.calendar_gate.refresh_session_status(None).await?;
@@ -1179,7 +381,7 @@ impl DataClient for DataInfraDataClient {
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop_consumer_task().await;
-        self.subscriptions.pending_events.lock().clear();
+        self.subscriptions.clear_pending_events();
         if self.coordinator.is_connected() || self.is_connected.load(Ordering::Acquire) {
             self.coordinator.notify_disconnected("client disconnect");
         }
@@ -1187,16 +389,13 @@ impl DataClient for DataInfraDataClient {
         Ok(())
     }
 
-    fn subscribe_instruments(&mut self, _cmd: SubscribeInstruments) -> anyhow::Result<()> {
-        Ok(())
-    }
+    fn subscribe_instruments(&mut self, _cmd: SubscribeInstruments) -> anyhow::Result<()> { Ok(()) }
 
     fn subscribe_instrument(&mut self, cmd: SubscribeInstrument) -> anyhow::Result<()> {
         let ts_init = self.clock.get_time_ns();
         let mut resolved = Vec::new();
         execute_instrument_subscriptions(&cmd.instrument_ids, |inst_id| {
-            let inst = self.resolve_or_create_instrument(inst_id, ts_init)?;
-            resolved.push(inst);
+            resolved.push(self.resolve_or_create_instrument(inst_id, ts_init)?);
             Ok(())
         })?;
         for inst in resolved {
@@ -1214,16 +413,12 @@ impl DataClient for DataInfraDataClient {
             let _ = from_bar_type(&bar_type)?;
             let inst_id = bar_type.instrument_id();
             self.subscribed_bars.insert(bar_type);
-            self.subscriptions.bars.write().insert(bar_type);
+            self.subscriptions.subscribe_bar(bar_type);
             self.subscribed_statuses.insert(inst_id);
             self.subscriptions.subscribe_status(inst_id);
             let _ = self.prewarm_mid_bucket_1m(bar_type, session_bounds, now_ns);
-            for ev in &self.subscriptions.drain_matching_bar(&bar_type) {
-                let _ = self.forward_stream_event(ev);
-            }
-            for ev in &self.subscriptions.drain_matching_status(&inst_id) {
-                let _ = self.forward_stream_event(ev);
-            }
+            self.drain_and_forward_events(self.subscriptions.drain_matching_bar(&bar_type));
+            self.drain_and_forward_events(self.subscriptions.drain_matching_status(&inst_id));
             Ok(())
         })
     }
@@ -1231,8 +426,7 @@ impl DataClient for DataInfraDataClient {
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
             self.subscribed_bars.shift_remove(&bar_type);
-            self.subscriptions.bars.write().shift_remove(&bar_type);
-            self.subscriptions.rollups.lock().shift_remove(&bar_type);
+            self.subscriptions.unsubscribe_bar(&bar_type);
             Ok(())
         })
     }
@@ -1241,17 +435,11 @@ impl DataClient for DataInfraDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |inst_id| {
             let _ = from_instrument_id(inst_id);
             self.subscribed_quotes.insert(inst_id);
-            self.subscriptions.quotes.write().insert(inst_id);
+            self.subscriptions.subscribe_quote(inst_id);
             self.subscribed_statuses.insert(inst_id);
             self.subscriptions.subscribe_status(inst_id);
-            let pending = self.subscriptions.drain_matching_quote(&inst_id);
-            for ev in &pending {
-                let _ = self.forward_stream_event(ev);
-            }
-            let pending_status = self.subscriptions.drain_matching_status(&inst_id);
-            for ev in &pending_status {
-                let _ = self.forward_stream_event(ev);
-            }
+            self.drain_and_forward_events(self.subscriptions.drain_matching_quote(&inst_id));
+            self.drain_and_forward_events(self.subscriptions.drain_matching_status(&inst_id));
             Ok(())
         })
     }
@@ -1259,7 +447,7 @@ impl DataClient for DataInfraDataClient {
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |inst_id| {
             self.subscribed_quotes.shift_remove(&inst_id);
-            self.subscriptions.quotes.write().shift_remove(&inst_id);
+            self.subscriptions.unsubscribe_quote(&inst_id);
             Ok(())
         })
     }
@@ -1269,50 +457,34 @@ impl DataClient for DataInfraDataClient {
             let _ = from_instrument_id(inst_id);
             self.subscribed_statuses.insert(inst_id);
             self.subscriptions.subscribe_status(inst_id);
-            let pending = self.subscriptions.drain_matching_status(&inst_id);
-            for ev in &pending {
-                let _ = self.forward_stream_event(ev);
-            }
+            self.drain_and_forward_events(self.subscriptions.drain_matching_status(&inst_id));
             Ok(())
         })
     }
 
-    fn unsubscribe_instrument_status(
-        &mut self,
-        cmd: &UnsubscribeInstrumentStatus,
-    ) -> anyhow::Result<()> {
+    fn unsubscribe_instrument_status(&mut self, cmd: &UnsubscribeInstrumentStatus) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |inst_id| {
             self.subscribed_statuses.shift_remove(&inst_id);
-            self.subscriptions.statuses.write().shift_remove(&inst_id);
+            self.subscriptions.unsubscribe_status(&inst_id);
             Ok(())
         })
     }
 
-    fn unsubscribe_instruments(&mut self, _cmd: &UnsubscribeInstruments) -> anyhow::Result<()> {
-        Ok(())
-    }
+    fn unsubscribe_instruments(&mut self, _cmd: &UnsubscribeInstruments) -> anyhow::Result<()> { Ok(()) }
 
-    fn unsubscribe_instrument(&mut self, _cmd: &UnsubscribeInstrument) -> anyhow::Result<()> {
-        Ok(())
-    }
+    fn unsubscribe_instrument(&mut self, _cmd: &UnsubscribeInstrument) -> anyhow::Result<()> { Ok(()) }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let ts_init = self.clock.get_time_ns();
-        let start_ns = datetime_to_unix_nanos(request.start);
-        let end_ns = datetime_to_unix_nanos(request.end);
-
+        let (ts_init, start_ns, end_ns) = (self.clock.get_time_ns(), datetime_to_unix_nanos(request.start), datetime_to_unix_nanos(request.end));
         for inst_id in &request.instrument_ids {
-            let inst = if let Some(existing) = self.instruments.get(inst_id) {
-                existing.clone()
-            } else {
-                let (symbol, venue) = from_instrument_id(*inst_id);
-                let metadata = DataInfraEquityMetadata::new(symbol, venue);
-                InstrumentAny::Equity(metadata.to_equity_any(ts_init)?)
+            let inst = match self.instruments.get(inst_id) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let (symbol, venue) = from_instrument_id(*inst_id);
+                    InstrumentAny::Equity(DataInfraEquityMetadata::new(symbol, venue).to_equity_any(ts_init)?)
+                }
             };
-            let resp = InstrumentResponse::new(
-                request.request_id, self.client_id, *inst_id, inst,
-                start_ns, end_ns, ts_init, request.params.clone(),
-            );
+            let resp = InstrumentResponse::new(request.request_id, self.client_id, *inst_id, inst, start_ns, end_ns, ts_init, request.params.clone());
             self.send_data_event(DataEvent::Response(DataResponse::Instrument(Box::new(resp))))?;
         }
         Ok(())
@@ -1322,55 +494,17 @@ impl DataClient for DataInfraDataClient {
         let (ts_init, start_ns, end_ns) = (self.clock.get_time_ns(), datetime_to_unix_nanos(request.start), datetime_to_unix_nanos(request.end));
         let venue = request.venue.unwrap_or(self.venue);
         let instruments: Vec<InstrumentAny> = self.instruments.values().filter(|i| i.id().venue == venue).cloned().collect();
-        let resp = InstrumentsResponse::new(
-            request.request_id, self.client_id, venue, instruments,
-            start_ns, end_ns, ts_init, request.params,
-        );
+        let resp = InstrumentsResponse::new(request.request_id, self.client_id, venue, instruments, start_ns, end_ns, ts_init, request.params);
         self.send_data_event(DataEvent::Response(DataResponse::Instruments(resp)))?;
         Ok(())
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
-        let ts_init = self.clock.get_time_ns();
-        let start_ns = datetime_to_unix_nanos(request.start);
-        let end_ns = datetime_to_unix_nanos(request.end);
+        let (ts_init, start_ns, end_ns) = (self.clock.get_time_ns(), datetime_to_unix_nanos(request.start), datetime_to_unix_nanos(request.end));
         let limit_u32 = request.limit.map(|n| n.get() as u32);
-
         for bar_type in &request.bar_types {
-            let (symbol, venue, tf) = from_bar_type(bar_type)?;
-            let mut req =
-                BarsQueryRequest::new(vec![symbol], tf, venue, PriceAdjustmentMode::Adjusted)
-                    .with_time_range(start_ns, end_ns);
-            if let Some(lim) = limit_u32 {
-                req = req.with_limit_per_symbol(if end_ns.is_none() {
-                    lim.saturating_add(2)
-                } else {
-                    lim
-                });
-            }
-            let transport = Arc::clone(&self.clickhouse_transport);
-            let mut bars =
-                block_on_catalog_future(async move { transport.fetch_bars(&req).await })?;
-            if end_ns.is_none() {
-                let now_u64 = ts_init.as_u64();
-                bars.retain(|b| {
-                    let close_ns = b.ts_event.as_u64();
-                    let open_ns = compute_rth_bar_open_ns(&b.bar_type, close_ns);
-                    !(open_ns < now_u64 && now_u64 < close_ns)
-                });
-            }
-            bars.sort_by_key(|b| b.ts_init);
-            if let Some(lim) = limit_u32 {
-                let lim_usize = lim as usize;
-                if bars.len() > lim_usize {
-                    bars.drain(0..(bars.len() - lim_usize));
-                }
-            }
-
-            let resp = BarsResponse::new(
-                request.request_id, self.client_id, *bar_type, bars,
-                start_ns, end_ns, ts_init, request.params.clone(),
-            );
+            let bars = self.fetch_bars_for_type(bar_type, (start_ns, end_ns), limit_u32, ts_init)?;
+            let resp = BarsResponse::new(request.request_id, self.client_id, *bar_type, bars, start_ns, end_ns, ts_init, request.params.clone());
             self.send_data_event(DataEvent::Response(DataResponse::Bars(resp)))?;
         }
         Ok(())
@@ -1387,22 +521,14 @@ impl DataClient for DataInfraDataClient {
             venue = ven;
         }
         let mut req = QuotesQueryRequest::new(symbols, venue);
-        req.start_ts_ns = start_ns;
-        req.end_ts_ns = end_ns;
-        req.limit = limit_u32;
+        (req.start_ts_ns, req.end_ts_ns, req.limit) = (start_ns, end_ns, limit_u32);
         let transport = Arc::clone(&self.clickhouse_transport);
         let mut quotes = block_on_catalog_future(async move { transport.fetch_quotes(&req).await })?;
         quotes.sort_by_key(|q| q.ts_init);
-        if let Some(lim) = limit_u32 {
-            let lim_usize = lim as usize;
-            if quotes.len() > lim_usize {
-                quotes.drain(0..(quotes.len() - lim_usize));
-            }
+        if let Some(lim) = limit_u32 && quotes.len() > lim as usize {
+            quotes.drain(0..(quotes.len() - lim as usize));
         }
-        let resp = QuotesResponse::new(
-            request.request_id, self.client_id, request.instrument_ids, quotes,
-            start_ns, end_ns, ts_init, request.params,
-        );
+        let resp = QuotesResponse::new(request.request_id, self.client_id, request.instrument_ids, quotes, start_ns, end_ns, ts_init, request.params);
         self.send_data_event(DataEvent::Response(DataResponse::Quotes(resp)))?;
         Ok(())
     }

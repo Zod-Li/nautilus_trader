@@ -182,19 +182,17 @@ fn build_connected_client(
         ..DataInfraConfig::default()
     };
     let (tx, rx) = mpsc::unbounded_channel::<DataEvent>();
-    let client = DataInfraDataClient::with_transports_and_kafka_source(
-        ClientId::from(DATAINFRA),
-        config,
-        Arc::new(NoopClickHouseTransport),
-        CalendarSessionGate::new(
+    let client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), config)
+        .clickhouse_transport(Arc::new(NoopClickHouseTransport))
+        .calendar_gate(CalendarSessionGate::new(
             DEFAULT_CALENDAR_MARKET,
             Arc::new(StaticRthCalendarTransport::rth_2026_05_04()),
-        ),
-        kafka_source,
-        Some(EventSender::from(tx)),
-        Arc::new(NoopLifecycleListener),
-    )
-    .expect("create DataInfraDataClient");
+        ))
+        .kafka_source(kafka_source)
+        .data_sender(EventSender::from(tx))
+        .lifecycle_listener(Arc::new(NoopLifecycleListener))
+        .build()
+        .expect("create DataInfraDataClient");
     (client, rx)
 }
 
@@ -478,4 +476,42 @@ async fn test_live_bar_rollup_updated_bar_revisions_in_current_and_previous_buck
     );
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_w2_10_datainfra_client_builder_and_fail_closed_contracts() {
+    use nautilus_datainfra::{TracingStreamLifecycleListener, consumer};
+
+    // 1. TracingStreamLifecycleListener is exposed at both crate root and `consumer` module.
+    let listener_root: Arc<dyn StreamLifecycleListener> = Arc::new(TracingStreamLifecycleListener);
+    let _listener_consumer: Arc<dyn StreamLifecycleListener> =
+        Arc::new(consumer::TracingStreamLifecycleListener);
+
+    // 2. Minimal builder assembly (only ClickHouse transport + CalendarSessionGate + optional listener) succeeds.
+    let cfg = DataInfraConfig {
+        default_venue: "ALPACA".to_string(),
+        ..DataInfraConfig::default()
+    };
+    let minimal_client = DataInfraDataClient::builder(ClientId::from("DATAINFRA-W210-MIN"), cfg)
+        .clickhouse_transport(Arc::new(NoopClickHouseTransport))
+        .calendar_gate(CalendarSessionGate::new(
+            DEFAULT_CALENDAR_MARKET,
+            Arc::new(StaticRthCalendarTransport::rth_2026_05_04()),
+        ))
+        .lifecycle_listener(listener_root)
+        .build()
+        .expect("minimal DataInfraClientBuilder must build cleanly");
+    assert!(!minimal_client.is_connected());
+
+    // 3. `DataInfraDataClient::new` / `.builder(...).build()` fails closed on invalid DataInfraConfig.
+    let bad_cfg = DataInfraConfig {
+        clickhouse_url: String::new(),
+        ..DataInfraConfig::default()
+    };
+    assert!(DataInfraDataClient::new(ClientId::from("DATAINFRA-W210-BAD"), bad_cfg.clone()).is_err());
+    assert!(
+        DataInfraDataClient::builder(ClientId::from("DATAINFRA-W210-BAD-BUILDER"), bad_cfg)
+            .build()
+            .is_err()
+    );
 }

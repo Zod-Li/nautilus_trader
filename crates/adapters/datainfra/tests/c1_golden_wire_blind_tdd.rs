@@ -577,15 +577,13 @@ async fn test_c1_early_close_session_bounds_1300_et_clamps_close_and_rollup_buck
     assert!(status.is_early_close);
     assert_eq!(status.rth_close_ns(), Some(UnixNanos::from(rth_close_ns)));
 
-    let mut client = DataInfraDataClient::with_transports(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate.clone(),
-        Some(EventSender::from(tx)),
-    )
-    .unwrap()
-    .with_kafka_source(Arc::new(IdleKafkaSource));
+    let mut client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate.clone())
+        .kafka_source(Arc::new(IdleKafkaSource))
+        .data_sender(EventSender::from(tx))
+        .build()
+        .unwrap();
     client
         .connect()
         .await
@@ -738,15 +736,13 @@ async fn test_c1_cross_day_early_close_bucket_rollover_and_late_1m_revision_ts_e
         .await
         .expect("seed Day-1 early-close status");
 
-    let mut client = DataInfraDataClient::with_transports(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate.clone(),
-        Some(EventSender::from(tx)),
-    )
-    .unwrap()
-    .with_kafka_source(Arc::new(IdleKafkaSource));
+    let mut client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate.clone())
+        .kafka_source(Arc::new(IdleKafkaSource))
+        .data_sender(EventSender::from(tx))
+        .build()
+        .unwrap();
     client.connect().await.unwrap();
 
     let bar_1d = parse_datainfra_bar_type("AAPL", "ALPACA", "1d").unwrap();
@@ -965,15 +961,13 @@ async fn test_c1_mid_bucket_clickhouse_1m_prewarm_sub_dollar_and_resubscribe_res
         .await
         .expect("populate mid-bucket RTH status");
 
-    let mut client = DataInfraDataClient::with_transports(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate.clone(),
-        Some(EventSender::from(tx)),
-    )
-    .unwrap()
-    .with_kafka_source(Arc::new(IdleKafkaSource));
+    let mut client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate.clone())
+        .kafka_source(Arc::new(IdleKafkaSource))
+        .data_sender(EventSender::from(tx))
+        .build()
+        .unwrap();
     client.connect().await.unwrap();
 
     let subd_1h = parse_datainfra_bar_type("SUBD", "ALPACA", "1h").unwrap();

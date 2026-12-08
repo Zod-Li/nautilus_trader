@@ -36,7 +36,7 @@ use nautilus_datainfra::{
     ClickHouseArrowTransport, DATAINFRA, DEFAULT_CALENDAR_MARKET, DataInfraConfig,
     DataInfraDataClient, DataInfraResult, DataInfraTimeframe, HttpClickHouseArrowTransport,
     KafkaPayloadFrame, KafkaPayloadSource, PriceAdjustmentMode, TOPIC_SIP_BARS_1M,
-    data::TracingStreamLifecycleListener, parse_datainfra_bar_type,
+    TracingStreamLifecycleListener, consumer, parse_datainfra_bar_type,
 };
 use nautilus_model::{
     data::Data,
@@ -275,16 +275,14 @@ async fn test_round5_d4_p1_1_fetch_bars_and_request_bars_overfetch_limit_plus_2(
     // 2. End-to-end DataInfraDataClient::request_bars(limit=Some(2), end=10:20)
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cal_gate = CalendarSessionGate::from_config(&cfg).unwrap();
-    let client = DataInfraDataClient::with_transports_and_listener(
-        ClientId::from(DATAINFRA),
-        cfg,
-        transport,
-        cal_gate,
-        Some(EventSender::from(tx)),
-        Arc::new(TracingStreamLifecycleListener),
-    )
-    .unwrap()
-    .with_kafka_source(Arc::new(IdleKafkaSource));
+    let client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(transport)
+        .calendar_gate(cal_gate)
+        .kafka_source(Arc::new(IdleKafkaSource))
+        .data_sender(EventSender::from(tx))
+        .lifecycle_listener(Arc::new(TracingStreamLifecycleListener))
+        .build()
+        .unwrap();
 
     let bar_type = parse_datainfra_bar_type("AAPL", "ALPACA", "15m").unwrap();
     client
@@ -434,16 +432,14 @@ async fn test_round5_d4_p1_2_no_1m_rollup_for_1w_while_allowing_intraday_and_1d(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cal_gate = CalendarSessionGate::new(DEFAULT_CALENDAR_MARKET, Arc::new(DynamicRthCalendarTransport));
     let kafka_source = QueuedKafkaSource::new();
-    let mut client = DataInfraDataClient::with_transports_and_kafka_source(
-        ClientId::from(DATAINFRA),
-        cfg,
-        transport,
-        cal_gate,
-        Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>,
-        Some(EventSender::from(tx)),
-        Arc::new(TracingStreamLifecycleListener),
-    )
-    .unwrap();
+    let mut client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(transport)
+        .calendar_gate(cal_gate)
+        .kafka_source(Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>)
+        .data_sender(EventSender::from(tx))
+        .lifecycle_listener(Arc::new(consumer::TracingStreamLifecycleListener))
+        .build()
+        .unwrap();
 
     client.connect().await.expect("connect with RTH calendar check");
 

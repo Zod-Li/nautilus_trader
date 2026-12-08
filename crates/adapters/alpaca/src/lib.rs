@@ -24,12 +24,18 @@
 #![deny(clippy::missing_panics_doc)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+pub mod cancel_coordinator;
 pub mod common;
 pub mod config;
 pub mod error;
 pub mod execution;
 pub mod factories;
+pub mod fees;
+pub mod fill_dedup;
 pub mod http;
+pub mod order_builder;
+pub mod reconciler;
+pub mod tracking;
 pub mod websocket;
 
 #[cfg(feature = "python")]
@@ -41,10 +47,21 @@ pub use common::{
     AlpacaOrderStatus, AlpacaOrderType, AlpacaTimeInForce,
 };
 pub use config::{AlpacaConfig, AlpacaExecClientConfig};
+pub use cancel_coordinator::{
+    AlpacaCancelCoordinator, CancelReconcileContext, FallbackCancelOrder,
+    PostCancelConfirmationTracker,
+};
 pub use error::{AlpacaError, AlpacaResult};
-pub use execution::AlpacaExecutionClient;
+pub use execution::{AlpacaExecutionClient, AlpacaExecutionWsObserver};
 pub use factories::AlpacaExecutionClientFactory;
+pub use fees::{AlpacaRegFeeSchedule, IncrementalFillFeeBreakdown, IncrementalFillFeeInput};
+pub use fill_dedup::{
+    ClaimedRestFill, ClaimedWsFill, OrderFillDedupState, RestFillClaimInput, WsFillClaimInput,
+};
 pub use http::AlpacaHttpClient;
+pub use order_builder::{build_order_list_request, build_single_order_request};
+pub use reconciler::{AlpacaOrderReconciler, CancelOrderTarget};
+pub use tracking::SharedExecutionTracking;
 pub use websocket::{
     AlpacaExecutionUpdate, AlpacaTradeEventKind, AlpacaTradeUpdatePayload, AlpacaWsClient,
     AlpacaWsLifecycleObserver, AlpacaWsOrderPayload, AlpacaWsSessionState,

@@ -31,10 +31,19 @@ from psycopg2.extras import RealDictCursor
 from psycopg2.extras import register_uuid
 from quant_kernel.contracts import resolve_database_dsn
 
+from nautilus_trader._libnautilus.quant_execution import RustOrderCacheState
+from nautilus_trader._libnautilus.quant_execution import RustOrderCommandSpec
+from nautilus_trader._libnautilus.quant_execution import RustOrderEvalContext
+from nautilus_trader._libnautilus.quant_execution import RustOrderIdentity
+from nautilus_trader._libnautilus.quant_execution import RustOrderPrices
+from nautilus_trader._libnautilus.quant_execution import RustPlanCollarRisk
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateDecision
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateEngine
 from nautilus_trader._libnautilus.quant_execution import RustPlanGateOrderRequest
 from nautilus_trader._libnautilus.quant_execution import RustPlanItemEnvelope
+from nautilus_trader._libnautilus.quant_execution import RustPlanItemIdentity
+from nautilus_trader._libnautilus.quant_execution import RustPlanSizingBounds
+from nautilus_trader._libnautilus.quant_execution import RustPlanValidityWindow
 from nautilus_trader._libnautilus.quant_execution import RustStopFloorPolicy
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderType
@@ -77,6 +86,23 @@ NOTIFY_CHANNEL = "nautilus_plan_gate_sync"
 _ = (EXIT_INTENT_TAGS, EXIT_ORDER_TAGS)
 
 
+def _resolve_intent_mode_str(
+    is_reduce_only: bool,
+    is_exit_intent: bool,
+    collar_market_order: bool,
+) -> str:
+    if (is_reduce_only or is_exit_intent) and collar_market_order:
+        raise ValueError(
+            "Contradictory order intent: collar_market_order=True cannot be combined with "
+            f"is_reduce_only={is_reduce_only}, is_exit_intent={is_exit_intent}"
+        )
+    if is_reduce_only:
+        return "REDUCE_ONLY_EXIT" if is_exit_intent else "REDUCE_ONLY_ORDER"
+    if is_exit_intent:
+        return "EXIT_INTENT"
+    return "ENTRY_COLLAR_MARKET" if collar_market_order else "ENTRY_EXPLICIT_LIMIT"
+
+
 @dataclass(frozen=True)
 class PlanGateOrderRequest:
     """Normalized pre-trade order admission request evaluated by a `PlanGateBackend`."""
@@ -104,17 +130,40 @@ class PlanGateOrderRequest:
         self, stop_floor_policy: RustStopFloorPolicy = RustStopFloorPolicy.StrictPlanInitialStop
     ) -> RustPlanGateOrderRequest:
         eval_ts = self.evaluation_ts if self.evaluation_ts.tzinfo is not None else self.evaluation_ts.replace(tzinfo=UTC)
-        return RustPlanGateOrderRequest(
-            client_order_id=self.client_order_id, strategy_id=self.strategy_id, instrument_id=self.instrument_id,
-            symbol=self.symbol, venue=self.venue, order_side=str(self.order_side), order_type=str(self.order_type),
-            quantity=str(self.quantity), is_reduce_only=bool(self.is_reduce_only),
-            evaluation_ts_ns=int(eval_ts.timestamp() * 1_000_000_000), evaluation_ts_iso=eval_ts.isoformat(),
+        intent_mode = _resolve_intent_mode_str(
+            bool(self.is_reduce_only),
+            bool(self.is_exit_intent),
+            bool(self.collar_market_order),
+        )
+        identity = RustOrderIdentity(
+            client_order_id=self.client_order_id,
+            strategy_id=self.strategy_id,
+            instrument_id=self.instrument_id,
+            symbol=self.symbol,
+            venue=self.venue,
+        )
+        command = RustOrderCommandSpec(
+            order_side=str(self.order_side),
+            order_type=str(self.order_type),
+            quantity=str(self.quantity),
+            intent_mode=intent_mode,
+        )
+        prices = RustOrderPrices(
             limit_price=str(self.limit_price) if self.limit_price is not None else None,
+            stop_loss_price=str(self.stop_loss_price) if self.stop_loss_price is not None else None,
+        )
+        eval_ctx = RustOrderEvalContext(
+            evaluation_ts_ns=int(eval_ts.timestamp() * 1_000_000_000),
+            evaluation_ts_iso=eval_ts.isoformat(),
             reference_price=str(self.reference_price) if self.reference_price is not None else None,
             atr=str(self.atr) if self.atr is not None else None,
-            collar_market_order=bool(self.collar_market_order), is_exit_intent=bool(self.is_exit_intent),
-            cache_open_entry_qty=str(self.cache_open_entry_qty), cache_filled_entry_qty=str(self.cache_filled_entry_qty),
-            stop_loss_price=str(self.stop_loss_price) if self.stop_loss_price is not None else None,
+        )
+        cache_state = RustOrderCacheState(
+            cache_open_entry_qty=str(self.cache_open_entry_qty),
+            cache_filled_entry_qty=str(self.cache_filled_entry_qty),
+        )
+        return RustPlanGateOrderRequest(
+            identity, command, prices, eval_ctx, cache_state
         ).with_stop_floor_policy(stop_floor_policy)
 
 
@@ -145,15 +194,31 @@ def _plan_item_to_rust_envelope(item: PlanItemContract) -> RustPlanItemEnvelope:
     item_atr = item.daily_atr_14 if item.daily_atr_14 is not None and item.daily_atr_14 > Decimal(0) else None
     env_atr = env.daily_atr_14 if env.daily_atr_14 is not None and env.daily_atr_14 > Decimal(0) else None
     eff_daily_atr = item_atr or env_atr
-    return RustPlanItemEnvelope(
-        item_id=str(item.item_id), plan_id=str(item.plan_id), symbol=item.symbol, side=env.side.value,
-        status=item.status, target_qty=str(env.target_qty), approved_qty_cap=str(env.approved_qty_cap),
-        target_notional_usd=str(env.target_notional_usd), filled_qty=str(item.filled_qty),
-        valid_until_ns=int(vu.timestamp() * 1_000_000_000), valid_until_iso=vu.isoformat(),
-        limit_collar_pct=str(env.collar.limit_collar_pct), limit_collar_atr=str(env.collar.limit_collar_atr),
-        initial_stop_price=str(env.initial_stop_price), max_risk_budget_usd=str(env.max_risk_budget_usd),
+    identity = RustPlanItemIdentity(
+        item_id=str(item.item_id),
+        plan_id=str(item.plan_id),
+        symbol=item.symbol,
+        side=env.side.value,
+        status=item.status,
+    )
+    bounds = RustPlanSizingBounds(
+        target_qty=str(env.target_qty),
+        approved_qty_cap=str(env.approved_qty_cap),
+        target_notional_usd=str(env.target_notional_usd),
+        filled_qty=str(item.filled_qty),
+    )
+    validity = RustPlanValidityWindow(
+        valid_until_ns=int(vu.timestamp() * 1_000_000_000),
+        valid_until_iso=vu.isoformat(),
+    )
+    risk = RustPlanCollarRisk(
+        limit_collar_pct=str(env.collar.limit_collar_pct),
+        limit_collar_atr=str(env.collar.limit_collar_atr),
+        initial_stop_price=str(env.initial_stop_price),
+        max_risk_budget_usd=str(env.max_risk_budget_usd),
         daily_atr_14=str(eff_daily_atr) if eff_daily_atr is not None else None,
-    ).with_quote_stale_ns(env.quote_stale_ns)
+    )
+    return RustPlanItemEnvelope(identity, bounds, validity, risk).with_quote_stale_ns(env.quote_stale_ns)
 
 
 class ReentryPolicy(str, Enum):

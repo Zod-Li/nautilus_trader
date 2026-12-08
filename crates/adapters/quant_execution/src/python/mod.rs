@@ -25,16 +25,14 @@ use crate::{
     guards::{PdtAccountGuardState, SecurityBorrowEligibility},
     models::{
         CANONICAL_EXIT_INTENTS, CANONICAL_EXIT_TAGS, DEFAULT_QUOTE_STALE_SECS,
-        RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
+        RustOrderIntentMode, RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope,
+        RustStopFloorPolicy,
     },
 };
 
 fn parse_dec(raw: &str, field_name: &str) -> PyResult<Decimal> {
-    Decimal::from_str(raw.trim()).map_err(|e| {
-        to_pyvalue_err(format!(
-            "Invalid decimal for '{field_name}' ('{raw}'): {e}"
-        ))
-    })
+    Decimal::from_str(raw.trim())
+        .map_err(|e| to_pyvalue_err(format!("Invalid decimal for '{field_name}' ('{raw}'): {e}")))
 }
 
 fn parse_opt_dec(raw: Option<&str>, field_name: &str) -> PyResult<Option<Decimal>> {
@@ -44,40 +42,124 @@ fn parse_opt_dec(raw: Option<&str>, field_name: &str) -> PyResult<Option<Decimal
     }
 }
 
+/// Identity fields for a locked `PlanItemContract`.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustPlanItemIdentity {
+    #[pyo3(get)]
+    pub item_id: String,
+    #[pyo3(get)]
+    pub plan_id: String,
+    #[pyo3(get)]
+    pub symbol: String,
+    #[pyo3(get)]
+    pub side: String,
+    #[pyo3(get)]
+    pub status: String,
+}
+
 #[pymethods]
-impl RustPlanItemEnvelope {
+impl RustPlanItemIdentity {
     #[new]
-    #[pyo3(signature = (
-        item_id,
-        plan_id,
-        symbol,
-        side,
-        status,
-        target_qty,
-        approved_qty_cap,
-        target_notional_usd,
-        filled_qty,
-        valid_until_ns,
-        valid_until_iso,
-        limit_collar_pct,
-        limit_collar_atr,
-        initial_stop_price = "0",
-        max_risk_budget_usd = "0",
-        daily_atr_14 = None,
-    ))]
-    #[expect(clippy::too_many_arguments)]
     fn py_new(
         item_id: String,
         plan_id: String,
         symbol: String,
         side: String,
         status: String,
+    ) -> Self {
+        Self { item_id, plan_id, symbol, side, status }
+    }
+}
+
+/// Sizing bounds for a locked `PlanItemContract`.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustPlanSizingBounds {
+    pub(crate) target_qty: Decimal,
+    pub(crate) approved_qty_cap: Decimal,
+    pub(crate) target_notional_usd: Decimal,
+    pub(crate) filled_qty: Decimal,
+}
+
+#[pymethods]
+impl RustPlanSizingBounds {
+    #[new]
+    fn py_new(
         target_qty: &str,
         approved_qty_cap: &str,
         target_notional_usd: &str,
         filled_qty: &str,
-        valid_until_ns: i64,
-        valid_until_iso: String,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            target_qty: parse_dec(target_qty, "target_qty")?,
+            approved_qty_cap: parse_dec(approved_qty_cap, "approved_qty_cap")?,
+            target_notional_usd: parse_dec(target_notional_usd, "target_notional_usd")?,
+            filled_qty: parse_dec(filled_qty, "filled_qty")?,
+        })
+    }
+
+    #[getter]
+    fn target_qty(&self) -> String {
+        self.target_qty.to_string()
+    }
+
+    #[getter]
+    fn approved_qty_cap(&self) -> String {
+        self.approved_qty_cap.to_string()
+    }
+
+    #[getter]
+    fn target_notional_usd(&self) -> String {
+        self.target_notional_usd.to_string()
+    }
+
+    #[getter]
+    fn filled_qty(&self) -> String {
+        self.filled_qty.to_string()
+    }
+}
+
+/// Time validity bounds for a locked `PlanItemContract`.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustPlanValidityWindow {
+    #[pyo3(get)]
+    pub valid_until_ns: i64,
+    #[pyo3(get)]
+    pub valid_until_iso: String,
+}
+
+#[pymethods]
+impl RustPlanValidityWindow {
+    #[new]
+    fn py_new(valid_until_ns: i64, valid_until_iso: String) -> Self {
+        Self { valid_until_ns, valid_until_iso }
+    }
+}
+
+/// Limit collar and protective stop-loss parameters for a locked `PlanItemContract`.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustPlanCollarRisk {
+    pub(crate) limit_collar_pct: Decimal,
+    pub(crate) limit_collar_atr: Decimal,
+    pub(crate) initial_stop_price: Decimal,
+    pub(crate) max_risk_budget_usd: Decimal,
+    pub(crate) daily_atr_14: Option<Decimal>,
+}
+
+#[pymethods]
+impl RustPlanCollarRisk {
+    #[new]
+    #[pyo3(signature = (
+        limit_collar_pct,
+        limit_collar_atr,
+        initial_stop_price = "0",
+        max_risk_budget_usd = "0",
+        daily_atr_14 = None,
+    ))]
+    fn py_new(
         limit_collar_pct: &str,
         limit_collar_atr: &str,
         initial_stop_price: &str,
@@ -85,24 +167,70 @@ impl RustPlanItemEnvelope {
         daily_atr_14: Option<&str>,
     ) -> PyResult<Self> {
         Ok(Self {
-            item_id,
-            plan_id,
-            symbol,
-            side,
-            status,
-            target_qty: parse_dec(target_qty, "target_qty")?,
-            approved_qty_cap: parse_dec(approved_qty_cap, "approved_qty_cap")?,
-            target_notional_usd: parse_dec(target_notional_usd, "target_notional_usd")?,
-            filled_qty: parse_dec(filled_qty, "filled_qty")?,
-            valid_until_ns,
-            valid_until_iso,
             limit_collar_pct: parse_dec(limit_collar_pct, "limit_collar_pct")?,
             limit_collar_atr: parse_dec(limit_collar_atr, "limit_collar_atr")?,
             initial_stop_price: parse_dec(initial_stop_price, "initial_stop_price")?,
             max_risk_budget_usd: parse_dec(max_risk_budget_usd, "max_risk_budget_usd")?,
             daily_atr_14: parse_opt_dec(daily_atr_14, "daily_atr_14")?,
-            quote_stale_ns: 0,
         })
+    }
+
+    #[getter]
+    fn limit_collar_pct(&self) -> String {
+        self.limit_collar_pct.to_string()
+    }
+
+    #[getter]
+    fn limit_collar_atr(&self) -> String {
+        self.limit_collar_atr.to_string()
+    }
+
+    #[getter]
+    fn initial_stop_price(&self) -> String {
+        self.initial_stop_price.to_string()
+    }
+
+    #[getter]
+    fn max_risk_budget_usd(&self) -> String {
+        self.max_risk_budget_usd.to_string()
+    }
+
+    #[getter]
+    fn daily_atr_14(&self) -> Option<String> {
+        self.daily_atr_14.map(|d| d.to_string())
+    }
+}
+
+#[pymethods]
+impl RustPlanItemEnvelope {
+    #[new]
+    #[pyo3(signature = (identity, bounds, validity, risk, quote_stale_ns = 0))]
+    fn py_new(
+        identity: &RustPlanItemIdentity,
+        bounds: &RustPlanSizingBounds,
+        validity: &RustPlanValidityWindow,
+        risk: &RustPlanCollarRisk,
+        quote_stale_ns: u64,
+    ) -> Self {
+        Self {
+            item_id: identity.item_id.clone(),
+            plan_id: identity.plan_id.clone(),
+            symbol: identity.symbol.clone(),
+            side: identity.side.clone(),
+            status: identity.status.clone(),
+            target_qty: bounds.target_qty,
+            approved_qty_cap: bounds.approved_qty_cap,
+            target_notional_usd: bounds.target_notional_usd,
+            filled_qty: bounds.filled_qty,
+            valid_until_ns: validity.valid_until_ns,
+            valid_until_iso: validity.valid_until_iso.clone(),
+            limit_collar_pct: risk.limit_collar_pct,
+            limit_collar_atr: risk.limit_collar_atr,
+            initial_stop_price: risk.initial_stop_price,
+            max_risk_budget_usd: risk.max_risk_budget_usd,
+            daily_atr_14: risk.daily_atr_14,
+            quote_stale_ns,
+        }
     }
 
     #[getter]
@@ -146,74 +274,207 @@ impl RustPlanItemEnvelope {
     }
 }
 
+/// Identifying attributes for an order submitted to `RustPlanGateEngine`.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustOrderIdentity {
+    #[pyo3(get)]
+    pub client_order_id: String,
+    #[pyo3(get)]
+    pub strategy_id: String,
+    #[pyo3(get)]
+    pub instrument_id: String,
+    #[pyo3(get)]
+    pub symbol: String,
+    #[pyo3(get)]
+    pub venue: String,
+}
+
 #[pymethods]
-impl RustPlanGateOrderRequest {
+impl RustOrderIdentity {
     #[new]
-    #[pyo3(signature = (
-        client_order_id,
-        strategy_id,
-        instrument_id,
-        symbol,
-        venue,
-        order_side,
-        order_type,
-        quantity,
-        is_reduce_only,
-        evaluation_ts_ns,
-        evaluation_ts_iso,
-        limit_price = None,
-        reference_price = None,
-        atr = None,
-        collar_market_order = true,
-        is_exit_intent = false,
-        cache_open_entry_qty = "0",
-        cache_filled_entry_qty = "0",
-        stop_loss_price = None,
-    ))]
-    #[expect(clippy::too_many_arguments)]
     fn py_new(
         client_order_id: String,
         strategy_id: String,
         instrument_id: String,
         symbol: String,
         venue: String,
+    ) -> Self {
+        Self { client_order_id, strategy_id, instrument_id, symbol, venue }
+    }
+}
+
+/// Core side, type, quantity, and 5-state intent specification for an order request.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustOrderCommandSpec {
+    #[pyo3(get)]
+    pub order_side: String,
+    #[pyo3(get)]
+    pub order_type: String,
+    pub(crate) quantity: Decimal,
+    pub(crate) intent_mode: RustOrderIntentMode,
+}
+
+#[pymethods]
+impl RustOrderCommandSpec {
+    #[new]
+    fn py_new(
         order_side: String,
         order_type: String,
         quantity: &str,
-        is_reduce_only: bool,
-        evaluation_ts_ns: i64,
-        evaluation_ts_iso: String,
-        limit_price: Option<&str>,
-        reference_price: Option<&str>,
-        atr: Option<&str>,
-        collar_market_order: bool,
-        is_exit_intent: bool,
-        cache_open_entry_qty: &str,
-        cache_filled_entry_qty: &str,
-        stop_loss_price: Option<&str>,
+        intent_mode: &str,
     ) -> PyResult<Self> {
         Ok(Self {
-            client_order_id,
-            strategy_id,
-            instrument_id,
-            symbol,
-            venue,
             order_side,
             order_type,
             quantity: parse_dec(quantity, "quantity")?,
-            is_reduce_only,
+            intent_mode: RustOrderIntentMode::parse_str(intent_mode).map_err(to_pyvalue_err)?,
+        })
+    }
+
+    #[getter]
+    fn quantity(&self) -> String {
+        self.quantity.to_string()
+    }
+
+    #[getter]
+    fn intent_mode(&self) -> String {
+        self.intent_mode.as_str().to_string()
+    }
+}
+
+/// Explicit limit and protective stop-loss prices attached to an order request.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustOrderPrices {
+    pub(crate) limit_price: Option<Decimal>,
+    pub(crate) stop_loss_price: Option<Decimal>,
+}
+
+#[pymethods]
+impl RustOrderPrices {
+    #[new]
+    #[pyo3(signature = (limit_price = None, stop_loss_price = None))]
+    fn py_new(limit_price: Option<&str>, stop_loss_price: Option<&str>) -> PyResult<Self> {
+        Ok(Self {
+            limit_price: parse_opt_dec(limit_price, "limit_price")?,
+            stop_loss_price: parse_opt_dec(stop_loss_price, "stop_loss_price")?,
+        })
+    }
+
+    #[getter]
+    fn limit_price(&self) -> Option<String> {
+        self.limit_price.map(|d| d.to_string())
+    }
+
+    #[getter]
+    fn stop_loss_price(&self) -> Option<String> {
+        self.stop_loss_price.map(|d| d.to_string())
+    }
+}
+
+/// Market evaluation timestamp and reference/ATR context for an order request.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustOrderEvalContext {
+    #[pyo3(get)]
+    pub evaluation_ts_ns: i64,
+    #[pyo3(get)]
+    pub evaluation_ts_iso: String,
+    pub(crate) reference_price: Option<Decimal>,
+    pub(crate) atr: Option<Decimal>,
+}
+
+#[pymethods]
+impl RustOrderEvalContext {
+    #[new]
+    #[pyo3(signature = (evaluation_ts_ns, evaluation_ts_iso, reference_price = None, atr = None))]
+    fn py_new(
+        evaluation_ts_ns: i64,
+        evaluation_ts_iso: String,
+        reference_price: Option<&str>,
+        atr: Option<&str>,
+    ) -> PyResult<Self> {
+        Ok(Self {
             evaluation_ts_ns,
             evaluation_ts_iso,
-            limit_price: parse_opt_dec(limit_price, "limit_price")?,
             reference_price: parse_opt_dec(reference_price, "reference_price")?,
             atr: parse_opt_dec(atr, "atr")?,
-            collar_market_order,
-            is_exit_intent,
+        })
+    }
+
+    #[getter]
+    fn reference_price(&self) -> Option<String> {
+        self.reference_price.map(|d| d.to_string())
+    }
+
+    #[getter]
+    fn atr(&self) -> Option<String> {
+        self.atr.map(|d| d.to_string())
+    }
+}
+
+/// Cached open and filled entry quantities observed prior to admission.
+#[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct RustOrderCacheState {
+    pub(crate) cache_open_entry_qty: Decimal,
+    pub(crate) cache_filled_entry_qty: Decimal,
+}
+
+#[pymethods]
+impl RustOrderCacheState {
+    #[new]
+    #[pyo3(signature = (cache_open_entry_qty = "0", cache_filled_entry_qty = "0"))]
+    fn py_new(cache_open_entry_qty: &str, cache_filled_entry_qty: &str) -> PyResult<Self> {
+        Ok(Self {
             cache_open_entry_qty: parse_dec(cache_open_entry_qty, "cache_open_entry_qty")?,
             cache_filled_entry_qty: parse_dec(cache_filled_entry_qty, "cache_filled_entry_qty")?,
-            stop_loss_price: parse_opt_dec(stop_loss_price, "stop_loss_price")?,
-            stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
         })
+    }
+
+    #[getter]
+    fn cache_open_entry_qty(&self) -> String {
+        self.cache_open_entry_qty.to_string()
+    }
+
+    #[getter]
+    fn cache_filled_entry_qty(&self) -> String {
+        self.cache_filled_entry_qty.to_string()
+    }
+}
+
+#[pymethods]
+impl RustPlanGateOrderRequest {
+    #[new]
+    fn py_new(
+        identity: &RustOrderIdentity,
+        command: &RustOrderCommandSpec,
+        prices: &RustOrderPrices,
+        eval_ctx: &RustOrderEvalContext,
+        cache_state: &RustOrderCacheState,
+    ) -> Self {
+        Self {
+            client_order_id: identity.client_order_id.clone(),
+            strategy_id: identity.strategy_id.clone(),
+            instrument_id: identity.instrument_id.clone(),
+            symbol: identity.symbol.clone(),
+            venue: identity.venue.clone(),
+            order_side: command.order_side.clone(),
+            order_type: command.order_type.clone(),
+            quantity: command.quantity,
+            intent_mode: command.intent_mode,
+            evaluation_ts_ns: eval_ctx.evaluation_ts_ns,
+            evaluation_ts_iso: eval_ctx.evaluation_ts_iso.clone(),
+            limit_price: prices.limit_price,
+            reference_price: eval_ctx.reference_price,
+            atr: eval_ctx.atr,
+            cache_open_entry_qty: cache_state.cache_open_entry_qty,
+            cache_filled_entry_qty: cache_state.cache_filled_entry_qty,
+            stop_loss_price: prices.stop_loss_price,
+            stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
+        }
     }
 
     #[getter]
@@ -312,19 +573,13 @@ impl RustPlanGateEngine {
     fn py_set_symbol_borrow_eligibility(&self, symbol: &str, shortable: bool, easy_to_borrow: bool) {
         self.set_symbol_borrow_eligibility(
             symbol,
-            SecurityBorrowEligibility {
-                shortable,
-                easy_to_borrow,
-            },
+            SecurityBorrowEligibility { shortable, easy_to_borrow },
         );
     }
 
     #[pyo3(name = "set_pdt_account_state")]
     fn py_set_pdt_account_state(&self, day_trade_count: u32, equity_above_pdt_floor: bool) {
-        self.set_pdt_account_state(PdtAccountGuardState {
-            day_trade_count,
-            equity_above_pdt_floor,
-        });
+        self.set_pdt_account_state(PdtAccountGuardState { day_trade_count, equity_above_pdt_floor });
     }
 
     #[pyo3(name = "upsert_plan_item")]
@@ -360,42 +615,21 @@ impl RustPlanGateEngine {
     }
 
     #[pyo3(name = "release_order_reservation")]
-    fn py_release_order_reservation(
-        &self,
-        client_order_id: &str,
-        symbol: &str,
-        quantity: &str,
-    ) -> PyResult<String> {
+    fn py_release_order_reservation(&self, client_order_id: &str, symbol: &str, quantity: &str) -> PyResult<String> {
         let qty = parse_dec(quantity, "quantity")?;
-        Ok(self
-            .release_order_reservation(client_order_id, symbol, qty)
-            .to_string())
+        Ok(self.release_order_reservation(client_order_id, symbol, qty).to_string())
     }
 
     #[pyo3(name = "reconcile_order_updated")]
-    fn py_reconcile_order_updated(
-        &self,
-        client_order_id: &str,
-        symbol: &str,
-        new_qty: &str,
-    ) -> PyResult<String> {
+    fn py_reconcile_order_updated(&self, client_order_id: &str, symbol: &str, new_qty: &str) -> PyResult<String> {
         let qty = parse_dec(new_qty, "new_qty")?;
-        Ok(self
-            .reconcile_order_updated(client_order_id, symbol, qty)
-            .to_string())
+        Ok(self.reconcile_order_updated(client_order_id, symbol, qty).to_string())
     }
 
     #[pyo3(name = "reconcile_terminal_order")]
-    fn py_reconcile_terminal_order(
-        &self,
-        client_order_id: &str,
-        symbol: &str,
-        filled_qty: &str,
-    ) -> PyResult<String> {
+    fn py_reconcile_terminal_order(&self, client_order_id: &str, symbol: &str, filled_qty: &str) -> PyResult<String> {
         let qty = parse_dec(filled_qty, "filled_qty")?;
-        Ok(self
-            .reconcile_terminal_order(client_order_id, symbol, qty)
-            .to_string())
+        Ok(self.reconcile_terminal_order(client_order_id, symbol, qty).to_string())
     }
 
     #[pyo3(name = "has_admitted_reservation")]
@@ -439,11 +673,20 @@ pub const fn default_quote_stale_secs() -> u64 {
 /// Exposed through `nautilus_trader._libnautilus.quant_execution`.
 #[pymodule]
 pub fn quant_execution(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RustStopFloorPolicy>()?;
+    m.add_class::<RustPlanItemIdentity>()?;
+    m.add_class::<RustPlanSizingBounds>()?;
+    m.add_class::<RustPlanValidityWindow>()?;
+    m.add_class::<RustPlanCollarRisk>()?;
     m.add_class::<RustPlanItemEnvelope>()?;
+    m.add_class::<RustOrderIdentity>()?;
+    m.add_class::<RustOrderCommandSpec>()?;
+    m.add_class::<RustOrderPrices>()?;
+    m.add_class::<RustOrderEvalContext>()?;
+    m.add_class::<RustOrderCacheState>()?;
     m.add_class::<RustPlanGateOrderRequest>()?;
     m.add_class::<RustPlanGateDecision>()?;
     m.add_class::<RustPlanGateEngine>()?;
-    m.add_class::<RustStopFloorPolicy>()?;
     m.add_function(wrap_pyfunction!(canonical_exit_intent_tags, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_exit_order_tags, m)?)?;
     m.add_function(wrap_pyfunction!(default_quote_stale_secs, m)?)?;

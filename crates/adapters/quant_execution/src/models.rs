@@ -137,6 +137,135 @@ impl RustPlanItemEnvelope {
     }
 }
 
+/// Authoritative order admission intent replacing 3 orthogonal raw booleans (`is_reduce_only`,
+/// `is_exit_intent`, `collar_market_order`) with a strict 5-state bijection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RustOrderIntentMode {
+    /// Explicit limit entry (`is_reduce_only: false, is_exit_intent: false, collar_market_order: false`).
+    #[default]
+    EntryExplicitLimit,
+    /// Market entry collared at `worst_limit_price` (`is_reduce_only: false, is_exit_intent: false, collar_market_order: true`).
+    EntryCollarMarket,
+    /// Non-reduce-only verified exit (`is_reduce_only: false, is_exit_intent: true, collar_market_order: false`).
+    ExitIntent,
+    /// Reduce-only non-exit order (`is_reduce_only: true, is_exit_intent: false, collar_market_order: false`).
+    ReduceOnlyOrder,
+    /// Reduce-only verified exit (`is_reduce_only: true, is_exit_intent: true, collar_market_order: false`).
+    ReduceOnlyExit,
+}
+
+impl RustOrderIntentMode {
+    /// Parses a canonical string label into `RustOrderIntentMode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` does not match one of the five canonical intent mode strings.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "ENTRY_EXPLICIT_LIMIT" => Ok(Self::EntryExplicitLimit),
+            "ENTRY_COLLAR_MARKET" => Ok(Self::EntryCollarMarket),
+            "EXIT_INTENT" => Ok(Self::ExitIntent),
+            "REDUCE_ONLY_ORDER" => Ok(Self::ReduceOnlyOrder),
+            "REDUCE_ONLY_EXIT" => Ok(Self::ReduceOnlyExit),
+            _ => Err(format!(
+                "Invalid intent_mode '{raw}': expected one of ENTRY_EXPLICIT_LIMIT, ENTRY_COLLAR_MARKET, EXIT_INTENT, REDUCE_ONLY_ORDER, REDUCE_ONLY_EXIT"
+            )),
+        }
+    }
+
+    /// Returns the canonical uppercase string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EntryExplicitLimit => "ENTRY_EXPLICIT_LIMIT",
+            Self::EntryCollarMarket => "ENTRY_COLLAR_MARKET",
+            Self::ExitIntent => "EXIT_INTENT",
+            Self::ReduceOnlyOrder => "REDUCE_ONLY_ORDER",
+            Self::ReduceOnlyExit => "REDUCE_ONLY_EXIT",
+        }
+    }
+
+    /// Maps `(is_reduce_only, is_exit_intent, collar_market_order)` fail-closed into `RustOrderIntentMode`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects contradictory flags where `collar_market_order` is combined with `is_reduce_only` or `is_exit_intent`.
+    pub fn from_flags(
+        is_reduce_only: bool,
+        is_exit_intent: bool,
+        collar_market_order: bool,
+    ) -> Result<Self, String> {
+        if collar_market_order && (is_reduce_only || is_exit_intent) {
+            return Err(format!(
+                "CONTRADICTORY_ORDER_INTENT: collar_market_order=true is incompatible with is_reduce_only={is_reduce_only}, is_exit_intent={is_exit_intent}"
+            ));
+        }
+        match (is_reduce_only, is_exit_intent, collar_market_order) {
+            (false, false, false) => Ok(Self::EntryExplicitLimit),
+            (false, false, true) => Ok(Self::EntryCollarMarket),
+            (false, true, false) => Ok(Self::ExitIntent),
+            (true, false, false) => Ok(Self::ReduceOnlyOrder),
+            (true, true, false) => Ok(Self::ReduceOnlyExit),
+            _ => Err("CONTRADICTORY_ORDER_INTENT: invalid flag combination".to_string()),
+        }
+    }
+
+    /// Returns `true` when the order represents an exit or reduce-only intent.
+    #[must_use]
+    pub const fn is_exit_or_reduce_only(self) -> bool {
+        matches!(
+            self,
+            Self::ExitIntent | Self::ReduceOnlyOrder | Self::ReduceOnlyExit
+        )
+    }
+
+    /// Returns `true` when an unpriced market entry may be collared at `worst_limit_price`.
+    #[must_use]
+    pub const fn allows_collar_market_entry(self) -> bool {
+        matches!(self, Self::EntryCollarMarket)
+    }
+
+    /// Returns `true` for reduce-only modes.
+    #[must_use]
+    pub const fn is_reduce_only(self) -> bool {
+        matches!(self, Self::ReduceOnlyOrder | Self::ReduceOnlyExit)
+    }
+
+    /// Returns `true` for verified exit intent modes.
+    #[must_use]
+    pub const fn is_exit_intent(self) -> bool {
+        matches!(self, Self::ExitIntent | Self::ReduceOnlyExit)
+    }
+}
+
+/// Quantity and price deltas for an entry order modification request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModifyOrderDeltas {
+    pub new_qty: Option<Decimal>,
+    pub current_qty: Decimal,
+    pub new_limit_price: Option<Decimal>,
+    pub current_limit_price: Option<Decimal>,
+    pub new_trigger_price: Option<Decimal>,
+}
+
+/// Market reference context evaluated during an entry order modification check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModifyMarketContext {
+    pub stop_loss_price: Option<Decimal>,
+    pub reference_price: Option<Decimal>,
+    pub atr: Option<Decimal>,
+    pub evaluation_ts_ns: i64,
+    pub evaluation_ts_iso: String,
+}
+
+/// Grouped request parameter object for [`crate::engine::RustPlanGateEngine::validate_entry_modify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryModifyRequest {
+    pub symbol: String,
+    pub deltas: ModifyOrderDeltas,
+    pub market_ctx: ModifyMarketContext,
+}
+
 /// Normalized pre-trade order admission request evaluated in $O(1)$ memory by `RustPlanGateEngine`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -152,14 +281,12 @@ pub struct RustPlanGateOrderRequest {
     pub order_side: String,
     pub order_type: String,
     pub quantity: Decimal,
-    pub is_reduce_only: bool,
+    pub intent_mode: RustOrderIntentMode,
     pub evaluation_ts_ns: i64,
     pub evaluation_ts_iso: String,
     pub limit_price: Option<Decimal>,
     pub reference_price: Option<Decimal>,
     pub atr: Option<Decimal>,
-    pub collar_market_order: bool,
-    pub is_exit_intent: bool,
     pub cache_open_entry_qty: Decimal,
     pub cache_filled_entry_qty: Decimal,
     #[serde(default)]

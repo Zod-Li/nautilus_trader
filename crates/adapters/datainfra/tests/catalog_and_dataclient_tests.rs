@@ -1147,16 +1147,14 @@ async fn test_datainfra_data_client_connect_fail_closed_subscriptions_requests_a
     let cal_gate = CalendarSessionGate::from_config(&cfg).unwrap();
     let observer = Arc::new(RecordingLifecycleObserver::default());
 
-    let mut client = DataInfraDataClient::with_transports_and_listener(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate,
-        Some(sender),
-        observer.clone(),
-    )
-    .expect("create DataInfraDataClient")
-    .with_kafka_source(Arc::new(IdleKafkaPayloadSource));
+    let mut client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate)
+        .kafka_source(Arc::new(IdleKafkaPayloadSource))
+        .data_sender(sender)
+        .lifecycle_listener(observer.clone())
+        .build()
+        .expect("create DataInfraDataClient");
 
     // A. First `connect()` must fail closed because calendar-service returned HTTP 500
     let err_connect = client
@@ -1880,18 +1878,16 @@ async fn test_datainfra_data_client_ephemeral_tcp_kafka_broker_e2e_async_streami
     let cal_gate = CalendarSessionGate::from_config(&cfg).unwrap();
     let observer = Arc::new(RecordingLifecycleObserver::default());
 
-    let mut client = DataInfraDataClient::with_transports_and_listener(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate,
-        Some(sender),
-        observer.clone(),
-    )
-    .expect("create DataInfraDataClient")
-    .with_kafka_source(Arc::new(EphemeralTcpWireKafkaSource::new(
-        kafka_addr.to_string(),
-    )));
+    let mut client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate)
+        .kafka_source(Arc::new(EphemeralTcpWireKafkaSource::new(
+            kafka_addr.to_string(),
+        )))
+        .data_sender(sender)
+        .lifecycle_listener(observer.clone())
+        .build()
+        .expect("create DataInfraDataClient");
 
     let venue = Venue::from("ALPACA");
     let aapl_id = to_instrument_id("AAPL", "ALPACA").unwrap();
@@ -2188,16 +2184,14 @@ async fn test_finding14_query_last_timestamp_bounded_and_request_bars_quotes_tai
     let cal_gate = CalendarSessionGate::from_config(&cfg).unwrap();
     let observer = Arc::new(RecordingLifecycleObserver::default());
 
-    let client = DataInfraDataClient::with_transports_and_listener(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate,
-        Some(sender),
-        observer,
-    )
-    .expect("create DataInfraDataClient")
-    .with_kafka_source(Arc::new(IdleKafkaPayloadSource));
+    let client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate)
+        .kafka_source(Arc::new(IdleKafkaPayloadSource))
+        .data_sender(sender)
+        .lifecycle_listener(observer)
+        .build()
+        .expect("create DataInfraDataClient");
 
     let aapl_id = to_instrument_id("AAPL", "ALPACA").unwrap();
     let aapl_15m_bar_type = parse_datainfra_bar_type("AAPL", "ALPACA", "15m").unwrap();
@@ -2432,16 +2426,14 @@ async fn test_ticket02_warmup_filters_unclosed_15m_1h_1d_bars_and_sql_views_guar
     let cal_gate = CalendarSessionGate::from_config(&cfg).unwrap();
     let observer = Arc::new(RecordingLifecycleObserver::default());
 
-    let client = DataInfraDataClient::with_transports_and_listener(
-        ClientId::from(DATAINFRA),
-        cfg,
-        ch_transport,
-        cal_gate,
-        Some(sender),
-        observer,
-    )
-    .expect("create DataInfraDataClient")
-    .with_kafka_source(Arc::new(IdleKafkaPayloadSource));
+    let client = DataInfraDataClient::builder(ClientId::from(DATAINFRA), cfg)
+        .clickhouse_transport(ch_transport)
+        .calendar_gate(cal_gate)
+        .kafka_source(Arc::new(IdleKafkaPayloadSource))
+        .data_sender(sender)
+        .lifecycle_listener(observer)
+        .build()
+        .expect("create DataInfraDataClient");
 
     // Query at 10:07 ET (`1_777_903_620_000_000_000`)
     let start_dt = UnixNanos::from(1_777_600_000_000_000_000_u64).to_datetime_utc();
@@ -2626,15 +2618,15 @@ async fn test_w2_02c1_kafka_fault_escalates_and_graceful_disconnect_or_reset_doe
     .with_stream_fault_callback(Some(cb));
     let expected_endpoint = cfg_fault.kafka_brokers[0].clone();
 
-    let mut fault_client = DataInfraDataClient::with_transports(
+    let mut fault_client = DataInfraDataClient::builder(
         ClientId::from("DATAINFRA-W202C1-FAULT"),
         cfg_fault.clone(),
-        Arc::new(HttpClickHouseArrowTransport::new(cfg_fault.clone()).unwrap()),
-        CalendarSessionGate::from_config(&cfg_fault).unwrap(),
-        None,
     )
-    .expect("construct DataInfraDataClient with stream_fault_callback")
-    .with_kafka_source(Arc::new(FailingKafkaPayloadSource));
+    .clickhouse_transport(Arc::new(HttpClickHouseArrowTransport::new(cfg_fault.clone()).unwrap()))
+    .calendar_gate(CalendarSessionGate::from_config(&cfg_fault).unwrap())
+    .kafka_source(Arc::new(FailingKafkaPayloadSource))
+    .build()
+    .expect("construct DataInfraDataClient with stream_fault_callback");
 
     fault_client
         .connect()
@@ -2674,15 +2666,15 @@ async fn test_w2_02c1_kafka_fault_escalates_and_graceful_disconnect_or_reset_doe
     )
     .with_stream_fault_callback(Some(clean_cb));
 
-    let mut clean_client = DataInfraDataClient::with_transports(
+    let mut clean_client = DataInfraDataClient::builder(
         ClientId::from("DATAINFRA-W202C1-CLEAN"),
         cfg_clean.clone(),
-        Arc::new(HttpClickHouseArrowTransport::new(cfg_clean.clone()).unwrap()),
-        CalendarSessionGate::from_config(&cfg_clean).unwrap(),
-        None,
     )
-    .expect("construct clean DataInfraDataClient")
-    .with_kafka_source(Arc::new(IdleKafkaPayloadSource));
+    .clickhouse_transport(Arc::new(HttpClickHouseArrowTransport::new(cfg_clean.clone()).unwrap()))
+    .calendar_gate(CalendarSessionGate::from_config(&cfg_clean).unwrap())
+    .kafka_source(Arc::new(IdleKafkaPayloadSource))
+    .build()
+    .expect("construct clean DataInfraDataClient");
 
     clean_client
         .connect()

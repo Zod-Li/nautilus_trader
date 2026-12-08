@@ -19,9 +19,14 @@
 #![deny(clippy::missing_panics_doc)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+pub mod admission_validator;
 pub mod engine;
+pub mod exit_intent;
+pub mod gate_request_builder;
 pub mod guards;
 pub mod models;
+pub mod modify_validator;
+pub mod reservation_ledger;
 pub mod risk_gate;
 
 #[cfg(feature = "python")]
@@ -29,4 +34,7 @@ pub mod python;
 
 pub use engine::RustPlanGateEngine;
 pub use guards::{PdtAccountGuardState, PlanSide, SecurityBorrowEligibility};
-pub use models::{RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope};
+pub use models::{
+    EntryModifyRequest, ModifyMarketContext, ModifyOrderDeltas, RustOrderIntentMode,
+    RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
+};

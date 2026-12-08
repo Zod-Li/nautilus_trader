@@ -21,13 +21,14 @@ use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
-    types::{Currency, Money, Price, Quantity},
+    types::{Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
 use super::messages::{AlpacaTradeEventKind, AlpacaTradeUpdatePayload};
 use crate::{
     error::{AlpacaError, AlpacaResult},
+    fees::{AlpacaRegFeeSchedule, IncrementalFillFeeInput},
     http::parse::{
         decimal_to_price, decimal_to_quantity, parse_alpaca_trade_id, parse_order_status_report,
         parse_rfc3339_to_unix_nanos,
@@ -79,6 +80,166 @@ pub struct AlpacaExecutionUpdate {
     pub fill_report: Option<FillReport>,
 }
 
+fn compute_ws_fill_commission(
+    payload: &AlpacaTradeUpdatePayload,
+    order_side: OrderSide,
+    raw_qty: Decimal,
+    raw_px: Decimal,
+) -> AlpacaResult<Money> {
+    let prior_cum_qty = (payload.order.filled_qty - raw_qty).max(Decimal::ZERO);
+    let prior_cum_notional = match payload.order.filled_avg_price {
+        Some(avg) if prior_cum_qty > Decimal::ZERO => {
+            (payload.order.filled_qty * avg - raw_qty * raw_px).max(Decimal::ZERO)
+        }
+        _ => prior_cum_qty * raw_px,
+    };
+    AlpacaRegFeeSchedule::default().compute_fill_money(IncrementalFillFeeInput {
+        side: order_side,
+        fill_qty: raw_qty,
+        fill_px: raw_px,
+        prior_cum_qty,
+        prior_cum_notional,
+    })
+}
+
+struct WsFillBuildContext {
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+    venue_order_id: VenueOrderId,
+    client_order_id: ClientOrderId,
+    order_side: OrderSide,
+    order_type: OrderType,
+    price_precision: u8,
+    size_precision: u8,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+}
+
+fn build_ws_fill_fields(
+    payload: &AlpacaTradeUpdatePayload,
+    ctx: &WsFillBuildContext,
+) -> AlpacaResult<(Option<Quantity>, Option<Price>, Option<TradeId>, Option<FillReport>)> {
+    let raw_qty = payload
+        .qty
+        .filter(|q| *q > Decimal::ZERO)
+        .or_else(|| (payload.order.filled_qty > Decimal::ZERO).then_some(payload.order.filled_qty))
+        .ok_or_else(|| {
+            AlpacaError::Parse(format!(
+                "trade_update {:?} for order {} missing positive fill qty",
+                payload.event, ctx.venue_order_id
+            ))
+        })?;
+    let raw_px = payload
+        .price
+        .filter(|p| *p > Decimal::ZERO)
+        .or_else(|| payload.order.filled_avg_price.filter(|p| *p > Decimal::ZERO))
+        .or_else(|| payload.order.limit_price.filter(|p| *p > Decimal::ZERO))
+        .or_else(|| payload.order.stop_price.filter(|p| *p > Decimal::ZERO))
+        .ok_or_else(|| {
+            AlpacaError::Parse(format!(
+                "trade_update {:?} for order {} missing positive fill price",
+                payload.event, ctx.venue_order_id
+            ))
+        })?;
+
+    let fill_qty = decimal_to_quantity(raw_qty, ctx.size_precision)?;
+    let fill_px = decimal_to_price(raw_px, ctx.price_precision)?;
+    let exec_trade_id = payload
+        .execution_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|exec_id| parse_alpaca_trade_id("", exec_id))
+        .transpose()?;
+    let report_trade_id = match exec_trade_id {
+        Some(tid) => tid,
+        None => parse_alpaca_trade_id("", &format!("{}-{}", ctx.venue_order_id, ctx.ts_event.as_u64()))?,
+    };
+    let liquidity_side = match ctx.order_type {
+        OrderType::Limit => LiquiditySide::Maker,
+        _ => LiquiditySide::Taker,
+    };
+    let commission = compute_ws_fill_commission(payload, ctx.order_side, raw_qty, raw_px)?;
+    let mut report = FillReport::new(
+        ctx.account_id,
+        ctx.instrument_id,
+        ctx.venue_order_id,
+        report_trade_id,
+        ctx.order_side,
+        fill_qty,
+        fill_px,
+        commission,
+        liquidity_side,
+        Some(ctx.client_order_id),
+        None,
+        ctx.ts_event,
+        ctx.ts_init,
+        Some(UUID4::new()),
+    );
+    report.avg_px = payload.order.filled_avg_price;
+
+    Ok((Some(fill_qty), Some(fill_px), exec_trade_id, Some(report)))
+}
+
+const fn map_ws_event_status(event: AlpacaTradeEventKind, fallback: OrderStatus) -> OrderStatus {
+    match event {
+        AlpacaTradeEventKind::New
+        | AlpacaTradeEventKind::Calculated
+        | AlpacaTradeEventKind::Stopped
+        | AlpacaTradeEventKind::Replaced => OrderStatus::Accepted,
+        AlpacaTradeEventKind::Fill => OrderStatus::Filled,
+        AlpacaTradeEventKind::PartialFill => OrderStatus::PartiallyFilled,
+        AlpacaTradeEventKind::Canceled | AlpacaTradeEventKind::DoneForDay => OrderStatus::Canceled,
+        AlpacaTradeEventKind::Expired => OrderStatus::Expired,
+        AlpacaTradeEventKind::Rejected | AlpacaTradeEventKind::Suspended => OrderStatus::Rejected,
+        AlpacaTradeEventKind::PendingNew => OrderStatus::Submitted,
+        AlpacaTradeEventKind::PendingCancel => OrderStatus::PendingCancel,
+        AlpacaTradeEventKind::PendingReplace => OrderStatus::PendingUpdate,
+        _ => fallback,
+    }
+}
+
+fn resolve_ws_client_order_id(
+    payload: &AlpacaTradeUpdatePayload,
+    order_report: &mut OrderStatusReport,
+) -> AlpacaResult<ClientOrderId> {
+    if let Some(cid) = order_report.client_order_id {
+        return Ok(cid);
+    }
+    let fallback_id = payload.order.id.trim();
+    if fallback_id.is_empty() {
+        return Err(AlpacaError::Parse("trade_update order is missing client_order_id and id".to_string()));
+    }
+    let cid = ClientOrderId::new_checked(fallback_id)
+        .map_err(|e| AlpacaError::Parse(format!("invalid fallback client_order_id '{fallback_id}': {e}")))?;
+    order_report.client_order_id = Some(cid);
+    Ok(cid)
+}
+
+fn resolve_ws_replace_lineage(
+    payload: &AlpacaTradeUpdatePayload,
+    order_report: &mut OrderStatusReport,
+) -> Option<VenueOrderId> {
+    let mut replaces = payload.order.replaces.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(VenueOrderId::new);
+    if payload.event == AlpacaTradeEventKind::Replaced
+        && let Some(replaced_by_str) = payload.order.replaced_by.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        replaces = Some(order_report.venue_order_id);
+        order_report.venue_order_id = VenueOrderId::new(replaced_by_str);
+    }
+    replaces
+}
+
+fn extract_non_fill_qty_px(
+    payload: &AlpacaTradeUpdatePayload,
+    size_precision: u8,
+    price_precision: u8,
+) -> AlpacaResult<(Option<Quantity>, Option<Price>, Option<TradeId>, Option<FillReport>)> {
+    let opt_qty = payload.qty.filter(|q| *q > Decimal::ZERO).map(|q| decimal_to_quantity(q, size_precision)).transpose()?;
+    let opt_px = payload.price.filter(|p| *p > Decimal::ZERO).map(|p| decimal_to_price(p, price_precision)).transpose()?;
+    Ok((opt_qty, opt_px, None, None))
+}
+
 /// Parses an [`AlpacaTradeUpdatePayload`] into a validated [`AlpacaExecutionUpdate`].
 ///
 /// # Errors
@@ -93,170 +254,29 @@ pub fn parse_trade_update_payload(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> AlpacaResult<AlpacaExecutionUpdate> {
-    let mut order_report = parse_order_status_report(
-        &payload.order,
-        account_id,
-        venue,
-        ts_init,
-    )?;
-
-    let ts_event = match payload.timestamp.as_deref() {
-        Some(ts_str) if !ts_str.trim().is_empty() => parse_rfc3339_to_unix_nanos(ts_str)?,
-        _ => order_report.ts_last,
+    let mut order_report = parse_order_status_report(&payload.order, account_id, venue, ts_init)?;
+    let ts_event = match payload.timestamp.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ts_str) => parse_rfc3339_to_unix_nanos(ts_str)?,
+        None => order_report.ts_last,
     };
     order_report.ts_last = ts_event;
+    order_report.order_status = map_ws_event_status(payload.event, order_report.order_status);
 
-    order_report.order_status = match payload.event {
-        AlpacaTradeEventKind::New
-        | AlpacaTradeEventKind::Calculated
-        | AlpacaTradeEventKind::Stopped => OrderStatus::Accepted,
-        AlpacaTradeEventKind::Fill => OrderStatus::Filled,
-        AlpacaTradeEventKind::PartialFill => OrderStatus::PartiallyFilled,
-        AlpacaTradeEventKind::Canceled | AlpacaTradeEventKind::DoneForDay => OrderStatus::Canceled,
-        AlpacaTradeEventKind::Expired => OrderStatus::Expired,
-        AlpacaTradeEventKind::Rejected | AlpacaTradeEventKind::Suspended => OrderStatus::Rejected,
-        AlpacaTradeEventKind::Replaced => OrderStatus::Accepted,
-        AlpacaTradeEventKind::PendingNew => OrderStatus::Submitted,
-        AlpacaTradeEventKind::PendingCancel => OrderStatus::PendingCancel,
-        AlpacaTradeEventKind::PendingReplace => OrderStatus::PendingUpdate,
-        _ => order_report.order_status,
-    };
-
-    let client_order_id = match order_report.client_order_id {
-        Some(cid) => cid,
-        None => {
-            let fallback_id = payload.order.id.trim();
-            if fallback_id.is_empty() {
-                return Err(AlpacaError::Parse(
-                    "trade_update order is missing client_order_id and id".to_string(),
-                ));
-            }
-            let cid = ClientOrderId::new_checked(fallback_id).map_err(|e| {
-                AlpacaError::Parse(format!(
-                    "invalid fallback client_order_id '{fallback_id}': {e}"
-                ))
-            })?;
-            order_report.client_order_id = Some(cid);
-            cid
-        }
-    };
-    let mut replaces = payload
-        .order
-        .replaces
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(VenueOrderId::new);
-    if payload.event == AlpacaTradeEventKind::Replaced
-        && let Some(replaced_by_str) = payload
-            .order
-            .replaced_by
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        replaces = Some(order_report.venue_order_id);
-        order_report.venue_order_id = VenueOrderId::new(replaced_by_str);
-    }
-    let venue_order_id = order_report.venue_order_id;
-    let instrument_id = order_report.instrument_id;
-    let order_side = OrderSide::from(payload.order.side);
-    let order_type = order_report.order_type;
-    let order_status = order_report.order_status;
-    let order_qty = order_report.quantity;
-    let cum_qty = order_report.filled_qty;
-
-    let order_qty_dec = payload.order.qty.unwrap_or(payload.order.filled_qty);
-    let leaves_dec = (order_qty_dec - payload.order.filled_qty).max(Decimal::ZERO);
+    let client_order_id = resolve_ws_client_order_id(payload, &mut order_report)?;
+    let replaces = resolve_ws_replace_lineage(payload, &mut order_report);
+    let (venue_order_id, instrument_id) = (order_report.venue_order_id, order_report.instrument_id);
+    let (order_side, order_type) = (OrderSide::from(payload.order.side), order_report.order_type);
+    let leaves_dec = (payload.order.qty.unwrap_or(payload.order.filled_qty) - payload.order.filled_qty).max(Decimal::ZERO);
     let leaves_qty = decimal_to_quantity(leaves_dec, size_precision)?;
-    let avg_px = payload.order.filled_avg_price;
 
-    let is_fill_event = matches!(
-        payload.event,
-        AlpacaTradeEventKind::Fill | AlpacaTradeEventKind::PartialFill
-    );
-
-    let (last_qty, last_px, trade_id, fill_report) = if is_fill_event {
-        let raw_qty = payload
-            .qty
-            .filter(|q| *q > Decimal::ZERO)
-            .or_else(|| {
-                if payload.order.filled_qty > Decimal::ZERO {
-                    Some(payload.order.filled_qty)
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| {
-                AlpacaError::Parse(format!(
-                    "trade_update {:?} for order {} missing positive fill qty",
-                    payload.event, venue_order_id
-                ))
-            })?;
-        let raw_px = payload
-            .price
-            .filter(|p| *p > Decimal::ZERO)
-            .or_else(|| payload.order.filled_avg_price.filter(|p| *p > Decimal::ZERO))
-            .or_else(|| payload.order.limit_price.filter(|p| *p > Decimal::ZERO))
-            .or_else(|| payload.order.stop_price.filter(|p| *p > Decimal::ZERO))
-            .ok_or_else(|| {
-                AlpacaError::Parse(format!(
-                    "trade_update {:?} for order {} missing positive fill price",
-                    payload.event, venue_order_id
-                ))
-            })?;
-
-        let fill_qty = decimal_to_quantity(raw_qty, size_precision)?;
-        let fill_px = decimal_to_price(raw_px, price_precision)?;
-
-        let exec_trade_id = match payload
-            .execution_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(exec_id) => Some(parse_alpaca_trade_id("", exec_id)?),
-            None => None,
+    let (last_qty, last_px, trade_id, fill_report) = if matches!(payload.event, AlpacaTradeEventKind::Fill | AlpacaTradeEventKind::PartialFill) {
+        let fill_ctx = WsFillBuildContext {
+            account_id, instrument_id, venue_order_id, client_order_id,
+            order_side, order_type, price_precision, size_precision, ts_event, ts_init,
         };
-        let report_trade_id = match exec_trade_id {
-            Some(tid) => tid,
-            None => parse_alpaca_trade_id("", &format!("{venue_order_id}-{}", ts_event.as_u64()))?,
-        };
-
-        let liquidity_side = match order_type {
-            OrderType::Limit => LiquiditySide::Maker,
-            _ => LiquiditySide::Taker,
-        };
-
-        let mut report = FillReport::new(
-            account_id,
-            instrument_id,
-            venue_order_id,
-            report_trade_id,
-            order_side,
-            fill_qty,
-            fill_px,
-            Money::new(0.0, Currency::USD()),
-            liquidity_side,
-            Some(client_order_id),
-            None,
-            ts_event,
-            ts_init,
-            Some(UUID4::new()),
-        );
-        report.avg_px = avg_px;
-
-        (Some(fill_qty), Some(fill_px), exec_trade_id, Some(report))
+        build_ws_fill_fields(payload, &fill_ctx)?
     } else {
-        let opt_qty = match payload.qty {
-            Some(q) if q > Decimal::ZERO => Some(decimal_to_quantity(q, size_precision)?),
-            _ => None,
-        };
-        let opt_px = match payload.price {
-            Some(p) if p > Decimal::ZERO => Some(decimal_to_price(p, price_precision)?),
-            _ => None,
-        };
-        (opt_qty, opt_px, None, None)
+        extract_non_fill_qty_px(payload, size_precision, price_precision)?
     };
 
     Ok(AlpacaExecutionUpdate {
@@ -267,13 +287,13 @@ pub fn parse_trade_update_payload(
         instrument_id,
         order_side,
         order_type,
-        order_status,
-        order_qty,
-        cum_qty,
+        order_status: order_report.order_status,
+        order_qty: order_report.quantity,
+        cum_qty: order_report.filled_qty,
         leaves_qty,
         last_qty,
         last_px,
-        avg_px,
+        avg_px: payload.order.filled_avg_price,
         position_qty: payload.position_qty,
         trade_id,
         ts_event,

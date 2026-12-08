@@ -247,18 +247,22 @@ async fn test_live_bar_rollup_1h_4h_1d_rth_0930_et_session_anchoring_via_kafka_s
     // 2026-05-04 (EDT): 09:30=1_777_901_400, 10:30=1_777_905_000, 13:30=1_777_915_800, 16:00=1_777_924_800
     let kafka_source = DeterministicKafkaSource::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<DataEvent>();
-    let mut client = DataInfraDataClient::with_transports_and_kafka_source(
+    let mut client = DataInfraDataClient::builder(
         ClientId::from(DATAINFRA),
         DataInfraConfig {
             default_venue: "ALPACA".to_string(),
             ..DataInfraConfig::default()
         },
-        StubClickHouseTransport::new(),
-        CalendarSessionGate::new(DEFAULT_CALENDAR_MARKET, DynamicCalendarTransport::rth_2026_05_04()),
-        Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>,
-        Some(EventSender::from(tx)),
-        Arc::new(RecordingListener::default()),
     )
+    .clickhouse_transport(StubClickHouseTransport::new())
+    .calendar_gate(CalendarSessionGate::new(
+        DEFAULT_CALENDAR_MARKET,
+        DynamicCalendarTransport::rth_2026_05_04(),
+    ))
+    .kafka_source(Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>)
+    .data_sender(EventSender::from(tx))
+    .lifecycle_listener(Arc::new(RecordingListener::default()))
+    .build()
     .expect("create DataInfraDataClient");
     client.connect().await.expect("connect with RTH calendar");
 
@@ -369,18 +373,22 @@ async fn test_live_bar_rollup_1h_4h_1d_rth_0930_et_session_anchoring_via_kafka_s
 async fn test_subscribe_bars_and_subscribe_quotes_automatically_register_instrument_status_via_stream() {
     let kafka_source = DeterministicKafkaSource::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<DataEvent>();
-    let mut client = DataInfraDataClient::with_transports_and_kafka_source(
+    let mut client = DataInfraDataClient::builder(
         ClientId::from(DATAINFRA),
         DataInfraConfig {
             default_venue: "ALPACA".to_string(),
             ..DataInfraConfig::default()
         },
-        StubClickHouseTransport::new(),
-        CalendarSessionGate::new(DEFAULT_CALENDAR_MARKET, DynamicCalendarTransport::rth_2026_05_04()),
-        Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>,
-        Some(EventSender::from(tx)),
-        Arc::new(RecordingListener::default()),
     )
+    .clickhouse_transport(StubClickHouseTransport::new())
+    .calendar_gate(CalendarSessionGate::new(
+        DEFAULT_CALENDAR_MARKET,
+        DynamicCalendarTransport::rth_2026_05_04(),
+    ))
+    .kafka_source(Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>)
+    .data_sender(EventSender::from(tx))
+    .lifecycle_listener(Arc::new(RecordingListener::default()))
+    .build()
     .expect("create DataInfraDataClient");
     client.connect().await.expect("connect with RTH calendar");
 
@@ -470,18 +478,22 @@ async fn test_connect_fail_closed_on_calendar_error_rth_rejection_mid_bucket_war
     let cal_transport = DynamicCalendarTransport::rth_2026_05_04();
     let listener = Arc::new(RecordingListener::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<DataEvent>();
-    let mut client = DataInfraDataClient::with_transports_and_kafka_source(
+    let mut client = DataInfraDataClient::builder(
         ClientId::from(DATAINFRA),
         DataInfraConfig {
             default_venue: "ALPACA".to_string(),
             ..DataInfraConfig::default()
         },
-        StubClickHouseTransport::new(),
-        CalendarSessionGate::new(DEFAULT_CALENDAR_MARKET, Arc::clone(&cal_transport) as Arc<dyn CalendarTransport>),
-        Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>,
-        Some(EventSender::from(tx)),
-        Arc::clone(&listener) as Arc<dyn StreamLifecycleListener>,
     )
+    .clickhouse_transport(StubClickHouseTransport::new())
+    .calendar_gate(CalendarSessionGate::new(
+        DEFAULT_CALENDAR_MARKET,
+        Arc::clone(&cal_transport) as Arc<dyn CalendarTransport>,
+    ))
+    .kafka_source(Arc::clone(&kafka_source) as Arc<dyn KafkaPayloadSource>)
+    .data_sender(EventSender::from(tx))
+    .lifecycle_listener(Arc::clone(&listener) as Arc<dyn StreamLifecycleListener>)
+    .build()
     .expect("create DataInfraDataClient");
     client.connect().await.expect("connect");
 
@@ -537,21 +549,22 @@ async fn test_connect_fail_closed_on_calendar_error_rth_rejection_mid_bucket_war
     // 3. Mid-bucket ClickHouse 1m warmup completeness (`Complete` vs `IncompleteClickHouseError`)
     let ch = StubClickHouseTransport::new();
     let (tx2, _rx2) = mpsc::unbounded_channel::<DataEvent>();
-    let mut warmup_client = DataInfraDataClient::with_transports_and_kafka_source(
+    let mut warmup_client = DataInfraDataClient::builder(
         ClientId::from(DATAINFRA),
         DataInfraConfig {
             default_venue: "ALPACA".to_string(),
             ..DataInfraConfig::default()
         },
-        Arc::clone(&ch) as Arc<dyn ClickHouseArrowTransport>,
-        CalendarSessionGate::new(
-            DEFAULT_CALENDAR_MARKET,
-            DynamicCalendarTransport::current_mid_rth_today(),
-        ),
-        DeterministicKafkaSource::new(),
-        Some(EventSender::from(tx2)),
-        Arc::new(RecordingListener::default()),
     )
+    .clickhouse_transport(Arc::clone(&ch) as Arc<dyn ClickHouseArrowTransport>)
+    .calendar_gate(CalendarSessionGate::new(
+        DEFAULT_CALENDAR_MARKET,
+        DynamicCalendarTransport::current_mid_rth_today(),
+    ))
+    .kafka_source(DeterministicKafkaSource::new())
+    .data_sender(EventSender::from(tx2))
+    .lifecycle_listener(Arc::new(RecordingListener::default()))
+    .build()
     .expect("create warmup client");
     warmup_client.connect().await.expect("connect warmup client");
 

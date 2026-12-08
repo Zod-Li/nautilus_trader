@@ -83,14 +83,11 @@ fn w2_01_calendar_refresh_dispatcher_and_forward_stream_event_nonblocking_in_tok
         ..Default::default()
     };
     let ch = Arc::new(HttpClickHouseArrowTransport::new(cfg.clone()).expect("clickhouse transport"));
-    let client = DataInfraDataClient::with_transports(
-        ClientId::from("DATAINFRA-W201"),
-        cfg,
-        ch,
-        gate,
-        None,
-    )
-    .expect("construct DataInfraDataClient");
+    let client = DataInfraDataClient::builder(ClientId::from("DATAINFRA-W201"), cfg)
+        .clickhouse_transport(ch)
+        .calendar_gate(gate)
+        .build()
+        .expect("construct DataInfraDataClient");
 
     let bar_type = BarType::from("AAPL.ALPACA-1-MINUTE-LAST-EXTERNAL");
     let bar = Bar::new(
