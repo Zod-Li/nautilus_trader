@@ -1319,150 +1319,102 @@ class PostgresTelemetryActor(DataActor):
     def on_position_closed(self, event: PositionClosed) -> None:
         self._handle_position_lifecycle_event(event, "POSITION_CLOSED", is_closed=True)
 
-    def _submit_position_upsert_task(
-        self,
-        *,
-        symbol: str,
-        strategy_id: str,
-        pos_id: str,
-        side: str,
-        qty: Decimal,
-        avg_px_open: Decimal,
-        realized_pnl: Decimal,
-        ts_bar: int,
-        plan_event_type: str,
-        event_id: str,
-    ) -> None:
-        self._pg_store.submit_position_upsert(
-            PositionUpsertRequest(
-                symbol=symbol,
-                qty=qty,
-                avg_entry_price=avg_px_open,
-                side=side,
-                event_id=event_id,
-                event_type=plan_event_type,
-                session_trading_date=self._trading_date,
-                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
-                strategy_id=strategy_id,
-                position_id=pos_id,
-                realized_pnl=realized_pnl,
-                last_bar_ts=ts_bar,
-            )
-        )
+    def _submit_position_upsert_request(self, req: PositionUpsertRequest) -> None:
+        self._pg_store.submit_position_upsert(req)
         self._emit_execution_event(
-            event_type=plan_event_type,
-            symbol=symbol,
-            event_id=event_id,
+            event_type=req.event_type, symbol=req.symbol, event_id=req.event_id,
             payload={
-                "event_id": event_id,
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "position_id": pos_id,
-                "side": side,
-                "qty": float(qty),
-                "avg_entry_price": float(avg_px_open),
-                "realized_pl": float(realized_pnl),
-                "is_closed": qty <= Decimal(0),
+                "event_id": req.event_id, "symbol": req.symbol, "strategy_id": req.strategy_id,
+                "position_id": req.position_id, "side": req.side, "qty": float(req.qty),
+                "avg_entry_price": float(req.avg_entry_price), "realized_pl": float(req.realized_pnl),
+                "is_closed": req.qty <= Decimal(0),
             },
         )
-        self._processed_event_ids.add(event_id)
+        self._processed_event_ids.add(req.event_id)
+
+    def _close_position_oco_coverage(self, symbol: str) -> None:
+        self.end_safe_exit(symbol)
+        self._oco_monitor.sync_position_qty(symbol, Decimal(0))
+        if not self._stop_tracker.has_open_protective_stop(self._safe_cache(), symbol):
+            self._stop_tracker.clear_active_legs_for_symbol(symbol)
+            self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=Decimal(0))
+
+    def _should_verify_oco_immediately(self, symbol: str, qty: Decimal, ts_event: int) -> bool:
+        cov = self._oco_monitor.get_coverage(symbol)
+        already_covered = (
+            cov is not None
+            and cov.status in ("ACTIVE", "REPLACING")
+            and bool(str(cov.broker_order_id or "").strip())
+            and cov.covered_qty >= qty
+            and cov.stop_price > Decimal(0)
+        )
+        return (
+            already_covered
+            or not self._is_started
+            or not self._safe_is_registered()
+            or not self._schedule_oco_verify_timer(symbol, qty, ts_event)
+        )
+
+    def _sync_open_position_oco_coverage(
+        self, symbol: str, qty: Decimal, *, defer_ts_ns: int | None = None,
+    ) -> None:
+        if self.is_safe_exit_active(symbol):
+            if defer_ts_ns is not None:
+                self._stop_tracker.clear_pending_for_symbol(symbol)
+            self._oco_monitor.sync_position_qty(symbol, qty)
+            return
+        if not (self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None):
+            self._oco_monitor.sync_position_qty(symbol, qty)
+            return
+        self._stop_tracker.sync_protective_orders_from_cache(self._safe_cache(), symbol)
+        if defer_ts_ns is None or self._should_verify_oco_immediately(symbol, qty, defer_ts_ns):
+            self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=qty)
+        else:
+            self._oco_monitor.sync_position_qty(symbol, qty)
 
     def _handle_position_lifecycle_event(
-        self,
-        event: Any,
-        plan_event_type: str,
-        is_closed: bool,
+        self, event: Any, plan_event_type: str, is_closed: bool,
     ) -> None:
-        inst_id = str(getattr(event, "instrument_id", "") or "")
-        symbol = _normalize_symbol(inst_id or getattr(event, "symbol", ""))
+        symbol = _normalize_symbol(str(getattr(event, "instrument_id", "") or "") or getattr(event, "symbol", ""))
         strategy_id = str(getattr(event, "strategy_id", "") or "")
         pos_id = str(getattr(event, "position_id", "") or "")
-        event_id = str(
-            getattr(event, "event_id", "") or f"{plan_event_type}:{pos_id}:{symbol}"
-        )
+        event_id = str(getattr(event, "event_id", "") or f"{plan_event_type}:{pos_id}:{symbol}")
         if event_id in self._processed_event_ids:
             return
-        side_raw = str(getattr(event, "entry", None) or getattr(event, "side", "LONG"))
-        side = "short" if ("SHORT" in side_raw.upper() or "SELL" in side_raw.upper()) else "long"
-        qty = (
-            Decimal(0)
-            if is_closed
-            else abs(_to_decimal(getattr(event, "quantity", None), "0"))
-        )
+        side_raw = str(getattr(event, "entry", None) or getattr(event, "side", "LONG")).upper()
+        side = "short" if ("SHORT" in side_raw or "SELL" in side_raw) else "long"
+        qty = Decimal(0) if is_closed else abs(_to_decimal(getattr(event, "quantity", None), "0"))
         avg_px_open = _to_decimal(getattr(event, "avg_px_open", None), "0")
         realized_pnl = _to_decimal(getattr(event, "realized_pnl", None), "0")
         ts_event = int(getattr(event, "ts_event", 0) or 0)
-        self._processed_event_ids.add(
-            f"pos_snap:{pos_id}:{qty}:{is_closed}:{ts_event}"
-        )
+        self._processed_event_ids.add(f"pos_snap:{pos_id}:{qty}:{is_closed}:{ts_event}")
         if plan_event_type == "POSITION_OPENED" and pos_id:
             self._opened_position_ids.add(pos_id)
-
-        self._submit_position_upsert_task(
-            symbol=symbol,
-            strategy_id=strategy_id,
-            pos_id=pos_id,
-            side=side,
-            qty=qty,
-            avg_px_open=avg_px_open,
-            realized_pnl=realized_pnl,
-            ts_bar=ts_event,
-            plan_event_type=plan_event_type,
-            event_id=event_id,
+        self._submit_position_upsert_request(
+            PositionUpsertRequest(
+                symbol=symbol, qty=qty, avg_entry_price=avg_px_open, side=side, event_id=event_id,
+                event_type=plan_event_type, session_trading_date=self._trading_date,
+                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
+                strategy_id=strategy_id, position_id=pos_id, realized_pnl=realized_pnl, last_bar_ts=ts_event,
+            )
         )
         self._oco_monitor.record_position_qty_sync(symbol, qty)
         if is_closed:
             self._stop_tracker.clear_pending_for_symbol(symbol)
-            self.end_safe_exit(symbol)
-            self._oco_monitor.sync_position_qty(symbol, Decimal(0))
-            if not self._stop_tracker.has_open_protective_stop(self._safe_cache(), symbol):
-                self._stop_tracker.clear_active_legs_for_symbol(symbol)
-                self._oco_monitor.verify_position_coverage(
-                    symbol=symbol, pos_qty=Decimal(0)
-                )
-            if self._plan_gate_backend is not None and hasattr(
-                self._plan_gate_backend, "release_closed_position_capacity"
-            ):
+            self._close_position_oco_coverage(symbol)
+            if self._plan_gate_backend is not None and hasattr(self._plan_gate_backend, "release_closed_position_capacity"):
                 self._plan_gate_backend.release_closed_position_capacity(symbol)
-        elif self.is_safe_exit_active(symbol):
-            self._stop_tracker.clear_pending_for_symbol(symbol)
-            self._oco_monitor.sync_position_qty(symbol, qty)
-        elif self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None:
-            self._stop_tracker.sync_protective_orders_from_cache(self._safe_cache(), symbol)
-            cov = self._oco_monitor.get_coverage(symbol)
-            already_covered = (
-                cov is not None
-                and cov.status in ("ACTIVE", "REPLACING")
-                and bool(str(cov.broker_order_id or "").strip())
-                and cov.covered_qty >= qty
-                and cov.stop_price > Decimal(0)
-            )
-            if (
-                already_covered
-                or not self._is_started
-                or not self._safe_is_registered()
-                or not self._schedule_oco_verify_timer(symbol, qty, ts_event)
-            ):
-                self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=qty)
-            else:
-                self._oco_monitor.sync_position_qty(symbol, qty)
         else:
-            self._oco_monitor.sync_position_qty(symbol, qty)
+            self._sync_open_position_oco_coverage(symbol, qty, defer_ts_ns=ts_event)
         self._flush_backend_mutations()
 
     def _sync_position_snapshot(self, pos: Any) -> None:
-        inst_id = str(getattr(pos, "instrument_id", "") or "")
-        symbol = _normalize_symbol(inst_id or getattr(pos, "symbol", ""))
+        symbol = _normalize_symbol(str(getattr(pos, "instrument_id", "") or "") or getattr(pos, "symbol", ""))
         if not symbol:
             return
         is_closed = bool(getattr(pos, "is_closed", False))
-        qty = (
-            Decimal(0)
-            if is_closed
-            else abs(_to_decimal(getattr(pos, "quantity", None), "0"))
-        )
-        pos_id = str(getattr(pos, "id", "") or "")
-        ts_last = int(getattr(pos, "ts_last", 0) or 0)
+        qty = Decimal(0) if is_closed else abs(_to_decimal(getattr(pos, "quantity", None), "0"))
+        pos_id, ts_last = str(getattr(pos, "id", "") or ""), int(getattr(pos, "ts_last", 0) or 0)
         synth_event_id = f"pos_snap:{pos_id}:{qty}:{is_closed}:{ts_last}"
         if synth_event_id in self._processed_event_ids:
             if not is_closed:
@@ -1471,67 +1423,38 @@ class PostgresTelemetryActor(DataActor):
             return
         self._oco_monitor.record_position_qty_sync(symbol, qty)
         if is_closed:
-            self.end_safe_exit(symbol)
-            self._oco_monitor.sync_position_qty(symbol, Decimal(0))
-            if not self._stop_tracker.has_open_protective_stop(self._safe_cache(), symbol):
-                self._stop_tracker.clear_active_legs_for_symbol(symbol)
-                self._oco_monitor.verify_position_coverage(
-                    symbol=symbol, pos_qty=Decimal(0)
-                )
-        plan_event_type = (
-            "POSITION_CLOSED"
-            if is_closed
-            else (
-                "POSITION_OPENED"
-                if int(getattr(pos, "event_count", 1) or 1) <= 1
-                else "POSITION_CHANGED"
-            )
-        )
+            self._close_position_oco_coverage(symbol)
+        ev_cnt = int(getattr(pos, "event_count", 1) or 1)
+        plan_event_type = "POSITION_CLOSED" if is_closed else ("POSITION_OPENED" if ev_cnt <= 1 else "POSITION_CHANGED")
         avg_px_open = _to_decimal(getattr(pos, "avg_px_open", None), "0")
         realized_pnl = _to_decimal(getattr(pos, "realized_pnl", None), "0")
         strategy_id = str(getattr(pos, "strategy_id", "") or "")
-        side_raw = str(getattr(pos, "side", "LONG"))
-        side = "short" if "SHORT" in side_raw.upper() else "long"
-
+        side = "short" if "SHORT" in str(getattr(pos, "side", "LONG")).upper() else "long"
         if is_closed and pos_id and pos_id not in self._opened_position_ids:
             self._opened_position_ids.add(pos_id)
             open_qty = abs(_to_decimal(getattr(pos, "peak_qty", None), "0"))
             ts_opened = int(getattr(pos, "ts_opened", 0) or ts_last or 0)
-            self._submit_position_upsert_task(
-                symbol=symbol,
-                strategy_id=strategy_id,
-                pos_id=pos_id,
-                side=side,
-                qty=open_qty,
-                avg_px_open=avg_px_open,
-                realized_pnl=Decimal(0),
-                ts_bar=ts_opened,
-                plan_event_type="POSITION_OPENED",
-                event_id=f"pos_open_snap:{pos_id}:{ts_opened}",
+            self._submit_position_upsert_request(
+                PositionUpsertRequest(
+                    symbol=symbol, qty=open_qty, avg_entry_price=avg_px_open, side=side,
+                    event_id=f"pos_open_snap:{pos_id}:{ts_opened}", event_type="POSITION_OPENED",
+                    session_trading_date=self._trading_date,
+                    reason=f"POSITION_OPENED for {symbol} qty={open_qty} avg_px={avg_px_open}",
+                    strategy_id=strategy_id, position_id=pos_id, realized_pnl=Decimal(0), last_bar_ts=ts_opened,
+                )
             )
         elif plan_event_type == "POSITION_OPENED" and pos_id:
             self._opened_position_ids.add(pos_id)
-
-        self._submit_position_upsert_task(
-            symbol=symbol,
-            strategy_id=strategy_id,
-            pos_id=pos_id,
-            side=side,
-            qty=qty,
-            avg_px_open=avg_px_open,
-            realized_pnl=realized_pnl,
-            ts_bar=ts_last,
-            plan_event_type=plan_event_type,
-            event_id=synth_event_id,
+        self._submit_position_upsert_request(
+            PositionUpsertRequest(
+                symbol=symbol, qty=qty, avg_entry_price=avg_px_open, side=side, event_id=synth_event_id,
+                event_type=plan_event_type, session_trading_date=self._trading_date,
+                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
+                strategy_id=strategy_id, position_id=pos_id, realized_pnl=realized_pnl, last_bar_ts=ts_last,
+            )
         )
         if not is_closed:
-            if self.is_safe_exit_active(symbol):
-                self._oco_monitor.sync_position_qty(symbol, qty)
-            elif self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None:
-                self._stop_tracker.sync_protective_orders_from_cache(self._safe_cache(), symbol)
-                self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=qty)
-            else:
-                self._oco_monitor.sync_position_qty(symbol, qty)
+            self._sync_open_position_oco_coverage(symbol, qty, defer_ts_ns=None)
 
     def _upsert_order_and_plan_event(
         self, meta: OrderMetadataSnapshot, status: str, plan_event_type: str,
