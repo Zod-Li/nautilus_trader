@@ -72,6 +72,7 @@ from nautilus_trader.quant.governance.order_meta_cache import to_decimal as _to_
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryCoordinator
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryHooks
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoStoreConfig
@@ -1311,6 +1312,11 @@ class PostgresTelemetryActor(DataActor):
             self._opened_position_ids.add(req.position_id)
         self._submit_position_upsert_request(req)
         self._sync_open_position_oco_coverage(req.symbol, req.qty, defer_ts_ns=None)
+
+    def prepare_entry_reanchor(self, request: PlanGateOrderRequest) -> None:
+        """Forward flat entry re-anchor preparation strictly to backtest re-anchor adapters."""
+        if self._plan_gate_backend is not None and hasattr(self._plan_gate_backend, "on_entry_request"):
+            self._plan_gate_backend.on_entry_request(request)
 
     def _upsert_order_and_plan_event(
         self, meta: OrderMetadataSnapshot, status: str, plan_event_type: str,

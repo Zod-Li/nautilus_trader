@@ -112,10 +112,12 @@ class DailyPlanReconciler:
                 self._node_cache = getattr(self._node, "cache", None)
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Deferring node.cache inspection: %s", exc)
-        if self._node_handle is None and not self._node_has_trader and callable(getattr(self._node, "handle", None)):
+        if self._node_handle is None and not self._node_has_trader:
             try:
-                self._node_handle = self._node.handle()
-            except RuntimeError as exc:
+                handle_fn = getattr(self._node, "handle", None)
+                if callable(handle_fn):
+                    self._node_handle = handle_fn()
+            except (AttributeError, RuntimeError) as exc:
                 logger.debug("Deferring node.handle inspection: %s", exc)
                 self._node_handle = None
 

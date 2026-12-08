@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from typing import Callable
@@ -19,6 +21,7 @@ from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import OrderType
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
@@ -33,6 +36,7 @@ from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeedPhase
@@ -126,6 +130,35 @@ from nautilus_trader.trading import Strategy
 
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_positive_decimal(raw: Any) -> Decimal | None:
+    if raw is None:
+        return None
+    val = _to_decimal(raw, "0")
+    return val if val > Decimal(0) else None
+
+
+def _build_backtest_reanchor_request(
+    strat: Any, cid: str, order_spec: LimitEntryBuildSpec,
+) -> PlanGateOrderRequest:
+    params = order_spec.exec_algorithm_params or {}
+    raw_ref = params.get("reference_price") or params.get("ref_price")
+    if raw_ref is None and strat._feature_window.closes:
+        raw_ref = strat._feature_window.closes[-1]
+    raw_atr = params.get("atr") or strat._feature_window.resolve_daily_atr_14()
+    clk_ns = strat._transport.capture_clock_ns()
+    eval_ts = datetime.fromtimestamp(clk_ns / 1_000_000_000, tz=UTC) if clk_ns > 0 else datetime.now(UTC)
+    sid = str(getattr(strat._archetype_config, "strategy_id", "") or getattr(strat, "strategy_id", "") or "")
+    return PlanGateOrderRequest(
+        client_order_id=cid, strategy_id=sid, instrument_id=str(order_spec.instrument_id),
+        symbol=strat.symbol_root(order_spec.instrument_id), venue=str(order_spec.instrument_id.venue),
+        order_side=order_spec.order_side, order_type=OrderType.LIMIT, quantity=order_spec.quantity,
+        is_reduce_only=False, evaluation_ts=eval_ts, limit_price=_to_decimal(order_spec.limit_price, "0"),
+        reference_price=_clean_positive_decimal(order_spec.limit_price if raw_ref is None else raw_ref),
+        stop_loss_price=_clean_positive_decimal(order_spec.stop_loss_price),
+        atr=_clean_positive_decimal(raw_atr), cache_open_entry_qty=Decimal(0),
+    )
 
 
 class BaseArchetypeStrategy(Strategy):
@@ -916,6 +949,15 @@ class BaseArchetypeStrategy(Strategy):
             return EntrySubmitOutcome(status=EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL, client_order_id=cid, filled_qty=eff_fill, avg_fill_px=sync_px, fill_ts_ns=ts_last)
         return EntrySubmitOutcome(status=EntrySubmissionStatus.SUBMITTED_OPEN, client_order_id=cid)
 
+    def _prepare_backtest_entry_reanchor(
+        self, cid: str, order_spec: LimitEntryBuildSpec, init_pos: Decimal,
+    ) -> None:
+        if self._reentry_lifecycle_policy is not ReentryLifecyclePolicy.MULTI_CYCLE_REANCHOR or init_pos != Decimal(0):
+            return
+        actor = self._resolve_telemetry_actor()
+        if actor is not None and hasattr(actor, "prepare_entry_reanchor"):
+            actor.prepare_entry_reanchor(_build_backtest_reanchor_request(self, cid, order_spec))
+
     def submit_limit_entry(self, order_spec: LimitEntryBuildSpec) -> EntrySubmitOutcome:
         """`EntryHostPort`: construct and submit a collared DAY limit entry order."""
         init_pos = abs(self._open_position_signed_qty(order_spec.instrument_id))
@@ -937,6 +979,7 @@ class BaseArchetypeStrategy(Strategy):
             self.register_pending_entry_stop(cid, PendingEntryStopSpec(instrument_id=order_spec.instrument_id, entry_side=order_spec.order_side, target_qty_dec=order_spec.quantity, stop_loss_price=float(order_spec.stop_loss_price), parent_entry_cid=cid, initial_pos_qty_dec=init_pos))
         self._transport.record_submitted_order(cid, order_spec.instrument_id, order_spec.order_side)
         self._record_entry_tca(cid, order_spec, limit_px_obj)
+        self._prepare_backtest_entry_reanchor(cid, order_spec, init_pos)
         self._transport.submit_order_safely(order)
         return self._build_entry_submit_outcome(cid, order, order_spec, init_pos)
 

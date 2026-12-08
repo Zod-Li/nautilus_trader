@@ -183,7 +183,7 @@ class PortfolioExposureLoader:
             complete=bool(provided.get("complete", False)),
             equity_usd=eq,
             venue_equity_usd={"alpaca": eq},
-            venue_cash_usd={"alpaca": max(0.0, cash)},
+            venue_cash_usd={"alpaca": cash},
             venue_open_buy_usd={"alpaca": float(provided.get("open_buy_usd") or 0.0)},
             gross_exposure_usd=gross,
             symbol_exposure_usd=dict(provided.get("symbol_exposure_usd") or {}),  # type: ignore[arg-type]
