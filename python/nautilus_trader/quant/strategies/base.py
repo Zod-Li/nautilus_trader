@@ -38,12 +38,10 @@ from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePoli
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.contracts.execution_seams import TelemetryActorGovernanceAdapter
 from nautilus_trader.quant.contracts.execution_seams import UnboundGovernanceAdapter
-from nautilus_trader.quant.contracts.models import ExecAlgorithm
 from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
-from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
 from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoList
@@ -125,36 +123,23 @@ from nautilus_trader.quant.strategies.strategy_config import (
     TelemetryStrategyConfig as TelemetryStrategyConfig,
 )
 from nautilus_trader.quant.strategies.strategy_config import _to_decimal as _to_decimal
+from nautilus_trader.quant.strategies.strategy_config import build_renewed_strategy_config
+from nautilus_trader.quant.strategies.strategy_config import clear_crossed_take_profit
+from nautilus_trader.quant.strategies.strategy_config import compute_bounded_entry_stop_price
+from nautilus_trader.quant.strategies.strategy_config import compute_fallback_stop_distance
+from nautilus_trader.quant.strategies.strategy_config import compute_plan_stop_bounds
 from nautilus_trader.quant.strategies.strategy_config import (
     format_datainfra_bar_type as format_datainfra_bar_type,
 )
 from nautilus_trader.quant.strategies.strategy_config import (
     required_warmup_bars as required_warmup_bars,
 )
+from nautilus_trader.quant.strategies.strategy_config import resolve_renewed_monotonic_stop_value
+from nautilus_trader.quant.strategies.strategy_config import validate_renewed_plan_item_shape
 from nautilus_trader.trading import Strategy
 
 
 logger = logging.getLogger(__name__)
-
-
-def _bound_long_plan_stop(eff_ref: float, eff_raw: float, plan_stop: float, plan_ref: float) -> float:
-    if eff_ref <= 0.0 or eff_ref > plan_stop:
-        return max(eff_raw, plan_stop)
-    if plan_ref > plan_stop:
-        eff_floor = max(0.01, eff_ref - (plan_ref - plan_stop))
-        if eff_floor < eff_ref:
-            return max(eff_raw, eff_floor)
-    return eff_raw
-
-
-def _bound_short_plan_stop(eff_ref: float, eff_raw: float, plan_stop: float, plan_ref: float) -> float:
-    if eff_ref <= 0.0 or eff_ref < plan_stop:
-        return min(eff_raw, plan_stop)
-    if 0.0 < plan_ref < plan_stop:
-        eff_ceil = eff_ref + (plan_stop - plan_ref)
-        if eff_ceil > eff_ref:
-            return min(eff_raw, eff_ceil)
-    return eff_raw
 
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -647,31 +632,6 @@ class BaseArchetypeStrategy(Strategy):
         _ = (reference_price, quantity, instrument_id)
         return format_entry_stop_price(raw_stop_price)
 
-    def _plan_stop_bounds(self) -> tuple[float, float]:
-        env = self._risk_envelope or self._archetype_config.stop_ratchet.plan_risk_envelope
-        init_stop = self._archetype_config.stop_ratchet.plan_initial_stop_price
-        if env is not None and env.initial_stop_price > Decimal(0):
-            plan_ref = (
-                float(env.target_notional_usd / env.target_qty)
-                if env.target_qty > Decimal(0) and env.target_notional_usd > Decimal(0)
-                else 0.0
-            )
-            return float(env.initial_stop_price), plan_ref
-        return (float(init_stop), 0.0) if (init_stop is not None and init_stop > Decimal(0)) else (0.0, 0.0)
-
-    def _fallback_stop_distance(
-        self, eff_ref: float, raw_stop_distance: float | None, plan_stop: float, plan_ref: float
-    ) -> float:
-        dist = max(0.0, float(raw_stop_distance or 0.0))
-        if dist <= 0.0 and plan_ref > 0.0 and plan_stop > 0.0 and abs(plan_ref - plan_stop) > 0.0:
-            dist = abs(plan_ref - plan_stop)
-        if dist <= 0.0 and eff_ref > 0.0:
-            daily_atr = self._resolve_daily_atr_14(eff_ref)
-            if daily_atr > 0.0:
-                atr_mult = float(_to_decimal(getattr(self._archetype_config, "atr_stop_multiplier", None), "2.0"))
-                dist = max(0.0, atr_mult * daily_atr)
-        return dist
-
     def _latch_strategy_entry_freeze(
         self, *, symbol: str, reason: str, alert_event_type: str,
     ) -> None:
@@ -705,13 +665,7 @@ class BaseArchetypeStrategy(Strategy):
         stop_price: Decimal,
         take_profit_price: Decimal | None,
     ) -> Decimal | None:
-        if take_profit_price is None or stop_price <= Decimal(0):
-            return take_profit_price
-        if (side == PlanSide.LONG and stop_price >= take_profit_price) or (
-            side == PlanSide.SHORT and stop_price <= take_profit_price
-        ):
-            return None
-        return take_profit_price
+        return clear_crossed_take_profit(side, stop_price, take_profit_price)
 
     def _resolve_timer_clock(self) -> Any | None:
         clock_obj: Any | None = None
@@ -1311,13 +1265,13 @@ class BaseArchetypeStrategy(Strategy):
         """`EntryHostPort`: derive plan-bounded protective stop price for entry request."""
         _ = instrument_id
         eff_ref = float(reference_price)
-        is_buy = side == OrderSide.BUY
-        plan_stop, plan_ref = self._plan_stop_bounds()
-        dist = self._fallback_stop_distance(eff_ref, raw_stop_distance, plan_stop, plan_ref)
-        eff_raw = (max(0.01, eff_ref - dist) if is_buy else eff_ref + dist) if eff_ref > 0.0 else (0.0 - dist if is_buy else dist)
-        if plan_stop > 0.0:
-            eff_raw = _bound_long_plan_stop(eff_ref, eff_raw, plan_stop, plan_ref) if is_buy else _bound_short_plan_stop(eff_ref, eff_raw, plan_stop, plan_ref)
-        return format_entry_stop_price(eff_raw)
+        env = self._risk_envelope or self._archetype_config.stop_ratchet.plan_risk_envelope
+        bounds = compute_plan_stop_bounds(env, self._archetype_config.stop_ratchet.plan_initial_stop_price)
+        dist = compute_fallback_stop_distance(raw_stop_distance, bounds[0], bounds[1], 0.0)
+        if dist <= 0.0 and eff_ref > 0.0 and (daily_atr := self._resolve_daily_atr_14(eff_ref)) > 0.0:
+            atr_mult = float(_to_decimal(getattr(self._archetype_config, "atr_stop_multiplier", None), "2.0"))
+            dist = compute_fallback_stop_distance(raw_stop_distance, bounds[0], bounds[1], max(0.0, atr_mult * daily_atr))
+        return compute_bounded_entry_stop_price(eff_ref, dist, side, bounds)
 
     def _cancel_named_timer(self, timer_name: str | None) -> None:
         if not timer_name or not self._is_owner_thread():
@@ -2248,60 +2202,6 @@ class BaseArchetypeStrategy(Strategy):
             instrument_id or self._archetype_config.instrument_id,
         )
 
-    def _validate_renewed_plan_item(self, cfg: BaseArchetypeStrategyConfig, new_item: PlanItemContract) -> bool:
-        new_cfg, new_env = new_item.strategy_config, new_item.risk_envelope
-        if str(cfg.bar_timeframe) != str(new_cfg.bar_timeframe):
-            raise ValueError(
-                f"Cannot apply renewed plan item with changed bar_timeframe ({cfg.bar_timeframe} -> {new_cfg.bar_timeframe}); instantiate fresh strategy"
-            )
-        has_open_exposure = (
-            self._open_position_signed_qty(cfg.instrument_id) != Decimal(0)
-        ) or bool(self._get_open_protective_stop_orders(cfg.instrument_id))
-        if has_open_exposure and cfg.plan_side != new_env.side:
-            raise ValueError(
-                f"Cannot flip plan_side ({cfg.plan_side.value} -> {new_env.side.value}) on {cfg.instrument_id} while holding open exposure"
-            )
-        return has_open_exposure
-
-    def _resolve_renewed_monotonic_stop(
-        self, cfg: BaseArchetypeStrategyConfig, new_env: PlanRiskEnvelope
-    ) -> tuple[Decimal | None, Decimal]:
-        proposed = new_env.initial_stop_price
-        cur = self._current_tightest_stop_price(cfg.instrument_id)
-        if cur is None or cur <= Decimal(0):
-            return cur, proposed
-        tightened = max(cur, proposed) if new_env.side == PlanSide.LONG else min(cur, proposed)
-        return cur, tightened
-
-    def _build_renewed_strategy_config(
-        self, new_item: PlanItemContract, renewed_env: PlanRiskEnvelope
-    ) -> BaseArchetypeStrategyConfig:
-        cfg, new_cfg = self._archetype_config, new_item.strategy_config
-        renewed_exec_spec = new_item.execution_spec or renewed_env.execution_spec
-        eff_exec_algo_id = COLLARED_TWAP_EXEC_ALGORITHM_ID if renewed_exec_spec.exec_algorithm == ExecAlgorithm.COLLARED_TWAP else None
-        new_ep = replace(
-            cfg.entry_policy,
-            bar_timeframe=new_cfg.bar_timeframe,
-            lookback_window=new_cfg.lookback_window,
-            fast_window=new_cfg.fast_window,
-            slow_window=new_cfg.slow_window,
-            entry_quantile_threshold=new_cfg.entry_quantile_threshold,
-            exit_quantile_threshold=new_cfg.exit_quantile_threshold,
-            trade_qty=renewed_env.target_qty,
-            plan_side=renewed_env.side,
-            execution_spec=renewed_exec_spec,
-            exec_algorithm_id=eff_exec_algo_id,
-        )
-        new_sr = replace(
-            cfg.stop_ratchet,
-            atr_stop_multiplier=new_cfg.atr_stop_multiplier,
-            daily_atr_14=new_item.daily_atr_14 or renewed_env.daily_atr_14,
-            plan_risk_envelope=renewed_env,
-            plan_item_id=str(new_item.item_id),
-            plan_id=str(new_item.plan_id),
-        )
-        return type(cfg)(entry_policy=new_ep, stop_ratchet=new_sr, telemetry=cfg.telemetry)
-
     def _sync_renewed_stop_order_if_tightened(
         self, current_stop_dec: Decimal | None, tightened_stop_dec: Decimal
     ) -> None:
@@ -2325,16 +2225,18 @@ class BaseArchetypeStrategy(Strategy):
         and resets stale stops when flat (`enforce_monotonic_stop=False`).
         """
         cfg, new_env = self._archetype_config, new_item.risk_envelope
-        has_open_exposure = self._validate_renewed_plan_item(cfg, new_item)
+        has_open_exposure = (self._open_position_signed_qty(cfg.instrument_id) != Decimal(0)) or bool(self._get_open_protective_stop_orders(cfg.instrument_id))
+        validate_renewed_plan_item_shape(cfg, new_item, has_open_exposure)
         if enforce_monotonic_stop or has_open_exposure:
-            current_stop_dec, tightened_stop_dec = self._resolve_renewed_monotonic_stop(cfg, new_env)
+            current_stop_dec = self._current_tightest_stop_price(cfg.instrument_id)
+            tightened_stop_dec = resolve_renewed_monotonic_stop_value(current_stop_dec, new_env.initial_stop_price, new_env.side)
         else:
             current_stop_dec, tightened_stop_dec = None, new_env.initial_stop_price
             self._stop_manager.registry.confirmed_stop_price = None
             self._ratchet.clear_on_flat()
         renewed_tp = self._clear_crossed_take_profit(new_env.side, tightened_stop_dec, new_env.take_profit_price)
         renewed_env = replace(new_env, initial_stop_price=tightened_stop_dec, take_profit_price=renewed_tp)
-        cfg = self._build_renewed_strategy_config(new_item, renewed_env)
+        cfg = build_renewed_strategy_config(self._archetype_config, new_item, renewed_env)
         self._archetype_config, self._risk_envelope = cfg, renewed_env
         self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
         self._exit_only_mode = self._thesis_invalidated = self._pending_thesis_exit = False
