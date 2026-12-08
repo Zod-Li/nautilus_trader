@@ -10,14 +10,23 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
+
+import psycopg2
 
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
+from nautilus_trader.quant.contracts.repository import PlanContractRepository
+from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
+from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
+from nautilus_trader.quant.governance.order_meta_cache import positive_ns
 from nautilus_trader.quant.governance.order_meta_cache import to_decimal
 from nautilus_trader.quant.governance.protective_oco_store import pg_table_exists
+from nautilus_trader.quant.governance.tca_repository import OrderExecutionTcaRepository
+from nautilus_trader.quant.governance.tca_repository import OrderTcaUpsertRequest
 
 
 logger = logging.getLogger(__name__)
@@ -72,6 +81,28 @@ _SELECT_PLAN_LATEST_SQL = (
     "ORDER BY (i.item_id IS NOT NULL) DESC, (p.status = 'LOCKED') DESC, p.trading_date DESC, p.locked_at DESC NULLS LAST LIMIT 1"
 )
 _INSERT_PLAN_EVENT_SQL = "INSERT INTO trading_plan_events (plan_id, item_id, event_type, actor, reason, payload) VALUES (%s, %s, %s, %s, %s, %s::jsonb)"
+_INSERT_ALERT_SQL = "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) VALUES (%s, %s, 'nautilus:telemetry_actor', %s, %s, %s::jsonb, %s, 'PENDING')"
+_UPSERT_ORDER_SQL = (
+    "INSERT INTO orders (order_id, client_order_id, strategy_id, broker, environment, symbol, action, qty, order_type, "
+    "limit_price, status, filled_qty, filled_avg_price, signal_ts_ns, gate_admitted_ts_ns, broker_ack_ts_ns, raw_response, updated_at) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, NOW()) ON CONFLICT (order_id) DO UPDATE SET "
+    "client_order_id = CASE WHEN EXCLUDED.client_order_id <> '' THEN EXCLUDED.client_order_id ELSE orders.client_order_id END, "
+    "strategy_id = CASE WHEN EXCLUDED.strategy_id <> '' THEN EXCLUDED.strategy_id ELSE orders.strategy_id END, "
+    "qty = CASE WHEN EXCLUDED.qty > 0 THEN EXCLUDED.qty ELSE orders.qty END, "
+    "order_type = CASE WHEN EXCLUDED.order_type <> 'MARKET' THEN EXCLUDED.order_type ELSE orders.order_type END, "
+    "limit_price = COALESCE(EXCLUDED.limit_price, orders.limit_price), "
+    "status = CASE WHEN orders.status = 'FILLED' AND EXCLUDED.status IN ('SUBMITTED', 'ACCEPTED') THEN orders.status ELSE EXCLUDED.status END, "
+    "filled_qty = GREATEST(orders.filled_qty, EXCLUDED.filled_qty), filled_avg_price = COALESCE(EXCLUDED.filled_avg_price, orders.filled_avg_price), "
+    "signal_ts_ns = COALESCE(orders.signal_ts_ns, EXCLUDED.signal_ts_ns), gate_admitted_ts_ns = COALESCE(orders.gate_admitted_ts_ns, EXCLUDED.gate_admitted_ts_ns), "
+    "broker_ack_ts_ns = COALESCE(orders.broker_ack_ts_ns, EXCLUDED.broker_ack_ts_ns), raw_response = EXCLUDED.raw_response, updated_at = NOW()"
+)
+_INSERT_FILL_SQL = (
+    "INSERT INTO order_fills (trade_id, event_id, order_id, client_order_id, venue_order_id, strategy_id, broker, environment, "
+    "symbol, side, last_qty, last_px, commission, liquidity_side, ts_event_ns, payload) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) "
+    "ON CONFLICT (client_order_id, trade_id) DO UPDATE SET venue_order_id = EXCLUDED.venue_order_id, "
+    "last_qty = EXCLUDED.last_qty, last_px = EXCLUDED.last_px, commission = EXCLUDED.commission, ts_event_ns = EXCLUDED.ts_event_ns"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +303,40 @@ def _upsert_trading_account_in_tx(cur: Any, cfg: TelemetryStoreConfig, snap: Acc
     cur.execute(_UPSERT_ACCOUNT_SQL, (cfg.broker, cfg.environment, account_id, currency, init_cap, cash, rpnl, upnl, mv, cb, equity, bp))
 
 
+def _insert_alert_if_absent(cur: Any, alert: AlertOutboxRequest, payload_json: str) -> None:
+    cur.execute("SELECT 1 FROM alert_outbox WHERE dedup_key = %s LIMIT 1", (alert.dedup_key,))
+    if cur.fetchone() is None:
+        cur.execute(_INSERT_ALERT_SQL, (alert.event_type, alert.severity, alert.title, alert.body, payload_json, alert.dedup_key))
+
+
+def _serialize_order_raw(session_trading_date: date | None, raw_response: Mapping[str, Any]) -> str:
+    resp = dict(raw_response)
+    if session_trading_date is not None and "trading_date" not in resp:
+        resp["trading_date"] = session_trading_date.isoformat()
+    return json.dumps(resp)
+
+
+def _upsert_order_row_in_tx(
+    cur: Any, cfg: TelemetryStoreConfig, req: OrderEventUpsertRequest, raw_response: Mapping[str, Any]
+) -> None:
+    meta = req.meta
+    order_id = meta.client_order_id or req.venue_order_id or meta.venue_order_id
+    if not order_id:
+        return
+    cur.execute(
+        _UPSERT_ORDER_SQL,
+        (
+            order_id, meta.client_order_id, meta.strategy_id, cfg.broker, cfg.environment,
+            meta.symbol, meta.side or "BUY", float(meta.quantity), meta.order_type or "MARKET",
+            float(meta.limit_price) if meta.limit_price is not None else None, req.status,
+            float(req.filled_qty) if req.filled_qty is not None else 0.0,
+            float(req.filled_avg_price) if req.filled_avg_price is not None else None,
+            positive_ns(meta.signal_ts_ns), positive_ns(meta.gate_admitted_ts_ns),
+            positive_ns(meta.broker_ack_ts_ns), _serialize_order_raw(req.session_trading_date, raw_response),
+        ),
+    )
+
+
 class TelemetryPgStore:
     """Unified PostgreSQL persistence coordinator for orders, fills, positions, accounts, and alerts."""
 
@@ -380,6 +445,124 @@ class TelemetryPgStore:
             _upsert_trading_account_in_tx(cur, self._config)
 
         self._submit(_task)
+
+    def submit_order_and_plan_event(self, request: OrderEventUpsertRequest) -> None:
+        """Persist order lifecycle row, plan event, and optional deduplicated alert."""
+        meta, vid = request.meta, request.venue_order_id or request.meta.venue_order_id
+        raw_resp = {"last_event": request.last_event_name, "event_id": request.event_id, "reason": request.reason, "venue_order_id": vid}
+        plan_payload = json.dumps({
+            "event_id": request.event_id, "client_order_id": meta.client_order_id, "venue_order_id": vid,
+            "symbol": meta.symbol, "side": meta.side, "quantity": str(meta.quantity), "status": request.status, "reason": request.reason,
+        })
+        plan_req = PlanEventInsertRequest(
+            symbol=meta.symbol, event_type=request.event_type, actor=f"nautilus:telemetry:{meta.strategy_id or 'actor'}",
+            reason=request.reason, event_id=request.event_id, session_trading_date=request.session_trading_date, payload_summary=plan_payload,
+        )
+        alert_payload = json.dumps({
+            "event_id": request.event_id, "client_order_id": meta.client_order_id,
+            "symbol": meta.symbol, "status": request.status, "reason": request.reason,
+        })
+
+        def _task(cur: Any) -> None:
+            _upsert_order_row_in_tx(cur, self._config, request, raw_resp)
+            self._insert_plan_event_in_tx(cur, plan_req, request.plan_item_lookup)
+            if request.alert is not None:
+                _insert_alert_if_absent(cur, request.alert, alert_payload)
+
+        self._submit(_task)
+
+    def submit_fill_and_tca(
+        self, fill_request: OrderEventUpsertRequest, tca_request: OrderTcaUpsertRequest, last_qty: Decimal, last_px: Decimal
+    ) -> None:
+        """Persist `order_fills`, `orders`, `order_execution_tca`, plan event, and account totals in one tx."""
+        meta, vid = fill_request.meta, fill_request.venue_order_id or fill_request.meta.venue_order_id
+        order_id = meta.client_order_id or vid
+        cum_qty = fill_request.filled_qty if fill_request.filled_qty is not None else Decimal(0)
+        raw_resp = {"last_event": fill_request.last_event_name, "event_id": fill_request.event_id, "trade_id": fill_request.trade_id, "venue_order_id": vid}
+        fill_payload = json.dumps({
+            "event_id": fill_request.event_id, "trade_id": fill_request.trade_id, "client_order_id": meta.client_order_id,
+            "venue_order_id": vid, "symbol": meta.symbol, "side": meta.side, "last_qty": str(last_qty),
+            "last_px": str(last_px), "commission": str(fill_request.commission),
+        })
+        plan_payload = json.dumps({
+            "event_id": fill_request.event_id, "trade_id": fill_request.trade_id, "client_order_id": meta.client_order_id,
+            "venue_order_id": vid, "symbol": meta.symbol, "last_qty": str(last_qty), "last_px": str(last_px),
+            "cum_qty": str(cum_qty), "status": fill_request.status,
+        })
+        plan_req = PlanEventInsertRequest(
+            symbol=meta.symbol, event_type=fill_request.event_type, actor=f"nautilus:telemetry:{meta.strategy_id or 'actor'}",
+            reason=fill_request.reason, event_id=fill_request.event_id, session_trading_date=fill_request.session_trading_date, payload_summary=plan_payload,
+        )
+
+        def _task(cur: Any) -> None:
+            cur.execute(_INSERT_FILL_SQL, (
+                fill_request.trade_id, fill_request.event_id, order_id, meta.client_order_id, vid, meta.strategy_id,
+                self._config.broker, self._config.environment, meta.symbol, meta.side, last_qty, last_px,
+                fill_request.commission, fill_request.liquidity_side, fill_request.ts_event_ns, fill_payload,
+            ))
+            _upsert_order_row_in_tx(cur, self._config, fill_request, raw_resp)
+            OrderExecutionTcaRepository.upsert_in_tx(cur, tca_request)
+            self._insert_plan_event_in_tx(cur, plan_req, fill_request.plan_item_lookup)
+            _upsert_trading_account_in_tx(cur, self._config)
+
+        self._submit(_task)
+
+    def submit_item_expired(
+        self, item_id: UUID, plan_repo: PlanContractRepository | None, valid_until_ns: int | None = None
+    ) -> None:
+        """Persist `EXPIRED` plan item status transition asynchronously."""
+        extra: dict[str, Any] | None = None
+        if valid_until_ns is not None and valid_until_ns > 0:
+            extra = {
+                "valid_until_ns": int(valid_until_ns),
+                "finalize_at_ns": compute_wall_clock_expiry_finalize_ns(int(valid_until_ns)),
+                "grace_secs": BAR_FINALIZATION_GRACE_SECS,
+            }
+        updater = plan_repo if plan_repo is not None else PlanContractRepository
+
+        def _task(cur: Any) -> None:
+            updater.update_item_status_in_tx(cur, item_id, "EXPIRED", actor="system:telemetry_actor", reason="VALID_UNTIL_EXPIRED", extra_payload=extra)
+
+        self._submit(_task)
+
+    def submit_expiry_cancel_alert(
+        self, symbol: str, context: str, reason: str, session_date: date, error_detail: str = ""
+    ) -> None:
+        """Enqueue critical `EXPIRY_CANCEL_FAILED` alert into `alert_outbox` when persistent."""
+        if self._config.persistence is not PersistenceMode.PERSIST or self._worker is None:
+            return
+        alert = AlertOutboxRequest(
+            event_type="EXPIRY_CANCEL_FAILED", severity="CRITICAL",
+            title=f"Expired entry cancellation failed for {symbol}", body=reason,
+            dedup_key=f"expiry_cancel_failed:{symbol}:{context}:{session_date.isoformat()}",
+        )
+        payload = json.dumps({"symbol": symbol, "context": context, "error": error_detail, "entry_freeze": True})
+
+        def _task(cur: Any) -> None:
+            if pg_table_exists(cur, "alert_outbox"):
+                _insert_alert_if_absent(cur, alert, payload)
+
+        try:
+            self._worker.submit(_task)
+        except Exception as exc:
+            logger.error("Failed enqueuing expiry cancel alert for %s (%s): %s", symbol, context, exc, exc_info=True)
+
+    @staticmethod
+    def record_subscribe_failure_alert(dsn: str, reason: str, error_text: str, session_date: date) -> None:
+        """Persist `TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED` alert synchronously at startup."""
+        dsn_str = str(dsn or "").strip()
+        if not dsn_str.startswith(("postgresql://", "postgres://")):
+            return
+        try:
+            dedup_key = f"telemetry_msgbus_subscribe_failed:{session_date.isoformat()}"
+            payload = json.dumps({"reason": reason, "error": error_text})
+            with psycopg2.connect(dsn_str, connect_timeout=2) as conn, conn.cursor() as cur:
+                cur.execute(
+                    _INSERT_ALERT_SQL,
+                    ("TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED", "CRITICAL", "TelemetryActor Typed MessageBus Subscription Failed", reason, payload, dedup_key),
+                )
+        except Exception as exc:
+            logger.error("Failed persisting TELEMETRY_ACTOR_MSGBUS_SUBSCRIBE_FAILED alert: %s", exc)
 
 
 __all__ = [
