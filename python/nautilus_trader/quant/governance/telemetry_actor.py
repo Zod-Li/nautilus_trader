@@ -68,6 +68,8 @@ from nautilus_trader.quant.governance.execution_event_bus import build_execution
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataCache
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
+from nautilus_trader.quant.governance.order_meta_cache import normalize_symbol as _normalize_symbol
+from nautilus_trader.quant.governance.order_meta_cache import to_decimal as _to_decimal
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryCoordinator
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryHooks
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
@@ -163,30 +165,6 @@ _REJECTED_SPEC = _TerminalOrderSpec(
 )
 
 
-def _to_decimal(value: Any, default: str = "0") -> Decimal:
-    if value is None:
-        return Decimal(default)
-    if isinstance(value, Decimal):
-        return value
-    text = str(value).strip()
-    if not text:
-        return Decimal(default)
-    token = text.split()[0]
-    try:
-        return Decimal(token)
-    except Exception:
-        return Decimal(default)
-
-
-def _normalize_symbol(raw_symbol_or_instrument: Any) -> str:
-    text = str(raw_symbol_or_instrument or "").strip().upper()
-    if not text:
-        return ""
-    if "." in text:
-        return text.split(".", 1)[0].strip()
-    return text
-
-
 def _derive_default_quote_stale_ms() -> int:
     """Derives the default L1 quote staleness threshold (ms) from canonical `DEFAULT_QUOTE_STALE_SECS`."""
     from nautilus_trader.quant.contracts.execution_seams import DEFAULT_QUOTE_STALE_SECS
@@ -216,66 +194,26 @@ class PostgresTelemetryActorConfig(DataActorConfig):
 
     def __new__(
         cls,
-        actor_id: str | ActorId | None = None,
-        dsn: str | None = None,
-        broker: str = "alpaca",
-        environment: str = "PAPER",
-        market: str = "US_EQUITY",
-        trading_date: date | None = None,
-        connect_timeout_secs: int = 3,
-        enforce_protective_oco_on_position_events: bool = True,
-        persist_to_db: bool = True,
-        broker_profile: str = "ALPACA_REG_ONLY",
-        shadow_broker_profile: str = "IBKR_PRO_FIXED",
-        quote_stale_ms: int | None = None,
-        log_events: bool = True,
-        log_commands: bool = True,
-        kafka_brokers: str | None = None,
-        kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
+        actor_id: str | ActorId | None = None, dsn: str | None = None,
+        broker: str = "alpaca", environment: str = "PAPER", market: str = "US_EQUITY",
+        trading_date: date | None = None, connect_timeout_secs: int = 3,
+        enforce_protective_oco_on_position_events: bool = True, persist_to_db: bool = True,
+        broker_profile: str = "ALPACA_REG_ONLY", shadow_broker_profile: str = "IBKR_PRO_FIXED",
+        quote_stale_ms: int | None = None, log_events: bool = True, log_commands: bool = True,
+        kafka_brokers: str | None = None, kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
     ):
-        _ = (
-            dsn,
-            broker,
-            environment,
-            market,
-            trading_date,
-            connect_timeout_secs,
-            enforce_protective_oco_on_position_events,
-            persist_to_db,
-            broker_profile,
-            shadow_broker_profile,
-            quote_stale_ms,
-        )
-        resolved_id = (
-            actor_id
-            if isinstance(actor_id, ActorId)
-            else ActorId(str(actor_id or DEFAULT_TELEMETRY_ACTOR_ID))
-        )
-        return super().__new__(
-            cls,
-            actor_id=resolved_id,
-            log_events=log_events,
-            log_commands=log_commands,
-        )
+        resolved_id = actor_id if isinstance(actor_id, ActorId) else ActorId(str(actor_id or DEFAULT_TELEMETRY_ACTOR_ID))
+        return super().__new__(cls, actor_id=resolved_id, log_events=log_events, log_commands=log_commands)
 
     def __init__(
         self,
-        actor_id: str | ActorId | None = None,
-        dsn: str | None = None,
-        broker: str = "alpaca",
-        environment: str = "PAPER",
-        market: str = "US_EQUITY",
-        trading_date: date | None = None,
-        connect_timeout_secs: int = 3,
-        enforce_protective_oco_on_position_events: bool = True,
-        persist_to_db: bool = True,
-        broker_profile: str = "ALPACA_REG_ONLY",
-        shadow_broker_profile: str = "IBKR_PRO_FIXED",
-        quote_stale_ms: int | None = None,
-        log_events: bool = True,
-        log_commands: bool = True,
-        kafka_brokers: str | None = None,
-        kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
+        actor_id: str | ActorId | None = None, dsn: str | None = None,
+        broker: str = "alpaca", environment: str = "PAPER", market: str = "US_EQUITY",
+        trading_date: date | None = None, connect_timeout_secs: int = 3,
+        enforce_protective_oco_on_position_events: bool = True, persist_to_db: bool = True,
+        broker_profile: str = "ALPACA_REG_ONLY", shadow_broker_profile: str = "IBKR_PRO_FIXED",
+        quote_stale_ms: int | None = None, log_events: bool = True, log_commands: bool = True,
+        kafka_brokers: str | None = None, kafka_execution_topic: str = DEFAULT_EXECUTION_EVENT_TOPIC,
     ) -> None:
         self.dsn = dsn
         self.broker = str(broker or "alpaca").strip().lower()
@@ -283,24 +221,13 @@ class PostgresTelemetryActorConfig(DataActorConfig):
         self.market = str(market or "US_EQUITY").strip().upper()
         self.trading_date = trading_date
         self.connect_timeout_secs = max(1, int(connect_timeout_secs))
-        self.enforce_protective_oco_on_position_events = bool(
-            enforce_protective_oco_on_position_events
-        )
+        self.enforce_protective_oco_on_position_events = bool(enforce_protective_oco_on_position_events)
         self.persist_to_db = bool(persist_to_db)
-        self.kafka_brokers = (
-            str(kafka_brokers).strip() if kafka_brokers is not None else None
-        )
-        self.kafka_execution_topic = (
-            str(kafka_execution_topic or DEFAULT_EXECUTION_EVENT_TOPIC).strip()
-            or DEFAULT_EXECUTION_EVENT_TOPIC
-        )
+        self.kafka_brokers = str(kafka_brokers).strip() if kafka_brokers is not None else None
+        self.kafka_execution_topic = str(kafka_execution_topic or DEFAULT_EXECUTION_EVENT_TOPIC).strip() or DEFAULT_EXECUTION_EVENT_TOPIC
         self.broker_profile = str(broker_profile or "ALPACA_REG_ONLY").strip().upper()
         self.shadow_broker_profile = str(shadow_broker_profile or "IBKR_PRO_FIXED").strip().upper()
-        self.quote_stale_ms = (
-            _derive_default_quote_stale_ms()
-            if quote_stale_ms is None
-            else max(1, int(quote_stale_ms))
-        )
+        self.quote_stale_ms = _derive_default_quote_stale_ms() if quote_stale_ms is None else max(1, int(quote_stale_ms))
 
 
 _ACTIVE_TELEMETRY_ACTORS: weakref.WeakSet[PostgresTelemetryActor] = weakref.WeakSet()
@@ -333,48 +260,39 @@ def find_active_telemetry_actor(
     return None
 
 
-def _build_default_oco_monitor(
-    config: PostgresTelemetryActorConfig,
-    dsn: str,
-) -> ProtectiveOcoMonitor:
+def _build_default_oco_monitor(config: PostgresTelemetryActorConfig, dsn: str) -> ProtectiveOcoMonitor:
     """Build default `ProtectiveOcoMonitor` with fail-closed `AsyncPgWorker` wiring."""
     persist = bool(getattr(config, "persist_to_db", True))
     store_cfg = (
-        ProtectiveOcoStoreConfig(
-            dsn=dsn,
-            broker=config.broker,
-            market=config.market,
-            connect_timeout_secs=config.connect_timeout_secs,
-        )
+        ProtectiveOcoStoreConfig(dsn=dsn, broker=config.broker, market=config.market, connect_timeout_secs=config.connect_timeout_secs)
         if persist
         else None
     )
-    return build_protective_oco_monitor(
-        OcoMonitorConfig(
-            broker=config.broker,
-            market=config.market,
-            persistence=PersistenceMode.PERSIST if persist else PersistenceMode.MEMORY_ONLY,
-        ),
-        store_config=store_cfg,
-    )
+    mode = PersistenceMode.PERSIST if persist else PersistenceMode.MEMORY_ONLY
+    return build_protective_oco_monitor(OcoMonitorConfig(broker=config.broker, market=config.market, persistence=mode), store_config=store_cfg)
 
 
-def _build_default_pg_store(
-    config: PostgresTelemetryActorConfig,
-    dsn: str,
-    worker: Any | None,
-) -> TelemetryPgStore:
-    persist = bool(getattr(config, "persist_to_db", True))
+def _build_default_pg_store(config: PostgresTelemetryActorConfig, dsn: str, worker: Any | None) -> TelemetryPgStore:
+    mode = PersistenceMode.PERSIST if bool(getattr(config, "persist_to_db", True)) else PersistenceMode.MEMORY_ONLY
     return TelemetryPgStore(
-        TelemetryStoreConfig(
-            broker=config.broker,
-            environment=config.environment,
-            market=config.market,
-            dsn=dsn,
-            persistence=PersistenceMode.PERSIST if persist else PersistenceMode.MEMORY_ONLY,
-        ),
+        TelemetryStoreConfig(broker=config.broker, environment=config.environment, market=config.market, dsn=dsn, persistence=mode),
         worker=worker,
     )
+
+
+def _build_execution_publisher(
+    config: PostgresTelemetryActorConfig,
+    execution_publisher: KafkaExecutionEventPublisher | None,
+) -> tuple[KafkaExecutionEventPublisher | None, bool]:
+    if execution_publisher is not None:
+        return execution_publisher, False
+    if not bool(getattr(config, "persist_to_db", True)):
+        return None, False
+    publisher = build_execution_event_publisher(
+        brokers=getattr(config, "kafka_brokers", None),
+        topic=getattr(config, "kafka_execution_topic", DEFAULT_EXECUTION_EVENT_TOPIC),
+    )
+    return publisher, publisher is not None
 
 
 class PostgresTelemetryActor(DataActor):
@@ -386,23 +304,10 @@ class PostgresTelemetryActor(DataActor):
     def __new__(
         cls,
         config: PostgresTelemetryActorConfig | None = None,
-        oco_monitor: ProtectiveOcoMonitor | None = None,
-        plan_gate_backend: Any | None = None,
-        plan_repo: PlanContractRepository | None = None,
-        cancel_symbol_entries_callback: Callable[[str], Any] | None = None,
-        execution_publisher: KafkaExecutionEventPublisher | None = None,
-        tca_registry: OrderTcaContextRegistry | None = None,
+        *_args: Any,
+        **_kwargs: Any,
     ) -> PostgresTelemetryActor:
-        _ = (
-            oco_monitor,
-            plan_gate_backend,
-            plan_repo,
-            cancel_symbol_entries_callback,
-            execution_publisher,
-            tca_registry,
-        )
-        effective_config = config or PostgresTelemetryActorConfig()
-        return super().__new__(cls, effective_config)
+        return super().__new__(cls, config or PostgresTelemetryActorConfig())
 
     def __init__(
         self,
@@ -418,30 +323,19 @@ class PostgresTelemetryActor(DataActor):
         super().__init__(effective_config)
         self._telemetry_config = effective_config
         self._persist_to_db = bool(getattr(effective_config, "persist_to_db", True))
-        self._dsn = (
-            resolve_database_dsn(effective_config.dsn)
-            if self._persist_to_db
-            else (str(effective_config.dsn) if effective_config.dsn is not None else "")
+        raw_dsn = "" if effective_config.dsn is None else str(effective_config.dsn)
+        self._dsn = resolve_database_dsn(effective_config.dsn) if self._persist_to_db else raw_dsn
+        self._broker, self._environment, self._market = (
+            effective_config.broker, effective_config.environment, effective_config.market,
         )
-        self._broker = effective_config.broker
-        self._environment = effective_config.environment
-        self._market = effective_config.market
         self._trading_date = effective_config.trading_date
         self._connect_timeout_secs = effective_config.connect_timeout_secs
         self.tca_registry: OrderTcaContextRegistry = tca_registry or OrderTcaContextRegistry()
         self._fee_policy = resolve_fee_policy(getattr(effective_config, "broker_profile", None))
-        self._shadow_fee_policy = resolve_fee_policy(
-            getattr(effective_config, "shadow_broker_profile", "IBKR_PRO_FIXED")
-        )
-        raw_quote_stale_ms = getattr(effective_config, "quote_stale_ms", None)
-        self._quote_stale_ms = (
-            _derive_default_quote_stale_ms()
-            if raw_quote_stale_ms is None
-            else max(1, int(raw_quote_stale_ms))
-        )
-        self._enforce_oco_on_pos = (
-            effective_config.enforce_protective_oco_on_position_events
-        )
+        self._shadow_fee_policy = resolve_fee_policy(getattr(effective_config, "shadow_broker_profile", "IBKR_PRO_FIXED"))
+        raw_stale = getattr(effective_config, "quote_stale_ms", None)
+        self._quote_stale_ms = _derive_default_quote_stale_ms() if raw_stale is None else max(1, int(raw_stale))
+        self._enforce_oco_on_pos = effective_config.enforce_protective_oco_on_position_events
         self._owns_oco_monitor: bool = oco_monitor is None
         self._oco_monitor = oco_monitor or _build_default_oco_monitor(effective_config, self._dsn)
         self._plan_gate_backend: Any | None = plan_gate_backend
@@ -470,31 +364,13 @@ class PostgresTelemetryActor(DataActor):
         )
         self._meta_cache = OrderMetadataCache(capacity=8192)
         self._stop_tracker = ProtectiveStopLegTracker(
-            self._oco_monitor,
-            self._meta_cache,
-            on_schedule_verify=self._schedule_oco_verify_if_started,
+            self._oco_monitor, self._meta_cache, on_schedule_verify=self._schedule_oco_verify_if_started,
         )
         self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
-        self._owns_execution_publisher: bool = False
-        if execution_publisher is not None:
-            self._execution_publisher: KafkaExecutionEventPublisher | None = (
-                execution_publisher
-            )
-        elif self._persist_to_db:
-            brokers_cfg = getattr(effective_config, "kafka_brokers", None)
-            topic_cfg = getattr(
-                effective_config,
-                "kafka_execution_topic",
-                DEFAULT_EXECUTION_EVENT_TOPIC,
-            )
-            self._execution_publisher = build_execution_event_publisher(
-                brokers=brokers_cfg,
-                topic=topic_cfg,
-            )
-            self._owns_execution_publisher = self._execution_publisher is not None
-        else:
-            self._execution_publisher = None
+        self._execution_publisher, self._owns_execution_publisher = _build_execution_publisher(
+            effective_config, execution_publisher
+        )
 
     def _emit_execution_event(
         self,
