@@ -15,6 +15,7 @@ import logging
 import threading
 import weakref
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -67,6 +68,7 @@ from nautilus_trader.quant.governance.execution_event_bus import ExecutionEvent
 from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionEventPublisher
 from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
+from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataCache
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
 from nautilus_trader.quant.governance.order_meta_cache import positive_ns
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryCoordinator
@@ -558,6 +560,7 @@ class PostgresTelemetryActor(DataActor):
             self._plan_gate_backend, self._pg_store, self._cancel_symbol_entries_callback, plan_repo=self._plan_repo,
             hooks=PlanExpiryHooks(session_date_resolver=self._resolve_session_date, on_before_reconcile=self.sync_from_cache, is_started_resolver=lambda: self._is_started),
         )
+        self._meta_cache = OrderMetadataCache(capacity=8192)
         self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
@@ -1137,8 +1140,7 @@ class PostgresTelemetryActor(DataActor):
         self._expiry_coordinator.clear_state()
         self._active_stop_legs_by_symbol.clear()
         self._active_stop_price_by_leg.clear()
-        self._order_meta.clear()
-        self._fills_by_cid.clear()
+        self._meta_cache.clear()
         self._pg_store.clear_plan_item_cache()
         self._startup_entry_reservations.clear()
         self._safe_exit_symbols.clear()
@@ -1319,11 +1321,10 @@ class PostgresTelemetryActor(DataActor):
                 continue
             if bool(getattr(order, "is_closed", False)):
                 continue
-            meta = self._cache_order_metadata(order)
-            if _is_protective_stop_meta(meta):
+            meta = self._meta_cache.cache_order(order)
+            if meta is None or meta.is_protective_stop:
                 continue
-            intent_val = str(meta.get("intent") or "").strip().upper()
-            if bool(meta.get("is_reduce_only", False)) or intent_val in EXIT_INTENT_TAGS:
+            if meta.reduce_only_intent or meta.intent.strip().upper() in EXIT_INTENT_TAGS:
                 return True
         return False
 
@@ -1442,11 +1443,10 @@ class PostgresTelemetryActor(DataActor):
             inst_sym = _normalize_symbol(getattr(order, "instrument_id", ""))
             if inst_sym != norm_sym:
                 continue
-            meta = self._cache_order_metadata(order)
-            if not _is_protective_stop_meta(meta):
+            meta = self._meta_cache.cache_order(order)
+            if meta is None or not meta.is_protective_stop:
                 continue
-            cid = str(meta.get("client_order_id") or "")
-            vid = str(meta.get("venue_order_id") or "")
+            cid, vid = meta.client_order_id, meta.venue_order_id
             if (cid and cid in self._terminated_stop_cids) or (
                 vid and vid in self._terminated_stop_cids
             ):
@@ -1470,18 +1470,17 @@ class PostgresTelemetryActor(DataActor):
 
     def _register_active_stop_leg(
         self,
-        meta: Dict[str, Any],
+        meta: OrderMetadataSnapshot,
         leaves_qty: Decimal,
         stop_px: Any,
     ) -> None:
-        sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
+        sym = _normalize_symbol(meta.symbol or meta.instrument_id)
         if not sym or leaves_qty <= Decimal(0):
             return
         stop_dec = _to_decimal(stop_px, "0") if stop_px is not None else Decimal(0)
         if stop_dec <= Decimal(0):
             return
-        cid = str(meta.get("client_order_id") or "")
-        vid = str(meta.get("venue_order_id") or "")
+        cid, vid = meta.client_order_id, meta.venue_order_id
         if (cid and cid in self._terminated_stop_cids) or (
             vid and vid in self._terminated_stop_cids
         ):
@@ -1513,12 +1512,11 @@ class PostgresTelemetryActor(DataActor):
 
     def _invalidate_stop_leg(
         self,
-        meta: Dict[str, Any],
+        meta: OrderMetadataSnapshot,
         reason: str,
     ) -> None:
-        sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
-        cid = str(meta.get("client_order_id") or "")
-        vid = str(meta.get("venue_order_id") or "")
+        sym = _normalize_symbol(meta.symbol or meta.instrument_id)
+        cid, vid = meta.client_order_id, meta.venue_order_id
         if cid:
             self._terminated_stop_cids.add(cid)
             self._active_stop_price_by_leg.pop(cid, None)
@@ -1549,12 +1547,7 @@ class PostgresTelemetryActor(DataActor):
                 existing_cov.stop_price if existing_cov is not None else Decimal(0),
             )
             if active_stop_px <= Decimal(0):
-                raw_px = (
-                    meta.get("trigger_price")
-                    or meta.get("limit_price")
-                    or meta.get("stop_loss_price")
-                )
-                active_stop_px = _to_decimal(raw_px, "0") if raw_px is not None else Decimal(0)
+                active_stop_px = meta.effective_stop_price
             if active_stop_px > Decimal(0):
                 self._oco_monitor.register_protective_order(
                     OcoRegistrationRequest(
@@ -1642,15 +1635,12 @@ class PostgresTelemetryActor(DataActor):
             reason=reason,
         )
 
-    def _sync_order_object(self, order: Any) -> Dict[str, Any]:
+    def _sync_order_object(self, order: Any) -> OrderMetadataSnapshot | None:
         """Caches order metadata and registers active protective stop orders (`STOP_*`) if not closed."""
-        meta = self._cache_order_metadata(order)
-        if not meta:
+        meta = self._meta_cache.cache_order(order)
+        if meta is None or not meta.is_protective_stop:
             return meta
-        if not _is_protective_stop_meta(meta):
-            return meta
-        cid = str(meta.get("client_order_id") or "")
-        vid = str(meta.get("venue_order_id") or "")
+        cid, vid = meta.client_order_id, meta.venue_order_id
         if (cid and cid in self._terminated_stop_cids) or (
             vid and vid in self._terminated_stop_cids
         ):
@@ -1670,9 +1660,9 @@ class PostgresTelemetryActor(DataActor):
             "CLOSED",
         }:
             return meta
-        cum_filled = sum((q for q, _ in self._fills_by_cid.get(cid, {}).values()), Decimal(0))
-        order_filled = max(_to_decimal(meta.get("filled_qty"), "0"), cum_filled)
-        total_qty = _to_decimal(meta.get("quantity"), "0")
+        cum_filled = self._meta_cache.cumulative_filled_qty(cid)
+        order_filled = max(meta.filled_qty, cum_filled)
+        total_qty = meta.quantity
         leaves_attr = getattr(order, "leaves_qty", None)
         leaves_qty = (
             min(_to_decimal(leaves_attr, "0"), max(Decimal(0), total_qty - order_filled))
@@ -1681,12 +1671,7 @@ class PostgresTelemetryActor(DataActor):
         )
         if leaves_qty <= Decimal(0):
             return meta
-        stop_px = (
-            meta.get("trigger_price")
-            or meta.get("limit_price")
-            or meta.get("stop_loss_price")
-        )
-        stop_dec = _to_decimal(stop_px, "0") if stop_px is not None else Decimal(0)
+        stop_dec = meta.effective_stop_price
         if stop_dec > Decimal(0):
             self._register_active_stop_leg(meta, leaves_qty, stop_dec)
         return meta
@@ -2175,27 +2160,22 @@ class PostgresTelemetryActor(DataActor):
 
     def _release_entry_reservation_on_terminal(
         self,
-        meta: Dict[str, Any],
+        meta: OrderMetadataSnapshot,
         terminal_reason: str,
     ) -> None:
-        if _is_protective_stop_meta(meta):
+        if meta.is_protective_stop:
             return
-        if bool(meta.get("is_reduce_only", False)) or str(
-            meta.get("intent") or ""
-        ).strip().upper() in EXIT_INTENT_TAGS:
+        if meta.reduce_only_intent or meta.intent.strip().upper() in EXIT_INTENT_TAGS:
             return
-        cid = str(meta.get("client_order_id") or "").strip()
-        sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
+        cid = meta.client_order_id.strip()
+        sym = _normalize_symbol(meta.symbol or meta.instrument_id)
         if not cid or not sym:
             return
         if cid in self._released_entry_cids:
             return
         self._released_entry_cids.add(cid)
 
-        fills_sum = sum(
-            (q for q, _ in self._fills_by_cid.get(cid, {}).values()),
-            Decimal(0),
-        )
+        fills_sum = self._meta_cache.cumulative_filled_qty(cid)
         cached_order_filled = Decimal(0)
         cache = self._safe_cache()
         if cache is not None:
@@ -2213,11 +2193,7 @@ class PostgresTelemetryActor(DataActor):
                     exc,
                     exc_info=True,
                 )
-        cum_filled = max(
-            _to_decimal(meta.get("filled_qty"), "0"),
-            fills_sum,
-            cached_order_filled,
-        )
+        cum_filled = max(meta.filled_qty, fills_sum, cached_order_filled)
 
         if self._plan_gate_backend is not None:
             if self._plan_gate_backend.has_admitted_reservation(cid):
@@ -2236,41 +2212,27 @@ class PostgresTelemetryActor(DataActor):
                     )
 
     def on_order_initialized(self, event: OrderInitialized) -> None:
-        self._resolve_order_metadata(event)
+        self._meta_cache.resolve_event_metadata(event, self._safe_cache())
         self._flush_backend_mutations()
 
     def _sync_protective_stop_leg_from_meta(
         self,
-        meta: Dict[str, Any],
+        meta: OrderMetadataSnapshot,
         *,
         zero_leaves_reason: str,
     ) -> None:
-        if not _is_protective_stop_meta(meta):
+        if not meta.is_protective_stop:
             return
-        stop_px = (
-            meta.get("trigger_price")
-            or meta.get("limit_price")
-            or meta.get("stop_loss_price")
-        )
-        leaves_qty = max(
-            Decimal(0),
-            _to_decimal(meta.get("leaves_qty"), "0")
-            if meta.get("leaves_qty") is not None
-            else _to_decimal(meta.get("quantity"), "0")
-            - _to_decimal(meta.get("filled_qty"), "0"),
-        )
-        if (
-            leaves_qty > Decimal(0)
-            and stop_px is not None
-            and _to_decimal(stop_px, "0") > Decimal(0)
-        ):
+        stop_px = meta.effective_stop_price
+        leaves_qty = max(Decimal(0), meta.leaves_qty)
+        if leaves_qty > Decimal(0) and stop_px > Decimal(0):
             self._register_active_stop_leg(meta, leaves_qty, stop_px)
         elif leaves_qty <= Decimal(0):
             self._invalidate_stop_leg(meta, reason=zero_leaves_reason)
 
     def _handle_active_order_event(self, event: Any, spec: _ActiveOrderSpec) -> None:
-        meta = self._resolve_order_metadata(event)
-        cid = meta["client_order_id"]
+        meta = self._meta_cache.resolve_event_metadata(event, self._safe_cache())
+        cid = meta.client_order_id
         event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
         if event_id in self._processed_event_ids:
             return
@@ -2278,11 +2240,11 @@ class PostgresTelemetryActor(DataActor):
             meta=meta, status=spec.status, plan_event_type=spec.plan_event_type,
             event_id=event_id, reason=spec.reason,
         )
-        if _is_protective_stop_meta(meta):
+        if meta.is_protective_stop:
             self._sync_protective_stop_leg_from_meta(meta, zero_leaves_reason=spec.zero_leaves_reason)
-        elif not bool(meta.get("is_reduce_only", False)) and str(meta.get("intent") or "").strip().upper() not in EXIT_INTENT_TAGS:
+        elif not meta.reduce_only_intent and meta.intent.strip().upper() not in EXIT_INTENT_TAGS:
             self._expiry_coordinator.trigger_pending_cancel_for_entry(
-                meta.get("symbol") or meta.get("instrument_id") or "",
+                meta.symbol or meta.instrument_id,
                 self._safe_cache(),
                 self._safe_clock(),
             )
@@ -2294,62 +2256,52 @@ class PostgresTelemetryActor(DataActor):
     def on_order_accepted(self, event: OrderAccepted) -> None:
         self._handle_active_order_event(event, _ACCEPTED_SPEC)
 
-    def _is_local_initialized_parent_update(self, event: Any, meta: Dict[str, Any]) -> bool:
+    def _is_local_initialized_parent_update(self, event: Any, meta: OrderMetadataSnapshot) -> bool:
         ev_vid = getattr(event, "venue_order_id", None)
         if ev_vid is not None and str(ev_vid) not in ("", "None"):
             return False
-        cid = str(meta.get("client_order_id") or getattr(event, "client_order_id", "") or "")
+        cid = meta.client_order_id or str(getattr(event, "client_order_id", "") or "")
         cached_status, cached_vid = _read_cached_order_status_and_vid(self._safe_cache(), cid)
         if cached_status == "INITIALIZED":
             return True
-        return bool(not cached_vid and not meta.get("venue_order_id") and cached_status in ("", "INITIALIZED"))
+        return bool(not cached_vid and not meta.venue_order_id and cached_status in ("", "INITIALIZED"))
 
     def on_order_updated(self, event: OrderUpdated) -> None:
-        meta = self._resolve_order_metadata(event)
+        meta = self._meta_cache.resolve_event_metadata(event, self._safe_cache())
         if self._is_local_initialized_parent_update(event, meta):
             return
-        event_id = str(getattr(event, "event_id", "") or f"upd:{meta['client_order_id']}")
+        event_id = str(getattr(event, "event_id", "") or f"upd:{meta.client_order_id}")
         if event_id in self._processed_event_ids:
             return
         self._upsert_order_and_plan_event(
-            meta=meta,
-            status="ACCEPTED",
-            plan_event_type="ORDER_UPDATED",
-            event_id=event_id,
-            reason="Order updated",
+            meta=meta, status="ACCEPTED", plan_event_type="ORDER_UPDATED",
+            event_id=event_id, reason="Order updated",
         )
-        self._sync_protective_stop_leg_from_meta(
-            meta,
-            zero_leaves_reason="ORDER_UPDATED_ZERO_LEAVES",
-        )
+        self._sync_protective_stop_leg_from_meta(meta, zero_leaves_reason="ORDER_UPDATED_ZERO_LEAVES")
         self._flush_backend_mutations()
 
     def _handle_safe_exit_failure_if_applicable(
         self,
-        meta: Dict[str, Any],
+        meta: OrderMetadataSnapshot,
         failure_reason: str,
     ) -> None:
-        sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
+        sym = _normalize_symbol(meta.symbol or meta.instrument_id)
         if not sym or not self.is_safe_exit_active(sym):
             return
-        intent_val = str(meta.get("intent") or "").strip().upper()
-        is_reduce_only = bool(meta.get("is_reduce_only", False))
-        if not (is_reduce_only or intent_val in {"EXIT", "FLATTEN", "CLOSE"}):
+        if not meta.is_explicit_exit:
             return
         self.end_safe_exit(sym)
         pos_qty = self._sync_open_position_qty_from_cache(sym)
         if pos_qty > Decimal(0):
-            cid = str(meta.get("client_order_id") or "")
-            vid = str(meta.get("venue_order_id") or "")
             self._oco_monitor.invalidate_protective_order(
                 symbol=sym,
-                broker_order_id=vid or cid,
+                broker_order_id=meta.venue_order_id or meta.client_order_id,
                 reason=failure_reason,
             )
 
     def _handle_terminal_order_event(self, event: Any, spec: _TerminalOrderSpec) -> None:
-        meta = self._resolve_order_metadata(event)
-        cid, sym = meta["client_order_id"], meta["symbol"]
+        meta = self._meta_cache.resolve_event_metadata(event, self._safe_cache())
+        cid, sym = meta.client_order_id, meta.symbol
         reason = spec.fixed_reason or str(getattr(event, "reason", spec.fallback_reason) or spec.fallback_reason)
         event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
         if event_id in self._processed_event_ids:
@@ -2367,7 +2319,7 @@ class PostgresTelemetryActor(DataActor):
             meta=meta, status=spec.status, plan_event_type=spec.plan_event_type,
             event_id=event_id, reason=reason, alert_spec=alert_spec,
         )
-        if _is_protective_stop_meta(meta):
+        if meta.is_protective_stop:
             self._invalidate_stop_leg(meta=meta, reason=spec.stop_reason_tpl.format(cid=cid, reason=reason))
         else:
             self._handle_safe_exit_failure_if_applicable(
@@ -2390,9 +2342,9 @@ class PostgresTelemetryActor(DataActor):
         self._handle_terminal_order_event(event, _REJECTED_SPEC)
 
     def on_order_filled(self, event: OrderFilled) -> None:
-        meta = self._resolve_order_metadata(event)
-        cid = meta["client_order_id"]
-        vid = str(getattr(event, "venue_order_id", "") or meta["venue_order_id"] or "")
+        meta = self._meta_cache.resolve_event_metadata(event, self._safe_cache())
+        cid = meta.client_order_id
+        vid = str(getattr(event, "venue_order_id", "") or meta.venue_order_id or "")
         order_id = cid or vid
         trade_id = str(getattr(event, "trade_id", "") or "")
         event_id = str(getattr(event, "event_id", "") or f"fill:{cid}:{trade_id}")
@@ -2405,27 +2357,20 @@ class PostgresTelemetryActor(DataActor):
         if "." in liquidity_side:
             liquidity_side = liquidity_side.rsplit(".", 1)[-1]
         ts_event_ns = int(getattr(event, "ts_event", 0) or 0)
-        total_qty = max(meta["quantity"], last_qty)
+        total_qty = max(meta.quantity, last_qty)
 
-        # O(1) in-memory cumulative fill & VWAP calculation
-        cid_fills = self._fills_by_cid.setdefault(cid, {})
-        cid_fills[trade_id or event_id] = (last_qty, last_px)
-        cum_qty = sum((q for q, _ in cid_fills.values()), Decimal(0))
-        cum_notional = sum((q * p for q, p in cid_fills.values()), Decimal(0))
-        avg_px = (cum_notional / cum_qty) if cum_qty > Decimal(0) else last_px
-        order_status = (
-            "FILLED"
-            if (total_qty > Decimal(0) and cum_qty >= total_qty)
-            else "PARTIALLY_FILLED"
+        fill_summary = self._meta_cache.record_fill(cid, trade_id or event_id, last_qty, last_px, total_qty)
+        cum_qty, cum_notional, avg_px, order_status = (
+            fill_summary.cum_qty, fill_summary.cum_notional, fill_summary.avg_fill_price, fill_summary.order_status,
         )
-        if cid in self._order_meta:
-            self._order_meta[cid]["filled_qty"] = cum_qty
-            self._order_meta[cid]["status"] = order_status
         if total_qty > Decimal(0) and cum_qty >= total_qty and cid:
             self._startup_entry_reservations.pop(cid, None)
 
-        if _is_protective_stop_meta(meta):
-            sym = meta["symbol"]
+        updated_meta = self._meta_cache.get_snapshot(cid) or replace(
+            meta, filled_qty=cum_qty, leaves_qty=max(Decimal(0), meta.quantity - cum_qty), status=order_status,
+        )
+        if updated_meta.is_protective_stop:
+            sym = updated_meta.symbol
             new_pos_qty = self._oco_monitor.apply_stop_fill_reduction(sym, last_qty)
             leaves_qty = max(Decimal(0), total_qty - cum_qty)
             legs = self._active_stop_legs_by_symbol.setdefault(sym, {})
@@ -2441,8 +2386,7 @@ class PostgresTelemetryActor(DataActor):
             else:
                 legs[cid or vid] = leaves_qty
             total_remaining_cov = sum(legs.values(), Decimal(0))
-            stop_px = meta.get("trigger_price") or meta.get("limit_price") or meta.get("stop_loss_price") or Decimal(0)
-            stop_dec = _to_decimal(stop_px, "0")
+            stop_dec = updated_meta.effective_stop_price
             if new_pos_qty == Decimal(0):
                 legs.clear()
                 self._oco_monitor.close_coverage_on_flat(sym, stop_dec, vid or cid)
@@ -2451,13 +2395,10 @@ class PostgresTelemetryActor(DataActor):
                     symbol=sym, covered_qty=total_remaining_cov,
                     stop_price=stop_dec, broker_order_id=vid or cid, status="ACTIVE",
                 ))
-        elif bool(meta.get("is_reduce_only", False)) or str(
-            meta.get("intent") or ""
-        ).strip().upper() in {"EXIT", "FLATTEN", "CLOSE"}:
-            self._oco_monitor.apply_exit_fill_reduction(meta["symbol"], last_qty)
+        elif updated_meta.is_explicit_exit:
+            self._oco_monitor.apply_exit_fill_reduction(updated_meta.symbol, last_qty)
 
         session_trading_date = self._trading_date
-        updated_meta = _snapshot_from_meta_dict(dict(meta))
         fill_reason = f"Order fill {last_qty} @ {last_px} (cum={cum_qty})"
         tca_request = OrderTcaUpsertRequest(
             order_id=order_id,
@@ -2516,7 +2457,7 @@ class PostgresTelemetryActor(DataActor):
         )
         self._processed_event_ids.add(event_id)
         self._expiry_coordinator.on_entry_order_terminal(
-            meta["symbol"], self._safe_cache(), self._safe_clock()
+            updated_meta.symbol, self._safe_cache(), self._safe_clock()
         )
         self._flush_backend_mutations()
 
@@ -2749,7 +2690,7 @@ class PostgresTelemetryActor(DataActor):
 
     def _upsert_order_and_plan_event(
         self,
-        meta: Dict[str, Any],
+        meta: OrderMetadataSnapshot,
         status: str,
         plan_event_type: str,
         event_id: str,
@@ -2757,13 +2698,9 @@ class PostgresTelemetryActor(DataActor):
         alert_spec: Dict[str, Any] | None = None,
     ) -> None:
         norm_st = str(status or "").strip().upper()
-        if isinstance(meta, dict) and norm_st:
-            meta["status"] = norm_st
-            meta_cid = str(meta.get("client_order_id") or "")
-            if meta_cid and meta_cid in self._order_meta:
-                self._order_meta[meta_cid]["status"] = norm_st
-
-        eff_meta = _snapshot_from_meta_dict(dict(meta))
+        if norm_st and meta.client_order_id:
+            self._meta_cache.update_status(meta.client_order_id, norm_st)
+        eff_meta = replace(meta, status=norm_st) if norm_st else meta
         alert_req = (
             AlertOutboxRequest(
                 event_type=alert_spec["event_type"],
