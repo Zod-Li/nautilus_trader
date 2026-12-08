@@ -25,7 +25,6 @@ from typing import List
 from typing import Mapping
 from typing import Set
 from typing import Tuple
-from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from nautilus_trader.common import DataActor
@@ -79,7 +78,6 @@ from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOr
 from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
 from nautilus_trader.quant.governance.startup_reconciler import StartupReconcileConfig
 from nautilus_trader.quant.governance.startup_reconciler import StartupReservationReconciler
-from nautilus_trader.quant.governance.startup_reconciler import is_entry_order_obj
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -451,9 +449,6 @@ class PostgresTelemetryActor(DataActor):
         self._released_entry_cids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._opened_position_ids: Set[str] = _BoundedFifoSet(8192)
         self._startup_entry_reservations: Dict[str, Tuple[str, Decimal]] = {}
-        self._scheduled_expiry_item_ids: Set[str] = set()
-        self._expiry_targets_by_timer: Dict[str, Tuple[str, UUID, int]] = {}
-        self._pending_expiry_by_symbol: Dict[str, Tuple[UUID, int]] = {}
         self._order_meta: _BoundedFifoDict = _BoundedFifoDict(
             8192,
             can_evict=lambda _k, meta: not isinstance(meta, dict)
@@ -987,69 +982,6 @@ class PostgresTelemetryActor(DataActor):
                 logger.debug("Trading date resolution from clock skipped: %s", exc)
         return datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
 
-    def _count_open_entry_leaves_in_cache(self, symbol: str) -> int:
-        norm_sym = _normalize_symbol(symbol)
-        if not norm_sym:
-            return 0
-        cache = self._safe_cache()
-        if cache is None:
-            return 0
-        candidates: List[Any] = []
-        seen_keys: Set[str] = set()
-        for fn_name in ("orders_open", "orders_inflight", "orders"):
-            fn = getattr(cache, fn_name, None)
-            if not callable(fn):
-                continue
-            try:
-                orders_seq = fn() or ()
-            except Exception:
-                continue
-            for ord_obj in orders_seq:
-                cid = str(getattr(ord_obj, "client_order_id", "") or "")
-                key = cid if cid else f"id:{id(ord_obj)}"
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                candidates.append(ord_obj)
-
-        count = 0
-        for order in candidates:
-            if _normalize_symbol(getattr(order, "instrument_id", "")) != norm_sym:
-                continue
-            if not is_entry_order_obj(order):
-                continue
-            if bool(getattr(order, "is_closed", False)):
-                continue
-            status_str = str(getattr(order, "status", "") or "").upper()
-            if "." in status_str:
-                status_str = status_str.rsplit(".", 1)[-1]
-            if status_str in {
-                "DENIED",
-                "REJECTED",
-                "CANCELED",
-                "CANCELLED",
-                "EXPIRED",
-                "FILLED",
-                "VOIDED",
-            }:
-                continue
-            if status_str == "INITIALIZED":
-                cid = str(getattr(order, "client_order_id", "") or "")
-                ea_id = getattr(order, "exec_algorithm_id", None)
-                spawn_id = getattr(order, "exec_spawn_id", None)
-                is_primary_init = bool(getattr(order, "is_primary", False)) or (
-                    ea_id is not None
-                    and spawn_id is not None
-                    and bool(cid)
-                    and str(spawn_id) == cid
-                )
-                if is_primary_init:
-                    continue
-            leaves_qty = _to_decimal(getattr(order, "leaves_qty", None), "0")
-            if leaves_qty > Decimal(0):
-                count += 1
-        return count
-
     def reconcile_startup_reservations(self) -> None:
         """
         Reconciles per-symbol entry reservations on startup against cache, PG orders, and broker positions.
@@ -1090,141 +1022,6 @@ class PostgresTelemetryActor(DataActor):
         if clk is not None:
             self._expiry_coordinator.sync_expiry_timers(clk, cache=self._safe_cache())
 
-    def _escalate_expiry_cancel_failure(
-        self,
-        symbol: str,
-        exc: Exception,
-        *,
-        context: str,
-    ) -> None:
-        norm_sym = _normalize_symbol(symbol)
-        reason = f"EXPIRY_CANCEL_CALLBACK_FAILED:{norm_sym}:{context}:{exc}"
-        self._latch_backend_freeze(
-            reason=reason,
-            updated_by=f"nautilus:telemetry_actor:{context}",
-            log_error_context=f"expiry cancel failure for {norm_sym} ({context})",
-        )
-        self._pg_store.submit_expiry_cancel_alert(
-            norm_sym,
-            context,
-            reason,
-            self._resolve_session_date(),
-            error_detail=str(exc),
-        )
-
-    def _handle_plan_item_expiry(
-        self,
-        symbol: str,
-        item_id: UUID,
-        valid_until_ns: int,
-    ) -> None:
-        norm_sym = _normalize_symbol(symbol)
-        if not norm_sym:
-            return
-        if self._plan_gate_backend is not None:
-            mark_fn = getattr(self._plan_gate_backend, "mark_item_expired", None)
-            if callable(mark_fn):
-                mark_fn(norm_sym)
-
-        if self._cancel_symbol_entries_callback is not None:
-            try:
-                self._cancel_symbol_entries_callback(norm_sym)
-            except Exception as exc:
-                logger.error(
-                    "cancel_symbol_entries_callback failed for %s on expiry: %s",
-                    norm_sym,
-                    exc,
-                    exc_info=True,
-                )
-                self._escalate_expiry_cancel_failure(
-                    norm_sym,
-                    exc,
-                    context="plan_item_expiry",
-                )
-
-        remaining_open = self._count_open_entry_leaves_in_cache(norm_sym)
-        if remaining_open > 0:
-            self._pending_expiry_by_symbol[norm_sym] = (item_id, valid_until_ns)
-            self._schedule_pending_expiry_reconcile(norm_sym)
-        else:
-            self._pending_expiry_by_symbol.pop(norm_sym, None)
-            self._pg_store.submit_item_expired(
-                item_id, self._plan_repo, valid_until_ns=valid_until_ns
-            )
-
-    def _schedule_pending_expiry_reconcile(self, symbol: str) -> None:
-        norm_sym = _normalize_symbol(symbol)
-        if not norm_sym or not self._is_started or norm_sym not in self._pending_expiry_by_symbol:
-            return
-        clk = self._safe_clock()
-        if clk is None:
-            return
-        try:
-            now_ns = int(clk.timestamp_ns())
-        except Exception:
-            now_ns = 0
-        if now_ns <= 0:
-            return
-        timer_name = f"plan_expiry_reconcile_{norm_sym}"
-        try:
-            if timer_name in set(clk.timer_names()):
-                clk.cancel_timer(timer_name)
-        except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-            logger.debug("Prior expiry reconcile timer cancel skipped (%s): %s", timer_name, exc)
-        try:
-            clk.set_time_alert_ns(
-                name=timer_name,
-                alert_time_ns=now_ns + 1_000_000_000,
-                allow_past=True,
-            )
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            logger.warning("Expiry reconcile timer schedule failed (%s): %s", timer_name, exc)
-
-    def _trigger_pending_expiry_cancel_if_needed(self, meta: Dict[str, Any]) -> None:
-        sym = _normalize_symbol(meta.get("symbol") or meta.get("instrument_id") or "")
-        if not sym or sym not in self._pending_expiry_by_symbol:
-            return
-        if _is_protective_stop_meta(meta):
-            return
-        if bool(meta.get("is_reduce_only", False)) or str(
-            meta.get("intent") or ""
-        ).strip().upper() in EXIT_INTENT_TAGS:
-            return
-        if self._cancel_symbol_entries_callback is not None:
-            try:
-                self._cancel_symbol_entries_callback(sym)
-            except Exception as exc:
-                logger.error(
-                    "cancel_symbol_entries_callback failed for %s during pending expiry: %s",
-                    sym,
-                    exc,
-                    exc_info=True,
-                )
-                self._escalate_expiry_cancel_failure(
-                    sym,
-                    exc,
-                    context="pending_expiry_event",
-                )
-        self._maybe_finalize_pending_expiry(sym)
-
-    def _maybe_finalize_pending_expiry(self, symbol: str) -> None:
-        norm_sym = _normalize_symbol(symbol)
-        if not norm_sym or norm_sym not in self._pending_expiry_by_symbol:
-            return
-        if self._count_open_entry_leaves_in_cache(norm_sym) == 0:
-            item_id, vu_ns = self._pending_expiry_by_symbol.pop(norm_sym)
-            clk = self._safe_clock()
-            if clk is not None:
-                rec_name = f"plan_expiry_reconcile_{norm_sym}"
-                try:
-                    if rec_name in set(clk.timer_names()):
-                        clk.cancel_timer(rec_name)
-                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                    logger.debug("Reconcile timer cancel skipped (%s): %s", rec_name, exc)
-            self._pg_store.submit_item_expired(
-                item_id, self._plan_repo, valid_until_ns=vu_ns
-            )
-
     def flush(self, timeout_secs: float = 5.0) -> None:
         self.sync_from_cache()
         self._flush_backend_mutations()
@@ -1238,28 +1035,6 @@ class PostgresTelemetryActor(DataActor):
         if self._async_writer is not None:
             self._async_writer.flush(timeout_secs=timeout_secs)
         self._oco_monitor.flush(timeout_secs=timeout_secs)
-
-    def _cancel_expiry_timers(self) -> None:
-        clk = self._safe_clock()
-        if clk is None:
-            return
-        try:
-            active_timers = set(clk.timer_names())
-        except Exception:
-            active_timers = None
-        timer_names = set(self._expiry_targets_by_timer.keys())
-        for sym in list(self._pending_expiry_by_symbol.keys()):
-            timer_names.add(f"plan_expiry_reconcile_{sym}")
-        if active_timers is not None:
-            for t_name in active_timers:
-                if t_name.startswith("plan_expiry_") or t_name.startswith("plan_item_expired_"):
-                    timer_names.add(t_name)
-        for timer_name in timer_names:
-            try:
-                if active_timers is None or timer_name in active_timers:
-                    clk.cancel_timer(timer_name)
-            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                logger.debug("Cancel expiry timer skipped (%s): %s", timer_name, exc)
 
     def _unsubscribe_message_buses(self) -> None:
         if not self._is_owner_thread():
