@@ -189,6 +189,42 @@ def _read_cached_order_status_and_vid(cache: Any | None, cid: str) -> tuple[str,
         return "", ""
 
 
+_ORDER_EVENT_DISPATCH: tuple[tuple[type[Any], str], ...] = (
+    (OrderInitialized, "on_order_initialized"),
+    (OrderSubmitted, "on_order_submitted"),
+    (OrderAccepted, "on_order_accepted"),
+    (OrderDenied, "on_order_denied"),
+    (OrderCanceled, "on_order_canceled"),
+    (OrderRejected, "on_order_rejected"),
+    (OrderExpired, "on_order_expired"),
+    (OrderUpdated, "on_order_updated"),
+    (OrderFilled, "on_order_filled"),
+)
+_ORDER_EVENT_TYPES: tuple[type[Any], ...] = tuple(cls for cls, _ in _ORDER_EVENT_DISPATCH)
+_POSITION_EVENT_DISPATCH: tuple[tuple[type[Any], str], ...] = (
+    (PositionOpened, "on_position_opened"),
+    (PositionChanged, "on_position_changed"),
+    (PositionClosed, "on_position_closed"),
+)
+_ACCOUNT_DICT_KEYS: tuple[str, ...] = ("cash_balance", "equity", "buying_power", "balances")
+
+
+def _safe_cache_list(cache: Any, attr: str) -> list[Any]:
+    fn = getattr(cache, attr, None)
+    if not callable(fn):
+        return []
+    try:
+        return list(fn() or [])
+    except Exception:
+        return []
+
+
+def _is_account_state_event(event: Any) -> bool:
+    if (AccountState is not None and isinstance(event, AccountState)) or hasattr(event, "balances") or hasattr(event, "cash_balance"):
+        return True
+    return isinstance(event, Mapping) and any(k in event for k in _ACCOUNT_DICT_KEYS)
+
+
 class PostgresTelemetryActorConfig(DataActorConfig):
     """Configuration for `PostgresTelemetryActor`."""
 
@@ -964,41 +1000,18 @@ class PostgresTelemetryActor(DataActor):
         cache = self._safe_cache()
         if cache is None:
             return
-
-        try:
-            positions = cache.positions()
-        except Exception:
-            positions = []
-
         ordered_positions = sorted(
-            positions or [],
-            key=lambda p: (
-                not bool(getattr(p, "is_closed", False)),
-                int(getattr(p, "ts_last", 0) or 0),
-            ),
+            _safe_cache_list(cache, "positions"),
+            key=lambda p: (not bool(getattr(p, "is_closed", False)), int(getattr(p, "ts_last", 0) or 0)),
         )
         for pos in ordered_positions:
             self._sync_position_snapshot(pos)
-
-        try:
-            orders = cache.orders()
-        except Exception:
-            orders = []
-
-        for order in orders or []:
+        for order in _safe_cache_list(cache, "orders"):
             self._stop_tracker.sync_order_object(order)
-            events_Attr = getattr(order, "events", None)
-            events = events_Attr() if callable(events_Attr) else (events_Attr or [])
-            for ev in events:
+            events_attr = getattr(order, "events", None)
+            for ev in (events_attr() if callable(events_attr) else (events_attr or [])):
                 self.on_order_event(ev)
-
-        try:
-            accounts_fn = getattr(cache, "accounts", None)
-            accounts = accounts_fn() if callable(accounts_fn) else []
-        except Exception:
-            accounts = []
-
-        for acct in accounts or []:
+        for acct in _safe_cache_list(cache, "accounts"):
             try:
                 self.on_account_state(acct)
             except Exception as exc:
@@ -1006,37 +1019,11 @@ class PostgresTelemetryActor(DataActor):
 
     def on_event(self, event: Any) -> None:
         """Generic dispatcher for order, position, and account events."""
-        if isinstance(
-            event,
-            (
-                OrderInitialized,
-                OrderSubmitted,
-                OrderAccepted,
-                OrderDenied,
-                OrderCanceled,
-                OrderRejected,
-                OrderFilled,
-                OrderUpdated,
-                OrderExpired,
-            ),
-        ):
+        if isinstance(event, _ORDER_EVENT_TYPES):
             self.on_order_event(event)
         elif isinstance(event, (PositionOpened, PositionChanged, PositionClosed)):
             self.on_position_event(event)
-        elif (
-            (AccountState is not None and isinstance(event, AccountState))
-            or hasattr(event, "balances")
-            or hasattr(event, "cash_balance")
-            or (
-                isinstance(event, Mapping)
-                and (
-                    "cash_balance" in event
-                    or "equity" in event
-                    or "buying_power" in event
-                    or "balances" in event
-                )
-            )
-        ):
+        elif _is_account_state_event(event):
             self.on_account_state(event)
 
     def bind_live_guard_coordinator(self, coordinator: Any | None) -> None:
@@ -1059,20 +1046,12 @@ class PostgresTelemetryActor(DataActor):
             self._sync_live_guard_pdt(event)
             self._pg_store.submit_account_upsert(snap)
             self._emit_execution_event(
-                event_type="account_updated",
-                symbol="",
-                event_id=event_id,
+                event_type="account_updated", symbol="", event_id=event_id,
                 payload={
-                    "event_id": event_id,
-                    "account_id": snap.account_id,
-                    "currency": snap.currency,
-                    "cash_balance": (
-                        float(snap.cash_balance) if snap.cash_balance is not None else None
-                    ),
+                    "event_id": event_id, "account_id": snap.account_id, "currency": snap.currency,
+                    "cash_balance": float(snap.cash_balance) if snap.cash_balance is not None else None,
                     "equity": float(snap.equity) if snap.equity is not None else None,
-                    "buying_power": (
-                        float(snap.buying_power) if snap.buying_power is not None else None
-                    ),
+                    "buying_power": float(snap.buying_power) if snap.buying_power is not None else None,
                 },
             )
             if event_id:
@@ -1085,33 +1064,17 @@ class PostgresTelemetryActor(DataActor):
 
     def on_order_event(self, event: Any) -> None:
         """Routes an order lifecycle event to its specific handler."""
-        if isinstance(event, OrderInitialized):
-            self.on_order_initialized(event)
-        elif isinstance(event, OrderSubmitted):
-            self.on_order_submitted(event)
-        elif isinstance(event, OrderAccepted):
-            self.on_order_accepted(event)
-        elif isinstance(event, OrderDenied):
-            self.on_order_denied(event)
-        elif isinstance(event, OrderCanceled):
-            self.on_order_canceled(event)
-        elif isinstance(event, OrderRejected):
-            self.on_order_rejected(event)
-        elif isinstance(event, OrderExpired):
-            self.on_order_expired(event)
-        elif isinstance(event, OrderUpdated):
-            self.on_order_updated(event)
-        elif isinstance(event, OrderFilled):
-            self.on_order_filled(event)
+        for ev_cls, method_name in _ORDER_EVENT_DISPATCH:
+            if isinstance(event, ev_cls):
+                getattr(self, method_name)(event)
+                return
 
     def on_position_event(self, event: Any) -> None:
         """Routes a position lifecycle event to its specific handler."""
-        if isinstance(event, PositionOpened):
-            self.on_position_opened(event)
-        elif isinstance(event, PositionChanged):
-            self.on_position_changed(event)
-        elif isinstance(event, PositionClosed):
-            self.on_position_closed(event)
+        for ev_cls, method_name in _POSITION_EVENT_DISPATCH:
+            if isinstance(event, ev_cls):
+                getattr(self, method_name)(event)
+                return
 
     def _release_entry_reservation_on_terminal(
         self,
@@ -1246,27 +1209,23 @@ class PostgresTelemetryActor(DataActor):
         event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
         if event_id in self._processed_event_ids:
             return
-        alert_spec = (
-            {
-                "event_type": spec.alert_event_type, "severity": "WARN",
-                "title": f"{spec.alert_title_prefix} for {sym} ({cid})",
-                "body": reason, "dedup_key": f"{spec.alert_dedup_prefix}:{cid}:{event_id}",
-            }
+        alert_req = (
+            AlertOutboxRequest(
+                event_type=spec.alert_event_type, severity="WARN",
+                title=f"{spec.alert_title_prefix} for {sym} ({cid})",
+                body=reason, dedup_key=f"{spec.alert_dedup_prefix}:{cid}:{event_id}",
+            )
             if spec.alert_event_type
             else None
         )
         self._upsert_order_and_plan_event(
             meta=meta, status=spec.status, plan_event_type=spec.plan_event_type,
-            event_id=event_id, reason=reason, alert_spec=alert_spec,
+            event_id=event_id, reason=reason, alert_req=alert_req,
         )
         if meta.is_protective_stop:
-            self._stop_tracker.invalidate_from_meta(
-                meta, spec.stop_reason_tpl.format(cid=cid, reason=reason), self._safe_cache()
-            )
+            self._stop_tracker.invalidate_from_meta(meta, spec.stop_reason_tpl.format(cid=cid, reason=reason), self._safe_cache())
         else:
-            self._handle_safe_exit_failure_if_applicable(
-                meta=meta, failure_reason=spec.exit_reason_tpl.format(cid=cid, reason=reason),
-            )
+            self._handle_safe_exit_failure_if_applicable(meta=meta, failure_reason=spec.exit_reason_tpl.format(cid=cid, reason=reason))
             self._release_entry_reservation_on_terminal(meta, spec.release_reason_tpl.format(reason=reason))
         self._expiry_coordinator.on_entry_order_terminal(sym, self._safe_cache(), self._safe_clock())
         self._flush_backend_mutations()
@@ -1283,102 +1242,70 @@ class PostgresTelemetryActor(DataActor):
     def on_order_rejected(self, event: OrderRejected) -> None:
         self._handle_terminal_order_event(event, _REJECTED_SPEC)
 
+    def _build_fill_tca_request(
+        self, meta: OrderMetadataSnapshot, order_id: str, liquidity_side: str, ts_event_ns: int, fill_summary: Any,
+    ) -> OrderTcaUpsertRequest:
+        cid = meta.client_order_id
+        return OrderTcaUpsertRequest(
+            order_id=order_id, client_order_id=cid, meta=meta, side=meta.side,
+            liquidity_side=liquidity_side, fill_ts_ns=ts_event_ns,
+            fallback_cum_qty=fill_summary.cum_qty, fallback_cum_notional=fill_summary.cum_notional,
+            tca_record=self.tca_registry.get(cid) if cid else None,
+            environment=self._environment, broker=self._broker, market=self._market,
+            quote_stale_ms=self._quote_stale_ms, primary_fee_policy=self._fee_policy, shadow_fee_policy=self._shadow_fee_policy,
+        )
+
+    def _emit_order_event(
+        self, event_type: str, meta: OrderMetadataSnapshot, event_id: str, status: str, extra: Dict[str, Any],
+    ) -> None:
+        payload: Dict[str, Any] = {
+            "event_id": event_id, "client_order_id": meta.client_order_id, "venue_order_id": meta.venue_order_id,
+            "symbol": meta.symbol, "side": meta.side, "order_type": meta.order_type or "MARKET",
+            "qty": float(meta.quantity), "status": status, "strategy_id": meta.strategy_id,
+        }
+        payload.update(extra)
+        self._emit_execution_event(event_type=event_type, symbol=meta.symbol, event_id=event_id, payload=payload)
+        self._processed_event_ids.add(event_id)
+
     def on_order_filled(self, event: OrderFilled) -> None:
         meta = self._meta_cache.resolve_event_metadata(event, self._safe_cache())
         cid = meta.client_order_id
         vid = str(getattr(event, "venue_order_id", "") or meta.venue_order_id or "")
-        order_id = cid or vid
         trade_id = str(getattr(event, "trade_id", "") or "")
         event_id = str(getattr(event, "event_id", "") or f"fill:{cid}:{trade_id}")
         if event_id in self._processed_event_ids:
             return
-        last_qty = _to_decimal(getattr(event, "last_qty", None), "0")
-        last_px = _to_decimal(getattr(event, "last_px", None), "0")
+        last_qty, last_px = _to_decimal(getattr(event, "last_qty", None), "0"), _to_decimal(getattr(event, "last_px", None), "0")
         commission = _to_decimal(getattr(event, "commission", None), "0")
-        liquidity_side = str(getattr(event, "liquidity_side", "TAKER") or "TAKER")
-        if "." in liquidity_side:
-            liquidity_side = liquidity_side.rsplit(".", 1)[-1]
-        ts_event_ns = int(getattr(event, "ts_event", 0) or 0)
-        total_qty = max(meta.quantity, last_qty)
-
+        liq_raw = str(getattr(event, "liquidity_side", "TAKER") or "TAKER")
+        liquidity_side = liq_raw.rsplit(".", 1)[-1] if "." in liq_raw else liq_raw
+        ts_event_ns, total_qty = int(getattr(event, "ts_event", 0) or 0), max(meta.quantity, last_qty)
         fill_summary = self._meta_cache.record_fill(cid, trade_id or event_id, last_qty, last_px, total_qty)
-        cum_qty, cum_notional, avg_px, order_status = (
-            fill_summary.cum_qty, fill_summary.cum_notional, fill_summary.avg_fill_price, fill_summary.order_status,
-        )
+        cum_qty, order_status = fill_summary.cum_qty, fill_summary.order_status
         if total_qty > Decimal(0) and cum_qty >= total_qty and cid:
             self._startup_entry_reservations.pop(cid, None)
-
         updated_meta = self._meta_cache.get_snapshot(cid) or replace(
             meta, filled_qty=cum_qty, leaves_qty=max(Decimal(0), meta.quantity - cum_qty), status=order_status,
         )
         if updated_meta.is_protective_stop:
-            self._stop_tracker.handle_stop_fill(
-                updated_meta, last_qty, cum_qty, cache=self._safe_cache()
-            )
+            self._stop_tracker.handle_stop_fill(updated_meta, last_qty, cum_qty, cache=self._safe_cache())
         elif updated_meta.is_explicit_exit:
             self._oco_monitor.apply_exit_fill_reduction(updated_meta.symbol, last_qty)
-
-        session_trading_date = self._trading_date
-        fill_reason = f"Order fill {last_qty} @ {last_px} (cum={cum_qty})"
-        tca_request = OrderTcaUpsertRequest(
-            order_id=order_id,
-            client_order_id=cid,
-            meta=updated_meta,
-            side=updated_meta.side,
-            liquidity_side=liquidity_side,
-            fill_ts_ns=ts_event_ns,
-            fallback_cum_qty=cum_qty,
-            fallback_cum_notional=cum_notional,
-            tca_record=self.tca_registry.get(cid) if cid else None,
-            environment=self._environment,
-            broker=self._broker,
-            market=self._market,
-            quote_stale_ms=self._quote_stale_ms,
-            primary_fee_policy=self._fee_policy,
-            shadow_fee_policy=self._shadow_fee_policy,
+        tca_req = self._build_fill_tca_request(updated_meta, cid or vid, liquidity_side, ts_event_ns, fill_summary)
+        fill_req = OrderEventUpsertRequest(
+            meta=updated_meta, status=order_status, event_id=event_id, event_type="ORDER_FILLED",
+            reason=f"Order fill {last_qty} @ {last_px} (cum={cum_qty})", filled_qty=cum_qty,
+            filled_avg_price=fill_summary.avg_fill_price, last_event_name="OrderFilled", venue_order_id=vid,
+            session_trading_date=self._trading_date, trade_id=trade_id, commission=commission,
+            liquidity_side=liquidity_side, ts_event_ns=ts_event_ns,
         )
-        fill_request = OrderEventUpsertRequest(
-            meta=updated_meta,
-            status=order_status,
-            event_id=event_id,
-            event_type="ORDER_FILLED",
-            reason=fill_reason,
-            filled_qty=cum_qty,
-            filled_avg_price=avg_px,
-            last_event_name="OrderFilled",
-            venue_order_id=vid,
-            session_trading_date=session_trading_date,
-            trade_id=trade_id,
-            commission=commission,
-            liquidity_side=liquidity_side,
-            ts_event_ns=ts_event_ns,
-        )
-        self._pg_store.submit_fill_and_tca(fill_request, tca_request, last_qty, last_px)
-        self._emit_execution_event(
-            event_type="order_filled",
-            symbol=updated_meta.symbol,
-            event_id=event_id,
-            payload={
-                "event_id": event_id,
-                "trade_id": trade_id,
-                "client_order_id": cid,
-                "venue_order_id": vid,
-                "symbol": updated_meta.symbol,
-                "side": updated_meta.side,
-                "order_type": updated_meta.order_type or "MARKET",
-                "qty": float(total_qty),
-                "last_qty": float(last_qty),
-                "last_px": float(last_px),
-                "cum_qty": float(cum_qty),
-                "filled_avg_price": float(avg_px),
-                "status": order_status,
-                "strategy_id": updated_meta.strategy_id,
-            },
-        )
-        self._processed_event_ids.add(event_id)
-        self._expiry_coordinator.on_entry_order_terminal(
-            updated_meta.symbol, self._safe_cache(), self._safe_clock()
-        )
+        self._pg_store.submit_fill_and_tca(fill_req, tca_req, last_qty, last_px)
+        self._emit_order_event("order_filled", updated_meta, event_id, order_status, {
+            "trade_id": trade_id, "venue_order_id": vid, "qty": float(total_qty),
+            "last_qty": float(last_qty), "last_px": float(last_px),
+            "cum_qty": float(cum_qty), "filled_avg_price": float(fill_summary.avg_fill_price),
+        })
+        self._expiry_coordinator.on_entry_order_terminal(updated_meta.symbol, self._safe_cache(), self._safe_clock())
         self._flush_backend_mutations()
 
     def on_position_opened(self, event: PositionOpened) -> None:
@@ -1607,61 +1534,22 @@ class PostgresTelemetryActor(DataActor):
                 self._oco_monitor.sync_position_qty(symbol, qty)
 
     def _upsert_order_and_plan_event(
-        self,
-        meta: OrderMetadataSnapshot,
-        status: str,
-        plan_event_type: str,
-        event_id: str,
-        reason: str,
-        alert_spec: Dict[str, Any] | None = None,
+        self, meta: OrderMetadataSnapshot, status: str, plan_event_type: str,
+        event_id: str, reason: str, alert_req: AlertOutboxRequest | None = None,
     ) -> None:
         norm_st = str(status or "").strip().upper()
         if norm_st and meta.client_order_id:
             self._meta_cache.update_status(meta.client_order_id, norm_st)
         eff_meta = replace(meta, status=norm_st) if norm_st else meta
-        alert_req = (
-            AlertOutboxRequest(
-                event_type=alert_spec["event_type"],
-                severity=alert_spec["severity"],
-                title=alert_spec["title"],
-                body=alert_spec["body"],
-                dedup_key=alert_spec["dedup_key"],
-            )
-            if alert_spec is not None
-            else None
-        )
         self._pg_store.submit_order_and_plan_event(
             OrderEventUpsertRequest(
-                meta=eff_meta,
-                status=status,
-                event_id=event_id,
-                event_type=plan_event_type,
-                reason=reason,
-                filled_qty=None,
-                filled_avg_price=None,
-                last_event_name=plan_event_type,
-                venue_order_id=eff_meta.venue_order_id,
-                session_trading_date=self._trading_date,
-                alert=alert_req,
+                meta=eff_meta, status=status, event_id=event_id, event_type=plan_event_type, reason=reason,
+                filled_qty=None, filled_avg_price=None, last_event_name=plan_event_type,
+                venue_order_id=eff_meta.venue_order_id, session_trading_date=self._trading_date, alert=alert_req,
             )
         )
-        self._emit_execution_event(
-            event_type=plan_event_type,
-            symbol=eff_meta.symbol,
-            event_id=event_id,
-            payload={
-                "event_id": event_id,
-                "client_order_id": eff_meta.client_order_id,
-                "venue_order_id": eff_meta.venue_order_id,
-                "symbol": eff_meta.symbol,
-                "side": eff_meta.side,
-                "order_type": eff_meta.order_type or "MARKET",
-                "qty": float(eff_meta.quantity),
-                "limit_price": float(eff_meta.limit_price) if eff_meta.limit_price is not None else None,
-                "status": status,
-                "reason": reason,
-                "strategy_id": eff_meta.strategy_id,
-            },
-        )
-        self._processed_event_ids.add(event_id)
+        self._emit_order_event(plan_event_type, eff_meta, event_id, status, {
+            "limit_price": float(eff_meta.limit_price) if eff_meta.limit_price is not None else None,
+            "reason": reason,
+        })
 
