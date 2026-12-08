@@ -50,7 +50,6 @@ from nautilus_trader.quant.strategies.cache_price_and_tca import extract_event_p
 from nautilus_trader.quant.strategies.cache_price_and_tca import extract_filled_qty_for_submission
 from nautilus_trader.quant.strategies.cache_price_and_tca import format_price_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import format_quantity_from_cache
-from nautilus_trader.quant.strategies.cache_price_and_tca import is_cached_order_fully_filled
 from nautilus_trader.quant.strategies.cache_price_and_tca import normalized_order_status
 from nautilus_trader.quant.strategies.cache_price_and_tca import quote_reference_price
 from nautilus_trader.quant.strategies.cache_price_and_tca import record_entry_tca
@@ -58,7 +57,6 @@ from nautilus_trader.quant.strategies.cache_price_and_tca import record_exit_tca
 from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_post_submit_px_ts
 from nautilus_trader.quant.strategies.cache_price_and_tca import resolve_tick_size_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import snapshot_cache_prices_from_cache
-from nautilus_trader.quant.strategies.cache_price_and_tca import sum_position_signed_qty
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionAction
 from nautilus_trader.quant.strategies.chandelier_ratchet import BarProtectionCheckInput
 from nautilus_trader.quant.strategies.chandelier_ratchet import ChandelierTrailingRatchet
@@ -73,6 +71,9 @@ from nautilus_trader.quant.strategies.entry_models import InstrumentScope
 from nautilus_trader.quant.strategies.entry_models import LatestCachePriceSnapshot
 from nautilus_trader.quant.strategies.entry_models import LimitEntryBuildSpec
 from nautilus_trader.quant.strategies.entry_models import format_entry_stop_price
+from nautilus_trader.quant.strategies.order_event_router import OrderEventRouterDeps
+from nautilus_trader.quant.strategies.order_event_router import OrderEventRouterHooks
+from nautilus_trader.quant.strategies.order_event_router import StrategyOrderEventRouter
 from nautilus_trader.quant.strategies.order_transport import OrderTransportCallbacks
 from nautilus_trader.quant.strategies.order_transport import StrategyOrderTransport
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
@@ -194,11 +195,8 @@ class BaseArchetypeStrategy(Strategy):
         self._thesis_invalidated: bool = False
         self._pending_thesis_exit: bool = False
         self._pending_thesis_exit_reason: str = "THESIS_INVALIDATED_EXIT"
-        self._tracked_signed_qty_by_inst: Dict[str, Decimal] = {}
-        self._processed_fill_keys: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
+        self._post_warmup_bar_seq: int = 0
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._entry_filled_qty: float = 0.0
         self._instrument_halted: bool = False
         self._halted_by_inst: Dict[str, bool] = {}
         self._governance: StrategyGovernancePort = UnboundGovernanceAdapter(
@@ -218,9 +216,24 @@ class BaseArchetypeStrategy(Strategy):
             is_tracked_stop=self._stop_manager.is_tracked_stop, lookup_tracked_stop_order=self._stop_manager.registry.stop_order_for,
             before_cross_thread_flush=self._before_cross_thread_flush, symbol_resolver=self._symbol_from_instrument_id,
         ))
+        self._event_router = StrategyOrderEventRouter(OrderEventRouterDeps(
+            primary_instrument_id=config.instrument_id, transport=self._transport,
+            stop_manager=self._stop_manager, safe_exit_machine=self._safe_exit_machine,
+            entry_dispatcher=self._entry_dispatcher, ratchet=self._ratchet,
+            feature_window=self._feature_window, stop_host=self,
+        ), OrderEventRouterHooks(
+            should_submit_protective_stop=self._should_submit_protective_stop,
+            is_forced_exit_urgency=lambda: bool(self._thesis_invalidated or self._exit_only_mode),
+            reentry_policy=self.reentry_lifecycle_policy, enter_exit_only_mode=self.enter_exit_only_mode,
+            clear_pending_thesis_exit=lambda: setattr(self, "_pending_thesis_exit", False),
+        ), self._governance)
         if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
             self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
         self._reentry_lifecycle_policy: ReentryLifecyclePolicy = config.stop_ratchet.reentry_policy
+
+    @property
+    def _tracked_signed_qty_by_inst(self) -> Dict[str, Decimal]:
+        return self._event_router.tracked_signed_qty_by_inst
 
     @property
     def instrument_id(self) -> InstrumentId:
@@ -375,14 +388,7 @@ class BaseArchetypeStrategy(Strategy):
     ) -> None:
         """Sets the fallback tracked signed position quantity for `instrument_id`."""
         target_inst = instrument_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        qty_dec = _to_decimal(signed_qty, "0")
-        if qty_dec == Decimal(0):
-            self._tracked_signed_qty_by_inst.pop(inst_key, None)
-        else:
-            self._tracked_signed_qty_by_inst[inst_key] = qty_dec
-        if inst_key == str(self._archetype_config.instrument_id):
-            self._entry_filled_qty = float(abs(qty_dec))
+        self._event_router.set_tracked_position_signed_qty(signed_qty, target_inst)
 
     @property
     def ratchet(self) -> ChandelierTrailingRatchet:
@@ -417,6 +423,7 @@ class BaseArchetypeStrategy(Strategy):
         self._safe_exit_machine.rebind_governance(self._governance)
         self._stop_manager.rebind_governance(self._governance)
         self._entry_dispatcher.rebind_governance(self._governance)
+        self._event_router.rebind_governance(self._governance)
 
     def _resolve_telemetry_actor(self) -> Any | None:
         return self._telemetry_actor_ref
@@ -512,7 +519,9 @@ class BaseArchetypeStrategy(Strategy):
 
     def open_position_signed_qty(self, instrument_id: InstrumentId | None = None) -> Decimal:
         """`SafeExitHostPort`: return signed open position quantity in cache or ledger."""
-        return self._open_position_signed_qty(instrument_id)
+        return self._event_router.open_position_signed_qty(instrument_id)
+
+    _open_position_signed_qty = open_position_signed_qty
 
     def symbol_root(self, instrument_id: InstrumentId | None = None) -> str:
         """Return uppercase root symbol for `instrument_id` or strategy primary instrument."""
@@ -700,7 +709,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def current_position_qty(self, instrument_id: InstrumentId) -> float:
         """`ProtectiveStopHostPort`: return unsigned current position quantity."""
-        return self._current_position_qty(instrument_id)
+        return self._event_router.current_position_qty(instrument_id)
 
     def resolve_tick_size(self, instrument_id: InstrumentId) -> Decimal:
         """`ProtectiveStopHostPort`: return minimum price increment for `instrument_id`."""
@@ -720,9 +729,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def entry_filled_qty(self, instrument_id: InstrumentId) -> Decimal:
         """`ProtectiveStopHostPort`: return tracked entry filled quantity for `instrument_id`."""
-        if str(instrument_id) == str(self._archetype_config.instrument_id) and self._entry_filled_qty > 0.0:
-            return Decimal(f"{self._entry_filled_qty:.6f}")
-        return Decimal(0)
+        return self._event_router.entry_filled_qty(instrument_id)
 
     def is_order_filled(self, cid: str) -> bool:
         """`ProtectiveStopHostPort`: return True if `cid` has already been marked fully filled."""
@@ -835,11 +842,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def on_stop_cleared_when_flat(self, instrument_id: InstrumentId) -> None:
         """`ProtectiveStopHostPort`: clear strategy-owned anchors after stop clears on flat."""
-        self._ratchet.clear_on_flat()
-        inst_key = str(instrument_id)
-        if inst_key == str(self._archetype_config.instrument_id):
-            self._tracked_signed_qty_by_inst.pop(inst_key, None)
-            self._entry_filled_qty = 0.0
+        self._event_router.on_stop_cleared_when_flat(instrument_id)
 
     def sync_trailing_stop_price(self, price: float | None) -> None:
         """`ProtectiveStopHostPort`: synchronize strategy-held trailing stop from confirmed or hydrated stop."""
@@ -872,17 +875,8 @@ class BaseArchetypeStrategy(Strategy):
         self, instrument_id: InstrumentId, bar_ts_ns: int, step_ns: int
     ) -> bool:
         """`ChandelierRatchetHostPort`: return True when position opened on/after bar start."""
-        try:
-            open_positions = list(self.cache.positions_open(instrument_id=instrument_id) or [])
-        except Exception:
-            open_positions = []
-        bar_start_ts = bar_ts_ns - step_ns if step_ns > 0 else bar_ts_ns
-        has_multi_min = step_ns > 60_000_000_000
-        return any(
-            int(getattr(pos, "ts_opened", 0) or 0) >= bar_ts_ns
-            or (has_multi_min and int(getattr(pos, "ts_opened", 0) or 0) > bar_start_ts)
-            for pos in open_positions
-        )
+        target_inst = instrument_id or self._archetype_config.instrument_id
+        return self._event_router.has_same_or_pre_entry_open_position(target_inst, bar_ts_ns, step_ns)
 
     def is_safe_exit_active_for(self, instrument_id: InstrumentId) -> bool:
         """`ChandelierRatchetHostPort`: return True while Safe-Exit state machine is active."""
@@ -921,7 +915,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def is_same_bar_stop_exit_blocked(self, last_bar_ts_ns: int) -> bool:
         """`EntryHostPort`: return True when re-entry on the same bar as a stop exit is blocked."""
-        return bool(self._last_stop_exit_ts_ns > 0 and last_bar_ts_ns > 0 and last_bar_ts_ns <= self._last_stop_exit_ts_ns)
+        return self._event_router.is_same_bar_stop_exit_blocked(last_bar_ts_ns)
 
     def snapshot_cache_prices(self, instrument_id: InstrumentId) -> LatestCachePriceSnapshot:
         """`EntryHostPort`: read latest bar, quote, and trade tick price snapshot from cache."""
@@ -1014,7 +1008,7 @@ class BaseArchetypeStrategy(Strategy):
         found = self._stop_manager.registry.lookup_pending_entry_stop(entry_cid)
         if found is None or found[1].covered_qty_dec != Decimal(0) or filled_qty <= Decimal(0):
             return
-        self._entry_filled_qty = max(self._entry_filled_qty, float(filled_qty))
+        self._event_router.record_entry_filled_qty(float(filled_qty))
         comp = FillCompleteness.FULL if filled_qty >= found[1].target_qty_dec else FillCompleteness.PARTIAL
         self._stop_manager.on_entry_fill(EntryFillStopSyncRequest(fill_cid=entry_cid, fill_qty=filled_qty, fill_price=avg_px, fill_ts_ns=ts_ns, completeness=comp))
 
@@ -1152,8 +1146,7 @@ class BaseArchetypeStrategy(Strategy):
         self._stop_manager.reset_all()
         self._entry_dispatcher.reset_all()
         self._safe_exit_machine.reset_all()
-        self._tracked_signed_qty_by_inst.clear()
-        self._entry_filled_qty = 0.0
+        self._event_router.reset_position_ledger()
         self._ratchet.clear_on_flat()
         self._pending_thesis_exit = False
 
@@ -1282,7 +1275,7 @@ class BaseArchetypeStrategy(Strategy):
         return (
             self._is_instrument_halted(target_inst)
             and self._open_position_signed_qty(target_inst) == Decimal(0)
-            and self._current_position_qty(target_inst) <= 0.0
+            and self.current_position_qty(target_inst) <= 0.0
         )
 
     def _run_bar_protection_and_ratchet(self, bar: Bar) -> bool:
@@ -1371,29 +1364,6 @@ class BaseArchetypeStrategy(Strategy):
     ) -> None:
         self._entry_dispatcher.expire_stale_entries(now_ts_ns)
 
-    def _cache_positions_list(self, method_name: str, target_inst: InstrumentId) -> list[Any]:
-        try:
-            return list(getattr(self.cache, method_name)(instrument_id=target_inst) or [])
-        except Exception:
-            return []
-
-    def _open_position_signed_qty(self, instrument_id: InstrumentId | None = None) -> Decimal:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        if not self._is_owner_thread():
-            return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
-        if positions := self._cache_positions_list("positions_open", target_inst):
-            total = sum_position_signed_qty(positions)
-            if total == Decimal(0):
-                self._tracked_signed_qty_by_inst.pop(inst_key, None)
-            else:
-                self._tracked_signed_qty_by_inst[inst_key] = total
-            return total
-        if self._cache_positions_list("positions", target_inst):
-            self._tracked_signed_qty_by_inst.pop(inst_key, None)
-            return Decimal(0)
-        return self._tracked_signed_qty_by_inst.get(inst_key, Decimal(0))
-
     def _has_inflight_or_open_entry_order(
         self, instrument_id: InstrumentId | None = None
     ) -> bool:
@@ -1403,20 +1373,6 @@ class BaseArchetypeStrategy(Strategy):
 
     def _format_quantity(self, raw_qty: Decimal | float, instrument_id: InstrumentId | None = None) -> Quantity:
         return format_quantity_from_cache(self._owner_cache(), raw_qty, instrument_id or self._archetype_config.instrument_id)
-
-    def _current_position_qty(
-        self, instrument_id: InstrumentId | None = None
-    ) -> float:
-        target_inst = instrument_id or self._archetype_config.instrument_id
-        signed_qty = abs(self._open_position_signed_qty(target_inst))
-        if signed_qty > Decimal(0):
-            return float(signed_qty)
-        if (
-            instrument_id is None
-            or str(instrument_id) == str(self._archetype_config.instrument_id)
-        ) and self._entry_filled_qty > 0.0:
-            return float(self._entry_filled_qty)
-        return 0.0
 
     def _format_price(self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None) -> Price:
         return format_price_from_cache(self._owner_cache(), raw_price, instrument_id or self._archetype_config.instrument_id)
@@ -1462,124 +1418,14 @@ class BaseArchetypeStrategy(Strategy):
     def on_order_modify_rejected(self, event: Any) -> None:
         self._stop_manager.on_order_modify_rejected(event)
 
-    @staticmethod
-    def _build_fill_dedup_key(cid: str, event_id: Any, trade_id: Any, ts_ctx: tuple[int, str, str]) -> str | None:
-        trade_str = str(trade_id).strip() if trade_id is not None else ""
-        if trade_str:
-            return f"trade:{cid}:{trade_str}"
-        ev_str = str(event_id).strip() if event_id is not None else ""
-        if ev_str:
-            return f"id:{ev_str}"
-        ev_ts_ns, ev_qty_s, ev_px_s = ts_ctx
-        return f"ts:{cid}:{ev_ts_ns}:{ev_qty_s}:{ev_px_s}" if ev_ts_ns > 0 else None
-
-    def _deduplicate_fill_event(self, cid: str, event: Any) -> bool:
-        ev_id = self._event_get(event, "event_id", None) or self._event_get(event, "id", None)
-        ts_ctx = (
-            int(self._event_get(event, "ts_event", 0) or 0),
-            str(self._event_get(event, "last_qty", "") or ""),
-            str(self._event_get(event, "last_px", "") or ""),
-        )
-        fill_key = self._build_fill_dedup_key(cid, ev_id, self._event_get(event, "trade_id", None), ts_ctx)
-        if fill_key is None:
-            return False
-        if fill_key in self._processed_fill_keys:
-            return True
-        self._processed_fill_keys.add(fill_key)
-        return False
-
-    def _resolve_fill_completeness(self, cid: str, event: Any, is_partial_call: bool) -> tuple[FillCompleteness, Decimal | None]:
-        leaves_obj = getattr(event, "leaves_qty", None)
-        leaves_dec = _to_decimal(leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj, "0") if leaves_obj is not None else None
-        if leaves_dec is not None:
-            is_full = leaves_dec <= Decimal(0)
-        elif (cached := self._transport.lookup_order_in_cache(cid)) is not None:
-            is_full = is_cached_order_fully_filled(cached)
-        else:
-            ev_status = str(self._event_get(event, "status", "") or "").strip().upper()
-            is_full = not (is_partial_call or bool(self._event_get(event, "is_partial", False)) or ev_status == "PARTIALLY_FILLED")
-        if is_full:
-            self._transport.mark_order_filled(cid)
-        return (FillCompleteness.FULL if is_full else FillCompleteness.PARTIAL), leaves_dec
-
-    def _resolve_fill_meta(self, cid: str, event: Any) -> tuple[str, OrderSide | None]:
-        tracked = self._transport.lookup_order_side(cid)
-        if tracked is not None:
-            return tracked
-        ev_inst = self._event_get(event, "instrument_id", None) or self._archetype_config.instrument_id
-        ev_side_u = str(self._event_get(event, "order_side", "") or "").upper()
-        t_side = OrderSide.BUY if "BUY" in ev_side_u else (OrderSide.SELL if "SELL" in ev_side_u else None)
-        return str(ev_inst), t_side
-
-    def _apply_fill_position_delta(self, cid: str, event: Any) -> Decimal:
-        last_qty = self._event_get(event, "last_qty", None) or self._event_get(event, "fill_qty", None) or self._event_get(event, "quantity", None)
-        fill_qty_dec = _to_decimal(last_qty.as_decimal() if hasattr(last_qty, "as_decimal") else last_qty, "0")
-        if fill_qty_dec <= Decimal(0):
-            return fill_qty_dec
-        t_inst_key, t_side = self._resolve_fill_meta(cid, event)
-        if t_side is None:
-            return fill_qty_dec
-        prev_signed = self._tracked_signed_qty_by_inst.get(t_inst_key, Decimal(0))
-        next_signed = (prev_signed + fill_qty_dec) if t_side == OrderSide.BUY else (prev_signed - fill_qty_dec)
-        is_primary = t_inst_key == str(self._archetype_config.instrument_id)
-        if next_signed == Decimal(0):
-            self._tracked_signed_qty_by_inst.pop(t_inst_key, None)
-            if is_primary:
-                self._entry_filled_qty = 0.0
-        else:
-            self._tracked_signed_qty_by_inst[t_inst_key] = next_signed
-            if is_primary:
-                self._entry_filled_qty = float(abs(next_signed))
-        return fill_qty_dec
-
-    def _clear_flat_stop_fill_state(self, inst_key: str) -> None:
-        self._ratchet.clear_on_flat()
-        if inst_key == str(self._archetype_config.instrument_id):
-            self._tracked_signed_qty_by_inst.pop(inst_key, None)
-            self._entry_filled_qty = 0.0
-
-    def _route_fill_to_exit_or_stop(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> bool:
-        if self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_FILLED, fill_qty=fill_qty):
-            return True
-        ev_ts = int(self._event_get(event, "ts_event", 0) or self._event_get(event, "ts_init", 0) or 0)
-        was_tracked = self._stop_manager.is_tracked_stop(cid)
-        self._stop_manager.on_stop_filled(cid, fill_qty, completeness, ev_ts)
-        if was_tracked:
-            self._last_stop_exit_ts_ns = max(self._last_stop_exit_ts_ns, ev_ts, self._last_bar_ts_ns)
-            if not self._stop_manager.is_tracked_stop(cid):
-                inst_key, _ = self._resolve_fill_meta(cid, event)
-                if abs(self._open_position_signed_qty(InstrumentId.from_str(inst_key))) <= Decimal(0):
-                    self._clear_flat_stop_fill_state(inst_key)
-        if self._safe_exit_machine.is_active_exit_cid(cid):
-            self._handle_active_exit_fill(cid, event, leaves_dec)
-        return False
-
-    def _route_fill_to_entry_sync(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, leaves_dec: Decimal | None, event: Any) -> None:
-        self._entry_dispatcher.on_entry_fill_progress(cid, fill_qty, completeness)
-        found = self._stop_manager.registry.lookup_pending_entry_stop(cid)
-        if found is None or not self._should_submit_protective_stop():
-            return
-        spec = found[1]
-        eff_fill = fill_qty if fill_qty > Decimal(0) else max(spec.target_qty_dec - spec.covered_qty_dec, spec.target_qty_dec)
-        projected = spec.covered_qty_dec + max(Decimal(0), eff_fill)
-        new_cov = min(spec.target_qty_dec, projected) if spec.target_qty_dec > Decimal(0) else projected
-        if new_cov > spec.covered_qty_dec or spec.target_qty_dec <= Decimal(0):
-            self._entry_filled_qty = max(self._entry_filled_qty, float(new_cov if new_cov > Decimal(0) else spec.target_qty_dec))
-        ev_fill_px, ev_ts = extract_event_price_and_ts(event)
-        self._stop_manager.on_entry_fill(EntryFillStopSyncRequest(fill_cid=cid, fill_qty=eff_fill, fill_price=ev_fill_px, fill_ts_ns=ev_ts, completeness=completeness))
-
     def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        if not cid or self._deduplicate_fill_event(cid, event):
-            return
-        completeness, leaves_dec = self._resolve_fill_completeness(cid, event, _is_partial_call)
-        fill_qty = self._apply_fill_position_delta(cid, event)
-        if self._route_fill_to_exit_or_stop(cid, fill_qty, completeness, leaves_dec, event):
-            return
-        self._route_fill_to_entry_sync(cid, fill_qty, completeness, leaves_dec, event)
+        if _is_partial_call:
+            self._event_router.on_order_partially_filled(event)
+        else:
+            self._event_router.on_order_filled(event)
 
     def on_order_partially_filled(self, event: Any) -> None:
-        self.on_order_filled(event, _is_partial_call=True)
+        self._event_router.on_order_partially_filled(event)
 
     def _is_order_denied_or_rejected(self, cid: str) -> bool:
         return self._transport.is_order_denied_or_rejected(cid)
@@ -1598,7 +1444,7 @@ class BaseArchetypeStrategy(Strategy):
         if (
             not self._entry_dispatcher.has_tracked_entry(term_inst)
             and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
-            and self._current_position_qty(term_inst) <= 0.0
+            and self._event_router.current_position_qty(term_inst) <= 0.0
             and not self._stop_manager.registry.has_pending_entry_stops()
         ):
             self._ratchet.clear_on_flat()
@@ -1734,7 +1580,7 @@ class BaseArchetypeStrategy(Strategy):
         if is_primary:
             self._ratchet.clear_on_flat()
             self._pending_thesis_exit = False
-            self._entry_filled_qty = 0.0
+            self._event_router.clear_entry_filled_qty()
 
     def _current_tightest_stop_price(
         self, instrument_id: InstrumentId | None = None
@@ -1792,7 +1638,7 @@ class BaseArchetypeStrategy(Strategy):
         self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
         self._exit_only_mode = self._thesis_invalidated = self._pending_thesis_exit = False
         if not has_open_exposure:
-            self._entry_filled_qty = 0.0
+            self._event_router.clear_entry_filled_qty()
             self._safe_exit_machine.reset_cancel_retries(self._symbol_from_instrument_id(cfg.instrument_id))
             self._stop_manager.on_position_closed(cfg.instrument_id)
         exposure = ExposurePresence.OPEN_EXPOSURE if self._open_position_signed_qty(cfg.instrument_id) != Decimal(0) else ExposurePresence.FLAT
@@ -1971,9 +1817,8 @@ class BaseArchetypeStrategy(Strategy):
             return resolved_side, abs(_to_decimal(quantity, "0"))
         if signed_pos != Decimal(0):
             return resolved_side, abs(signed_pos)
-        is_prim = str(target_inst) == str(self._archetype_config.instrument_id)
-        if is_prim and self._entry_filled_qty > 0.0:
-            return resolved_side, Decimal(f"{self._entry_filled_qty:.6f}")
+        if (filled_entry_dec := self._event_router.entry_filled_qty(target_inst)) > Decimal(0):
+            return resolved_side, filled_entry_dec
         return resolved_side, abs(_to_decimal(self._archetype_config.trade_qty, "1"))
 
     def _should_defer_exit(self, reason_tag: str) -> bool:
