@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 import weakref
 from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
+from decimal import Decimal
+from enum import StrEnum
 from typing import TYPE_CHECKING
 from typing import Any
 
 from nautilus_trader.quant.contracts.models import PlanItemContract
+from nautilus_trader.quant.contracts.models import _to_decimal
+from nautilus_trader.quant.nodes import daily_plan_reconcile_phases as _phases
 from nautilus_trader.quant.nodes import live_node_runtime_helpers as _helpers
 from nautilus_trader.quant.nodes import live_node_types as _types
 from nautilus_trader.quant.nodes.live_guard_sync import hydrate_plan_guards
@@ -27,6 +33,11 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _SipSyncSchedule(StrEnum):
+    INLINE = "INLINE"
+    DEFER_TO_CALLER = "DEFER_TO_CALLER"
 
 
 def _normalize_symbol_map(raw: Any, key_fn: Callable[[Any], str]) -> dict[str, Any]:
@@ -286,6 +297,211 @@ class DailyPlanReconciler:
             strategy, bars_override=bars_override, historical_bar_loader=self._warmup_bar_loader, datainfra_config=self._datainfra_config,
         )
         return strategy.warmup_historical_bars(bars)
+
+    def reconcile(
+        self, trading_date: date, new_plan_items: Sequence[PlanItemContract] | None = None, *, options: _types.ReconcileOptions | None = None,
+    ) -> _types.DailyPlanRolloverReport:
+        """Reconcile Day `T-1` open positions against Day `T` locked `PlanItemContract`s."""
+        opts = options or _types.ReconcileOptions()
+        if not self._is_owner_thread() and self._is_event_loop_active():
+            return self._reconcile_offthread_to_owner_loop(trading_date, new_plan_items, opts)
+        return self._reconcile_on_current_thread(trading_date, new_plan_items, opts, _SipSyncSchedule.INLINE)
+
+    def _needs_warmup_offthread(self, item: PlanItemContract, open_positions_by_symbol: Mapping[str, Decimal] | None) -> bool:
+        strat = self._strategies_by_symbol.get(item.symbol)
+        if strat is None or item.symbol in self._stopped_symbols:
+            return True
+        cfg = strat.archetype_config
+        if item.strategy_config.archetype_id != cfg.ARCHETYPE_ID or getattr(cfg, "bar_timeframe", None) != item.strategy_config.bar_timeframe:
+            return True
+        if open_positions_by_symbol is not None and item.symbol in open_positions_by_symbol:
+            return _to_decimal(open_positions_by_symbol.get(item.symbol), "0") == Decimal(0)
+        return strat.open_position_signed_qty() == Decimal(0)
+
+    def _should_preload_warmup_item(
+        self, item: PlanItemContract, vetoed_upper: set[str], offthread_resolved: Mapping[str, _types.ResolvedInstrumentEntry] | None, opts: _types.ReconcileOptions,
+    ) -> bool:
+        if item.symbol in vetoed_upper or (opts.warmup_bars_by_symbol and item.symbol in opts.warmup_bars_by_symbol):
+            return False
+        entry = offthread_resolved.get(item.symbol) if offthread_resolved else None
+        if entry is not None and entry.status == "INSTRUMENT_UNRESOLVED":
+            return False
+        return self._needs_warmup_offthread(item, opts.open_positions_by_symbol)
+
+    def _preload_offthread_warmup(
+        self, offthread_items: Sequence[PlanItemContract] | None, offthread_resolved: Mapping[str, _types.ResolvedInstrumentEntry] | None, opts: _types.ReconcileOptions,
+    ) -> dict[str, Sequence[Bar]] | None:
+        warmup_map = dict(opts.warmup_bars_by_symbol) if opts.warmup_bars_by_symbol is not None else None
+        if not offthread_items:
+            return warmup_map
+        vetoed_upper = {str(s).strip().upper() for s in opts.vetoed_symbols if str(s).strip()}
+        for it in offthread_items:
+            if not self._should_preload_warmup_item(it, vetoed_upper, offthread_resolved, opts):
+                continue
+            warmup_map = {} if warmup_map is None else warmup_map
+            spec = _types.WarmupBarQuerySpec(it.strategy_config.instrument_id, it.strategy_config.bar_timeframe, it.strategy_config.lookback_window)
+            warmup_map[it.symbol] = _helpers.load_warmup_bars_for_spec(spec, historical_bar_loader=self._warmup_bar_loader, datainfra_config=self._datainfra_config)
+        return warmup_map
+
+    def _load_plan_items(self, trading_date: date, new_plan_items: Sequence[PlanItemContract] | None) -> list[PlanItemContract]:
+        if new_plan_items is not None:
+            return list(new_plan_items)
+        return self._repository.load_locked_plan_items(trading_date=trading_date, market=self._market) if self._repository is not None else []
+
+    def _reconcile_offthread_to_owner_loop(
+        self, trading_date: date, new_plan_items: Sequence[PlanItemContract] | None, opts: _types.ReconcileOptions,
+    ) -> _types.DailyPlanRolloverReport:
+        offthread_items = self._load_plan_items(trading_date, new_plan_items) if (new_plan_items is not None or self._repository is not None) else None
+        offthread_resolved = opts.pre_resolved_instruments or (self.resolve_instruments(offthread_items, trading_date) if offthread_items else None)
+        owner_opts = replace(opts, warmup_bars_by_symbol=self._preload_offthread_warmup(offthread_items, offthread_resolved, opts), pre_resolved_instruments=offthread_resolved)
+        fut: concurrent.futures.Future[_types.DailyPlanRolloverReport] = concurrent.futures.Future()
+
+        def _run_on_owner_loop() -> None:
+            try:
+                fut.set_result(self._reconcile_on_current_thread(trading_date, offthread_items, owner_opts, _SipSyncSchedule.DEFER_TO_CALLER))
+            except Exception as exc:
+                fut.set_exception(exc)
+
+        self._deferred_reload_stop = False
+        if self._event_loop is None:
+            raise RuntimeError("Event loop unbound during off-thread reconcile")
+        self._event_loop.call_soon_threadsafe(_run_on_owner_loop)
+        res = fut.result(timeout=30.0)
+        pending_sip, self._deferred_sip_sync_args = self._deferred_sip_sync_args, None
+        if pending_sip is not None:
+            res = replace(res, sip_feeder_subscriptions=self._sync_sip_feeder_for_reconcile(pending_sip[0], pending_sip[1]))
+            self._last_report = res
+        if self._deferred_reload_stop:
+            self._deferred_reload_stop = False
+            self._request_node_reload_stop()
+        return res
+
+    def _verify_or_queue_cache(
+        self, trading_date: date, verifiable_items: Sequence[PlanItemContract], resolved_inst_map: Mapping[str, _types.ResolvedInstrumentEntry],
+    ) -> None:
+        if self._node is None or not (resolved_inst_map or (verifiable_items and self._resolve_instruments_fn is not None)):
+            return
+        if not self._is_owner_thread():
+            self._pending_cache_instruments.append((list(verifiable_items), dict(resolved_inst_map), trading_date))
+            return
+        cache_obj = self._node_cache or _helpers.verify_rust_live_node_contract(self._node)
+        if cache_obj is not None:
+            self._node_cache = cache_obj
+        _helpers.verify_plan_instruments_ready(cache_obj, verifiable_items, resolved_inst_map, readiness_context=_types.InstrumentReadinessContext(pg_backend=self._backend, dsn=self._dsn, trading_date=trading_date))
+
+    def _load_and_verify_instruments(
+        self, trading_date: date, new_plan_items: Sequence[PlanItemContract] | None, pre_resolved: Mapping[str, _types.ResolvedInstrumentEntry] | None,
+    ) -> tuple[list[PlanItemContract], dict[str, _types.ResolvedInstrumentEntry]]:
+        resolved_items = self._load_plan_items(trading_date, new_plan_items)
+        resolved_inst_map: dict[str, _types.ResolvedInstrumentEntry] = dict(pre_resolved or {})
+        if not resolved_inst_map and resolved_items:
+            resolved_inst_map = self.resolve_instruments(resolved_items, trading_date)
+        verifiable = [it for it in resolved_items if (e := resolved_inst_map.get(it.symbol)) is None or e.status != "INSTRUMENT_UNRESOLVED"]
+        self._verify_or_queue_cache(trading_date, verifiable, resolved_inst_map)
+        self._sync_rollover_guards(verifiable, resolved_inst_map)
+        return resolved_items, resolved_inst_map
+
+    def _build_phase_context(
+        self, trading_date: date, resolved_inst_map: Mapping[str, _types.ResolvedInstrumentEntry], opts: _types.ReconcileOptions,
+    ) -> _phases.ReconcileExecutionContext:
+        defer_mount = not self._is_owner_thread() and self._node is not None and not self._node_has_trader
+        return _phases.ReconcileExecutionContext(
+            trading_date=trading_date, backend=self._backend, telemetry_actor=self._telemetry_actor,
+            strategies_by_symbol=self._strategies_by_symbol, plan_items_by_symbol=self._plan_items_by_symbol,
+            stopped_symbols=self._stopped_symbols, resolved_instruments=resolved_inst_map,
+            warmup_loader=self._warmup_new_strategy, mount_strategy_fn=self._mount_or_queue_strategy,
+            bind_warmup_fn=self._bind_strategy_warmup_loader, warmup_bars_by_symbol=opts.warmup_bars_by_symbol,
+            order_submission=self._order_submission, protective_stop=self._protective_stop, exit_dispatch_mode=opts.exit_dispatch_mode,
+            reload_stop_mode=_types.ReloadStopMode.DEFER_TO_OWNER_LOOP if defer_mount else _types.ReloadStopMode.IMMEDIATE,
+            dsn=self._dsn, stop_strategy_fn=self._stop_retired_strategy,
+        )
+
+    def _refresh_intraday_defense_calendar(self, trading_date: date, prior_trading_date: date | None) -> None:
+        if prior_trading_date is None or trading_date == prior_trading_date or self._intraday_defense_ref is None:
+            return
+        defense = self._intraday_defense_ref()
+        if defense is None or bool(getattr(defense, "is_stopped", False)) or not hasattr(defense, "refresh_macro_calendar_for_date"):
+            return
+        try:
+            defense.refresh_macro_calendar_for_date(trading_date)
+        except Exception as macro_exc:
+            logger.warning("Intraday macro calendar rollover refresh failed for %s: %s", trading_date.isoformat(), macro_exc)
+
+    def _refresh_post_reconcile_collaborators(self, trading_date: date, prior_trading_date: date | None) -> None:
+        if self._telemetry_actor is not None and hasattr(self._telemetry_actor, "set_trading_date"):
+            self._telemetry_actor.set_trading_date(trading_date)
+        self._refresh_intraday_defense_calendar(trading_date, prior_trading_date)
+        if self._is_owner_thread():
+            self.sync_owner_thread_state()
+
+    def _run_symbol_phases(
+        self, phase_ctx: _phases.ReconcileExecutionContext, prior_items: Mapping[str, PlanItemContract],
+        pos_by_symbol: Mapping[str, Decimal], new_items: Mapping[str, PlanItemContract], vetoed_set: set[str],
+    ) -> tuple[list[_types.SymbolRolloverDecision], set[str]]:
+        decisions: list[_types.SymbolRolloverDecision] = []
+        newly_mounted: set[str] = set()
+        for sym in sorted(set(self._strategies_by_symbol) | set(pos_by_symbol) | set(new_items) | vetoed_set):
+            inputs = _phases.PhaseSymbolInputs(sym, pos_by_symbol.get(sym, Decimal(0)), self._strategies_by_symbol.get(sym), prior_items.get(sym), new_items.get(sym), sym in vetoed_set)
+            outcome = _phases.reconcile_symbol_lifecycle(phase_ctx, inputs)
+            if outcome.newly_mounted:
+                newly_mounted.add(sym)
+            if outcome.decision is not None:
+                decisions.append(outcome.decision)
+        return decisions, newly_mounted
+
+    def _apply_sip_and_reload(
+        self, report: _types.DailyPlanRolloverReport, prior_tracked: set[str], reload_triggered: bool, sip_schedule: _SipSyncSchedule,
+    ) -> _types.DailyPlanRolloverReport:
+        active_syms = _phases.prioritize_active_rollover_symbols(report.decisions)
+        stale_flat_syms = sorted(prior_tracked - set(_helpers.SipFeederSubscriptionClient.normalize_symbols(active_syms)))
+        if sip_schedule is _SipSyncSchedule.DEFER_TO_CALLER:
+            self._deferred_sip_sync_args, final_report = (active_syms, stale_flat_syms), report
+        else:
+            self._deferred_sip_sync_args = None
+            final_report = replace(report, sip_feeder_subscriptions=self._sync_sip_feeder_for_reconcile(active_syms, stale_flat_syms))
+        self._last_report = final_report
+        if self._can_request_node_reload() and (self._deferred_reload_stop or reload_triggered):
+            if sip_schedule is _SipSyncSchedule.DEFER_TO_CALLER:
+                self._deferred_reload_stop = True
+            else:
+                self._deferred_reload_stop = False
+                self._request_node_reload_stop()
+        elif sip_schedule is _SipSyncSchedule.INLINE:
+            self._deferred_reload_stop = False
+        return final_report
+
+    def _reconcile_on_current_thread(
+        self, trading_date: date, new_plan_items: Sequence[PlanItemContract] | None, opts: _types.ReconcileOptions, sip_schedule: _SipSyncSchedule,
+    ) -> _types.DailyPlanRolloverReport:
+        prev_defer_stop, self._defer_reload_stop_during_reconcile = self._defer_reload_stop_during_reconcile, True
+        try:
+            if self._is_owner_thread():
+                self.sync_owner_thread_state()
+            resolved_items, resolved_inst_map = self._load_and_verify_instruments(trading_date, new_plan_items, opts.pre_resolved_instruments)
+            vetoed_set, new_items = _phases.partition_vetoes_and_plan_items(resolved_items, opts.vetoed_symbols)
+            prior_trading_date = self._trading_date
+            prior_items, pos_by_symbol = _phases.snapshot_prior_items_and_positions(
+                self._strategies_by_symbol, self._plan_items_by_symbol, self._backend, vetoed_set, opts.open_positions_by_symbol,
+            )
+            self._trading_date = trading_date
+            if self._backend is not None and hasattr(self._backend, "set_trading_date"):
+                self._backend.set_trading_date(trading_date, clear_runtime_items=True, sync=hasattr(self._backend, "sync_from_db") and new_plan_items is None)
+            decisions, newly_mounted = self._run_symbol_phases(
+                self._build_phase_context(trading_date, resolved_inst_map, opts), prior_items, pos_by_symbol, new_items, vetoed_set,
+            )
+            self._refresh_post_reconcile_collaborators(trading_date, prior_trading_date)
+            reload_triggered = _phases.resolve_reconcile_reload_needed(prior_trading_date, trading_date, decisions, newly_mounted)
+            report = _types.DailyPlanRolloverReport(trading_date=trading_date, decisions=tuple(decisions), sip_feeder_subscriptions=None)
+            return self._apply_sip_and_reload(report, set(prior_items) | set(self._subscribed_symbols), reload_triggered, sip_schedule)
+        finally:
+            self._defer_reload_stop_during_reconcile = prev_defer_stop
+
+    def _sync_sip_feeder_for_reconcile(self, active_syms: list[str], stale_flat_syms: list[str]) -> dict[str, object]:
+        readiness_ctx = _types.InstrumentReadinessContext(pg_backend=self._backend, dsn=self._dsn, trading_date=self._trading_date)
+        result = _helpers.sync_sip_feeder_with_alert(self._sip_feeder_client, active_syms, stale_flat_syms, readiness_ctx)
+        if result.get("status") != "ERROR":
+            self._subscribed_symbols = set(_helpers.SipFeederSubscriptionClient.normalize_symbols(active_syms))
+        return result
 
     def _is_event_loop_active(self) -> bool:
         return self._event_loop is not None and not self._event_loop.is_closed() and self._event_loop.is_running()
