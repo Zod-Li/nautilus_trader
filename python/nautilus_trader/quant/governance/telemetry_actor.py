@@ -77,6 +77,8 @@ from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOc
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoStoreConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOrderCoverage
 from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
+from nautilus_trader.quant.governance.protective_stop_tracker import ProtectiveStopLegTracker
+from nautilus_trader.quant.governance.protective_stop_tracker import StopLegReplaceRequest
 from nautilus_trader.quant.governance.startup_reconciler import StartupReconcileConfig
 from nautilus_trader.quant.governance.startup_reconciler import StartupReservationReconciler
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
@@ -474,6 +476,11 @@ class PostgresTelemetryActor(DataActor):
             hooks=PlanExpiryHooks(session_date_resolver=self._resolve_session_date, on_before_reconcile=self.sync_from_cache, is_started_resolver=lambda: self._is_started),
         )
         self._meta_cache = OrderMetadataCache(capacity=8192)
+        self._stop_tracker = ProtectiveStopLegTracker(
+            self._oco_monitor,
+            self._meta_cache,
+            on_schedule_verify=self._schedule_oco_verify_if_started,
+        )
         self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
@@ -607,8 +614,7 @@ class PostgresTelemetryActor(DataActor):
         self._pg_store.clear_plan_item_cache()
         self._startup_entry_reservations.clear()
         self._expiry_coordinator.clear_state()
-        self._pending_oco_verify_qty.clear()
-        self._pending_stop_invalidation.clear()
+        self._stop_tracker.clear_pending()
         if self._is_started:
             self.sync_plan_expiry_timers()
 
@@ -619,8 +625,7 @@ class PostgresTelemetryActor(DataActor):
         if not norm_sym:
             return
         self._safe_exit_symbols.add(norm_sym)
-        self._pending_oco_verify_qty.pop(norm_sym, None)
-        self._pending_stop_invalidation.pop(norm_sym, None)
+        self._stop_tracker.clear_pending_for_symbol(norm_sym)
         self._oco_monitor.begin_safe_exit(norm_sym)
         self._refresh_runtime_handles()
         cache = self._safe_cache()
@@ -692,87 +697,17 @@ class PostgresTelemetryActor(DataActor):
             old_cid = s2
             resolved_new_cid = str(new_cid or "").strip()
 
-        prev_stop_px = self._active_stop_price_by_leg.get(str(old_cid), Decimal(0))
-        if not norm_sym and old_cid:
-            for cand_sym, legs in self._active_stop_legs_by_symbol.items():
-                if str(old_cid) in legs:
-                    norm_sym = cand_sym
-                    break
-
-        if old_cid:
-            self._replaced_stop_cids.add(str(old_cid))
-            self._terminated_stop_cids.add(str(old_cid))
-            deferred_key = f"deferred-replace-{old_cid}"
-            if norm_sym and norm_sym in self._active_stop_legs_by_symbol:
-                self._active_stop_legs_by_symbol[norm_sym].pop(str(old_cid), None)
-                self._active_stop_legs_by_symbol[norm_sym].pop(deferred_key, None)
-                self._active_stop_price_by_leg.pop(str(old_cid), None)
-                self._active_stop_price_by_leg.pop(deferred_key, None)
-            else:
-                for legs in self._active_stop_legs_by_symbol.values():
-                    legs.pop(str(old_cid), None)
-                    legs.pop(deferred_key, None)
-                self._active_stop_price_by_leg.pop(str(old_cid), None)
-                self._active_stop_price_by_leg.pop(deferred_key, None)
-
-        qty_dec = (
-            _to_decimal(new_covered_qty, "0")
-            if new_covered_qty is not None
-            else Decimal(0)
-        )
-        if norm_sym and resolved_new_cid and qty_dec > Decimal(0):
-            self._terminated_stop_cids.discard(resolved_new_cid)
-            self._replaced_stop_cids.discard(resolved_new_cid)
-            legs = self._active_stop_legs_by_symbol.setdefault(norm_sym, {})
-            is_deferred_placeholder = resolved_new_cid.startswith("deferred-replace-")
-            if not is_deferred_placeholder:
-                for k in [k for k in legs if str(k).startswith("deferred-replace-")]:
-                    legs.pop(k, None)
-                    self._active_stop_price_by_leg.pop(k, None)
-                legs[resolved_new_cid] = qty_dec
-            stop_px_dec = (
-                _to_decimal(stop_price, "0")
-                if stop_price is not None
-                else Decimal(0)
+        qty_dec = _to_decimal(new_covered_qty, "0") if new_covered_qty is not None else Decimal(0)
+        self._stop_tracker.mark_stop_leg_replaced(
+            StopLegReplaceRequest(
+                symbol=norm_sym,
+                old_cid=old_cid,
+                new_cid=resolved_new_cid,
+                new_covered_qty=qty_dec,
+                stop_price=_to_decimal(stop_price, "0") if stop_price is not None else None,
+                status=str(status).strip().upper() if status is not None and str(status).strip() != "" else None,
             )
-            if stop_px_dec <= Decimal(0):
-                existing_cov = self._oco_monitor.get_coverage(norm_sym)
-                stop_px_dec = (
-                    prev_stop_px
-                    if prev_stop_px > Decimal(0)
-                    else (
-                        existing_cov.stop_price
-                        if existing_cov is not None
-                        else Decimal(0)
-                    )
-                )
-            if stop_px_dec > Decimal(0):
-                if not is_deferred_placeholder:
-                    self._active_stop_price_by_leg[resolved_new_cid] = stop_px_dec
-                real_covered_qty = sum(
-                    (
-                        q
-                        for leg_cid, q in legs.items()
-                        if not str(leg_cid).startswith("deferred-replace-")
-                    ),
-                    Decimal(0),
-                )
-                covered_for_monitor = (
-                    real_covered_qty if real_covered_qty > Decimal(0) else qty_dec
-                )
-                target_status = (
-                    str(status).strip().upper()
-                    if status is not None and str(status).strip() != ""
-                    else (
-                        "REPLACING"
-                        if is_deferred_placeholder
-                        else "ACTIVE"
-                    )
-                )
-                self._oco_monitor.register_protective_order(OcoRegistrationRequest(
-                    symbol=norm_sym, covered_qty=covered_for_monitor,
-                    stop_price=stop_px_dec, broker_order_id=resolved_new_cid, status=target_status,
-                ))
+        )
 
     def _refresh_runtime_handles(self) -> None:
         if not self._is_owner_thread():
@@ -1051,8 +986,7 @@ class PostgresTelemetryActor(DataActor):
 
     def _clear_runtime_collections(self) -> None:
         self._expiry_coordinator.clear_state()
-        self._active_stop_legs_by_symbol.clear()
-        self._active_stop_price_by_leg.clear()
+        self._stop_tracker.clear()
         self._meta_cache.clear()
         self._pg_store.clear_plan_item_cache()
         self._startup_entry_reservations.clear()
@@ -1060,12 +994,8 @@ class PostgresTelemetryActor(DataActor):
         self._opened_position_ids.clear()
 
     def on_stop(self) -> None:
-        pending_syms = sorted(
-            set(self._pending_oco_verify_qty.keys())
-            | set(self._pending_stop_invalidation.keys())
-        )
-        for pend_sym in pending_syms:
-            self._verify_pending_oco_for_symbol(pend_sym)
+        if self._stop_tracker.verify_all_pending_oco(self._safe_cache()):
+            self._flush_backend_mutations()
         self._is_started = False
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
         self._expiry_coordinator.cancel_all_timers(self._safe_clock())
@@ -1092,8 +1022,7 @@ class PostgresTelemetryActor(DataActor):
     def on_reset(self) -> None:
         self._is_started = False
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
-        self._pending_oco_verify_qty.clear()
-        self._pending_stop_invalidation.clear()
+        self._stop_tracker.clear_pending()
         self._expiry_coordinator.cancel_all_timers(self._safe_clock())
 
     def on_dispose(self) -> None:
@@ -1183,6 +1112,11 @@ class PostgresTelemetryActor(DataActor):
     def on_quote(self, quote: Any) -> None:
         _ = quote
 
+    def _schedule_oco_verify_if_started(self, symbol: str, qty: Decimal) -> bool:
+        if not (self._is_started and self._safe_is_registered() and self._safe_clock() is not None):
+            return False
+        return self._schedule_oco_verify_timer(symbol, qty, event_ts_ns=0)
+
     def _schedule_oco_verify_timer(self, symbol: str, qty: Decimal, event_ts_ns: int = 0) -> bool:
         """Defers protective OCO check by 1ns so same-tick `Strategy.on_order_filled` can submit stops first."""
         norm_sym = _normalize_symbol(symbol)
@@ -1199,7 +1133,7 @@ class PostgresTelemetryActor(DataActor):
                 now_ns = 0
         if now_ns <= 0:
             return False
-        self._pending_oco_verify_qty[norm_sym] = qty
+        self._stop_tracker.record_pending_verify(norm_sym, qty)
         timer_name = f"oco_verify_{norm_sym}"
         try:
             if hasattr(clk, "timer_exists") and clk.timer_exists(timer_name):
@@ -1214,7 +1148,7 @@ class PostgresTelemetryActor(DataActor):
             )
             return True
         except Exception:
-            self._pending_oco_verify_qty.pop(norm_sym, None)
+            self._stop_tracker.clear_pending_verify(norm_sym)
             return False
 
     def _has_open_reduce_only_exit_for_symbol(self, symbol: str) -> bool:
@@ -1242,42 +1176,8 @@ class PostgresTelemetryActor(DataActor):
         return False
 
     def _verify_pending_oco_for_symbol(self, symbol: str) -> None:
-        norm_sym = _normalize_symbol(symbol)
-        if not norm_sym:
-            return
-        pending_qty = self._pending_oco_verify_qty.pop(norm_sym, None)
-        pending_inv = self._pending_stop_invalidation.pop(norm_sym, None)
-        if pending_qty is None and pending_inv is None:
-            return
-        if self.is_safe_exit_active(norm_sym):
-            return
-        open_qty = self._sync_open_position_qty_from_cache(norm_sym)
-        if open_qty <= Decimal(0):
-            return
-        self._sync_protective_orders_from_cache(norm_sym)
-        cov = self._oco_monitor.get_coverage(norm_sym)
-        already_covered = (
-            cov is not None
-            and cov.status in ("ACTIVE", "REPLACING")
-            and bool(str(cov.broker_order_id or "").strip())
-            and cov.covered_qty >= open_qty
-            and cov.stop_price > Decimal(0)
-        )
-        if already_covered:
-            self._oco_monitor.verify_position_coverage(symbol=norm_sym, pos_qty=open_qty)
+        if self._stop_tracker.verify_pending_oco(symbol, self._safe_cache()):
             self._flush_backend_mutations()
-            return
-        if self._has_open_reduce_only_exit_for_symbol(norm_sym):
-            return
-        if pending_inv is not None:
-            self._oco_monitor.invalidate_protective_order(
-                symbol=norm_sym,
-                broker_order_id=pending_inv[0],
-                reason=pending_inv[1],
-            )
-        else:
-            self._oco_monitor.verify_position_coverage(symbol=norm_sym, pos_qty=open_qty)
-        self._flush_backend_mutations()
 
     def on_time_event(self, event: Any) -> None:
         timer_name = str(getattr(event, "name", "") or "")
@@ -1323,7 +1223,7 @@ class PostgresTelemetryActor(DataActor):
             orders = []
 
         for order in orders or []:
-            self._sync_order_object(order)
+            self._stop_tracker.sync_order_object(order)
             events_Attr = getattr(order, "events", None)
             events = events_Attr() if callable(events_Attr) else (events_Attr or [])
             for ev in events:
@@ -1832,7 +1732,7 @@ class PostgresTelemetryActor(DataActor):
             event_id=event_id, reason=spec.reason,
         )
         if meta.is_protective_stop:
-            self._sync_protective_stop_leg_from_meta(meta, zero_leaves_reason=spec.zero_leaves_reason)
+            self._stop_tracker.sync_from_meta(meta, spec.zero_leaves_reason, self._safe_cache())
         elif not meta.reduce_only_intent and meta.intent.strip().upper() not in EXIT_INTENT_TAGS:
             self._expiry_coordinator.trigger_pending_cancel_for_entry(
                 meta.symbol or meta.instrument_id,
@@ -1868,7 +1768,7 @@ class PostgresTelemetryActor(DataActor):
             meta=meta, status="ACCEPTED", plan_event_type="ORDER_UPDATED",
             event_id=event_id, reason="Order updated",
         )
-        self._sync_protective_stop_leg_from_meta(meta, zero_leaves_reason="ORDER_UPDATED_ZERO_LEAVES")
+        self._stop_tracker.sync_from_meta(meta, "ORDER_UPDATED_ZERO_LEAVES", self._safe_cache())
         self._flush_backend_mutations()
 
     def _handle_safe_exit_failure_if_applicable(
@@ -1882,7 +1782,7 @@ class PostgresTelemetryActor(DataActor):
         if not meta.is_explicit_exit:
             return
         self.end_safe_exit(sym)
-        pos_qty = self._sync_open_position_qty_from_cache(sym)
+        pos_qty = self._stop_tracker.sync_open_position_qty_from_cache(self._safe_cache(), sym)
         if pos_qty > Decimal(0):
             self._oco_monitor.invalidate_protective_order(
                 symbol=sym,
@@ -1911,7 +1811,9 @@ class PostgresTelemetryActor(DataActor):
             event_id=event_id, reason=reason, alert_spec=alert_spec,
         )
         if meta.is_protective_stop:
-            self._invalidate_stop_leg(meta=meta, reason=spec.stop_reason_tpl.format(cid=cid, reason=reason))
+            self._stop_tracker.invalidate_from_meta(
+                meta, spec.stop_reason_tpl.format(cid=cid, reason=reason), self._safe_cache()
+            )
         else:
             self._handle_safe_exit_failure_if_applicable(
                 meta=meta, failure_reason=spec.exit_reason_tpl.format(cid=cid, reason=reason),
@@ -1961,31 +1863,9 @@ class PostgresTelemetryActor(DataActor):
             meta, filled_qty=cum_qty, leaves_qty=max(Decimal(0), meta.quantity - cum_qty), status=order_status,
         )
         if updated_meta.is_protective_stop:
-            sym = updated_meta.symbol
-            new_pos_qty = self._oco_monitor.apply_stop_fill_reduction(sym, last_qty)
-            leaves_qty = max(Decimal(0), total_qty - cum_qty)
-            legs = self._active_stop_legs_by_symbol.setdefault(sym, {})
-            if cid:
-                legs.pop(cid, None)
-            if vid:
-                legs.pop(vid, None)
-            if leaves_qty <= Decimal(0):
-                if cid:
-                    self._replaced_stop_cids.discard(cid)
-                if vid:
-                    self._replaced_stop_cids.discard(vid)
-            else:
-                legs[cid or vid] = leaves_qty
-            total_remaining_cov = sum(legs.values(), Decimal(0))
-            stop_dec = updated_meta.effective_stop_price
-            if new_pos_qty == Decimal(0):
-                legs.clear()
-                self._oco_monitor.close_coverage_on_flat(sym, stop_dec, vid or cid)
-            else:
-                self._oco_monitor.register_protective_order(OcoRegistrationRequest(
-                    symbol=sym, covered_qty=total_remaining_cov,
-                    stop_price=stop_dec, broker_order_id=vid or cid, status="ACTIVE",
-                ))
+            self._stop_tracker.handle_stop_fill(
+                updated_meta, last_qty, cum_qty, cache=self._safe_cache()
+            )
         elif updated_meta.is_explicit_exit:
             self._oco_monitor.apply_exit_fill_reduction(updated_meta.symbol, last_qty)
 
@@ -2156,12 +2036,11 @@ class PostgresTelemetryActor(DataActor):
         )
         self._oco_monitor.record_position_qty_sync(symbol, qty)
         if is_closed:
-            self._pending_oco_verify_qty.pop(symbol, None)
-            self._pending_stop_invalidation.pop(symbol, None)
+            self._stop_tracker.clear_pending_for_symbol(symbol)
             self.end_safe_exit(symbol)
             self._oco_monitor.sync_position_qty(symbol, Decimal(0))
-            if not self._has_open_protective_stop_for_symbol(symbol):
-                self._active_stop_legs_by_symbol.pop(symbol, None)
+            if not self._stop_tracker.has_open_protective_stop(self._safe_cache(), symbol):
+                self._stop_tracker.clear_active_legs_for_symbol(symbol)
                 self._oco_monitor.verify_position_coverage(
                     symbol=symbol, pos_qty=Decimal(0)
                 )
@@ -2170,11 +2049,10 @@ class PostgresTelemetryActor(DataActor):
             ):
                 self._plan_gate_backend.release_closed_position_capacity(symbol)
         elif self.is_safe_exit_active(symbol):
-            self._pending_oco_verify_qty.pop(symbol, None)
-            self._pending_stop_invalidation.pop(symbol, None)
+            self._stop_tracker.clear_pending_for_symbol(symbol)
             self._oco_monitor.sync_position_qty(symbol, qty)
         elif self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None:
-            self._sync_protective_orders_from_cache(symbol)
+            self._stop_tracker.sync_protective_orders_from_cache(self._safe_cache(), symbol)
             cov = self._oco_monitor.get_coverage(symbol)
             already_covered = (
                 cov is not None
@@ -2219,8 +2097,8 @@ class PostgresTelemetryActor(DataActor):
         if is_closed:
             self.end_safe_exit(symbol)
             self._oco_monitor.sync_position_qty(symbol, Decimal(0))
-            if not self._has_open_protective_stop_for_symbol(symbol):
-                self._active_stop_legs_by_symbol.pop(symbol, None)
+            if not self._stop_tracker.has_open_protective_stop(self._safe_cache(), symbol):
+                self._stop_tracker.clear_active_legs_for_symbol(symbol)
                 self._oco_monitor.verify_position_coverage(
                     symbol=symbol, pos_qty=Decimal(0)
                 )
@@ -2274,7 +2152,7 @@ class PostgresTelemetryActor(DataActor):
             if self.is_safe_exit_active(symbol):
                 self._oco_monitor.sync_position_qty(symbol, qty)
             elif self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None:
-                self._sync_protective_orders_from_cache(symbol)
+                self._stop_tracker.sync_protective_orders_from_cache(self._safe_cache(), symbol)
                 self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=qty)
             else:
                 self._oco_monitor.sync_position_qty(symbol, qty)
