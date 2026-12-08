@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -52,6 +53,96 @@ def _validate_single_active_strategy_per_symbol(items: Sequence[PlanItemContract
                 f"Multiple active strategies for symbol {sym}: {prev_strategy!r} vs {item.strategy_id!r}"
             )
         active_by_symbol[sym] = item.strategy_id
+
+
+@dataclass(frozen=True)
+class _CarryOverBatchContext:
+    """Pre-fetched batch data for carry-over hydration."""
+
+    today_plan_id: UUID | None
+    decisions: Dict[str, str]
+    vetoes: set[str]
+    hist_map: Dict[str, Mapping[str, Any]]
+    fallback_map: Dict[str, Mapping[str, Any]]
+    prot_map: Dict[str, List[Mapping[str, Any]]]
+    broker: str | None
+
+
+def _decode_json(raw: Any, fallback: Any) -> Any:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return fallback
+    return raw if isinstance(raw, type(fallback)) else fallback
+
+
+def _normalize_pos_side_qty(pos_row: Mapping[str, Any]) -> Tuple[PlanSide, Decimal, Decimal]:
+    raw_qty = _to_decimal(pos_row["qty"], "qty")
+    abs_qty, side_s = abs(raw_qty), str(pos_row.get("side") or "").strip().lower()
+    if side_s in ("short", "sell"):
+        return PlanSide.SHORT, -abs_qty, abs_qty
+    if side_s in ("long", "buy"):
+        return PlanSide.LONG, abs_qty, abs_qty
+    return (PlanSide.LONG if raw_qty > Decimal(0) else PlanSide.SHORT), raw_qty, abs_qty
+
+
+def _resolve_co_stop(
+    pos_row: Mapping[str, Any], prot_row: Mapping[str, Any] | None, hist_row: Mapping[str, Any], row_side: PlanSide,
+) -> Decimal | None:
+    p_stop = prot_row.get("stop_price") if prot_row is not None else None
+    raws = (pos_row.get("stop_loss_price"), p_stop, hist_row.get("current_stop_price"), hist_row.get("initial_stop_price"))
+    stops = [d for r in raws if r is not None and str(r).strip() != "" and (d := _to_decimal(r, "stop_price")) > Decimal(0)]
+    if not stops:
+        return None
+    return max(stops) if row_side == PlanSide.LONG else min(stops)
+
+
+def _pick_prot_row(
+    prot_rows: Sequence[Mapping[str, Any]], caller_broker: str | None, pos_row: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    if not prot_rows:
+        return None
+    prot_broker = str(caller_broker or pos_row.get("broker") or "").strip().lower()
+    if not prot_broker:
+        return prot_rows[0]
+    return next((r for r in prot_rows if str(r.get("broker") or "").strip().lower() == prot_broker), None)
+
+
+def _ingest_plan_decisions(plan_row: Mapping[str, Any], decisions: Dict[str, str], vetoes: set[str]) -> None:
+    for item in _decode_json(plan_row.get("rejections"), []):
+        if isinstance(item, str) and item.strip():
+            vetoes.add(item.strip().upper())
+        elif isinstance(item, Mapping):
+            ingest_carry_over_decisions([item], decisions, vetoes)
+    for col in ("regime_consensus_json", "carry_over_decisions", "review"):
+        if plan_row.get(col) is not None:
+            ingest_carry_over_decisions(plan_row.get(col), decisions, vetoes)
+
+
+def _assemble_carry_over_contract(pos: Mapping[str, Any], ctx: _CarryOverBatchContext) -> PlanItemContract:
+    sym = str(pos["symbol"]).strip().upper()
+    pos_side, pos_qty, abs_qty = _normalize_pos_side_qty(pos)
+    co_st = resolve_carry_over_status(sym, ctx.decisions, ctx.vetoes)
+    hist = ctx.hist_map.get(sym)
+    if hist is None and pos.get("plan_item_id") is not None:
+        hist = ctx.fallback_map.get(str(pos["plan_item_id"]).strip().lower())
+    if hist is None:
+        raise RuntimeError(f"Open carry-over position for {sym} has no historical LOCKED trading_plan_items contract in PostgreSQL (fail-closed)")
+    prot = _pick_prot_row(ctx.prot_map.get(sym, ()), ctx.broker, pos)
+    rd = dict(hist)
+    hist_pid = str(rd.get("plan_id") or "")
+    if ctx.today_plan_id is not None:
+        rd["plan_id"] = ctx.today_plan_id
+    rside = PlanSide(str(rd.get("side") or pos_side.value).lower())
+    stop = _resolve_co_stop(pos, prot, hist, rside)
+    if stop is not None:
+        rd["current_stop_price"] = stop
+    rd.update({"approved_qty_cap": Decimal(0), "status": "EXPIRED", "filled_qty": abs_qty, "carry_over_status": co_st})
+    tr = dict(_decode_json(rd.get("sizing_trace"), {}))
+    tr.update({"carry_over_status": co_st, "carry_over_position_qty": str(pos_qty), "carry_over_position_side": pos_side.value, "carry_over_from_plan_id": hist_pid, "max_new_orders": 0})
+    rd["sizing_trace"] = tr
+    return PlanItemContract.from_db_row(rd)
 
 
 class PlanContractRepository:
@@ -565,281 +656,145 @@ class PlanContractRepository:
             contracts.append(contract)
         return contracts
 
-    def load_carry_over_items_for_open_positions(
-        self,
-        trading_date: date | str,
-        market: str = "US_EQUITY",
-        excluded_symbols: Iterable[str] | None = None,
-        broker: str | None = None,
-        environment: str | None = None,
-    ) -> List[PlanItemContract]:
-        """
-        Hydrate exit-only `PlanItemContract` instances for open overnight positions in `trading_positions`
-        whose symbols are not already present in today's locked `trading_plan_items`.
-        """
-        td = (
-            date.fromisoformat(str(trading_date)[:10])
-            if isinstance(trading_date, str)
-            else trading_date
+    def _query_open_positions(
+        self, cur: Any, excluded: set[str], broker: str | None, env: str | None,
+    ) -> List[Mapping[str, Any]]:
+        if not self._table_exists(cur, "trading_positions"):
+            return []
+        filters, params = ["ABS(qty) > 1e-9"], []
+        for expr, val in (("LOWER(broker) = LOWER(%s)", broker), ("UPPER(environment) = UPPER(%s)", env)):
+            if val is not None and str(val).strip():
+                filters.append(expr)
+                params.append(str(val).strip())
+        cur.execute(
+            f"SELECT * FROM trading_positions WHERE {' AND '.join(filters)} ORDER BY symbol ASC",
+            tuple(params),
         )
-        mkt = str(market or "US_EQUITY").strip()
-        excluded = {
-            str(s).strip().upper()
-            for s in (excluded_symbols or ())
-            if str(s).strip()
-        }
+        out: List[Mapping[str, Any]] = []
+        for row in cur.fetchall() or ():
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym and sym not in excluded:
+                out.append(row)
+        return out
 
+    def _load_today_plan_decisions(
+        self, cur: Any, td: date, mkt: str, decisions: Dict[str, str], vetoes: set[str],
+    ) -> UUID | None:
+        if not self._table_exists(cur, "trading_plans"):
+            return None
+        cur.execute(
+            "SELECT * FROM trading_plans WHERE trading_date = %s::date "
+            "AND (market = %s OR (%s IN ('US', 'US_EQUITY') AND market IN ('US', 'US_EQUITY'))) "
+            "ORDER BY locked_at DESC NULLS LAST, created_at DESC NULLS LAST LIMIT 1",
+            (td, mkt, mkt),
+        )
+        plan_row = cur.fetchone()
+        if plan_row is None:
+            return None
+        plan_id = UUID(str(plan_row["plan_id"])) if plan_row.get("plan_id") is not None else None
+        _ingest_plan_decisions(plan_row, decisions, vetoes)
+        if plan_id is not None and self._table_exists(cur, "trading_plan_events"):
+            cur.execute(
+                "SELECT payload FROM trading_plan_events WHERE plan_id = %s AND event_type = 'PLAN_LOCKED' ORDER BY ts DESC NULLS LAST LIMIT 1",
+                (plan_id,),
+            )
+            ev = cur.fetchone()
+            if ev is not None and ev.get("payload") is not None:
+                ingest_carry_over_decisions(ev.get("payload"), decisions, vetoes)
+        return plan_id
+
+    def _load_deliberation_decisions(
+        self, cur: Any, td: date, decisions: Dict[str, str], vetoes: set[str],
+    ) -> None:
+        if not self._table_exists(cur, "committee_deliberation_runs"):
+            return
+        cur.execute(
+            "SELECT carry_over_decisions, vetoed_symbols FROM committee_deliberation_runs "
+            "WHERE trading_date = %s::date ORDER BY COALESCE(completed_at, started_at) DESC NULLS LAST LIMIT 1",
+            (td,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return
+        ingest_carry_over_decisions(row.get("carry_over_decisions"), decisions, vetoes)
+        for vs in _decode_json(row.get("vetoed_symbols"), []):
+            if str(vs).strip():
+                vetoes.add(str(vs).strip().upper())
+
+    def _fetch_hist_items(self, cur: Any, td: date, mkt: str, symbols: Sequence[str]) -> Dict[str, Mapping[str, Any]]:
+        if not symbols:
+            return {}
+        cur.execute(
+            "SELECT DISTINCT ON (UPPER(i.symbol)) i.* FROM trading_plan_items i "
+            "JOIN trading_plans p ON p.plan_id = i.plan_id WHERE p.trading_date < %s::date "
+            "AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY'))) "
+            "AND p.status IN ('LOCKED', 'CLOSED') AND UPPER(i.symbol) = ANY(%s) "
+            "ORDER BY UPPER(i.symbol) ASC, p.trading_date DESC, i.updated_at DESC NULLS LAST",
+            (td, mkt, mkt, list(symbols)),
+        )
+        out: Dict[str, Mapping[str, Any]] = {}
+        for row in cur.fetchall() or ():
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym and sym not in out:
+                out[sym] = row
+        return out
+
+    def _fetch_items_by_ids(self, cur: Any, item_ids: Sequence[Any]) -> Dict[str, Mapping[str, Any]]:
+        norm: List[Any] = []
+        for pid in dict.fromkeys(item_ids):
+            try:
+                norm.append(pid if isinstance(pid, UUID) else UUID(str(pid)))
+            except (TypeError, ValueError):
+                norm.append(pid)
+        if not norm:
+            return {}
+        cur.execute("SELECT * FROM trading_plan_items WHERE item_id = ANY(%s)", (norm,))
+        return {str(r["item_id"]).strip().lower(): r for r in (cur.fetchall() or ()) if r.get("item_id") is not None}
+
+    def _fetch_prot_stops(self, cur: Any, syms: Sequence[str]) -> Dict[str, List[Mapping[str, Any]]]:
+        if not syms:
+            return {}
+        cur.execute(
+            "SELECT symbol, broker, stop_price, status FROM protective_orders WHERE UPPER(symbol) = ANY(%s) "
+            "AND status IN ('ACTIVE', 'WORKING', 'PENDING_NEW', 'REPLACING') ORDER BY UPPER(symbol) ASC, updated_at DESC NULLS LAST",
+            (list(syms),),
+        )
+        out: Dict[str, List[Mapping[str, Any]]] = {}
+        for row in cur.fetchall() or ():
+            s = str(row.get("symbol") or "").strip().upper()
+            if s:
+                out.setdefault(s, []).append(row)
+        return out
+
+    def _load_batch_ctx(self, cur: Any, open_pos: Sequence[Mapping[str, Any]], td: date, mkt: str, broker: str | None) -> _CarryOverBatchContext:
+        decisions, vetoes = {}, set()
+        plan_id = self._load_today_plan_decisions(cur, td, mkt, decisions, vetoes)
+        self._load_deliberation_decisions(cur, td, decisions, vetoes)
+        syms = sorted({str(r["symbol"]).strip().upper() for r in open_pos})
+        hist_map, fallback_map = {}, {}
+        if self._table_exists(cur, "trading_plan_items"):
+            hist_map = self._fetch_hist_items(cur, td, mkt, syms)
+            missing = [p["plan_item_id"] for p in open_pos if str(p["symbol"]).strip().upper() not in hist_map and p.get("plan_item_id") is not None]
+            if missing:
+                fallback_map = self._fetch_items_by_ids(cur, missing)
+        prot_map = self._fetch_prot_stops(cur, syms) if self._table_exists(cur, "protective_orders") else {}
+        return _CarryOverBatchContext(plan_id, decisions, vetoes, hist_map, fallback_map, prot_map, broker)
+
+    def load_carry_over_items_for_open_positions(
+        self, trading_date: date | str, market: str = "US_EQUITY", excluded_symbols: Iterable[str] | None = None, broker: str | None = None, environment: str | None = None,
+    ) -> List[PlanItemContract]:
+        """Hydrate exit-only `PlanItemContract` items for open overnight positions in batch SQL."""
+        td = date.fromisoformat(str(trading_date)[:10]) if isinstance(trading_date, str) else trading_date
+        mkt = str(market or "US_EQUITY").strip()
+        excluded = {str(s).strip().upper() for s in (excluded_symbols or ()) if str(s).strip()}
         conn = psycopg2.connect(self._dsn, cursor_factory=RealDictCursor)
         try:
             with conn.cursor() as cur:
-                if not self._table_exists(cur, "trading_positions"):
+                open_pos = self._query_open_positions(cur, excluded, broker, environment)
+                if not open_pos:
                     return []
-                pos_filters = ["ABS(qty) > 1e-9"]
-                pos_params: List[Any] = []
-                if broker is not None and str(broker).strip():
-                    pos_filters.append("LOWER(broker) = LOWER(%s)")
-                    pos_params.append(str(broker).strip())
-                if environment is not None and str(environment).strip():
-                    pos_filters.append("UPPER(environment) = UPPER(%s)")
-                    pos_params.append(str(environment).strip())
-                cur.execute(
-                    f"""
-                    SELECT *
-                    FROM trading_positions
-                    WHERE {' AND '.join(pos_filters)}
-                    ORDER BY symbol ASC
-                    """,
-                    tuple(pos_params),
-                )
-                pos_rows = cur.fetchall() or []
-                open_positions = [
-                    r
-                    for r in pos_rows
-                    if str(r.get("symbol") or "").strip().upper()
-                    and str(r.get("symbol") or "").strip().upper() not in excluded
-                ]
-                if not open_positions:
-                    return []
-
-                vetoed_symbols: set[str] = set()
-                decisions_by_symbol: Dict[str, str] = {}
-                today_plan_id: UUID | None = None
-
-                if self._table_exists(cur, "trading_plans"):
-                    cur.execute(
-                        """
-                        SELECT *
-                        FROM trading_plans
-                        WHERE trading_date = %s::date
-                          AND (market = %s OR (%s IN ('US', 'US_EQUITY') AND market IN ('US', 'US_EQUITY')))
-                        ORDER BY locked_at DESC NULLS LAST, created_at DESC NULLS LAST
-                        LIMIT 1
-                        """,
-                        (td, mkt, mkt),
-                    )
-                    plan_row = cur.fetchone()
-                    if plan_row is not None:
-                        if plan_row.get("plan_id") is not None:
-                            today_plan_id = UUID(str(plan_row["plan_id"]))
-                        raw_rej = plan_row.get("rejections")
-                        if isinstance(raw_rej, str):
-                            try:
-                                raw_rej = json.loads(raw_rej)
-                            except (TypeError, ValueError):
-                                raw_rej = []
-                        if isinstance(raw_rej, list):
-                            for item in raw_rej:
-                                if isinstance(item, str) and item.strip():
-                                    vetoed_symbols.add(item.strip().upper())
-                                elif isinstance(item, Mapping):
-                                    ingest_carry_over_decisions(
-                                        [item], decisions_by_symbol, vetoed_symbols
-                                    )
-                        for col_name in ("regime_consensus_json", "carry_over_decisions", "review"):
-                            if col_name in plan_row and plan_row.get(col_name) is not None:
-                                ingest_carry_over_decisions(
-                                    plan_row.get(col_name),
-                                    decisions_by_symbol,
-                                    vetoed_symbols,
-                                )
-
-                        if today_plan_id is not None and self._table_exists(cur, "trading_plan_events"):
-                            cur.execute(
-                                """
-                                SELECT payload
-                                FROM trading_plan_events
-                                WHERE plan_id = %s AND event_type = 'PLAN_LOCKED'
-                                ORDER BY ts DESC NULLS LAST
-                                LIMIT 1
-                                """,
-                                (today_plan_id,),
-                            )
-                            ev_row = cur.fetchone()
-                            if ev_row is not None and ev_row.get("payload") is not None:
-                                ingest_carry_over_decisions(
-                                    ev_row.get("payload"),
-                                    decisions_by_symbol,
-                                    vetoed_symbols,
-                                )
-
-                if self._table_exists(cur, "committee_deliberation_runs"):
-                    cur.execute(
-                        """
-                        SELECT carry_over_decisions, vetoed_symbols
-                        FROM committee_deliberation_runs
-                        WHERE trading_date = %s::date
-                        ORDER BY COALESCE(completed_at, started_at) DESC NULLS LAST
-                        LIMIT 1
-                        """,
-                        (td,),
-                    )
-                    delib_row = cur.fetchone()
-                    if delib_row is not None:
-                        ingest_carry_over_decisions(
-                            delib_row.get("carry_over_decisions"),
-                            decisions_by_symbol,
-                            vetoed_symbols,
-                        )
-                        raw_vs = delib_row.get("vetoed_symbols")
-                        if isinstance(raw_vs, str):
-                            try:
-                                raw_vs = json.loads(raw_vs)
-                            except (TypeError, ValueError):
-                                raw_vs = []
-                        if isinstance(raw_vs, list):
-                            for vs in raw_vs:
-                                if str(vs).strip():
-                                    vetoed_symbols.add(str(vs).strip().upper())
-
-                has_plan_items_table = self._table_exists(cur, "trading_plan_items")
-                has_protective_orders_table = self._table_exists(cur, "protective_orders")
-
-                carry_over_contracts: List[PlanItemContract] = []
-                for pos_row in open_positions:
-                    sym = str(pos_row["symbol"]).strip().upper()
-                    raw_pos_qty = _to_decimal(pos_row["qty"], "qty")
-                    abs_qty = abs(raw_pos_qty)
-                    raw_pos_side = str(pos_row.get("side") or "").strip().lower()
-                    if raw_pos_side in ("short", "sell"):
-                        pos_side = PlanSide.SHORT
-                        pos_qty = -abs_qty
-                    elif raw_pos_side in ("long", "buy"):
-                        pos_side = PlanSide.LONG
-                        pos_qty = abs_qty
-                    else:
-                        pos_side = (
-                            PlanSide.LONG if raw_pos_qty > Decimal(0) else PlanSide.SHORT
-                        )
-                        pos_qty = raw_pos_qty
-
-                    carry_over_status = resolve_carry_over_status(
-                        sym, decisions_by_symbol, vetoed_symbols
-                    )
-
-                    hist_row = None
-                    if has_plan_items_table:
-                        cur.execute(
-                            """
-                            SELECT i.*
-                            FROM trading_plan_items i
-                            JOIN trading_plans p ON p.plan_id = i.plan_id
-                            WHERE p.trading_date < %s::date
-                              AND (p.market = %s OR (%s IN ('US', 'US_EQUITY') AND p.market IN ('US', 'US_EQUITY')))
-                              AND p.status IN ('LOCKED', 'CLOSED')
-                              AND i.symbol = %s
-                            ORDER BY p.trading_date DESC, i.updated_at DESC NULLS LAST
-                            LIMIT 1
-                            """,
-                            (td, mkt, mkt, sym),
-                        )
-                        hist_row = cur.fetchone()
-                        if hist_row is None and pos_row.get("plan_item_id") is not None:
-                            cur.execute(
-                                "SELECT * FROM trading_plan_items WHERE item_id = %s LIMIT 1",
-                                (pos_row["plan_item_id"],),
-                            )
-                            hist_row = cur.fetchone()
-
-                    if hist_row is None:
-                        raise RuntimeError(
-                            f"Open carry-over position for {sym} has no historical LOCKED "
-                            "trading_plan_items contract in PostgreSQL (fail-closed)"
-                        )
-
-                    prot_row = None
-                    if has_protective_orders_table:
-                        prot_broker = str(broker or pos_row.get("broker") or "").strip()
-                        if prot_broker:
-                            cur.execute(
-                                """
-                                SELECT stop_price, status
-                                FROM protective_orders
-                                WHERE symbol = %s
-                                  AND LOWER(broker) = LOWER(%s)
-                                  AND status IN ('ACTIVE', 'WORKING', 'PENDING_NEW', 'REPLACING')
-                                ORDER BY updated_at DESC NULLS LAST
-                                LIMIT 1
-                                """,
-                                (sym, prot_broker),
-                            )
-                        else:
-                            cur.execute(
-                                """
-                                SELECT stop_price, status
-                                FROM protective_orders
-                                WHERE symbol = %s
-                                  AND status IN ('ACTIVE', 'WORKING', 'PENDING_NEW', 'REPLACING')
-                                ORDER BY updated_at DESC NULLS LAST
-                                LIMIT 1
-                                """,
-                                (sym,),
-                            )
-                        prot_row = cur.fetchone()
-
-                    stop_candidates: List[Decimal] = []
-                    for raw_stop in (
-                        pos_row.get("stop_loss_price"),
-                        prot_row.get("stop_price") if prot_row is not None else None,
-                        hist_row.get("current_stop_price"),
-                        hist_row.get("initial_stop_price"),
-                    ):
-                        if raw_stop is not None and str(raw_stop).strip() != "":
-                            dec_s = _to_decimal(raw_stop, "stop_price")
-                            if dec_s > Decimal(0):
-                                stop_candidates.append(dec_s)
-
-                    row_dict = dict(hist_row)
-                    hist_plan_id_str = str(row_dict.get("plan_id") or "")
-                    if today_plan_id is not None:
-                        row_dict["plan_id"] = today_plan_id
-                    row_side = PlanSide(str(row_dict.get("side") or pos_side.value).lower())
-                    if stop_candidates:
-                        row_dict["current_stop_price"] = (
-                            max(stop_candidates)
-                            if row_side == PlanSide.LONG
-                            else min(stop_candidates)
-                        )
-                    row_dict["approved_qty_cap"] = Decimal(0)
-                    row_dict["status"] = "EXPIRED"
-                    row_dict["filled_qty"] = abs_qty
-                    row_dict["carry_over_status"] = carry_over_status
-                    raw_trace = row_dict.get("sizing_trace") or {}
-                    if isinstance(raw_trace, str):
-                        try:
-                            raw_trace = json.loads(raw_trace)
-                        except (TypeError, ValueError):
-                            raw_trace = {}
-                    trace_dict = dict(raw_trace) if isinstance(raw_trace, Mapping) else {}
-                    trace_dict["carry_over_status"] = carry_over_status
-                    trace_dict["carry_over_position_qty"] = str(pos_qty)
-                    trace_dict["carry_over_position_side"] = pos_side.value
-                    trace_dict["carry_over_from_plan_id"] = hist_plan_id_str
-                    trace_dict["max_new_orders"] = 0
-                    row_dict["sizing_trace"] = trace_dict
-                    contract = PlanItemContract.from_db_row(row_dict)
-                    carry_over_contracts.append(contract)
-
-                return carry_over_contracts
+                ctx = self._load_batch_ctx(cur, open_pos, td, mkt, broker)
+                return [_assemble_carry_over_contract(p, ctx) for p in open_pos]
         finally:
             conn.close()
 
