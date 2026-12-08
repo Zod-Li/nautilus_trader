@@ -44,9 +44,8 @@ from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.common import Environment
 from nautilus_trader.quant.nodes.backtest_runner import build_datainfra_config_from_env
+from nautilus_trader.quant.nodes.daily_plan_reconciler import DailyPlanReconciler
 from nautilus_trader.quant.nodes.live_node import TRADING_MODE_ENV_VARS
-from nautilus_trader.quant.nodes.live_node import DailyPlanReconciler
-from nautilus_trader.quant.nodes.live_node import DailyPlanRolloverListener
 from nautilus_trader.quant.nodes.live_node import NautilusLiveNodeAssembler
 from nautilus_trader.quant.nodes.live_node import build_alpaca_config_from_env
 from nautilus_trader.quant.nodes.live_node import build_intraday_catalyst_defense_for_bundle
@@ -54,6 +53,8 @@ from nautilus_trader.quant.nodes.live_node import build_live_node_from_config_po
 from nautilus_trader.quant.nodes.live_node import create_live_config_loader
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
 from nautilus_trader.quant.nodes.live_node import validate_paper_live_isolation
+from nautilus_trader.quant.nodes.live_node_types import PlanRolloverListenerConfig
+from nautilus_trader.quant.nodes.plan_rollover_listener import DailyPlanRolloverListener
 
 
 logger = logging.getLogger("nautilus.live_node")
@@ -267,10 +268,9 @@ def _run_live_node_cycle(
         )
     reconciler.bind_intraday_defense(intraday_defense)
     rollover_listener = DailyPlanRolloverListener(
-        dsn=dsn,
-        reconciler=reconciler,
+        reconciler,
+        config=PlanRolloverListenerConfig(dsn=dsn, market=market_name),
         repository=assembler.repository,
-        market=market_name,
         on_rollover_callback=lambda report: logger.info(
             "Completed daily TradingPlan rollover for %s: new=%s renewed=%s carry_over=%s invalidated=%s",
             report.trading_date.isoformat(),
