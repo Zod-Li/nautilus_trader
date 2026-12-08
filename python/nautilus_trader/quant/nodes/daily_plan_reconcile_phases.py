@@ -423,22 +423,17 @@ def handle_carry_over_exit_only(
     return PhaseTransitionOutcome(decision=decision, newly_mounted=False)
 
 
-def handle_new_active(
-    ctx: ReconcileExecutionContext,
-    inputs: PhaseSymbolInputs,
-) -> PhaseTransitionOutcome:
+def handle_new_active(ctx: ReconcileExecutionContext, inputs: PhaseSymbolInputs) -> PhaseTransitionOutcome:
     """Execute State-1 `NEW_ACTIVE` mount/reuse and historical warmup for a flat planned symbol."""
     new_item = inputs.planned_item
     if new_item is None:
         raise ValueError(f"handle_new_active requires planned_item for {inputs.symbol}")
-
     sym = inputs.symbol
     inst_entry = ctx.resolved_instruments.get(sym)
     if inst_entry is not None and inst_entry.status == "INSTRUMENT_UNRESOLVED":
         logger.warning("Isolating NEW_ENTRY %s during rollover: INSTRUMENT_UNRESOLVED (%s)", sym, inst_entry.reason)
         ctx.plan_items_by_symbol.pop(sym, None)
         return PhaseTransitionOutcome(decision=None, newly_mounted=False)
-
     can_reuse = _matches_strategy_identity(ctx, sym, inputs.strategy, new_item)
     newly_mounted, warmup_fed, strat = not can_reuse, 0, inputs.strategy
     if ctx.reload_stop_mode is not ReloadStopMode.DEFER_TO_OWNER_LOOP:
@@ -449,24 +444,17 @@ def handle_new_active(
         else:
             strat = _mount_new_entry_strategy(ctx, sym, new_item)
         warmup_fed = ctx.warmup_loader(sym, strat, ctx.warmup_bars_by_symbol)
-
     _upsert_runtime_plan_item(ctx, sym, new_item, new_item.filled_qty)
     decision = SymbolRolloverDecision(
         symbol=sym, state=RolloverLifecycleState.NEW_ACTIVE, previous_position_qty=Decimal(0),
         plan_item=new_item, effective_stop_price=new_item.risk_envelope.initial_stop_price,
         warmup_bars_fed=warmup_fed, safe_exit_triggered=False,
-        rationale=(
-            f"{sym} has 0 position and is newly active in "
-            f"{ctx.trading_date.isoformat()} plan -> NEW_ACTIVE (warmup_bars_fed={warmup_fed})"
-        ),
+        rationale=f"{sym} has 0 position and is newly active in {ctx.trading_date.isoformat()} plan -> NEW_ACTIVE (warmup_bars_fed={warmup_fed})",
     )
     return PhaseTransitionOutcome(decision=decision, newly_mounted=newly_mounted)
 
 
-def handle_flat_retire(
-    ctx: ReconcileExecutionContext,
-    inputs: PhaseSymbolInputs,
-) -> PhaseTransitionOutcome:
+def handle_flat_retire(ctx: ReconcileExecutionContext, inputs: PhaseSymbolInputs) -> PhaseTransitionOutcome:
     """Retire and freeze any residual flat strategy absent or vetoed in today's plan."""
     sym, strat = inputs.symbol, inputs.strategy
     if strat is not None:
@@ -488,16 +476,11 @@ def handle_flat_retire(
 def _is_side_flipped_open(position_qty: Decimal, planned_item: PlanItemContract | None) -> bool:
     if position_qty == Decimal(0) or planned_item is None:
         return False
-    planned_side = planned_item.risk_envelope.side
-    return (position_qty > Decimal(0) and planned_side == PlanSide.SHORT) or (
-        position_qty < Decimal(0) and planned_side == PlanSide.LONG
-    )
+    pside = planned_item.risk_envelope.side
+    return (position_qty > Decimal(0) and pside == PlanSide.SHORT) or (position_qty < Decimal(0) and pside == PlanSide.LONG)
 
 
-def reconcile_symbol_lifecycle(
-    ctx: ReconcileExecutionContext,
-    inputs: PhaseSymbolInputs,
-) -> PhaseTransitionOutcome:
+def reconcile_symbol_lifecycle(ctx: ReconcileExecutionContext, inputs: PhaseSymbolInputs) -> PhaseTransitionOutcome:
     """Route a single symbol cleanly through the orthogonal 4+1 rollover state machine."""
     has_open_pos = inputs.position_qty != Decimal(0)
     if has_open_pos and (inputs.is_vetoed or _is_side_flipped_open(inputs.position_qty, inputs.planned_item)):
@@ -511,17 +494,48 @@ def reconcile_symbol_lifecycle(
     return handle_flat_retire(ctx, inputs)
 
 
+_OPEN_CARRY_STATES = (RolloverLifecycleState.RENEWED_ACTIVE, RolloverLifecycleState.CARRY_OVER_EXIT_ONLY, RolloverLifecycleState.THESIS_INVALIDATED_EXIT)
+_RELOAD_TRIGGER_STATES = (RolloverLifecycleState.NEW_ACTIVE, RolloverLifecycleState.RENEWED_ACTIVE, RolloverLifecycleState.THESIS_INVALIDATED_EXIT)
+
+
+def partition_vetoes_and_plan_items(
+    resolved_items: Sequence[PlanItemContract], vetoed_symbols: Sequence[str],
+) -> tuple[set[str], dict[str, PlanItemContract]]:
+    """Partition resolved daily plan items into effective vetoes vs active symbol contracts."""
+    vetoed_set = {str(s).strip().upper() for s in vetoed_symbols if str(s).strip()}
+    new_items_by_symbol: dict[str, PlanItemContract] = {}
+    for item in resolved_items:
+        st = str(item.status or "").strip().upper()
+        is_vetoed = (
+            item.symbol in vetoed_set or st in ("VETOED", "INVALIDATED", "THESIS_INVALIDATED")
+            or bool(item.sizing_trace.get("vetoed", False)) or bool(item.sizing_trace.get("thesis_invalidated", False))
+        )
+        if is_vetoed:
+            vetoed_set.add(item.symbol)
+        else:
+            new_items_by_symbol[item.symbol] = item
+    return vetoed_set, new_items_by_symbol
+
+
+def prioritize_active_rollover_symbols(decisions: Sequence[SymbolRolloverDecision]) -> list[str]:
+    """Order open/carry-over rollover symbols before flat newly-active entries for SIP sync."""
+    return [d.symbol for d in decisions if d.state in _OPEN_CARRY_STATES] + [d.symbol for d in decisions if d.state not in _OPEN_CARRY_STATES]
+
+
+def resolve_reconcile_reload_needed(
+    prior_trading_date: date | None, trading_date: date,
+    decisions: Sequence[SymbolRolloverDecision], newly_mounted: set[str],
+) -> bool:
+    """Return True when a trading date rollover or dynamic mount requires a LiveNode reload."""
+    return (prior_trading_date is not None and trading_date != prior_trading_date) or any(
+        d.state in _RELOAD_TRIGGER_STATES and d.symbol in newly_mounted for d in decisions
+    )
+
+
 __all__ = [
-    "PhaseSymbolInputs",
-    "PhaseTransitionOutcome",
-    "ReconcileExecutionContext",
-    "apply_instrument_degradation_flags",
-    "build_fallback_carry_over_contract",
-    "handle_carry_over_exit_only",
-    "handle_flat_retire",
-    "handle_new_active",
-    "handle_renewed_active",
-    "handle_thesis_invalidated_exit",
-    "reconcile_symbol_lifecycle",
-    "resolve_monotonic_stop_and_tp",
+    "PhaseSymbolInputs", "PhaseTransitionOutcome", "ReconcileExecutionContext", "apply_instrument_degradation_flags",
+    "build_fallback_carry_over_contract", "handle_carry_over_exit_only", "handle_flat_retire", "handle_new_active",
+    "handle_renewed_active", "handle_thesis_invalidated_exit", "partition_vetoes_and_plan_items",
+    "prioritize_active_rollover_symbols", "reconcile_symbol_lifecycle", "resolve_monotonic_stop_and_tp",
+    "resolve_reconcile_reload_needed",
 ]

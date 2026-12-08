@@ -382,10 +382,35 @@ def metadata_record_from_equity(eq: Equity) -> AccountEquityMetadataRecord:
     return AccountEquityMetadataRecord(symbol=sym, min_order_size=min_qty, price_increment=inc, price_precision=prec, lot_size=lot)
 
 
+def sync_sip_feeder_with_alert(
+    client: Any, active_symbols: Sequence[str], remove_symbols: Sequence[str],
+    readiness_context: InstrumentReadinessContext | None = None,
+) -> dict[str, object]:
+    """Synchronize sip-feeder subscriptions and record freeze/alert fail-closed diagnostics on error."""
+    ctx = readiness_context or InstrumentReadinessContext()
+    try:
+        raw_res = client.sync_plan_subscriptions(active_symbols=active_symbols, remove_symbols=remove_symbols)
+        return raw_res.to_dict() if isinstance(raw_res, SipFeederSyncResult) else dict(raw_res)
+    except Exception as exc:
+        logger.error("Failed to synchronize sip-feeder subscriptions during rollover (active=%s, remove=%s): %s", active_symbols, remove_symbols, exc)
+        msg = f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED: {exc}"
+        latch_backend_freeze_safe(ctx.pg_backend, FreezeLatchRequest(reason=msg, updated_by="nautilus:sip_feeder_sync"), error_policy=FreezeErrorPolicy.LOG_AND_CONTINUE)
+        td_key = ctx.trading_date.isoformat() if ctx.trading_date else "na"
+        record_live_node_critical_alert(
+            ctx.dsn,
+            LiveNodeAlertRecord(
+                event_type="SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED", title="sip-feeder Rollover Subscription Synchronization Failed",
+                body=msg, payload={"active_symbols": list(active_symbols), "remove_symbols": list(remove_symbols), "error": str(exc)},
+                dedup_key=f"SIP_FEEDER_SUBSCRIPTION_SYNC_FAILED:rollover:{td_key}",
+            ),
+        )
+        added = tuple(SipFeederSubscriptionClient.normalize_symbols(active_symbols))
+        return SipFeederSyncResult(status="ERROR", added=added, removed=tuple(remove_symbols), error=str(exc)).to_dict()
+
+
 __all__ = [
-    "SipFeederSubscriptionClient", "compute_warmup_query_start_ns", "emit_critical_instrument_alert",
-    "equity_from_metadata_record", "is_carry_over_item", "latch_backend_freeze_safe",
-    "load_warmup_bars_for_spec", "load_warmup_bars_for_strategy_with_sources",
-    "metadata_record_from_equity", "record_live_node_critical_alert", "trip_critical_freeze",
+    "SipFeederSubscriptionClient", "compute_warmup_query_start_ns", "emit_critical_instrument_alert", "equity_from_metadata_record",
+    "is_carry_over_item", "latch_backend_freeze_safe", "load_warmup_bars_for_spec", "load_warmup_bars_for_strategy_with_sources",
+    "metadata_record_from_equity", "record_live_node_critical_alert", "sync_sip_feeder_with_alert", "trip_critical_freeze",
     "verify_plan_instruments_ready", "verify_rust_live_node_contract",
 ]
