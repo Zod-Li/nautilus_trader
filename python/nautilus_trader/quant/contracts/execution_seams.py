@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from datetime import date
     from uuid import UUID
 
+    from nautilus_trader.quant.contracts.models import PlanItemContract
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateDecision
     from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 
@@ -250,6 +251,41 @@ class FreezeControlPort(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class SymbolReservationReconcileRequest:
+    """Strongly-typed startup reservation reconciliation request submitted to `PlanGateBackend`."""
+
+    symbol: str
+    reconciled_reserved_qty: Decimal
+    persistence: PersistenceMode = PersistenceMode.PERSIST
+    persist_filled_qty: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        clean_sym = _require_non_empty_text(
+            str(self.symbol or "").split(".", 1)[0].strip().upper(),
+            "SymbolReservationReconcileRequest.symbol",
+        )
+        object.__setattr__(self, "symbol", clean_sym)
+        object.__setattr__(
+            self,
+            "reconciled_reserved_qty",
+            _require_decimal(
+                self.reconciled_reserved_qty,
+                "SymbolReservationReconcileRequest.reconciled_reserved_qty",
+            ),
+        )
+        object.__setattr__(self, "persistence", PersistenceMode(self.persistence))
+        if self.persist_filled_qty is not None:
+            object.__setattr__(
+                self,
+                "persist_filled_qty",
+                _require_decimal(
+                    self.persist_filled_qty,
+                    "SymbolReservationReconcileRequest.persist_filled_qty",
+                ),
+            )
+
+
 @runtime_checkable
 class PlanGateBackend(FreezeControlPort, Protocol):
     """Authoritative `PostgresPlanGateBackend` seam (zero `set_entry_freeze` boolean trap)."""
@@ -280,6 +316,26 @@ class PlanGateBackend(FreezeControlPort, Protocol):
 
     def unregister_plan_sync_callback(self, callback: PlanSyncCallback) -> None:
         """Unregister a previously attached `PlanSyncCallback`."""
+        ...
+
+    def plan_items_snapshot(self) -> Mapping[str, PlanItemContract]:
+        """Return a thread-safe snapshot of managed `PlanItemContract` entries by symbol."""
+        ...
+
+    def reconcile_symbol_reservation(self, request: SymbolReservationReconcileRequest) -> Decimal:
+        """Synchronize startup reservation watermark for one symbol in Rust memory and optional PG."""
+        ...
+
+    def mark_item_expired(self, symbol: str) -> PlanItemContract | None:
+        """Mark `symbol` as `EXPIRED` in Rust $O(1)$ memory to block late entries."""
+        ...
+
+    def flush_rust_mutations(self, limit: int = 256) -> int:
+        """Drain pending `RustPlanGateEngine` mutations and enqueue async PG persistence."""
+        ...
+
+    def has_admitted_reservation(self, client_order_id: str) -> bool:
+        """Return True when `client_order_id` currently holds an admitted reservation in Rust."""
         ...
 
 
@@ -631,6 +687,7 @@ __all__ = [
     "StopReplacementNotice",
     "StopTcaRecordRequest",
     "StrategyGovernancePort",
+    "SymbolReservationReconcileRequest",
     "TelemetryActorGovernanceAdapter",
     "TrialCountQuery",
     "UnboundGovernanceAdapter",

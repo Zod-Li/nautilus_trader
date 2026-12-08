@@ -70,8 +70,10 @@ from quant_kernel.contracts import resolve_fee_policy
 
 from nautilus_trader.quant.contracts.execution_seams import DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
+from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
+from nautilus_trader.quant.contracts.execution_seams import SymbolReservationReconcileRequest
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
@@ -1851,7 +1853,7 @@ class PostgresTelemetryActor(DataActor):
         """
         if self._plan_gate_backend is None:
             return
-        items_map = getattr(self._plan_gate_backend, "_items_by_symbol", None)
+        items_map = self._plan_gate_backend.plan_items_snapshot()
         if not items_map:
             return
 
@@ -1998,13 +2000,9 @@ class PostgresTelemetryActor(DataActor):
                 )
                 return
 
-        rust_engine = getattr(self._plan_gate_backend, "rust_engine", None)
-        reconcile_sym_fn = getattr(
-            self._plan_gate_backend, "reconcile_symbol_reservation", None
+        persistence_mode = (
+            PersistenceMode.PERSIST if self._persist_to_db else PersistenceMode.MEMORY_ONLY
         )
-        if not callable(reconcile_sym_fn):
-            return
-
         for raw_sym, item in list(items_map.items()):
             sym = _normalize_symbol(raw_sym)
             if not sym:
@@ -2111,10 +2109,7 @@ class PostgresTelemetryActor(DataActor):
                 if leaves > Decimal(0):
                     open_leaves += leaves
                     cid = str(getattr(order, "client_order_id", "") or "")
-                    if cid and (
-                        rust_engine is None
-                        or not rust_engine.has_admitted_reservation(cid)
-                    ):
+                    if cid and not self._plan_gate_backend.has_admitted_reservation(cid):
                         self._startup_entry_reservations[cid] = (sym, ord_qty)
 
             net_new_pos = max(Decimal(0), abs_pos_broker - abs_carry_over)
@@ -2141,15 +2136,19 @@ class PostgresTelemetryActor(DataActor):
                 )
                 reconciled_reserved = actual_filled_and_leaves
 
-            if reconciled_reserved != actual_filled_and_leaves:
-                reconcile_sym_fn(
-                    sym,
-                    reconciled_reserved,
-                    persist_db=self._persist_to_db,
-                    persist_filled_qty=actual_filled_and_leaves,
+            persist_filled = (
+                actual_filled_and_leaves
+                if reconciled_reserved != actual_filled_and_leaves
+                else None
+            )
+            self._plan_gate_backend.reconcile_symbol_reservation(
+                SymbolReservationReconcileRequest(
+                    symbol=sym,
+                    reconciled_reserved_qty=reconciled_reserved,
+                    persistence=persistence_mode,
+                    persist_filled_qty=persist_filled,
                 )
-            else:
-                reconcile_sym_fn(sym, reconciled_reserved, persist_db=self._persist_to_db)
+            )
 
     def sync_plan_expiry_timers(self) -> None:
         """Schedules `valid_until` expiry alerts for active plan items via `self.clock.set_time_alert_ns`."""
@@ -2158,7 +2157,7 @@ class PostgresTelemetryActor(DataActor):
         clk = self._safe_clock()
         if clk is None:
             return
-        items_map = getattr(self._plan_gate_backend, "_items_by_symbol", None) or {}
+        items_map = self._plan_gate_backend.plan_items_snapshot() or {}
         try:
             now_ns = int(clk.timestamp_ns())
         except Exception:
@@ -3904,8 +3903,7 @@ class PostgresTelemetryActor(DataActor):
         )
 
         if self._plan_gate_backend is not None:
-            rust_engine = getattr(self._plan_gate_backend, "rust_engine", None)
-            if rust_engine is not None and rust_engine.has_admitted_reservation(cid):
+            if self._plan_gate_backend.has_admitted_reservation(cid):
                 self._plan_gate_backend.reconcile_terminal_order(
                     client_order_id=cid,
                     symbol=sym,

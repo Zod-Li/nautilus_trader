@@ -50,10 +50,12 @@ from nautilus_trader.quant.contracts.execution_seams import FreezeLatchState
 from nautilus_trader.quant.contracts.execution_seams import FreezeState
 from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import PdtAccountStateUpdate
+from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
 from nautilus_trader.quant.contracts.execution_seams import PlanSyncCallback
 from nautilus_trader.quant.contracts.execution_seams import PlanSyncReservationPolicy
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
+from nautilus_trader.quant.contracts.execution_seams import SymbolReservationReconcileRequest
 from nautilus_trader.quant.contracts.models import ManualPaperModeViolationError
 from nautilus_trader.quant.contracts.models import PlanContractValidationError
 from nautilus_trader.quant.contracts.models import PlanItemContract
@@ -1365,19 +1367,24 @@ class InProcessPlanGate:
         self.flush_rust_mutations()
         return updated
 
-    def reconcile_symbol_reservation(
-        self,
-        symbol: str,
-        reconciled_reserved_qty: Decimal | float | str,
-        *,
-        persist_db: bool = True,
-        persist_filled_qty: Decimal | float | str | None = None,
-    ) -> Decimal:
+    def plan_items_snapshot(self) -> Mapping[str, PlanItemContract]:
+        """Returns a thread-safe shallow copy of active `PlanItemContract` entries keyed by symbol."""
+        with self._sync_lock:
+            return dict(self._items_by_symbol)
+
+    def has_admitted_reservation(self, client_order_id: str) -> bool:
+        """Returns True when `client_order_id` currently holds an admitted reservation in Rust."""
+        clean_cid = str(client_order_id or "").strip()
+        if not clean_cid:
+            return False
+        return bool(self._rust_engine.has_admitted_reservation(clean_cid))
+
+    def reconcile_symbol_reservation(self, request: SymbolReservationReconcileRequest) -> Decimal:
         """Sets the authoritative startup reservation watermark in `RustPlanGateEngine` (and optionally PG)."""
-        norm_sym = str(symbol or "").split(".", 1)[0].strip().upper()
-        qty_dec = max(Decimal(0), _to_decimal(reconciled_reserved_qty, "reconciled_reserved_qty"))
-        persist_dec = qty_dec if persist_filled_qty is None else max(Decimal(0), _to_decimal(persist_filled_qty, "persist_filled_qty"))
-        if not norm_sym or norm_sym not in self._items_by_symbol:
+        norm_sym = request.symbol
+        qty_dec = max(Decimal(0), request.reconciled_reserved_qty)
+        persist_dec = qty_dec if request.persist_filled_qty is None else max(Decimal(0), request.persist_filled_qty)
+        if norm_sym not in self._items_by_symbol:
             return Decimal(0)
         with self._sync_lock:
             item = self._items_by_symbol[norm_sym]
@@ -1390,7 +1397,7 @@ class InProcessPlanGate:
                 self._released_cap_by_symbol[norm_sym] = qty_dec
             else:
                 self._released_cap_by_symbol.pop(norm_sym, None)
-        if persist_db:
+        if request.persistence is PersistenceMode.PERSIST:
             if (rec_mut := _build_reconcile_reservation_mutation(item, norm_sym, persist_dec)) is not None:
                 self._on_mutations_emitted([rec_mut])
         return qty_dec
