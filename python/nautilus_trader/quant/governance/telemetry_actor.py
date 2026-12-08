@@ -87,8 +87,11 @@ from nautilus_trader.quant.governance.startup_reconciler import is_entry_order_o
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
-from nautilus_trader.quant.governance.tca_repository import OrderExecutionTcaRepository
 from nautilus_trader.quant.governance.tca_repository import OrderTcaUpsertRequest
+from nautilus_trader.quant.governance.telemetry_pg_store import OrderEventUpsertRequest
+from nautilus_trader.quant.governance.telemetry_pg_store import PositionUpsertRequest
+from nautilus_trader.quant.governance.telemetry_pg_store import TelemetryPgStore
+from nautilus_trader.quant.governance.telemetry_pg_store import TelemetryStoreConfig
 
 
 logger = logging.getLogger(__name__)
@@ -358,6 +361,24 @@ def _build_default_oco_monitor(
     )
 
 
+def _build_default_pg_store(
+    config: PostgresTelemetryActorConfig,
+    dsn: str,
+    worker: Any | None,
+) -> TelemetryPgStore:
+    persist = bool(getattr(config, "persist_to_db", True))
+    return TelemetryPgStore(
+        TelemetryStoreConfig(
+            broker=config.broker,
+            environment=config.environment,
+            market=config.market,
+            dsn=dsn,
+            persistence=PersistenceMode.PERSIST if persist else PersistenceMode.MEMORY_ONLY,
+        ),
+        worker=worker,
+    )
+
+
 class PostgresTelemetryActor(DataActor):
     """
     Nautilus v2 `DataActor` that synchronizes orders, fills, positions, plan events,
@@ -462,6 +483,7 @@ class PostgresTelemetryActor(DataActor):
         self._cache_identity_key: str = f"__nautilus_telemetry_actor__{id(self)}"
         self._cache_identity_bytes: bytes = str(id(self)).encode("utf-8")
         self._async_writer = self._oco_monitor.async_writer
+        self._pg_store = _build_default_pg_store(effective_config, self._dsn, self._async_writer)
         self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
@@ -589,6 +611,7 @@ class PostgresTelemetryActor(DataActor):
             self._async_writer.submit(lambda _cur: self._plan_item_cache.clear())
         else:
             self._plan_item_cache.clear()
+        self._pg_store.clear_plan_item_cache()
 
     def set_trading_date(self, trading_date: date | None) -> None:
         """Hot-reloads the active `trading_date` on `PostgresTelemetryActor` during daily rollover."""
@@ -1479,6 +1502,7 @@ class PostgresTelemetryActor(DataActor):
                 self._async_writer = None
         else:
             self._async_writer = None
+        self._pg_store.set_worker(None)
         self._cancel_symbol_entries_callback = None
         self._plan_gate_backend = None
         self._plan_repo = None
@@ -1518,6 +1542,7 @@ class PostgresTelemetryActor(DataActor):
             except Exception as exc:
                 logger.warning("Closing OCO monitor on close failed: %s", exc)
         self._async_writer = None
+        self._pg_store.set_worker(None)
         self._cancel_symbol_entries_callback = None
         self._plan_gate_backend = None
         self._plan_repo = None
@@ -2441,39 +2466,26 @@ class PostgresTelemetryActor(DataActor):
         if event is None:
             return
         try:
-            snap = self._extract_account_snapshot(event)
-            event_id = str(snap.get("event_id") or "")
+            snap = TelemetryPgStore.extract_account_snapshot(event)
+            event_id = snap.event_id
             if event_id and event_id in self._processed_event_ids:
                 return
             self._sync_live_guard_pdt(event)
-
-            def _task(cur: Any) -> None:
-                self._upsert_trading_account_in_tx(cur, snap)
-
-            if self._persist_to_db and self._async_writer is not None:
-                self._async_writer.submit(_task)
+            self._pg_store.submit_account_upsert(snap)
             self._emit_execution_event(
                 event_type="account_updated",
                 symbol="",
                 event_id=event_id,
                 payload={
                     "event_id": event_id,
-                    "account_id": str(snap.get("account_id") or ""),
-                    "currency": str(snap.get("currency") or "USD"),
+                    "account_id": snap.account_id,
+                    "currency": snap.currency,
                     "cash_balance": (
-                        float(snap["cash_balance"])
-                        if snap.get("cash_balance") is not None
-                        else None
+                        float(snap.cash_balance) if snap.cash_balance is not None else None
                     ),
-                    "equity": (
-                        float(snap["equity"])
-                        if snap.get("equity") is not None
-                        else None
-                    ),
+                    "equity": float(snap.equity) if snap.equity is not None else None,
                     "buying_power": (
-                        float(snap["buying_power"])
-                        if snap.get("buying_power") is not None
-                        else None
+                        float(snap.buying_power) if snap.buying_power is not None else None
                     ),
                 },
             )
@@ -2484,110 +2496,6 @@ class PostgresTelemetryActor(DataActor):
             raise
 
     on_account_event = on_account_state
-
-    def _extract_account_snapshot(self, event: Any) -> Dict[str, Any]:
-        if isinstance(event, Mapping):
-            raw_map = dict(event)
-        else:
-            raw_map = {}
-
-        def _get_val(*keys: str) -> Any:
-            for k in keys:
-                if k in raw_map and raw_map[k] is not None:
-                    return raw_map[k]
-                attr = getattr(event, k, None)
-                if attr is not None:
-                    return attr
-            return None
-
-        acct_id_raw = _get_val("account_id", "id")
-        account_id = str(acct_id_raw).strip() if acct_id_raw is not None else ""
-        event_id_raw = _get_val("event_id")
-        event_id = str(event_id_raw).strip() if event_id_raw is not None else ""
-
-        currency = str(_get_val("currency", "base_currency") or "USD").strip().upper()
-        balances = _get_val("balances")
-        if callable(balances):
-            balances = balances()
-        if isinstance(balances, Mapping):
-            balances = list(balances.values())
-
-        bal_total: Decimal | None = None
-        bal_free: Decimal | None = None
-        if isinstance(balances, (list, tuple)) and balances:
-            b0 = balances[0]
-            if isinstance(b0, Mapping):
-                if b0.get("total") is not None:
-                    bal_total = _to_decimal(b0.get("total"), "0")
-                if b0.get("free") is not None:
-                    bal_free = _to_decimal(b0.get("free"), "0")
-                if b0.get("currency"):
-                    currency = str(b0["currency"]).strip().upper()
-            else:
-                tot_attr = getattr(b0, "total", None)
-                free_attr = getattr(b0, "free", None)
-                cur_attr = getattr(b0, "currency", None)
-                if callable(tot_attr):
-                    tot_attr = tot_attr()
-                if callable(free_attr):
-                    free_attr = free_attr()
-                if tot_attr is not None:
-                    bal_total = _to_decimal(tot_attr, "0")
-                if free_attr is not None:
-                    bal_free = _to_decimal(free_attr, "0")
-                if cur_attr is not None:
-                    currency = str(cur_attr).strip().upper()
-
-        cash_raw = _get_val("cash_balance", "cash", "free_balance", "balance")
-        cash_dec: Decimal | None = (
-            _to_decimal(cash_raw, "0")
-            if cash_raw is not None
-            else (bal_total if bal_total is not None else bal_free)
-        )
-        equity_raw = _get_val("equity", "total_equity", "net_liquidation")
-        equity_dec: Decimal | None = (
-            _to_decimal(equity_raw, "0") if equity_raw is not None else None
-        )
-        bp_raw = _get_val("buying_power")
-        bp_dec: Decimal | None = (
-            _to_decimal(bp_raw, "0")
-            if bp_raw is not None
-            else (bal_free if bal_free is not None else None)
-        )
-        mv_raw = _get_val("total_market_value", "market_value")
-        mv_dec: Decimal | None = (
-            _to_decimal(mv_raw, "0") if mv_raw is not None else None
-        )
-        cb_raw = _get_val("total_cost_basis", "cost_basis")
-        cb_dec: Decimal | None = (
-            _to_decimal(cb_raw, "0") if cb_raw is not None else None
-        )
-        upnl_raw = _get_val("unrealized_pnl", "unrealized_pl")
-        upnl_dec: Decimal | None = (
-            _to_decimal(upnl_raw, "0") if upnl_raw is not None else None
-        )
-        rpnl_raw = _get_val("realized_pnl", "realized_pl")
-        rpnl_dec: Decimal | None = (
-            _to_decimal(rpnl_raw, "0") if rpnl_raw is not None else None
-        )
-        init_cap_raw = _get_val("initial_capital")
-        init_cap_dec: Decimal | None = (
-            _to_decimal(init_cap_raw, "100000") if init_cap_raw is not None else None
-        )
-
-        return {
-            "event_id": event_id,
-            "account_id": account_id,
-            "currency": currency or "USD",
-            "initial_capital": init_cap_dec,
-            "cash_balance": cash_dec,
-            "equity": equity_dec,
-            "buying_power": bp_dec,
-            "total_market_value": mv_dec,
-            "total_cost_basis": cb_dec,
-            "unrealized_pnl": upnl_dec,
-            "realized_pnl": rpnl_dec,
-        }
 
     def _upsert_trading_account_in_tx(
         self,
@@ -3205,17 +3113,18 @@ class PostgresTelemetryActor(DataActor):
 
         session_trading_date = self._trading_date
         meta_snapshot = dict(meta)
-        tca_record_snapshot = self.tca_registry.get(cid) if cid else None
+        meta_obj = _snapshot_from_meta_dict(meta_snapshot)
+        fill_reason = f"Order fill {last_qty} @ {last_px} (cum={cum_qty})"
         tca_request = OrderTcaUpsertRequest(
             order_id=order_id,
             client_order_id=cid,
-            meta=_snapshot_from_meta_dict(meta_snapshot),
+            meta=meta_obj,
             side=meta_snapshot["side"],
             liquidity_side=liquidity_side,
             fill_ts_ns=ts_event_ns,
             fallback_cum_qty=cum_qty,
             fallback_cum_notional=cum_notional,
-            tca_record=tca_record_snapshot,
+            tca_record=self.tca_registry.get(cid) if cid else None,
             environment=self._environment,
             broker=self._broker,
             market=self._market,
@@ -3223,96 +3132,23 @@ class PostgresTelemetryActor(DataActor):
             primary_fee_policy=self._fee_policy,
             shadow_fee_policy=self._shadow_fee_policy,
         )
-
-        def _task(cur: Any) -> None:
-            cur.execute(
-                """
-                INSERT INTO order_fills (
-                    trade_id, event_id, order_id, client_order_id, venue_order_id,
-                    strategy_id, broker, environment, symbol, side,
-                    last_qty, last_px, commission, liquidity_side, ts_event_ns, payload
-                ) VALUES (
-                    %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s::jsonb
-                )
-                ON CONFLICT (client_order_id, trade_id) DO UPDATE SET
-                    venue_order_id = EXCLUDED.venue_order_id,
-                    last_qty = EXCLUDED.last_qty,
-                    last_px = EXCLUDED.last_px,
-                    commission = EXCLUDED.commission,
-                    ts_event_ns = EXCLUDED.ts_event_ns
-                """,
-                (
-                    trade_id,
-                    event_id,
-                    order_id,
-                    cid,
-                    vid,
-                    meta_snapshot["strategy_id"],
-                    self._broker,
-                    self._environment,
-                    meta_snapshot["symbol"],
-                    meta_snapshot["side"],
-                    last_qty,
-                    last_px,
-                    commission,
-                    liquidity_side,
-                    ts_event_ns,
-                    json.dumps(
-                        {
-                            "event_id": event_id,
-                            "trade_id": trade_id,
-                            "client_order_id": cid,
-                            "venue_order_id": vid,
-                            "symbol": meta_snapshot["symbol"],
-                            "side": meta_snapshot["side"],
-                            "last_qty": str(last_qty),
-                            "last_px": str(last_px),
-                            "commission": str(commission),
-                        }
-                    ),
-                ),
-            )
-            self._upsert_order_row_in_tx(
-                cur=cur,
-                meta=meta_snapshot,
-                status=order_status,
-                filled_qty=cum_qty,
-                filled_avg_price=avg_px,
-                raw_response={
-                    "last_event": "OrderFilled",
-                    "event_id": event_id,
-                    "trade_id": trade_id,
-                    "venue_order_id": vid,
-                },
-                session_trading_date=session_trading_date,
-            )
-            OrderExecutionTcaRepository.upsert_in_tx(cur, tca_request)
-            self._insert_plan_event_in_tx(
-                cur=cur,
-                symbol=meta_snapshot["symbol"],
-                event_type="ORDER_FILLED",
-                actor=f"nautilus:telemetry:{meta_snapshot['strategy_id'] or 'actor'}",
-                reason=f"Order fill {last_qty} @ {last_px} (cum={cum_qty})",
-                event_id=event_id,
-                payload={
-                    "event_id": event_id,
-                    "trade_id": trade_id,
-                    "client_order_id": cid,
-                    "venue_order_id": vid,
-                    "symbol": meta_snapshot["symbol"],
-                    "last_qty": str(last_qty),
-                    "last_px": str(last_px),
-                    "cum_qty": str(cum_qty),
-                    "status": order_status,
-                },
-                session_trading_date=session_trading_date,
-            )
-            self._upsert_trading_account_in_tx(cur)
-
-        if self._persist_to_db and self._async_writer is not None:
-            self._async_writer.submit(_task)
+        fill_request = OrderEventUpsertRequest(
+            meta=meta_obj,
+            status=order_status,
+            event_id=event_id,
+            event_type="ORDER_FILLED",
+            reason=fill_reason,
+            filled_qty=cum_qty,
+            filled_avg_price=avg_px,
+            last_event_name="OrderFilled",
+            venue_order_id=vid,
+            session_trading_date=session_trading_date,
+            trade_id=trade_id,
+            commission=commission,
+            liquidity_side=liquidity_side,
+            ts_event_ns=ts_event_ns,
+        )
+        self._pg_store.submit_fill_and_tca(fill_request, tca_request, last_qty, last_px)
         self._emit_execution_event(
             event_type="order_filled",
             symbol=meta_snapshot["symbol"],
@@ -3363,71 +3199,22 @@ class PostgresTelemetryActor(DataActor):
         plan_event_type: str,
         event_id: str,
     ) -> None:
-        session_trading_date = self._trading_date
-
-        def _task(cur: Any) -> None:
-            cost_basis = float(qty * avg_px_open)
-            cur.execute(
-                """
-                INSERT INTO trading_positions (
-                    broker, environment, symbol, strategy_id, side,
-                    qty, avg_entry_price, cost_basis, current_price,
-                    market_value, realized_pl, last_bar_ts, updated_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s,
-                    %s, %s, %s, NOW()
-                )
-                ON CONFLICT (broker, symbol) DO UPDATE SET
-                    environment = EXCLUDED.environment,
-                    strategy_id = EXCLUDED.strategy_id,
-                    side = EXCLUDED.side,
-                    qty = EXCLUDED.qty,
-                    avg_entry_price = EXCLUDED.avg_entry_price,
-                    cost_basis = EXCLUDED.cost_basis,
-                    current_price = EXCLUDED.current_price,
-                    market_value = EXCLUDED.market_value,
-                    realized_pl = EXCLUDED.realized_pl,
-                    last_bar_ts = EXCLUDED.last_bar_ts,
-                    updated_at = NOW()
-                """,
-                (
-                    self._broker,
-                    self._environment,
-                    symbol,
-                    strategy_id,
-                    side,
-                    float(qty),
-                    float(avg_px_open),
-                    cost_basis,
-                    float(avg_px_open),
-                    cost_basis,
-                    float(realized_pnl),
-                    ts_bar,
-                ),
-            )
-            self._insert_plan_event_in_tx(
-                cur=cur,
+        self._pg_store.submit_position_upsert(
+            PositionUpsertRequest(
                 symbol=symbol,
-                event_type=plan_event_type,
-                actor=f"nautilus:telemetry:{strategy_id or 'actor'}",
-                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
+                qty=qty,
+                avg_entry_price=avg_px_open,
+                side=side,
                 event_id=event_id,
-                payload={
-                    "event_id": event_id,
-                    "position_id": pos_id,
-                    "symbol": symbol,
-                    "side": side,
-                    "qty": str(qty),
-                    "avg_px_open": str(avg_px_open),
-                    "realized_pnl": str(realized_pnl),
-                },
-                session_trading_date=session_trading_date,
+                event_type=plan_event_type,
+                session_trading_date=self._trading_date,
+                reason=f"{plan_event_type} for {symbol} qty={qty} avg_px={avg_px_open}",
+                strategy_id=strategy_id,
+                position_id=pos_id,
+                realized_pnl=realized_pnl,
+                last_bar_ts=ts_bar,
             )
-            self._upsert_trading_account_in_tx(cur)
-
-        if self._persist_to_db and self._async_writer is not None:
-            self._async_writer.submit(_task)
+        )
         self._emit_execution_event(
             event_type=plan_event_type,
             symbol=symbol,
