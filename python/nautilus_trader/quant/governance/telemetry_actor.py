@@ -11,7 +11,6 @@ coverage via `ProtectiveOcoMonitor`.
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import weakref
@@ -77,7 +76,6 @@ from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOc
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoStoreConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOrderCoverage
 from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
-from nautilus_trader.quant.governance.protective_oco_monitor import pg_table_exists
 from nautilus_trader.quant.governance.startup_reconciler import StartupReconcileConfig
 from nautilus_trader.quant.governance.startup_reconciler import StartupReservationReconciler
 from nautilus_trader.quant.governance.startup_reconciler import is_entry_order_obj
@@ -449,14 +447,12 @@ class PostgresTelemetryActor(DataActor):
         self._live_guard_coordinator: Any | None = None
         self._cancel_symbol_entries_callback: Callable[[str], Any] | None = cancel_symbol_entries_callback
         self._processed_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
-        self._persisted_plan_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._released_entry_cids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._opened_position_ids: Set[str] = _BoundedFifoSet(8192)
         self._startup_entry_reservations: Dict[str, Tuple[str, Decimal]] = {}
         self._scheduled_expiry_item_ids: Set[str] = set()
         self._expiry_targets_by_timer: Dict[str, Tuple[str, UUID, int]] = {}
         self._pending_expiry_by_symbol: Dict[str, Tuple[UUID, int]] = {}
-        self._plan_item_cache: Dict[Tuple[date | None, str, str], Tuple[Any, Any]] = _BoundedFifoDict(2048)
         self._order_meta: _BoundedFifoDict = _BoundedFifoDict(
             8192,
             can_evict=lambda _k, meta: not isinstance(meta, dict)
@@ -604,18 +600,11 @@ class PostgresTelemetryActor(DataActor):
     def trading_date(self) -> date | None:
         return self._trading_date
 
-    def _clear_plan_item_cache_worker_only(self) -> None:
-        if self._persist_to_db and self._async_writer is not None:
-            self._async_writer.submit(lambda _cur: self._plan_item_cache.clear())
-        else:
-            self._plan_item_cache.clear()
-        self._pg_store.clear_plan_item_cache()
-
     def set_trading_date(self, trading_date: date | None) -> None:
         """Hot-reloads the active `trading_date` on `PostgresTelemetryActor` during daily rollover."""
         self._trading_date = trading_date
         self._telemetry_config.trading_date = trading_date
-        self._clear_plan_item_cache_worker_only()
+        self._pg_store.clear_plan_item_cache()
         self._startup_entry_reservations.clear()
         self._scheduled_expiry_item_ids.clear()
         self._expiry_targets_by_timer.clear()
@@ -1343,7 +1332,7 @@ class PostgresTelemetryActor(DataActor):
         self._active_stop_price_by_leg.clear()
         self._order_meta.clear()
         self._fills_by_cid.clear()
-        self._clear_plan_item_cache_worker_only()
+        self._pg_store.clear_plan_item_cache()
         self._startup_entry_reservations.clear()
         self._safe_exit_symbols.clear()
         self._opened_position_ids.clear()
@@ -2402,176 +2391,6 @@ class PostgresTelemetryActor(DataActor):
 
     on_account_event = on_account_state
 
-    def _upsert_trading_account_in_tx(
-        self,
-        cur: Any,
-        account_snapshot: Mapping[str, Any] | None = None,
-    ) -> None:
-        if not pg_table_exists(cur, "trading_accounts"):
-            return
-        snap = dict(account_snapshot or {})
-        cur.execute(
-            """
-            SELECT account_id, currency, initial_capital, cash_balance,
-                   realized_pnl, unrealized_pnl, total_market_value,
-                   total_cost_basis, equity, buying_power
-            FROM trading_accounts
-            WHERE broker = %s AND environment = %s
-            LIMIT 1
-            """,
-            (self._broker, self._environment),
-        )
-        existing = cur.fetchone() or {}
-
-        pos_mv = 0.0
-        pos_cb = 0.0
-        pos_upnl = 0.0
-        pos_rpnl = 0.0
-        if pg_table_exists(cur, "trading_positions"):
-            cur.execute(
-                """
-                SELECT
-                    COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN COALESCE(market_value, qty * COALESCE(current_price, avg_entry_price, 0.0)) ELSE 0.0 END), 0.0) AS pos_mv,
-                    COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN COALESCE(cost_basis, ABS(qty) * COALESCE(avg_entry_price, 0.0)) ELSE 0.0 END), 0.0) AS pos_cb,
-                    COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN COALESCE(unrealized_pl, 0.0) ELSE 0.0 END), 0.0) AS pos_upnl,
-                    COALESCE(SUM(COALESCE(realized_pl, 0.0)), 0.0) AS pos_rpnl
-                FROM trading_positions
-                WHERE LOWER(broker) = LOWER(%s)
-                  AND UPPER(environment) = UPPER(%s)
-                """,
-                (self._broker, self._environment),
-            )
-            pos_agg = cur.fetchone() or {}
-            pos_mv = float(pos_agg.get("pos_mv") or 0.0)
-            pos_cb = float(pos_agg.get("pos_cb") or 0.0)
-            pos_upnl = float(pos_agg.get("pos_upnl") or 0.0)
-            pos_rpnl = float(pos_agg.get("pos_rpnl") or 0.0)
-
-        account_id = str(
-            snap.get("account_id")
-            or existing.get("account_id")
-            or f"{self._broker.upper()}-{self._environment}"
-        )
-        currency = str(
-            snap.get("currency") or existing.get("currency") or "USD"
-        ).strip().upper()
-        initial_capital = (
-            float(snap["initial_capital"])
-            if snap.get("initial_capital") is not None
-            else float(existing.get("initial_capital") or 100000.0)
-        )
-        total_market_value = (
-            float(snap["total_market_value"])
-            if snap.get("total_market_value") is not None
-            else pos_mv
-        )
-        total_cost_basis = (
-            float(snap["total_cost_basis"])
-            if snap.get("total_cost_basis") is not None
-            else pos_cb
-        )
-        unrealized_pnl = (
-            float(snap["unrealized_pnl"])
-            if snap.get("unrealized_pnl") is not None
-            else pos_upnl
-        )
-        realized_pnl = (
-            float(snap["realized_pnl"])
-            if snap.get("realized_pnl") is not None
-            else (
-                pos_rpnl
-                if pos_rpnl != 0.0
-                else float(existing.get("realized_pnl") or 0.0)
-            )
-        )
-        if snap.get("cash_balance") is not None:
-            cash_balance = float(snap["cash_balance"])
-        elif pos_cb > 0.0 or pos_mv > 0.0 or pos_rpnl != 0.0:
-            cash_balance = initial_capital - total_cost_basis + realized_pnl
-        else:
-            net_outflow = 0.0
-            net_mv = 0.0
-            if pg_table_exists(cur, "order_fills"):
-                cur.execute(
-                    """
-                    SELECT
-                        COALESCE(SUM(CASE WHEN UPPER(side) = 'BUY' THEN last_qty * last_px + COALESCE(commission, 0.0)
-                                          WHEN UPPER(side) = 'SELL' THEN -(last_qty * last_px - COALESCE(commission, 0.0))
-                                          ELSE 0.0 END), 0.0) AS net_fill_outflow,
-                        COALESCE(SUM(CASE WHEN UPPER(side) = 'BUY' THEN last_qty * last_px
-                                          WHEN UPPER(side) = 'SELL' THEN -(last_qty * last_px)
-                                          ELSE 0.0 END), 0.0) AS net_fill_mv
-                    FROM order_fills
-                    WHERE LOWER(broker) = LOWER(%s)
-                      AND UPPER(environment) = UPPER(%s)
-                    """,
-                    (self._broker, self._environment),
-                )
-                fill_agg = cur.fetchone() or {}
-                net_outflow = float(fill_agg.get("net_fill_outflow") or 0.0)
-                net_mv = max(0.0, float(fill_agg.get("net_fill_mv") or 0.0))
-            if net_outflow != 0.0:
-                cash_balance = initial_capital - net_outflow
-                if total_market_value == 0.0:
-                    total_market_value = net_mv
-                if total_cost_basis == 0.0:
-                    total_cost_basis = net_mv
-            elif existing.get("cash_balance") is not None:
-                cash_balance = float(existing["cash_balance"])
-            else:
-                cash_balance = initial_capital - total_cost_basis + realized_pnl
-
-        equity = (
-            float(snap["equity"])
-            if snap.get("equity") is not None
-            else (cash_balance + total_market_value)
-        )
-        buying_power = (
-            float(snap["buying_power"])
-            if snap.get("buying_power") is not None
-            else max(0.0, cash_balance)
-        )
-
-        cur.execute(
-            """
-            INSERT INTO trading_accounts (
-                broker, environment, account_id, currency, initial_capital,
-                cash_balance, realized_pnl, unrealized_pnl,
-                total_market_value, total_cost_basis, equity, buying_power, updated_at
-            ) VALUES (
-                %s, %s, %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s, %s, NOW()
-            )
-            ON CONFLICT (broker, environment) DO UPDATE SET
-                account_id = EXCLUDED.account_id,
-                currency = EXCLUDED.currency,
-                initial_capital = EXCLUDED.initial_capital,
-                cash_balance = EXCLUDED.cash_balance,
-                realized_pnl = EXCLUDED.realized_pnl,
-                unrealized_pnl = EXCLUDED.unrealized_pnl,
-                total_market_value = EXCLUDED.total_market_value,
-                total_cost_basis = EXCLUDED.total_cost_basis,
-                equity = EXCLUDED.equity,
-                buying_power = EXCLUDED.buying_power,
-                updated_at = NOW()
-            """,
-            (
-                self._broker,
-                self._environment,
-                account_id,
-                currency,
-                initial_capital,
-                cash_balance,
-                realized_pnl,
-                unrealized_pnl,
-                total_market_value,
-                total_cost_basis,
-                equity,
-                buying_power,
-            ),
-        )
-
     def on_order_event(self, event: Any) -> None:
         """Routes an order lifecycle event to its specific handler."""
         if isinstance(event, OrderInitialized):
@@ -3370,185 +3189,3 @@ class PostgresTelemetryActor(DataActor):
         )
         self._processed_event_ids.add(event_id)
 
-    _UNSET_SESSION_DATE: Any = object()
-
-    def _upsert_order_row_in_tx(
-        self,
-        cur: Any,
-        meta: Dict[str, Any],
-        status: str,
-        filled_qty: Decimal | None,
-        filled_avg_price: Decimal | None,
-        raw_response: Dict[str, Any],
-        session_trading_date: Any = _UNSET_SESSION_DATE,
-    ) -> None:
-        cid = str(meta.get("client_order_id") or "")
-        vid = str(meta.get("venue_order_id") or "")
-        order_id = cid or vid
-        if not order_id:
-            return
-        limit_px = meta.get("limit_price")
-        limit_px_float = float(limit_px) if limit_px is not None else None
-        qty_float = float(_to_decimal(meta.get("quantity"), "0"))
-        filled_qty_float = float(filled_qty) if filled_qty is not None else 0.0
-        filled_avg_float = (
-            float(filled_avg_price) if filled_avg_price is not None else None
-        )
-        signal_ts_ns = self._positive_ns(meta.get("signal_ts_ns"))
-        gate_admitted_ts_ns = self._positive_ns(meta.get("gate_admitted_ts_ns"))
-        broker_ack_ts_ns = self._positive_ns(meta.get("broker_ack_ts_ns"))
-        resolved_td = (
-            self._trading_date
-            if session_trading_date is self._UNSET_SESSION_DATE
-            else session_trading_date
-        )
-        if resolved_td is not None and "trading_date" not in raw_response:
-            raw_response = {**raw_response, "trading_date": resolved_td.isoformat()}
-        cur.execute(
-            """
-            INSERT INTO orders (
-                order_id, client_order_id, strategy_id, broker, environment,
-                symbol, action, qty, order_type, limit_price, status,
-                filled_qty, filled_avg_price,
-                signal_ts_ns, gate_admitted_ts_ns, broker_ack_ts_ns,
-                raw_response, updated_at
-            ) VALUES (
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s,
-                %s, %s,
-                %s, %s, %s,
-                %s::jsonb, NOW()
-            )
-            ON CONFLICT (order_id) DO UPDATE SET
-                client_order_id = CASE
-                    WHEN EXCLUDED.client_order_id <> '' THEN EXCLUDED.client_order_id
-                    ELSE orders.client_order_id
-                END,
-                strategy_id = CASE
-                    WHEN EXCLUDED.strategy_id <> '' THEN EXCLUDED.strategy_id
-                    ELSE orders.strategy_id
-                END,
-                qty = CASE
-                    WHEN EXCLUDED.qty > 0 THEN EXCLUDED.qty
-                    ELSE orders.qty
-                END,
-                order_type = CASE
-                    WHEN EXCLUDED.order_type <> 'MARKET' THEN EXCLUDED.order_type
-                    ELSE orders.order_type
-                END,
-                limit_price = COALESCE(EXCLUDED.limit_price, orders.limit_price),
-                status = CASE
-                    WHEN orders.status = 'FILLED' AND EXCLUDED.status IN ('SUBMITTED', 'ACCEPTED')
-                    THEN orders.status
-                    ELSE EXCLUDED.status
-                END,
-                filled_qty = GREATEST(orders.filled_qty, EXCLUDED.filled_qty),
-                filled_avg_price = COALESCE(EXCLUDED.filled_avg_price, orders.filled_avg_price),
-                signal_ts_ns = COALESCE(orders.signal_ts_ns, EXCLUDED.signal_ts_ns),
-                gate_admitted_ts_ns = COALESCE(orders.gate_admitted_ts_ns, EXCLUDED.gate_admitted_ts_ns),
-                broker_ack_ts_ns = COALESCE(orders.broker_ack_ts_ns, EXCLUDED.broker_ack_ts_ns),
-                raw_response = EXCLUDED.raw_response,
-                updated_at = NOW()
-            """,
-            (
-                order_id,
-                cid,
-                str(meta.get("strategy_id") or ""),
-                self._broker,
-                self._environment,
-                str(meta.get("symbol") or ""),
-                str(meta.get("side") or "BUY"),
-                qty_float,
-                str(meta.get("order_type") or "MARKET"),
-                limit_px_float,
-                status,
-                filled_qty_float,
-                filled_avg_float,
-                signal_ts_ns,
-                gate_admitted_ts_ns,
-                broker_ack_ts_ns,
-                json.dumps(raw_response),
-            ),
-        )
-
-    def _insert_plan_event_in_tx(
-        self,
-        cur: Any,
-        symbol: str,
-        event_type: str,
-        actor: str,
-        reason: str,
-        event_id: str,
-        payload: Dict[str, Any],
-        session_trading_date: Any = _UNSET_SESSION_DATE,
-    ) -> None:
-        if not symbol:
-            return
-        resolved_td = (
-            self._trading_date
-            if session_trading_date is self._UNSET_SESSION_DATE
-            else session_trading_date
-        )
-        cache_key = (resolved_td, self._market, symbol)
-        cached_pair = self._plan_item_cache.get(cache_key)
-        if cached_pair is not None:
-            plan_id, item_id = cached_pair
-        else:
-            if resolved_td is not None:
-                cur.execute(
-                    """
-                    SELECT p.plan_id, i.item_id
-                    FROM trading_plans p
-                    LEFT JOIN trading_plan_items i
-                      ON i.plan_id = p.plan_id AND i.symbol = %s
-                    WHERE p.trading_date = %s
-                      AND p.market = %s
-                    ORDER BY (p.status = 'LOCKED') DESC, p.locked_at DESC NULLS LAST, p.created_at DESC
-                    LIMIT 1
-                    """,
-                    (symbol, resolved_td, self._market),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT p.plan_id, i.item_id
-                    FROM trading_plans p
-                    LEFT JOIN trading_plan_items i
-                      ON i.plan_id = p.plan_id AND i.symbol = %s
-                    WHERE p.market = %s
-                    ORDER BY (i.item_id IS NOT NULL) DESC, (p.status = 'LOCKED') DESC,
-                             p.trading_date DESC, p.locked_at DESC NULLS LAST
-                    LIMIT 1
-                    """,
-                    (symbol, self._market),
-                )
-            plan_row = cur.fetchone()
-            if not plan_row or not plan_row.get("plan_id"):
-                return
-            plan_id = plan_row["plan_id"]
-            item_id = plan_row.get("item_id")
-            self._plan_item_cache[cache_key] = (plan_id, item_id)
-
-        dedup_key = f"{plan_id}:{event_type}:{event_id}" if event_id else ""
-        if dedup_key and dedup_key in self._persisted_plan_event_ids:
-            return
-
-        cur.execute(
-            """
-            INSERT INTO trading_plan_events (
-                plan_id, item_id, event_type, actor, reason, payload
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s::jsonb
-            )
-            """,
-            (
-                plan_id,
-                item_id,
-                event_type,
-                actor,
-                reason,
-                json.dumps(payload),
-            ),
-        )
-        if dedup_key:
-            self._persisted_plan_event_ids.add(dedup_key)
