@@ -80,6 +80,7 @@ from nautilus_trader.quant.contracts.execution_seams import DeferredPlanGateFree
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
 from nautilus_trader.quant.contracts.execution_seams import IntradayDefenseDeps
+from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.models import MarketableLimitCollar
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanSide
@@ -90,10 +91,12 @@ from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TW
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithm
 from nautilus_trader.quant.execution_algorithms.collared_twap import CollaredTwapExecAlgorithmConfig
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateBackend
+from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
+from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoStoreConfig
+from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
-from nautilus_trader.quant.governance.telemetry_actor import ProtectiveOcoMonitor
 from nautilus_trader.quant.nodes._config_center_wiring import bind_plan_gate_to_config_port
 from nautilus_trader.quant.nodes._config_center_wiring import resolve_live_system_config
 from nautilus_trader.quant.nodes._config_center_wiring import should_route_broker_exec
@@ -1696,10 +1699,20 @@ class NautilusLiveNodeAssembler:
                 self._alpaca_config if "ALPACA" in routed_venues else None,
             )
 
-            oco_monitor = ProtectiveOcoMonitor(
-                dsn=self._dsn if persist_telemetry_to_db else None,
-                broker="alpaca",
-                persist_to_db=bool(persist_telemetry_to_db),
+            oco_monitor = build_protective_oco_monitor(
+                OcoMonitorConfig(
+                    broker="alpaca",
+                    persistence=(
+                        PersistenceMode.PERSIST
+                        if persist_telemetry_to_db
+                        else PersistenceMode.MEMORY_ONLY
+                    ),
+                ),
+                store_config=(
+                    ProtectiveOcoStoreConfig(dsn=self._dsn, broker="alpaca")
+                    if persist_telemetry_to_db
+                    else None
+                ),
                 on_entry_freeze_callback=lambda sym, reason: pg_backend.latch_entry_freeze(
                     FreezeLatchRequest(
                         reason=str(reason or "").strip() or f"PROTECTIVE_OCO_BREACH for {sym}",

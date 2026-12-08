@@ -67,6 +67,7 @@ from quant_kernel.contracts import resolve_database_dsn
 from quant_kernel.contracts import resolve_fee_policy
 
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
+from nautilus_trader.quant.contracts.execution_seams import OcoRegistrationRequest
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
@@ -84,6 +85,8 @@ from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionE
 from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
+from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
 from nautilus_trader.quant.governance.protective_oco_store import OcoCheckResult
 from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOcoPgStore
 from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOcoStoreConfig
@@ -984,6 +987,32 @@ def find_active_telemetry_actor(
     return None
 
 
+def _build_default_oco_monitor(
+    config: PostgresTelemetryActorConfig,
+    dsn: str,
+) -> Any:
+    """Build default `ProtectiveOcoMonitor` with fail-closed `AsyncPgWorker` wiring."""
+    persist = bool(getattr(config, "persist_to_db", True))
+    store_cfg = (
+        ProtectiveOcoStoreConfig(
+            dsn=dsn,
+            broker=config.broker,
+            market=config.market,
+            connect_timeout_secs=config.connect_timeout_secs,
+        )
+        if persist
+        else None
+    )
+    return build_protective_oco_monitor(
+        OcoMonitorConfig(
+            broker=config.broker,
+            market=config.market,
+            persistence=PersistenceMode.PERSIST if persist else PersistenceMode.MEMORY_ONLY,
+        ),
+        store_config=store_cfg,
+    )
+
+
 class PostgresTelemetryActor(DataActor):
     """
     Nautilus v2 `DataActor` that synchronizes orders, fills, positions, plan events,
@@ -1050,13 +1079,7 @@ class PostgresTelemetryActor(DataActor):
             effective_config.enforce_protective_oco_on_position_events
         )
         self._owns_oco_monitor: bool = oco_monitor is None
-        self._oco_monitor = oco_monitor or ProtectiveOcoMonitor(
-            dsn=self._dsn if self._persist_to_db else None,
-            broker=self._broker,
-            market=self._market,
-            connect_timeout_secs=self._connect_timeout_secs,
-            persist_to_db=self._persist_to_db,
-        )
+        self._oco_monitor = oco_monitor or _build_default_oco_monitor(effective_config, self._dsn)
         self._plan_gate_backend: Any | None = plan_gate_backend
         self._plan_repo: PlanContractRepository | None = plan_repo
         self._live_guard_coordinator: Any | None = None
@@ -1093,7 +1116,7 @@ class PostgresTelemetryActor(DataActor):
         self._cached_clock: Any | None = None
         self._cache_identity_key: str = f"__nautilus_telemetry_actor__{id(self)}"
         self._cache_identity_bytes: bytes = str(id(self)).encode("utf-8")
-        self._async_writer = self._oco_monitor._async_writer
+        self._async_writer = self._oco_monitor.async_writer
         self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
@@ -1393,13 +1416,10 @@ class PostgresTelemetryActor(DataActor):
                         else "ACTIVE"
                     )
                 )
-                self._oco_monitor.register_protective_order(
-                    symbol=norm_sym,
-                    covered_qty=covered_for_monitor,
-                    stop_price=stop_px_dec,
-                    broker_order_id=resolved_new_cid,
-                    status=target_status,
-                )
+                self._oco_monitor.register_protective_order(OcoRegistrationRequest(
+                    symbol=norm_sym, covered_qty=covered_for_monitor,
+                    stop_price=stop_px_dec, broker_order_id=resolved_new_cid, status=target_status,
+                ))
 
     def _refresh_runtime_handles(self) -> None:
         if not self._is_owner_thread():
@@ -2744,11 +2764,13 @@ class PostgresTelemetryActor(DataActor):
             self._active_stop_price_by_leg[vid] = stop_dec
         total_covered_qty = sum(legs.values(), Decimal(0))
         self._oco_monitor.register_protective_order(
-            symbol=sym,
-            covered_qty=total_covered_qty,
-            stop_price=stop_dec,
-            broker_order_id=vid or cid,
-            status="ACTIVE",
+            OcoRegistrationRequest(
+                symbol=sym,
+                covered_qty=total_covered_qty,
+                stop_price=stop_dec,
+                broker_order_id=vid or cid,
+                status="ACTIVE",
+            )
         )
 
     def _invalidate_stop_leg(
@@ -2797,11 +2819,13 @@ class PostgresTelemetryActor(DataActor):
                 active_stop_px = _to_decimal(raw_px, "0") if raw_px is not None else Decimal(0)
             if active_stop_px > Decimal(0):
                 self._oco_monitor.register_protective_order(
-                    symbol=sym,
-                    covered_qty=remaining_covered_qty,
-                    stop_price=active_stop_px,
-                    broker_order_id=active_leg_id,
-                    status="ACTIVE",
+                    OcoRegistrationRequest(
+                        symbol=sym,
+                        covered_qty=remaining_covered_qty,
+                        stop_price=active_stop_px,
+                        broker_order_id=active_leg_id,
+                        status="ACTIVE",
+                    )
                 )
                 return
 
@@ -2853,23 +2877,13 @@ class PostgresTelemetryActor(DataActor):
                 active_leg_id,
                 existing_cov.stop_price if existing_cov is not None else Decimal(0),
             )
-            reduced_cov = ProtectiveOrderCoverage(
-                symbol=sym,
-                broker=self._broker,
-                broker_order_id=active_leg_id,
-                covered_qty=remaining_covered_qty,
-                stop_price=active_stop_px,
-                take_profit_price=(
-                    existing_cov.take_profit_price if existing_cov is not None else None
-                ),
-                status="ACTIVE",
-                item_id=existing_cov.item_id if existing_cov is not None else None,
+            reduced_cov = self._oco_monitor.reduce_coverage_qty(
+                sym, remaining_covered_qty, active_stop_px, active_leg_id
             )
-            self._oco_monitor._coverage_by_symbol[sym] = reduced_cov
             self._oco_monitor.verify_position_coverage(
                 symbol=sym,
                 pos_qty=pos_qty,
-                item_id=reduced_cov.item_id,
+                item_id=reduced_cov.item_id if reduced_cov is not None else None,
                 override_reason=reason,
             )
             return
@@ -4090,18 +4104,7 @@ class PostgresTelemetryActor(DataActor):
 
         if _is_protective_stop_meta(meta):
             sym = meta["symbol"]
-            cur_pos_qty = self._oco_monitor.get_position_qty(sym)
-            unapplied_red = self._oco_monitor._unapplied_pos_reduction_by_symbol.get(
-                sym, Decimal(0)
-            )
-            already_reduced = min(last_qty, unapplied_red)
-            if already_reduced > Decimal(0):
-                self._oco_monitor._unapplied_pos_reduction_by_symbol[sym] = (
-                    unapplied_red - already_reduced
-                )
-            deduct_qty = max(Decimal(0), last_qty - already_reduced)
-            new_pos_qty = max(Decimal(0), cur_pos_qty - deduct_qty)
-            self._oco_monitor._positions_qty[sym] = new_pos_qty
+            new_pos_qty = self._oco_monitor.apply_stop_fill_reduction(sym, last_qty)
             leaves_qty = max(Decimal(0), total_qty - cum_qty)
             legs = self._active_stop_legs_by_symbol.setdefault(sym, {})
             if cid:
@@ -4124,37 +4127,24 @@ class PostgresTelemetryActor(DataActor):
             )
             if new_pos_qty == Decimal(0):
                 legs.clear()
-                closed_cov = ProtectiveOrderCoverage(
-                    symbol=sym,
-                    broker=self._broker,
-                    broker_order_id=vid or cid,
-                    covered_qty=Decimal(0),
-                    stop_price=_to_decimal(stop_px, "0"),
-                    status="CLOSED",
+                self._oco_monitor.close_coverage_on_flat(
+                    sym, _to_decimal(stop_px, "0"), vid or cid
                 )
-                self._oco_monitor._coverage_by_symbol[sym] = closed_cov
-                if vid or cid:
-                    self._oco_monitor._protective_orders_by_id.pop(vid or cid, None)
-                self._oco_monitor._persist_protective_order(closed_cov)
             else:
                 self._oco_monitor.register_protective_order(
-                    symbol=sym,
-                    covered_qty=total_remaining_cov,
-                    stop_price=stop_px,
-                    broker_order_id=vid or cid,
-                    status="ACTIVE",
+                    OcoRegistrationRequest(
+                        symbol=sym,
+                        covered_qty=total_remaining_cov,
+                        stop_price=_to_decimal(stop_px, "0"),
+                        broker_order_id=vid or cid,
+                        status="ACTIVE",
+                    )
                 )
         elif bool(meta.get("is_reduce_only", False)) or str(
             meta.get("intent") or ""
         ).strip().upper() in {"EXIT", "FLATTEN", "CLOSE"}:
             sym = meta["symbol"]
-            unapplied_red = self._oco_monitor._unapplied_pos_reduction_by_symbol.get(
-                sym, Decimal(0)
-            )
-            if unapplied_red > Decimal(0):
-                self._oco_monitor._unapplied_pos_reduction_by_symbol[sym] = max(
-                    Decimal(0), unapplied_red - last_qty
-                )
+            self._oco_monitor.apply_exit_fill_reduction(sym, last_qty)
 
         session_trading_date = self._trading_date
         meta_snapshot = dict(meta)

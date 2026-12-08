@@ -276,16 +276,7 @@ class TelemetryActorGovernanceAdapter(StrategyGovernancePort):
             self._latch_freeze(f"OCO_MONITOR_UNAVAILABLE_REGISTER:{request.symbol}", request.symbol, "OCO_SYNC_FAILED")
             return
         try:
-            reg_fn(
-                symbol=request.symbol,
-                covered_qty=request.covered_qty,
-                stop_price=request.stop_price,
-                take_profit_price=request.take_profit_price,
-                broker_order_id=request.broker_order_id,
-                item_id=request.item_id,
-                status=request.status,
-                persist=(request.persistence is PersistenceMode.PERSIST),
-            )
+            reg_fn(request)
         except Exception as exc:
             _logger.error("Failed registering protective OCO for %s: %s", request.symbol, exc)
             self._latch_freeze(f"OCO_REGISTER_FAILED:{request.symbol}:{exc}", request.symbol, "OCO_SYNC_FAILED")

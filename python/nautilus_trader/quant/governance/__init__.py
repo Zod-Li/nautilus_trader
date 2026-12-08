@@ -27,6 +27,14 @@ from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateB
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateSync
 from nautilus_trader.quant.governance.plan_gate_backend import PostgresPlanGateSyncConfig
 from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
+from nautilus_trader.quant.governance.protective_oco_monitor import OcoCheckResult
+from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
+from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
+from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoPgStore
+from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoStoreConfig
+from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOrderCoverage
+from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
+from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_store
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -37,11 +45,8 @@ from nautilus_trader.quant.governance.tca_context import capture_top_of_book
 from nautilus_trader.quant.governance.telemetry_actor import DEFAULT_TELEMETRY_ACTOR_ID
 from nautilus_trader.quant.governance.telemetry_actor import Actor
 from nautilus_trader.quant.governance.telemetry_actor import ActorConfig
-from nautilus_trader.quant.governance.telemetry_actor import OcoCheckResult
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
-from nautilus_trader.quant.governance.telemetry_actor import ProtectiveOcoMonitor
-from nautilus_trader.quant.governance.telemetry_actor import ProtectiveOrderCoverage
 
 
 __all__ = [
@@ -66,6 +71,7 @@ __all__ = [
     "FreezeStateSnapshot",
     "InProcessPlanGate",
     "OcoCheckResult",
+    "OcoMonitorConfig",
     "OrderTcaContextRegistry",
     "OrderTcaRecord",
     "PlanGateBackend",
@@ -80,11 +86,15 @@ __all__ = [
     "PostgresTelemetryActor",
     "PostgresTelemetryActorConfig",
     "ProtectiveOcoMonitor",
+    "ProtectiveOcoPgStore",
+    "ProtectiveOcoStoreConfig",
     "ProtectiveOrderCoverage",
     "QuoteSnapshot",
     "ReentryPolicy",
     "ReleaseReservationRequest",
     "TaggedAsyncPgTask",
     "build_arrival_context_from_cache",
+    "build_protective_oco_monitor",
+    "build_protective_oco_store",
     "capture_top_of_book",
 ]

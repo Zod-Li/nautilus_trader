@@ -79,6 +79,7 @@ from nautilus_trader.model import Venue
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionHydrator
 from nautilus_trader.quant.contracts.execution_seams import HeldSessionQuery
+from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePolicy
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import ExecutionSpec
@@ -94,10 +95,11 @@ from nautilus_trader.quant.execution_algorithms.friction import IbkrProFixedUsEq
 from nautilus_trader.quant.governance.plan_gate_backend import InProcessPlanGate
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateConfig
 from nautilus_trader.quant.governance.plan_gate_backend import ReentryPolicy
+from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
+from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
-from nautilus_trader.quant.governance.telemetry_actor import ProtectiveOcoMonitor
 from nautilus_trader.quant.nodes.alpha_swing_events import attach_verified_edge_override
 from nautilus_trader.quant.nodes.alpha_swing_events import is_single_entry_window
 from nautilus_trader.quant.nodes.alpha_swing_events import normalize_equity_symbol
@@ -1165,8 +1167,8 @@ class IsomorphicBacktestRunner:
                 )
 
             oco_monitor = ProtectiveOcoMonitor(
-                dsn=None,
-                persist_to_db=False,
+                OcoMonitorConfig(persistence=PersistenceMode.MEMORY_ONLY),
+                store=None,
                 on_entry_freeze_callback=_on_oco_freeze,
             )
             tca_registry = OrderTcaContextRegistry()
