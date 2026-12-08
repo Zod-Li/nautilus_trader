@@ -57,7 +57,6 @@ from nautilus_trader.quant.strategies.cache_price_and_tca import format_price_fr
 from nautilus_trader.quant.strategies.cache_price_and_tca import format_quantity_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import is_cached_order_fully_filled
 from nautilus_trader.quant.strategies.cache_price_and_tca import normalized_order_status
-from nautilus_trader.quant.strategies.cache_price_and_tca import query_cache_order_keys
 from nautilus_trader.quant.strategies.cache_price_and_tca import quote_reference_price
 from nautilus_trader.quant.strategies.cache_price_and_tca import record_entry_tca
 from nautilus_trader.quant.strategies.cache_price_and_tca import record_exit_tca
@@ -209,7 +208,6 @@ class BaseArchetypeStrategy(Strategy):
         self._cancel_tracker = SafeCancelOrderTracker(on_cancel_failure=self._on_cancel_failure_freeze)
         self._canceled_order_ids_audit: List[str] = self._cancel_tracker.terminal_canceled_audit
         self._managed_client_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._filled_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_fill_keys: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._pending_cross_thread_submits: List[Any] = []
         self._pending_cross_thread_cancels: List[Any] = []
@@ -217,8 +215,6 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_reentrant_orders: List[Any] = []
         self._pending_reentrant_cancels: List[Any] = []
         self._last_stop_exit_ts_ns, self._post_warmup_bar_seq = 0, 0
-        self._denied_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
-        self._rejected_order_ids: set[str] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._entry_filled_qty: float = 0.0
         self._instrument_halted: bool = False
@@ -242,7 +238,6 @@ class BaseArchetypeStrategy(Strategy):
         ))
         if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
             self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
-        self._modified_orders_audit: List[Dict[str, Any]] = _BoundedFifoList(MAX_TRACKED_ORDER_HISTORY)
         self._reentry_lifecycle_policy: ReentryLifecyclePolicy = config.stop_ratchet.reentry_policy
 
     @property
@@ -655,17 +650,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def lookup_order_status(self, cid: str) -> tuple[str, Decimal]:
         """`SafeExitHostPort`: return `(normalized_status, filled_qty)` from cache."""
-        clean_cid = str(cid or "").strip()
-        if not clean_cid:
-            return ("", Decimal(0))
-        cached = self._lookup_order_in_cache(self._stop_manager.registry.stop_order_for(clean_cid) or clean_cid)
-        if cached is None:
-            return ("FILLED", Decimal(0)) if clean_cid in self._filled_order_ids else ("", Decimal(0))
-        status_str = normalized_order_status(cached)
-        if clean_cid in self._filled_order_ids and not status_str:
-            status_str = "FILLED"
-        filled_dec = _to_decimal(getattr(cached, "filled_qty", 0), "0")
-        return (status_str, filled_dec)
+        return self._transport.lookup_order_status(cid)
 
     def _resolve_active_plan_ids(self, instrument_id: InstrumentId) -> tuple[str | None, str | None]:
         plan_id = self._archetype_config.stop_ratchet.plan_id
@@ -738,7 +723,7 @@ class BaseArchetypeStrategy(Strategy):
         qty_dec = self._stop_manager.registry.stop_qty_for(clean_cid)
         if qty_dec > Decimal(0):
             return qty_dec
-        cached = self._stop_manager.registry.stop_order_for(clean_cid) or self._lookup_order_in_cache(clean_cid)
+        cached = self._stop_manager.registry.stop_order_for(clean_cid) or self._transport.lookup_order_in_cache(clean_cid)
         return _to_decimal(getattr(cached, "quantity", 0), "0") if cached is not None else Decimal(0)
 
     def enter_exit_only_mode(self) -> None:
@@ -828,7 +813,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def is_order_filled(self, cid: str) -> bool:
         """`ProtectiveStopHostPort`: return True if `cid` has already been marked fully filled."""
-        return bool(cid and cid in self._filled_order_ids)
+        return self._transport.is_order_filled(cid)
 
     def is_thesis_exit_pending(self) -> bool:
         """`ProtectiveStopHostPort`: return True when thesis invalidation exit is pending."""
@@ -904,14 +889,9 @@ class BaseArchetypeStrategy(Strategy):
 
     def dispatch_modify_order(self, order_or_cid: object, quantity: Quantity, trigger_price: Price) -> ModifyDispatchStatus:
         """`ProtectiveStopHostPort`: dispatch broker modify request if order is live."""
-        cached = self._lookup_order_in_cache(order_or_cid)
-        if cached is not None and (
-            bool(getattr(cached, "is_closed", False))
-            or normalized_order_status(cached) in ("DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED")
-        ):
+        if order_or_cid is None:
             return ModifyDispatchStatus.ORDER_NOT_LIVE
-        mod_res = self._modify_order_safely(order_or_cid, quantity=quantity, trigger_price=trigger_price)
-        return ModifyDispatchStatus.DISPATCH_FAILED if mod_res is False else ModifyDispatchStatus.DISPATCHED
+        return self._transport.dispatch_modify_order(order_or_cid, quantity, trigger_price)
 
     def dispatch_cancel_order(self, order_or_cid: object) -> None:
         """`ProtectiveStopHostPort`: safely enqueue or submit cancel for `order_or_cid`."""
@@ -941,7 +921,7 @@ class BaseArchetypeStrategy(Strategy):
 
     def lookup_order(self, cid_or_order: object) -> object | None:
         """`ProtectiveStopHostPort` / `EntryHostPort`: look up live order in cache or standalone map."""
-        found = self._lookup_order_in_cache(cid_or_order)
+        found = self._transport.lookup_order_in_cache(cid_or_order)
         if found is not None or self._is_trader_registered() or cid_or_order is None:
             return found
         cid_str = str(getattr(cid_or_order, "client_order_id", cid_or_order) or "")
@@ -1083,7 +1063,7 @@ class BaseArchetypeStrategy(Strategy):
         )
 
     def _build_entry_submit_outcome(self, cid: str, order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal) -> EntrySubmitOutcome:
-        live_order = self._lookup_order_in_cache(cid) or order
+        live_order = self._transport.lookup_order_in_cache(cid) or order
         status_str = normalized_order_status(live_order)
         is_denied_rej = self._is_order_denied_or_rejected(cid)
         if is_denied_rej and not {(cid, "DENIED"), (cid, "REJECTED")}.intersection(self._processed_terminal_events):
@@ -1541,48 +1521,6 @@ class BaseArchetypeStrategy(Strategy):
     def _format_price(self, raw_price: Decimal | float, instrument_id: InstrumentId | None = None) -> Price:
         return format_price_from_cache(self._owner_cache(), raw_price, instrument_id or self._archetype_config.instrument_id)
 
-    def _lookup_order_in_cache(self, cid_or_order: Any) -> Any | None:
-        if cid_or_order is None or not self._is_trader_registered():
-            return None
-        cid_str = str(getattr(cid_or_order, "client_order_id", cid_or_order) or "")
-        if not cid_str:
-            return None
-        try:
-            cache_obj = self.cache
-        except RuntimeError:
-            return None
-        return query_cache_order_keys(cache_obj, cid_or_order, cid_str)
-
-    def _modify_order_safely(
-        self,
-        order_or_client_order_id: Any,
-        quantity: Quantity | None = None,
-        price: Price | None = None,
-        trigger_price: Price | None = None,
-    ) -> bool:
-        cid_str = str(getattr(order_or_client_order_id, "client_order_id", order_or_client_order_id) or "")
-        self._modified_orders_audit.append({
-            "order": order_or_client_order_id, "client_order_id": cid_str,
-            "quantity": quantity, "price": price, "trigger_price": trigger_price, "params": None,
-        })
-        if not self._is_owner_thread() or not self._is_trader_registered():
-            return False
-        raw_cid = getattr(order_or_client_order_id, "client_order_id", None)
-        cid_obj = raw_cid if isinstance(raw_cid, ClientOrderId) else ClientOrderId(cid_str)
-        try:
-            mod_ret = self.modify_order(cid_obj, quantity=quantity, price=price, trigger_price=trigger_price)
-            return mod_ret is not False
-        except TypeError:
-            try:
-                mod_ret = self.modify_order(order_or_client_order_id, quantity=quantity, price=price, trigger_price=trigger_price)
-                return mod_ret is not False
-            except Exception as exc:
-                logger.warning("modify_order fallback failed for %s: %s", cid_str, exc)
-                return False
-        except Exception as exc:
-            logger.warning("modify_order failed for %s: %s", cid_str, exc)
-            return False
-
     def _is_protective_stop_order(
         self, order: Any, active_set: set[str] | None = None
     ) -> bool:
@@ -1729,13 +1667,13 @@ class BaseArchetypeStrategy(Strategy):
         leaves_dec = _to_decimal(leaves_obj.as_decimal() if hasattr(leaves_obj, "as_decimal") else leaves_obj, "0") if leaves_obj is not None else None
         if leaves_dec is not None:
             is_full = leaves_dec <= Decimal(0)
-        elif (cached := self._lookup_order_in_cache(cid)) is not None:
+        elif (cached := self._transport.lookup_order_in_cache(cid)) is not None:
             is_full = is_cached_order_fully_filled(cached)
         else:
             ev_status = str(self._event_get(event, "status", "") or "").strip().upper()
             is_full = not (is_partial_call or bool(self._event_get(event, "is_partial", False)) or ev_status == "PARTIALLY_FILLED")
         if is_full:
-            self._filled_order_ids.add(cid)
+            self._transport.mark_order_filled(cid)
         return (FillCompleteness.FULL if is_full else FillCompleteness.PARTIAL), leaves_dec
 
     def _resolve_fill_meta(self, cid: str, event: Any) -> tuple[str, OrderSide | None]:
@@ -1820,50 +1758,10 @@ class BaseArchetypeStrategy(Strategy):
         self.on_order_filled(event, _is_partial_call=True)
 
     def _is_order_denied_or_rejected(self, cid: str) -> bool:
-        if not cid:
-            return True
-        base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
-        if {cid, base_cid} & (self._denied_order_ids | self._rejected_order_ids):
+        if self._transport.is_order_denied_or_rejected(cid):
             return True
         order_obj = self._submitted_orders_by_cid.get(cid)
-        cached = self._lookup_order_in_cache(cid if order_obj is None else order_obj)
-        eff_obj = cached if cached is not None else order_obj
-        return eff_obj is not None and normalized_order_status(eff_obj) in _TERMINAL_FAILURE_STATUSES
-
-    @staticmethod
-    def _is_open_sibling_order(sib: Any, cid: str, prefix: str) -> bool:
-        sib_cid = str(getattr(sib, "client_order_id", "") or "")
-        return (
-            sib_cid != cid
-            and sib_cid.startswith(prefix)
-            and not bool(getattr(sib, "is_closed", False))
-            and _to_decimal(getattr(sib, "leaves_qty", None), "0") > Decimal(0)
-        )
-
-    def _has_open_sibling_exec_order(self, cid: str, base_cid: str) -> bool:
-        if not self._is_trader_registered():
-            return False
-        try:
-            open_orders = self.cache.orders_open() or ()
-        except Exception:
-            return False
-        prefix = f"{base_cid}-E"
-        return any(self._is_open_sibling_order(sib, cid, prefix) for sib in open_orders)
-
-    def _is_parent_open_for_child_terminal(self, cid: str, base_cid: str, norm_status: str) -> bool:
-        if "-E" not in cid or norm_status not in _TERMINAL_FAILURE_STATUSES:
-            return False
-        parent_order = self._lookup_order_in_cache(base_cid)
-        if parent_order is not None and not bool(getattr(parent_order, "is_closed", False)):
-            if _to_decimal(getattr(parent_order, "leaves_qty", None), "0") > Decimal(0):
-                return True
-        return self._has_open_sibling_exec_order(cid, base_cid)
-
-    def _record_terminal_ids(self, cids: tuple[str, ...], norm_status: str) -> None:
-        if norm_status == "DENIED":
-            self._denied_order_ids.update(cids)
-        elif norm_status == "REJECTED":
-            self._rejected_order_ids.update(cids)
+        return order_obj is not None and normalized_order_status(order_obj) in _TERMINAL_FAILURE_STATUSES
 
     def _clear_ratchet_if_flat_after_terminal(
         self, cid: str, base_cid: str, norm_status: str, removed_keys: tuple[str, ...]
@@ -1894,8 +1792,8 @@ class BaseArchetypeStrategy(Strategy):
         cid, base_cid, norm_status = self._resolve_terminal_meta(event, status_str)
         if not cid:
             return
-        parent_open = self._is_parent_open_for_child_terminal(cid, base_cid, norm_status)
-        self._record_terminal_ids((cid,) if parent_open else (cid, base_cid), norm_status)
+        parent_open = self._transport.is_parent_open_for_child_terminal(cid, base_cid, norm_status)
+        self._transport.record_terminal_ids((cid,) if parent_open else (cid, base_cid), norm_status)
         if (dedup_key := (cid, norm_status)) in self._processed_terminal_events:
             return
         self._processed_terminal_events.add(dedup_key)
@@ -1930,23 +1828,6 @@ class BaseArchetypeStrategy(Strategy):
         self._stop_manager.on_order_canceled(event)
         self._on_order_terminal(event, "CANCELED", was_stop=was_stop)
 
-    def _is_exit_order_closed(self, cid: str, leaves_dec: Decimal | None) -> bool:
-        if leaves_dec is not None and leaves_dec <= Decimal(0):
-            return True
-        cached = self._lookup_order_in_cache(cid)
-        if cached is None:
-            return False
-        if getattr(cached, "is_closed", False):
-            return True
-        raw_leaves = getattr(cached, "leaves_qty", None)
-        if raw_leaves is not None:
-            return _to_decimal(raw_leaves.as_decimal() if hasattr(raw_leaves, "as_decimal") else raw_leaves, "0") <= Decimal(0)
-        if getattr(cached, "quantity", None) is not None:
-            ex_qty = _to_decimal(getattr(cached, "quantity", 0), "0")
-            ex_fill = _to_decimal(getattr(cached, "filled_qty", 0), "0")
-            return max(Decimal(0), ex_qty - ex_fill) <= Decimal(0)
-        return False
-
     def _find_active_exit_inst(self, cid: str) -> InstrumentId | None:
         for inst_key, active_cid in self._safe_exit_machine.active_exit_orders_view.items():
             if active_cid == cid:
@@ -1957,7 +1838,7 @@ class BaseArchetypeStrategy(Strategy):
         matched_inst = self._find_active_exit_inst(cid)
         if matched_inst is None:
             return
-        exit_closed = self._is_exit_order_closed(cid, leaves_dec)
+        exit_closed = self._transport.is_exit_order_closed(cid, leaves_dec)
         completion = ExitOrderCompletionState.CLOSED_OR_EXHAUSTED if exit_closed else ExitOrderCompletionState.OPEN_PARTIAL
         urgency = StrategyExitUrgency.FAIL_CLOSED_FORCED if (self._thesis_invalidated or self._exit_only_mode) else StrategyExitUrgency.NORMAL
         self._safe_exit_machine.on_exit_order_fill(cid, completion, urgency)
@@ -1975,7 +1856,7 @@ class BaseArchetypeStrategy(Strategy):
         if self._safe_exit_machine.is_pending_stop_cid(cid):
             reason_str = str(self._event_get(event, "reason", "") or "")
             cached_status, filled_qty = self.lookup_order_status(cid)
-            effective_status = "FILLED" if cid in self._filled_order_ids else cached_status
+            effective_status = "FILLED" if self._transport.is_order_filled(cid) else cached_status
             self._safe_exit_machine.on_stop_cancel_rejected(cid, reason_str, effective_status, filled_qty)
             return
         self._stop_manager.on_order_cancel_rejected(event)
