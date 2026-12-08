@@ -60,7 +60,6 @@ from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
-from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoDict
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
@@ -70,6 +69,8 @@ from nautilus_trader.quant.governance.execution_event_bus import build_execution
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
 from nautilus_trader.quant.governance.order_meta_cache import positive_ns
+from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryCoordinator
+from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryHooks
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
 from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
@@ -478,6 +479,10 @@ class PostgresTelemetryActor(DataActor):
         self._cache_identity_bytes: bytes = str(id(self)).encode("utf-8")
         self._async_writer = self._oco_monitor.async_writer
         self._pg_store = _build_default_pg_store(effective_config, self._dsn, self._async_writer)
+        self._expiry_coordinator = PlanExpiryCoordinator(
+            self._plan_gate_backend, self._pg_store, self._cancel_symbol_entries_callback, plan_repo=self._plan_repo,
+            hooks=PlanExpiryHooks(session_date_resolver=self._resolve_session_date, on_before_reconcile=self.sync_from_cache, is_started_resolver=lambda: self._is_started),
+        )
         self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
         self._oco_monitor.set_protective_event_callback(self._on_oco_protective_event)
         self._owns_execution_publisher: bool = False
@@ -570,24 +575,28 @@ class PostgresTelemetryActor(DataActor):
 
     def attach_plan_gate_backend(self, backend: Any | None) -> None:
         self._plan_gate_backend = backend
+        self._expiry_coordinator.set_plan_gate(backend)
         if backend is not None and self._oco_monitor is not None:
             self._oco_monitor.add_entry_freeze_callback(self._on_oco_entry_freeze)
 
     def attach_plan_repo(self, repo: PlanContractRepository | None) -> None:
         self._plan_repo = repo
+        self._expiry_coordinator.set_plan_repo(repo)
 
     def set_cancel_symbol_entries_callback(
         self, callback: Callable[[str], Any] | None
     ) -> None:
         self._cancel_symbol_entries_callback = callback
+        self._expiry_coordinator.set_cancel_callback(callback)
 
     def detach_runtime_dependencies(self) -> None:
         """Release cached node, backend, repo, and OCO callback references on teardown."""
         self._cached_cache = None
         self._cached_clock = None
         self._cancel_symbol_entries_callback = None
+        self._expiry_coordinator.set_cancel_callback(None)
         self.attach_plan_gate_backend(None)
-        self._plan_repo = None
+        self.attach_plan_repo(None)
         if self._oco_monitor is not None:
             self._oco_monitor.clear_callbacks()
 
@@ -606,9 +615,7 @@ class PostgresTelemetryActor(DataActor):
         self._telemetry_config.trading_date = trading_date
         self._pg_store.clear_plan_item_cache()
         self._startup_entry_reservations.clear()
-        self._scheduled_expiry_item_ids.clear()
-        self._expiry_targets_by_timer.clear()
-        self._pending_expiry_by_symbol.clear()
+        self._expiry_coordinator.clear_state()
         self._pending_oco_verify_qty.clear()
         self._pending_stop_invalidation.clear()
         if self._is_started:
@@ -1079,62 +1086,9 @@ class PostgresTelemetryActor(DataActor):
 
     def sync_plan_expiry_timers(self) -> None:
         """Schedules `valid_until` expiry alerts for active plan items via `self.clock.set_time_alert_ns`."""
-        if self._plan_gate_backend is None:
-            return
         clk = self._safe_clock()
-        if clk is None:
-            return
-        items_map = self._plan_gate_backend.plan_items_snapshot() or {}
-        try:
-            now_ns = int(clk.timestamp_ns())
-        except Exception:
-            now_ns = 0
-
-        for raw_sym, item in list(items_map.items()):
-            sym = _normalize_symbol(raw_sym)
-            if not sym:
-                continue
-            status_str = str(getattr(item, "status", "") or "").strip().upper()
-            if status_str in ("EXPIRED", "CANCELLED", "CLOSED", "FILLED"):
-                continue
-            co_status = str(
-                getattr(item, "carry_over_status", None)
-                or item.sizing_trace.get("carry_over_status")
-                or ""
-            ).strip().upper()
-            if co_status in ("CARRY_OVER_EXIT_ONLY", "THESIS_INVALIDATED_EXIT"):
-                continue
-            item_id_str = str(item.item_id)
-            if item_id_str in self._scheduled_expiry_item_ids:
-                continue
-            valid_until = item.risk_envelope.valid_until
-            valid_until_ns = int(valid_until.timestamp() * 1_000_000_000)
-            finalize_at_ns = compute_wall_clock_expiry_finalize_ns(valid_until_ns)
-            timer_name = f"plan_item_expired_{item_id_str}"
-            self._scheduled_expiry_item_ids.add(item_id_str)
-            self._expiry_targets_by_timer[timer_name] = (sym, item.item_id, valid_until_ns)
-            if now_ns > 0 and now_ns >= finalize_at_ns:
-                self._expiry_targets_by_timer.pop(timer_name, None)
-                self._handle_plan_item_expiry(sym, item.item_id, valid_until_ns)
-            else:
-                try:
-                    if timer_name in set(clk.timer_names()):
-                        clk.cancel_timer(timer_name)
-                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                    logger.debug("Plan expiry timer cancel skipped (%s): %s", timer_name, exc)
-                try:
-                    clk.set_time_alert_ns(
-                        name=timer_name,
-                        alert_time_ns=finalize_at_ns,
-                        allow_past=True,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to schedule expiry timer %s for %s: %s",
-                        timer_name,
-                        sym,
-                        exc,
-                    )
+        if clk is not None:
+            self._expiry_coordinator.sync_expiry_timers(clk, cache=self._safe_cache())
 
     def _escalate_expiry_cancel_failure(
         self,
@@ -1325,9 +1279,7 @@ class PostgresTelemetryActor(DataActor):
         self._subscribed_msgbuses.clear()
 
     def _clear_runtime_collections(self) -> None:
-        self._expiry_targets_by_timer.clear()
-        self._pending_expiry_by_symbol.clear()
-        self._scheduled_expiry_item_ids.clear()
+        self._expiry_coordinator.clear_state()
         self._active_stop_legs_by_symbol.clear()
         self._active_stop_price_by_leg.clear()
         self._order_meta.clear()
@@ -1346,7 +1298,7 @@ class PostgresTelemetryActor(DataActor):
             self._verify_pending_oco_for_symbol(pend_sym)
         self._is_started = False
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
-        self._cancel_expiry_timers()
+        self._expiry_coordinator.cancel_all_timers(self._safe_clock())
         if self._safe_is_registered():
             for unsub_fn, topic, handler in (
                 (self.unsubscribe_order_events, "events.order.*", self.on_order_event),
@@ -1372,14 +1324,14 @@ class PostgresTelemetryActor(DataActor):
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
         self._pending_oco_verify_qty.clear()
         self._pending_stop_invalidation.clear()
-        self._cancel_expiry_timers()
+        self._expiry_coordinator.cancel_all_timers(self._safe_clock())
 
     def on_dispose(self) -> None:
         self._is_started = False
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
         if self._is_owner_thread():
             self.flush(timeout_secs=2.0)
-            self._cancel_expiry_timers()
+            self._expiry_coordinator.cancel_all_timers(self._safe_clock())
             self._unsubscribe_message_buses()
             self._cached_cache = None
             self._cached_clock = None
@@ -1397,9 +1349,9 @@ class PostgresTelemetryActor(DataActor):
         else:
             self._async_writer = None
         self._pg_store.set_worker(None)
-        self._cancel_symbol_entries_callback = None
-        self._plan_gate_backend = None
-        self._plan_repo = None
+        self.set_cancel_symbol_entries_callback(None)
+        self.attach_plan_gate_backend(None)
+        self.attach_plan_repo(None)
         if getattr(self, "_owns_execution_publisher", False) and getattr(self, "_execution_publisher", None) is not None:
             try:
                 self._execution_publisher.close(timeout_secs=2.0)  # type: ignore[union-attr]
@@ -1414,7 +1366,7 @@ class PostgresTelemetryActor(DataActor):
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
         if not _from_gc and self._is_owner_thread():
             self.flush(timeout_secs=2.0)
-            self._cancel_expiry_timers()
+            self._expiry_coordinator.cancel_all_timers(self._safe_clock())
             self._unsubscribe_message_buses()
             self._cached_cache = None
             self._cached_clock = None
@@ -1437,9 +1389,9 @@ class PostgresTelemetryActor(DataActor):
                 logger.warning("Closing OCO monitor on close failed: %s", exc)
         self._async_writer = None
         self._pg_store.set_worker(None)
-        self._cancel_symbol_entries_callback = None
-        self._plan_gate_backend = None
-        self._plan_repo = None
+        self.set_cancel_symbol_entries_callback(None)
+        self.attach_plan_gate_backend(None)
+        self.attach_plan_repo(None)
         if getattr(self, "_owns_execution_publisher", False) and getattr(self, "_execution_publisher", None) is not None:
             try:
                 self._execution_publisher.close(timeout_secs=2.0)  # type: ignore[union-attr]
@@ -1563,60 +1515,15 @@ class PostgresTelemetryActor(DataActor):
         if timer_name.startswith("oco_verify_"):
             self._verify_pending_oco_for_symbol(timer_name[len("oco_verify_"):])
             return
-        if timer_name in self._expiry_targets_by_timer:
-            sym, item_id, vu_ns = self._expiry_targets_by_timer.pop(timer_name)
-            self._handle_plan_item_expiry(sym, item_id, vu_ns)
+        self._refresh_runtime_handles()
         clk = self._safe_clock()
         now_ns = int(getattr(event, "ts_event", 0) or (clk.timestamp_ns() if clk else 0) or 0)
-        if now_ns > 0 and self._expiry_targets_by_timer:
-            for t_name, (sym, item_id, vu_ns) in list(self._expiry_targets_by_timer.items()):
-                if now_ns >= compute_wall_clock_expiry_finalize_ns(vu_ns):
-                    self._expiry_targets_by_timer.pop(t_name, None)
-                    self._handle_plan_item_expiry(sym, item_id, vu_ns)
-        self.sync_from_cache()
-        if timer_name.startswith("plan_expiry_reconcile_") or self._pending_expiry_by_symbol:
-            for pend_sym in list(self._pending_expiry_by_symbol.keys()):
-                self._maybe_finalize_pending_expiry(pend_sym)
-                if pend_sym in self._pending_expiry_by_symbol:
-                    # Cancel any open (ACCEPTED) entry orders that may have transitioned without a bus push
-                    cache = self._safe_cache()
-                    has_open_non_pending = False
-                    if cache is not None:
-                        try:
-                            for ord_obj in cache.orders_open() or ():
-                                if (
-                                    _normalize_symbol(getattr(ord_obj, "instrument_id", "")) == pend_sym
-                                    and is_entry_order_obj(ord_obj)
-                                    and not bool(getattr(ord_obj, "is_closed", False))
-                                    and not bool(getattr(ord_obj, "is_pending_cancel", False))
-                                ):
-                                    has_open_non_pending = True
-                                    break
-                        except Exception as exc:
-                            logger.warning(
-                                "Failed inspecting open orders during pending expiry reconcile for %s: %s",
-                                pend_sym,
-                                exc,
-                                exc_info=True,
-                            )
-                    if has_open_non_pending and self._cancel_symbol_entries_callback is not None:
-                        try:
-                            self._cancel_symbol_entries_callback(pend_sym)
-                        except Exception as exc:
-                            logger.error(
-                                "cancel_symbol_entries_callback failed for %s during pending expiry reconcile: %s",
-                                pend_sym,
-                                exc,
-                                exc_info=True,
-                            )
-                            self._escalate_expiry_cancel_failure(
-                                pend_sym,
-                                exc,
-                                context="pending_expiry_reconcile",
-                            )
-                        self._maybe_finalize_pending_expiry(pend_sym)
-                if pend_sym in self._pending_expiry_by_symbol:
-                    self._schedule_pending_expiry_reconcile(pend_sym)
+        self._expiry_coordinator.handle_timer_event(
+            timer_name=timer_name,
+            now_ns=now_ns,
+            cache=self._safe_cache(),
+            clock=clk,
+        )
         self._flush_backend_mutations()
 
     def sync_from_cache(self) -> None:
@@ -2533,8 +2440,12 @@ class PostgresTelemetryActor(DataActor):
                 meta,
                 zero_leaves_reason="ORDER_SUBMITTED_ZERO_LEAVES",
             )
-        else:
-            self._trigger_pending_expiry_cancel_if_needed(meta)
+        elif not bool(meta.get("is_reduce_only", False)) and str(meta.get("intent") or "").strip().upper() not in EXIT_INTENT_TAGS:
+            self._expiry_coordinator.trigger_pending_cancel_for_entry(
+                meta.get("symbol") or meta.get("instrument_id") or "",
+                self._safe_cache(),
+                self._safe_clock(),
+            )
         self._flush_backend_mutations()
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
@@ -2554,8 +2465,12 @@ class PostgresTelemetryActor(DataActor):
                 meta,
                 zero_leaves_reason="ORDER_ACCEPTED_ZERO_LEAVES",
             )
-        else:
-            self._trigger_pending_expiry_cancel_if_needed(meta)
+        elif not bool(meta.get("is_reduce_only", False)) and str(meta.get("intent") or "").strip().upper() not in EXIT_INTENT_TAGS:
+            self._expiry_coordinator.trigger_pending_cancel_for_entry(
+                meta.get("symbol") or meta.get("instrument_id") or "",
+                self._safe_cache(),
+                self._safe_clock(),
+            )
         self._flush_backend_mutations()
 
     def _is_local_initialized_parent_update(self, event: Any, meta: Dict[str, Any]) -> bool:
@@ -2667,7 +2582,9 @@ class PostgresTelemetryActor(DataActor):
                 failure_reason=f"Safe exit order {meta['client_order_id']} was DENIED while position open: {reason}",
             )
             self._release_entry_reservation_on_terminal(meta, f"ORDER_DENIED: {reason}")
-        self._maybe_finalize_pending_expiry(meta["symbol"])
+        self._expiry_coordinator.on_entry_order_terminal(
+            meta["symbol"], self._safe_cache(), self._safe_clock()
+        )
         self._flush_backend_mutations()
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
@@ -2693,7 +2610,9 @@ class PostgresTelemetryActor(DataActor):
                 failure_reason=f"Safe exit order {meta['client_order_id']} was CANCELED while position open",
             )
             self._release_entry_reservation_on_terminal(meta, "ORDER_CANCELED")
-        self._maybe_finalize_pending_expiry(meta["symbol"])
+        self._expiry_coordinator.on_entry_order_terminal(
+            meta["symbol"], self._safe_cache(), self._safe_clock()
+        )
         self._flush_backend_mutations()
 
     def on_order_expired(self, event: OrderExpired) -> None:
@@ -2719,7 +2638,9 @@ class PostgresTelemetryActor(DataActor):
                 failure_reason=f"Safe exit order {meta['client_order_id']} EXPIRED while position open",
             )
             self._release_entry_reservation_on_terminal(meta, "ORDER_EXPIRED")
-        self._maybe_finalize_pending_expiry(meta["symbol"])
+        self._expiry_coordinator.on_entry_order_terminal(
+            meta["symbol"], self._safe_cache(), self._safe_clock()
+        )
         self._flush_backend_mutations()
 
     def on_order_rejected(self, event: OrderRejected) -> None:
@@ -2753,7 +2674,9 @@ class PostgresTelemetryActor(DataActor):
                 failure_reason=f"Safe exit order {meta['client_order_id']} was REJECTED while position open: {reason}",
             )
             self._release_entry_reservation_on_terminal(meta, f"ORDER_REJECTED: {reason}")
-        self._maybe_finalize_pending_expiry(meta["symbol"])
+        self._expiry_coordinator.on_entry_order_terminal(
+            meta["symbol"], self._safe_cache(), self._safe_clock()
+        )
         self._flush_backend_mutations()
 
     def on_order_filled(self, event: OrderFilled) -> None:
@@ -2895,7 +2818,9 @@ class PostgresTelemetryActor(DataActor):
             },
         )
         self._processed_event_ids.add(event_id)
-        self._maybe_finalize_pending_expiry(meta["symbol"])
+        self._expiry_coordinator.on_entry_order_terminal(
+            meta["symbol"], self._safe_cache(), self._safe_clock()
+        )
         self._flush_backend_mutations()
 
     def on_position_opened(self, event: PositionOpened) -> None:
