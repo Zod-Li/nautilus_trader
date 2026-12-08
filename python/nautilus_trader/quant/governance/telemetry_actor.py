@@ -30,7 +30,6 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import psycopg2
-from psycopg2.extras import RealDictCursor
 
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import DataActorConfig
@@ -63,8 +62,6 @@ from nautilus_trader.quant.contracts.execution_seams import OcoRegistrationReque
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
-from nautilus_trader.quant.contracts.execution_seams import SymbolReservationReconcileRequest
-from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.contracts.time_semantics import BAR_FINALIZATION_GRACE_SECS
 from nautilus_trader.quant.contracts.time_semantics import compute_wall_clock_expiry_finalize_ns
@@ -84,6 +81,9 @@ from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOc
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOrderCoverage
 from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
 from nautilus_trader.quant.governance.protective_oco_monitor import pg_table_exists
+from nautilus_trader.quant.governance.startup_reconciler import StartupReconcileConfig
+from nautilus_trader.quant.governance.startup_reconciler import StartupReservationReconciler
+from nautilus_trader.quant.governance.startup_reconciler import is_entry_order_obj
 from nautilus_trader.quant.governance.tca_context import ArrivalTcaContext
 from nautilus_trader.quant.governance.tca_context import DecisionTcaContext
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
@@ -992,22 +992,6 @@ class PostgresTelemetryActor(DataActor):
                 logger.debug("Trading date resolution from clock skipped: %s", exc)
         return datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
 
-    @staticmethod
-    def _is_entry_order_obj(order: Any) -> bool:
-        if bool(getattr(order, "is_reduce_only", False)):
-            return False
-        otype = _normalize_order_type_str(getattr(order, "order_type", "MARKET"))
-        if _is_protective_stop_order_type(otype):
-            return False
-        exec_params = getattr(order, "exec_algorithm_params", None) or {}
-        if isinstance(exec_params, Mapping):
-            intent = str(
-                exec_params.get("intent") or exec_params.get("action") or ""
-            ).strip().upper()
-            if intent in EXIT_INTENT_TAGS:
-                return False
-        return True
-
     def _count_open_entry_leaves_in_cache(self, symbol: str) -> int:
         norm_sym = _normalize_symbol(symbol)
         if not norm_sym:
@@ -1037,7 +1021,7 @@ class PostgresTelemetryActor(DataActor):
         for order in candidates:
             if _normalize_symbol(getattr(order, "instrument_id", "")) != norm_sym:
                 continue
-            if not self._is_entry_order_obj(order):
+            if not is_entry_order_obj(order):
                 continue
             if bool(getattr(order, "is_closed", False)):
                 continue
@@ -1080,302 +1064,30 @@ class PostgresTelemetryActor(DataActor):
         """
         if self._plan_gate_backend is None:
             return
-        items_map = self._plan_gate_backend.plan_items_snapshot()
-        if not items_map:
+        reconciler = StartupReservationReconciler(
+            StartupReconcileConfig(
+                broker=self._broker,
+                environment=self._environment,
+                market=self._market,
+                dsn=self._dsn,
+                persistence=(
+                    PersistenceMode.PERSIST if self._persist_to_db else PersistenceMode.MEMORY_ONLY
+                ),
+                connect_timeout_secs=self._connect_timeout_secs,
+            )
+        )
+        outcome = reconciler.reconcile(
+            plan_gate=self._plan_gate_backend,
+            cache=self._safe_cache(),
+            session_date=self._resolve_session_date(),
+        )
+        if outcome.db_error_reason is not None:
+            self._latch_backend_freeze(
+                reason=outcome.db_error_reason,
+                updated_by="nautilus:telemetry_actor:startup_reconcile",
+            )
             return
-
-        session_date = self._resolve_session_date()
-        ny_midnight = datetime(
-            session_date.year,
-            session_date.month,
-            session_date.day,
-            0,
-            0,
-            0,
-            tzinfo=ZoneInfo("America/New_York"),
-        )
-        session_start_ns = int(ny_midnight.astimezone(UTC).timestamp() * 1_000_000_000)
-
-        cache = self._safe_cache()
-        try:
-            all_orders = list(cache.orders() or ()) if cache is not None else []
-        except Exception:
-            all_orders = []
-        try:
-            open_orders = list(cache.orders_open() or ()) if cache is not None else []
-        except Exception:
-            open_orders = []
-        try:
-            open_positions = list(cache.positions_open() or ()) if cache is not None else []
-        except Exception:
-            open_positions = []
-
-        pg_filled_by_key: Dict[Tuple[str, str], Decimal] = {}
-        pg_pos_by_sym: Dict[str, Tuple[Decimal, date | None]] = {}
-        db_carry_over_by_sym: Dict[str, Decimal] = {}
-        if self._persist_to_db and self._dsn:
-            try:
-                conn = psycopg2.connect(
-                    self._dsn,
-                    cursor_factory=RealDictCursor,
-                    connect_timeout=self._connect_timeout_secs,
-                )
-                try:
-                    with conn.cursor() as cur:
-                        if pg_table_exists(cur, "orders"):
-                            cur.execute(
-                                """
-                                SELECT UPPER(symbol) AS sym,
-                                       UPPER(action) AS act,
-                                       COALESCE(SUM(COALESCE(filled_qty, 0)), 0) AS total_filled
-                                FROM orders
-                                WHERE LOWER(broker) = LOWER(%s)
-                                  AND UPPER(environment) = UPPER(%s)
-                                  AND UPPER(COALESCE(order_type, '')) NOT LIKE '%%STOP%%'
-                                  AND COALESCE((created_at AT TIME ZONE 'America/New_York')::date, %s) = %s
-                                GROUP BY UPPER(symbol), UPPER(action)
-                                """,
-                                (self._broker, self._environment, session_date, session_date),
-                            )
-                            for row in cur.fetchall() or ():
-                                r_sym = str(row.get("sym") or "").strip().upper()
-                                r_act = str(row.get("act") or "").strip().upper()
-                                if r_sym and r_act:
-                                    pg_filled_by_key[(r_sym, r_act)] = max(
-                                        Decimal(0),
-                                        _to_decimal(row.get("total_filled"), "0"),
-                                    )
-                        if pg_table_exists(cur, "trading_positions"):
-                            cur.execute(
-                                """
-                                SELECT UPPER(symbol) AS sym,
-                                       ABS(COALESCE(qty, 0)) AS abs_qty,
-                                       (updated_at AT TIME ZONE 'America/New_York')::date AS pos_date
-                                FROM trading_positions
-                                WHERE LOWER(broker) = LOWER(%s)
-                                  AND UPPER(environment) = UPPER(%s)
-                                  AND COALESCE(qty, 0) <> 0
-                                """,
-                                (self._broker, self._environment),
-                            )
-                            for row in cur.fetchall() or ():
-                                p_sym = str(row.get("sym") or "").strip().upper()
-                                if p_sym:
-                                    p_qty = max(
-                                        Decimal(0),
-                                        _to_decimal(row.get("abs_qty"), "0"),
-                                    )
-                                    p_date = row.get("pos_date")
-                                    if isinstance(p_date, datetime):
-                                        p_date = p_date.date()
-                                    if p_qty > Decimal(0):
-                                        pg_pos_by_sym[p_sym] = (p_qty, p_date)
-                        if pg_table_exists(cur, "trading_plan_items") and pg_table_exists(cur, "trading_plans"):
-                            cur.execute(
-                                """
-                                SELECT UPPER(i.symbol) AS sym,
-                                       UPPER(COALESCE(i.kind, '')) AS kind,
-                                       COALESCE(i.filled_qty, 0) AS filled_qty,
-                                       i.sizing_trace
-                                FROM trading_plan_items i
-                                JOIN trading_plans p ON p.plan_id = i.plan_id
-                                WHERE p.trading_date = %s
-                                  AND p.market = %s
-                                """,
-                                (session_date, self._market),
-                            )
-                            for row in cur.fetchall() or ():
-                                c_sym = str(row.get("sym") or "").strip().upper()
-                                if not c_sym:
-                                    continue
-                                raw_trace = row.get("sizing_trace") or {}
-                                if isinstance(raw_trace, str):
-                                    try:
-                                        raw_trace = json.loads(raw_trace)
-                                    except (TypeError, ValueError):
-                                        raw_trace = {}
-                                trace = raw_trace if isinstance(raw_trace, Mapping) else {}
-                                r_kind = str(row.get("kind") or trace.get("kind") or "").strip().upper()
-                                r_co_status = str(trace.get("carry_over_status") or "").strip().upper()
-                                r_co_qty = trace.get("carry_over_position_qty")
-                                if r_co_qty is not None and str(r_co_qty).strip() != "":
-                                    co_dec = abs(_to_decimal(r_co_qty, "0"))
-                                    db_carry_over_by_sym[c_sym] = max(
-                                        db_carry_over_by_sym.get(c_sym, Decimal(0)),
-                                        co_dec,
-                                    )
-                                elif r_kind in ("CARRY_OVER", "POSITION_MGMT") or r_co_status in (
-                                    "CARRY_OVER_EXIT_ONLY",
-                                    "THESIS_INVALIDATED_EXIT",
-                                    "RENEWED_ACTIVE",
-                                ):
-                                    co_dec = abs(_to_decimal(row.get("filled_qty"), "0"))
-                                    if co_dec == Decimal(0) and c_sym in pg_pos_by_sym:
-                                        co_dec = pg_pos_by_sym[c_sym][0]
-                                    db_carry_over_by_sym[c_sym] = max(
-                                        db_carry_over_by_sym.get(c_sym, Decimal(0)),
-                                        co_dec,
-                                    )
-                finally:
-                    conn.close()
-            except Exception as exc:
-                reason = f"STARTUP_RECONCILE_DB_ERROR: {exc}"
-                logger.error("Startup reservation reconciliation DB error: %s", exc, exc_info=True)
-                self._latch_backend_freeze(
-                    reason=reason,
-                    updated_by="nautilus:telemetry_actor:startup_reconcile",
-                )
-                return
-
-        persistence_mode = (
-            PersistenceMode.PERSIST if self._persist_to_db else PersistenceMode.MEMORY_ONLY
-        )
-        for raw_sym, item in list(items_map.items()):
-            sym = _normalize_symbol(raw_sym)
-            if not sym:
-                continue
-            expected_action = (
-                "BUY" if item.risk_envelope.side == PlanSide.LONG else "SELL"
-            )
-
-            cache_fills_today = Decimal(0)
-            for order in all_orders:
-                if _normalize_symbol(getattr(order, "instrument_id", "")) != sym:
-                    continue
-                if not self._is_entry_order_obj(order):
-                    continue
-                if _normalize_side_str(getattr(order, "side", "")) != expected_action:
-                    continue
-                status_str = str(getattr(order, "status", "") or "").upper()
-                if "." in status_str:
-                    status_str = status_str.rsplit(".", 1)[-1]
-                if status_str == "INITIALIZED":
-                    continue
-                ts_init = int(getattr(order, "ts_init", 0) or 0)
-                if ts_init > 0 and ts_init < session_start_ns:
-                    continue
-                cache_fills_today += max(
-                    Decimal(0), _to_decimal(getattr(order, "filled_qty", None), "0")
-                )
-
-            pg_orders_filled_today = pg_filled_by_key.get(
-                (sym, expected_action), Decimal(0)
-            )
-
-            abs_pos_broker = Decimal(0)
-            for pos in open_positions:
-                if bool(getattr(pos, "is_closed", False)):
-                    continue
-                p_sym = _normalize_symbol(
-                    getattr(pos, "instrument_id", "") or getattr(pos, "symbol", "")
-                )
-                if p_sym == sym:
-                    abs_pos_broker += abs(_to_decimal(getattr(pos, "quantity", None), "0"))
-
-            co_status = str(
-                getattr(item, "carry_over_status", None)
-                or item.sizing_trace.get("carry_over_status")
-                or ""
-            ).strip().upper()
-            item_kind = str(
-                getattr(item, "kind", None)
-                or item.sizing_trace.get("kind")
-                or ""
-            ).strip().upper()
-            raw_co_qty = item.sizing_trace.get("carry_over_position_qty")
-            pg_pos_entry = pg_pos_by_sym.get(sym)
-            pg_pos_qty = pg_pos_entry[0] if pg_pos_entry is not None else Decimal(0)
-            pg_pos_date = pg_pos_entry[1] if pg_pos_entry is not None else None
-            db_co_qty = db_carry_over_by_sym.get(sym)
-            if raw_co_qty is not None and str(raw_co_qty).strip() != "":
-                abs_carry_over = abs(_to_decimal(raw_co_qty, "0"))
-            elif item_kind in ("CARRY_OVER", "POSITION_MGMT") or co_status in (
-                "CARRY_OVER_EXIT_ONLY",
-                "THESIS_INVALIDATED_EXIT",
-                "RENEWED_ACTIVE",
-            ):
-                abs_carry_over = max(
-                    abs(_to_decimal(item.filled_qty, "0")),
-                    pg_pos_qty,
-                    db_co_qty or Decimal(0),
-                )
-            elif db_co_qty is not None:
-                abs_carry_over = max(db_co_qty, pg_pos_qty)
-            elif pg_pos_qty > Decimal(0) and (
-                (pg_pos_date is not None and pg_pos_date < session_date)
-                or (
-                    pg_orders_filled_today > Decimal(0)
-                    and pg_pos_qty < abs_pos_broker
-                    and (abs_pos_broker - pg_pos_qty) >= pg_orders_filled_today
-                )
-            ):
-                abs_carry_over = pg_pos_qty
-            else:
-                abs_carry_over = Decimal(0)
-
-            open_leaves = Decimal(0)
-            for order in open_orders:
-                if _normalize_symbol(getattr(order, "instrument_id", "")) != sym:
-                    continue
-                if not self._is_entry_order_obj(order):
-                    continue
-                if _normalize_side_str(getattr(order, "side", "")) != expected_action:
-                    continue
-                status_str = str(getattr(order, "status", "") or "").upper()
-                if "." in status_str:
-                    status_str = status_str.rsplit(".", 1)[-1]
-                if status_str == "INITIALIZED":
-                    continue
-                ord_qty = max(
-                    Decimal(0), _to_decimal(getattr(order, "quantity", None), "0")
-                )
-                ord_filled = max(
-                    Decimal(0), _to_decimal(getattr(order, "filled_qty", None), "0")
-                )
-                leaves = max(Decimal(0), ord_qty - ord_filled)
-                if leaves > Decimal(0):
-                    open_leaves += leaves
-                    cid = str(getattr(order, "client_order_id", "") or "")
-                    if cid and not self._plan_gate_backend.has_admitted_reservation(cid):
-                        self._startup_entry_reservations[cid] = (sym, ord_qty)
-
-            net_new_pos = max(Decimal(0), abs_pos_broker - abs_carry_over)
-            pyramid_enabled = bool(item.sizing_trace.get("pyramid_enabled", False))
-            if co_status == "RENEWED_ACTIVE" and abs_carry_over > Decimal(0):
-                actual_filled_and_leaves = (
-                    max(
-                        abs_carry_over + max(cache_fills_today, pg_orders_filled_today),
-                        abs_pos_broker,
-                    )
-                    + open_leaves
-                )
-                if not pyramid_enabled:
-                    reconciled_reserved = max(
-                        actual_filled_and_leaves,
-                        item.risk_envelope.approved_qty_cap,
-                    )
-                else:
-                    reconciled_reserved = actual_filled_and_leaves
-            else:
-                actual_filled_and_leaves = (
-                    max(cache_fills_today, pg_orders_filled_today, net_new_pos)
-                    + open_leaves
-                )
-                reconciled_reserved = actual_filled_and_leaves
-
-            persist_filled = (
-                actual_filled_and_leaves
-                if reconciled_reserved != actual_filled_and_leaves
-                else None
-            )
-            self._plan_gate_backend.reconcile_symbol_reservation(
-                SymbolReservationReconcileRequest(
-                    symbol=sym,
-                    reconciled_reserved_qty=reconciled_reserved,
-                    persistence=persistence_mode,
-                    persist_filled_qty=persist_filled,
-                )
-            )
+        self._startup_entry_reservations.update(outcome.unadmitted_entry_orders)
 
     def sync_plan_expiry_timers(self) -> None:
         """Schedules `valid_until` expiry alerts for active plan items via `self.clock.set_time_alert_ns`."""
@@ -1955,7 +1667,7 @@ class PostgresTelemetryActor(DataActor):
                             for ord_obj in cache.orders_open() or ():
                                 if (
                                     _normalize_symbol(getattr(ord_obj, "instrument_id", "")) == pend_sym
-                                    and self._is_entry_order_obj(ord_obj)
+                                    and is_entry_order_obj(ord_obj)
                                     and not bool(getattr(ord_obj, "is_closed", False))
                                     and not bool(getattr(ord_obj, "is_pending_cancel", False))
                                 ):
