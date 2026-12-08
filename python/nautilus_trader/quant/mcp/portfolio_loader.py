@@ -149,10 +149,11 @@ class PortfolioExposureLoader:
     def _load_provider_or_remote(self, query: PortfolioExposureQuery) -> PortfolioExposureSnapshot | None:
         if self._capital_provider is not None:
             provided = self._call_provider(query)
-            if isinstance(provided, PortfolioState):
-                return self._from_portfolio_state(provided)
-            if isinstance(provided, Mapping):
-                return self._from_mapping(provided)
+            if not isinstance(provided, PortfolioState):
+                raise McpPlanLockRejectedError(
+                    f"Expected PortfolioState snapshot from portfolio_state_provider, got {type(provided).__name__}"
+                )
+            return self._from_portfolio_state(provided)
         if os.environ.get("CONTROL_PLANE_URL", "").strip():
             snap = HttpControlPlaneCapitalProvider(dsn=self._dsn).fetch_authoritative_snapshot(
                 CapitalSnapshotQuery(trading_date=query.trading_date or date.today(), market=query.market)
@@ -174,26 +175,6 @@ class PortfolioExposureLoader:
             venue_cash_usd=dict(snapshot.venue_cash_usd),
             venue_open_buy_usd=dict(snapshot.venue_open_buy_usd),
         )
-
-    def _from_mapping(self, provided: Mapping[str, object]) -> PortfolioExposureSnapshot:
-        eq = float(provided.get("equity_usd") or 0.0)
-        gross = float(provided.get("gross_exposure_usd") or 0.0)
-        cash = float(provided["cash_usd"]) if provided.get("cash_usd") is not None else max(0.0, eq - gross)
-        snap = PortfolioState(
-            complete=bool(provided.get("complete", False)),
-            equity_usd=eq,
-            venue_equity_usd={"alpaca": eq},
-            venue_cash_usd={"alpaca": cash},
-            venue_open_buy_usd={"alpaca": float(provided.get("open_buy_usd") or 0.0)},
-            gross_exposure_usd=gross,
-            symbol_exposure_usd=dict(provided.get("symbol_exposure_usd") or {}),  # type: ignore[arg-type]
-            sector_exposure_usd=dict(provided.get("sector_exposure_usd") or {}),  # type: ignore[arg-type]
-            committed_usd_by_symbol={},
-            committed_usd_by_sector={},
-            committed_usd_by_venue={},
-            new_risk_used_today_usd=0.0,
-        )
-        return self._from_portfolio_state(snap)
 
     def _load_from_postgres(self, query: PortfolioExposureQuery) -> PortfolioExposureSnapshot:
         try:

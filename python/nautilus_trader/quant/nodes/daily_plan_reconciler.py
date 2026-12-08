@@ -99,6 +99,16 @@ class DailyPlanReconciler:
         self._intraday_defense_ref: weakref.ref[object] | None = None
         self.sync_owner_thread_state()
 
+    def _get_node_handle_fn(self) -> Callable[[], object] | None:
+        if self._node is None:
+            return None
+        try:
+            handle_fn = getattr(self._node, "handle", None)
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Deferring node.handle inspection: %s", exc)
+            return None
+        return handle_fn if callable(handle_fn) else None
+
     def _init_node_handles(self) -> None:
         if self._node is None:
             return
@@ -113,13 +123,13 @@ class DailyPlanReconciler:
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Deferring node.cache inspection: %s", exc)
         if self._node_handle is None and not self._node_has_trader:
-            try:
-                handle_fn = getattr(self._node, "handle", None)
-                if callable(handle_fn):
+            handle_fn = self._get_node_handle_fn()
+            if handle_fn is not None:
+                try:
                     self._node_handle = handle_fn()
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug("Deferring node.handle inspection: %s", exc)
-                self._node_handle = None
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Deferring node.handle inspection: %s", exc)
+                    self._node_handle = None
 
     @classmethod
     def from_bundle(
@@ -529,15 +539,18 @@ class DailyPlanReconciler:
     def _can_request_node_reload(self) -> bool:
         if self._node is None or self._node_has_trader:
             return False
-        if self._node_handle is not None or (self._is_owner_thread() and callable(getattr(self._node, "handle", None))):
+        if self._node_handle is not None or (self._is_owner_thread() and self._get_node_handle_fn() is not None):
             return True
         return self._is_event_loop_active()
 
     def _resolve_node_handle_safe(self) -> object | None:
-        if self._node_handle is not None or not self._is_owner_thread() or self._node is None or not callable(getattr(self._node, "handle", None)):
+        if self._node_handle is not None or not self._is_owner_thread() or self._node is None:
             return self._node_handle
+        handle_fn = self._get_node_handle_fn()
+        if handle_fn is None:
+            return None
         try:
-            self._node_handle = self._node.handle()
+            self._node_handle = handle_fn()
         except Exception as exc:
             logger.debug("LiveNode handle() failed during rollover reload request: %s", exc)
             return None
@@ -561,7 +574,8 @@ class DailyPlanReconciler:
         elif not self._is_owner_thread() and self._node is not None and loop_ready and self._event_loop is not None:
             def _stop_on_main_loop() -> None:
                 try:
-                    h = self._node_handle or (self._node.handle() if self._node is not None and callable(getattr(self._node, "handle", None)) else None)
+                    handle_fn = self._get_node_handle_fn()
+                    h = self._node_handle or (handle_fn() if handle_fn is not None else None)
                 except Exception as exc:
                     logger.debug("LiveNode handle() failed on main loop: %s", exc)
                     return
