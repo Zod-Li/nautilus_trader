@@ -657,8 +657,13 @@ class BaseArchetypeStrategy(Strategy):
         )
 
     def latest_bar_close_price(self) -> float:
-        """`ProtectiveStopHostPort`: return latest recorded primary bar close price."""
-        return float(self._closes[-1]) if self._closes else 0.0
+        """`ProtectiveStopHostPort`: return latest recorded execution or primary bar close price."""
+        snap = self._feature_window.latest_price_snapshot()
+        if snap.exec_ts_ns >= snap.primary_ts_ns and snap.exec_close > 0.0:
+            return float(snap.exec_close)
+        if snap.primary_close > 0.0:
+            return float(snap.primary_close)
+        return float(snap.exec_close) if snap.exec_close > 0.0 else 0.0
 
     def current_trailing_stop_price(self) -> float | None:
         """`ProtectiveStopHostPort`: return current chandelier/trailing stop floor."""

@@ -98,17 +98,27 @@ class ProtectiveStopLifecycleManager:
         eff_px = self._host.check_fresh_quote_breach(inst, float(fill_ctx[0]), int(fill_ctx[1] or 0), PlanSide.LONG if disp is _m.StopSideDisposition.LONG else PlanSide.SHORT) if (fill_ctx[0] is not None and fill_ctx[0] > 0.0) else self._host.resolve_latest_market_price(inst)
         return (_m.is_stop_price_breached(_m.extract_price_float(self._host.format_price(float(stop_px), inst)), eff_px, disp), eff_px) if eff_px > 0.0 else (False, 0.0)
 
+    def _resolve_fail_closed_ref_price(self, inst: InstrumentId, ref_px: float) -> float:
+        if (eff_ref := float(ref_px)) > 0.0:
+            return eff_ref
+        if (mkt_px := float(self._host.resolve_latest_market_price(inst) or 0.0)) > 0.0:
+            return mkt_px
+        if str(inst) == str(self._host.primary_instrument_id()):
+            return float(self._host.latest_bar_close_price() or 0.0)
+        return 0.0
+
     def _trigger_fail_closed_exit(self, inst: InstrumentId, reason: str, qty: Decimal, ref_px: float, invalidate_cid: str | None = None) -> str | None:
         eff_qty = float(qty) if qty > Decimal(0) else max(self._host.current_position_qty(inst), float(self._host.entry_filled_qty(inst)))
         if eff_qty <= 0.0:
             return None
+        eff_ref = self._resolve_fail_closed_ref_price(inst, ref_px)
         sym, qty_dec = _m.normalize_symbol(inst), Decimal(f"{eff_qty:.6f}")
         self._host.cancel_open_entries_and_freeze_mode(inst)
         if invalidate_cid is not None:
             notify_oco_fail_closed(self._governance, symbol=sym, broker_order_id=invalidate_cid, pos_qty=qty_dec, reason=reason)
         self._governance.begin_safe_exit(sym)
         stop_cids = tuple(_m.order_cid(o) for o in self.get_open_protective_stop_orders(inst) if _m.order_cid(o))
-        exit_cid = self._safe_exit.initiate_safe_exit(SafeExitInitiationRequest(inst, _m.exit_side(self._disp(inst)), qty_dec, float(ref_px), reason, ("STOP_LOSS", "PROTECTIVE_STOP"), stop_cids))
+        exit_cid = self._safe_exit.initiate_safe_exit(SafeExitInitiationRequest(inst, _m.exit_side(self._disp(inst)), qty_dec, eff_ref, reason, ("STOP_LOSS", "PROTECTIVE_STOP"), stop_cids))
         if not exit_cid and not self._safe_exit.is_active_for(inst):
             self._governance.end_safe_exit(sym)
             return None
@@ -229,7 +239,8 @@ class ProtectiveStopLifecycleManager:
         return existing_cid
 
     def _clamp_stop_to_market(self, raw_px: float, inst: InstrumentId, open_stops: Sequence[object], disp: _m.StopSideDisposition) -> float | None:
-        latest_px, bar_px = self._host.resolve_latest_market_price(inst), self._host.latest_bar_close_price()
+        latest_px = self._host.resolve_latest_market_price(inst)
+        bar_px = self._host.latest_bar_close_price() if str(inst) == str(self._host.primary_instrument_id()) else 0.0
         market_px = max(latest_px, bar_px) if (latest_px <= 0.0 or bar_px <= 0.0) else (min(latest_px, bar_px) if disp is _m.StopSideDisposition.LONG else max(latest_px, bar_px))
         tick, fmt_new = float(self._host.resolve_tick_size(inst)), _m.extract_price_float(self._host.format_price(raw_px, inst))
         if market_px <= tick or not _m.is_stop_price_breached(fmt_new, market_px, disp):
