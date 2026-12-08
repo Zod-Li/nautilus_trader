@@ -25,7 +25,6 @@ from nautilus_trader.model import TimeInForce
 from nautilus_trader.quant.contracts.execution_seams import CancelFailureContext
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PlanItemSyncDelta
-from nautilus_trader.quant.contracts.execution_seams import PositionLifecycleKind
 from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePolicy
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.contracts.execution_seams import TelemetryActorGovernanceAdapter
@@ -34,8 +33,6 @@ from nautilus_trader.quant.contracts.models import ExecutionSpec
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
-from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
-from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeedPhase
@@ -46,7 +43,7 @@ from nautilus_trader.quant.strategies.cache_price_and_tca import EntryTcaRecordI
 from nautilus_trader.quant.strategies.cache_price_and_tca import ExitTcaRecordInput
 from nautilus_trader.quant.strategies.cache_price_and_tca import QuoteBreachContext
 from nautilus_trader.quant.strategies.cache_price_and_tca import check_fresh_quote_breach_from_cache
-from nautilus_trader.quant.strategies.cache_price_and_tca import extract_event_price_and_ts
+from nautilus_trader.quant.strategies.cache_price_and_tca import event_get
 from nautilus_trader.quant.strategies.cache_price_and_tca import extract_filled_qty_for_submission
 from nautilus_trader.quant.strategies.cache_price_and_tca import format_price_from_cache
 from nautilus_trader.quant.strategies.cache_price_and_tca import format_quantity_from_cache
@@ -74,6 +71,7 @@ from nautilus_trader.quant.strategies.entry_models import format_entry_stop_pric
 from nautilus_trader.quant.strategies.order_event_router import OrderEventRouterDeps
 from nautilus_trader.quant.strategies.order_event_router import OrderEventRouterHooks
 from nautilus_trader.quant.strategies.order_event_router import StrategyOrderEventRouter
+from nautilus_trader.quant.strategies.order_event_router import parse_instrument_halt_state
 from nautilus_trader.quant.strategies.order_transport import OrderTransportCallbacks
 from nautilus_trader.quant.strategies.order_transport import StrategyOrderTransport
 from nautilus_trader.quant.strategies.protective_stop_manager import ProtectiveStopLifecycleManager
@@ -83,11 +81,8 @@ from nautilus_trader.quant.strategies.protective_stop_models import ModifyDispat
 from nautilus_trader.quant.strategies.protective_stop_models import PendingEntryStopSpec
 from nautilus_trader.quant.strategies.protective_stop_models import StopOrderSubmitReceipt
 from nautilus_trader.quant.strategies.protective_stop_models import StopOrderSubmitSpec
-from nautilus_trader.quant.strategies.safe_exit_machine import ExitOrderCompletionState
 from nautilus_trader.quant.strategies.safe_exit_machine import MarketExitOrderRequest
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
-from nautilus_trader.quant.strategies.safe_exit_machine import StopEventDisposition
-from nautilus_trader.quant.strategies.safe_exit_machine import StrategyExitUrgency
 from nautilus_trader.quant.strategies.safe_exit_machine import TwoPhaseSafeExitMachine
 from nautilus_trader.quant.strategies.strategy_config import (
     TIMEFRAME_TO_BAR_SPEC as TIMEFRAME_TO_BAR_SPEC,
@@ -133,49 +128,6 @@ from nautilus_trader.trading import Strategy
 logger = logging.getLogger(__name__)
 
 
-_HALT_ACTION_NAMES = frozenset({
-    "HALT", "HALTED", "PAUSE", "PAUSED", "SUSPEND", "SUSPENDED",
-    "NOT_AVAILABLE_FOR_TRADING", "NOT_AVAILABLE", "TRADING_HALT", "CLOSE", "CLOSED",
-})
-_RESUME_ACTION_NAMES = frozenset({"TRADING", "OPEN", "RESUME", "RESUMED", "NORMAL", "ACTIVE"})
-_HALT_ACTION_INTS = frozenset({8, 9, 10, 12, 15})
-_RESUME_ACTION_INT = 7
-_TERMINAL_FAILURE_STATUSES = frozenset({"CANCELED", "EXPIRED", "DENIED", "REJECTED"})
-
-
-def _parse_action_name_and_int(raw_action: Any) -> tuple[str, int | None]:
-    if raw_action is None:
-        return "", None
-    action_int: int | None = None
-    if isinstance(raw_action, int) and not isinstance(raw_action, bool):
-        action_int = int(raw_action)
-    else:
-        try:
-            action_int = int(raw_action)
-        except Exception:
-            action_int = None
-    name_attr = getattr(raw_action, "name", None)
-    if name_attr is not None:
-        return str(name_attr).strip().upper(), action_int
-    text = str(raw_action).strip().upper()
-    return (text.rsplit(".", 1)[-1] if "." in text else text), action_int
-
-
-def _parse_instrument_halt_state(raw_action: Any, is_trading_flag: Any) -> bool | None:
-    action_name, action_int = _parse_action_name_and_int(raw_action)
-    halted: bool | None = None
-    if action_name in _HALT_ACTION_NAMES or action_int in _HALT_ACTION_INTS:
-        halted = True
-    elif action_name in _RESUME_ACTION_NAMES or action_int == _RESUME_ACTION_INT:
-        halted = False
-    if isinstance(is_trading_flag, bool):
-        if not is_trading_flag:
-            return True
-        if halted is None:
-            return False
-    return halted
-
-
 class BaseArchetypeStrategy(Strategy):
     """Base pre-audited Nautilus `Strategy` routing entries through `CollaredTwap` / `PreTradeRiskGate`."""
 
@@ -196,7 +148,6 @@ class BaseArchetypeStrategy(Strategy):
         self._pending_thesis_exit: bool = False
         self._pending_thesis_exit_reason: str = "THESIS_INVALIDATED_EXIT"
         self._post_warmup_bar_seq: int = 0
-        self._processed_terminal_events: set[Tuple[str, str]] = _BoundedFifoSet(MAX_TRACKED_ORDER_HISTORY)
         self._instrument_halted: bool = False
         self._halted_by_inst: Dict[str, bool] = {}
         self._governance: StrategyGovernancePort = UnboundGovernanceAdapter(
@@ -238,12 +189,6 @@ class BaseArchetypeStrategy(Strategy):
     @property
     def instrument_id(self) -> InstrumentId:
         return self._archetype_config.instrument_id
-
-    @staticmethod
-    def _event_get(event: Any, key: str, default: Any = None) -> Any:
-        if isinstance(event, dict):
-            return event.get(key, default)
-        return getattr(event, key, default)
 
     def _before_cross_thread_flush(self) -> None:
         if self._thesis_invalidated or self._safe_exit_machine.has_any_active:
@@ -961,7 +906,7 @@ class BaseArchetypeStrategy(Strategy):
         live_order = self._transport.lookup_order_in_cache(cid) or order
         status_str = normalized_order_status(live_order)
         is_denied_rej = self._is_order_denied_or_rejected(cid)
-        if is_denied_rej and not {(cid, "DENIED"), (cid, "REJECTED")}.intersection(self._processed_terminal_events):
+        if is_denied_rej and not self._event_router.has_processed_terminal_event(cid, ("DENIED", "REJECTED")):
             self.on_order_denied(live_order)
         if is_denied_rej or status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
             self._stop_manager.clear_pending_entry_stop(cid)
@@ -1180,7 +1125,7 @@ class BaseArchetypeStrategy(Strategy):
     def on_instrument_status(self, data: Any) -> None:
         if data is None:
             return
-        inst_id = self._event_get(data, "instrument_id", None)
+        inst_id = event_get(data, "instrument_id", None)
         prim_id = self._archetype_config.instrument_id
         if inst_id is not None:
             inst_str = str(inst_id)
@@ -1188,10 +1133,10 @@ class BaseArchetypeStrategy(Strategy):
         else:
             inst_str = str(prim_id)
             is_primary = True
-        raw_action = self._event_get(data, "action", None)
+        raw_action = event_get(data, "action", None)
         if raw_action is None:
-            raw_action = self._event_get(data, "status", None)
-        halted = _parse_instrument_halt_state(raw_action, self._event_get(data, "is_trading", None))
+            raw_action = event_get(data, "status", None)
+        halted = parse_instrument_halt_state(raw_action, event_get(data, "is_trading", None))
         if halted is not None:
             self._halted_by_inst[inst_str] = halted
             if is_primary:
@@ -1403,10 +1348,10 @@ class BaseArchetypeStrategy(Strategy):
         )
 
     def on_order_accepted(self, event: Any) -> None:
-        self._stop_manager.on_order_accepted(event)
+        self._event_router.on_order_accepted(event)
 
     def on_order_updated(self, event: Any) -> None:
-        self._stop_manager.on_order_updated(event)
+        self._event_router.on_order_updated(event)
 
     def _resolve_latest_market_price(
         self, instrument_id: InstrumentId | None = None
@@ -1416,7 +1361,7 @@ class BaseArchetypeStrategy(Strategy):
         )
 
     def on_order_modify_rejected(self, event: Any) -> None:
-        self._stop_manager.on_order_modify_rejected(event)
+        self._event_router.on_order_modify_rejected(event)
 
     def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
         if _is_partial_call:
@@ -1430,157 +1375,29 @@ class BaseArchetypeStrategy(Strategy):
     def _is_order_denied_or_rejected(self, cid: str) -> bool:
         return self._transport.is_order_denied_or_rejected(cid)
 
-    def _clear_ratchet_if_flat_after_terminal(
-        self, cid: str, base_cid: str, norm_status: str, removed_keys: tuple[str, ...]
-    ) -> None:
-        if norm_status not in _TERMINAL_FAILURE_STATUSES or self._safe_exit_machine.is_active_exit_cid(cid):
-            return
-        t_meta = self._transport.lookup_order_side(cid) or self._transport.lookup_order_side(base_cid)
-        term_inst = (
-            InstrumentId.from_str(t_meta[0])
-            if t_meta is not None
-            else (InstrumentId.from_str(removed_keys[0]) if removed_keys else self._archetype_config.instrument_id)
-        )
-        if (
-            not self._entry_dispatcher.has_tracked_entry(term_inst)
-            and abs(self._open_position_signed_qty(term_inst)) <= Decimal(0)
-            and self._event_router.current_position_qty(term_inst) <= 0.0
-            and not self._stop_manager.registry.has_pending_entry_stops()
-        ):
-            self._ratchet.clear_on_flat()
-
-    def _resolve_terminal_meta(self, event: Any, status_str: str) -> tuple[str, str, str]:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
-        norm_status = str(status_str or "").strip().upper()
-        return cid, base_cid, norm_status
-
-    def _on_order_terminal(self, event: Any, status_str: str, *, was_stop: bool | None = None) -> None:
-        cid, base_cid, norm_status = self._resolve_terminal_meta(event, status_str)
-        if not cid:
-            return
-        parent_open = self._transport.is_parent_open_for_child_terminal(cid, base_cid, norm_status)
-        self._transport.record_terminal_ids((cid,) if parent_open else (cid, base_cid), norm_status)
-        if (dedup_key := (cid, norm_status)) in self._processed_terminal_events:
-            return
-        self._processed_terminal_events.add(dedup_key)
-        was_stop_flag = self._stop_manager.is_tracked_stop(cid) if was_stop is None else was_stop
-        removed_keys = () if parent_open else self._entry_dispatcher.on_entry_terminal(cid)
-        if not parent_open:
-            self._stop_manager.clear_pending_entry_stop(cid)
-        self._stop_manager.registry.remove_tracked_stop(cid, None, self)
-        self._safe_exit_machine.on_stop_event(cid, StopEventDisposition.STOP_CANCELED_OR_GONE)
-        self._safe_exit_machine.on_exit_order_terminal_failure(cid, status_str)
-        if not parent_open and not was_stop_flag:
-            self._clear_ratchet_if_flat_after_terminal(cid, base_cid, norm_status, removed_keys)
-
-    def _handle_terminal_order_event(self, event: Any, status_str: str) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        norm_status = str(status_str or "").strip().upper()
-        was_stop = self._stop_manager.is_tracked_stop(cid)
-        if not (norm_status == "EXPIRED" and self._safe_exit_machine.is_pending_stop_cid(cid)):
-            self._stop_manager.on_order_terminal_failure(event, norm_status)
-        self._on_order_terminal(event, norm_status, was_stop=was_stop)
-
     def on_order_denied(self, event: Any) -> None:
-        self._handle_terminal_order_event(event, "DENIED")
+        self._event_router.on_order_denied(event)
 
     def on_order_rejected(self, event: Any) -> None:
-        self._handle_terminal_order_event(event, "REJECTED")
+        self._event_router.on_order_rejected(event)
 
     def on_order_canceled(self, event: Any) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        self._transport.mark_terminal_canceled(cid)
-        was_stop = self._stop_manager.is_tracked_stop(cid)
-        self._stop_manager.on_order_canceled(event)
-        self._on_order_terminal(event, "CANCELED", was_stop=was_stop)
-
-    def _find_active_exit_inst(self, cid: str) -> InstrumentId | None:
-        for inst_key, active_cid in self._safe_exit_machine.active_exit_orders_view.items():
-            if active_cid == cid:
-                return InstrumentId.from_str(inst_key)
-        return None
-
-    def _handle_active_exit_fill(self, cid: str, event: Any, leaves_dec: Decimal | None) -> None:
-        matched_inst = self._find_active_exit_inst(cid)
-        if matched_inst is None:
-            return
-        exit_closed = self._transport.is_exit_order_closed(cid, leaves_dec)
-        completion = ExitOrderCompletionState.CLOSED_OR_EXHAUSTED if exit_closed else ExitOrderCompletionState.OPEN_PARTIAL
-        urgency = StrategyExitUrgency.FAIL_CLOSED_FORCED if (self._thesis_invalidated or self._exit_only_mode) else StrategyExitUrgency.NORMAL
-        self._safe_exit_machine.on_exit_order_fill(cid, completion, urgency)
-        if urgency is not StrategyExitUrgency.NORMAL or not exit_closed or not self._should_submit_protective_stop():
-            return
-        rem_signed = self._open_position_signed_qty(matched_inst)
-        if rem_signed != Decimal(0):
-            ev_px, ev_ts = extract_event_price_and_ts(event)
-            self._stop_manager.on_exit_residual_uncovered(matched_inst, rem_signed, ev_px, ev_ts)
+        self._event_router.on_order_canceled(event)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        if not cid:
-            return
-        if self._safe_exit_machine.is_pending_stop_cid(cid):
-            reason_str = str(self._event_get(event, "reason", "") or "")
-            cached_status, filled_qty = self.lookup_order_status(cid)
-            effective_status = "FILLED" if self._transport.is_order_filled(cid) else cached_status
-            self._safe_exit_machine.on_stop_cancel_rejected(cid, reason_str, effective_status, filled_qty)
-            return
-        self._stop_manager.on_order_cancel_rejected(event)
+        self._event_router.on_order_cancel_rejected(event)
 
     def on_order_expired(self, event: Any) -> None:
-        cid = str(self._event_get(event, "client_order_id", "") or "")
-        self._transport.mark_terminal_canceled(cid)
-        self._handle_terminal_order_event(event, "EXPIRED")
-
-    def _sync_tracked_position_from_event(self, event: Any) -> None:
-        inst_id = self._event_get(event, "instrument_id", None)
-        target_inst = inst_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        if self._is_owner_thread():
-            signed_qty = self._open_position_signed_qty(target_inst)
-            if signed_qty != Decimal(0):
-                return
-        signed_raw = self._event_get(event, "signed_qty", None)
-        if signed_raw is not None:
-            qty_dec = _to_decimal(signed_raw, "0")
-            if qty_dec != Decimal(0):
-                self._tracked_signed_qty_by_inst[inst_key] = qty_dec
-                return
-        qty = _to_decimal(self._event_get(event, "quantity", 0), "0")
-        if qty > Decimal(0):
-            side_str = str(
-                self._event_get(event, "side", self._event_get(event, "entry", "LONG"))
-            ).upper()
-            self._tracked_signed_qty_by_inst[inst_key] = (
-                -qty if ("SHORT" in side_str or "SELL" in side_str) else qty
-            )
+        self._event_router.on_order_expired(event)
 
     def on_position_opened(self, event: Any) -> None:
-        self._sync_tracked_position_from_event(event)
-        self._governance.forward_position_event(PositionLifecycleKind.OPENED, event)
+        self._event_router.on_position_opened(event)
 
     def on_position_changed(self, event: Any) -> None:
-        self._sync_tracked_position_from_event(event)
-        self._governance.forward_position_event(PositionLifecycleKind.CHANGED, event)
+        self._event_router.on_position_changed(event)
 
     def on_position_closed(self, event: Any) -> None:
-        inst_id = self._event_get(event, "instrument_id", None)
-        target_inst = inst_id or self._archetype_config.instrument_id
-        inst_key = str(target_inst)
-        self._tracked_signed_qty_by_inst.pop(inst_key, None)
-        self._safe_exit_machine.on_position_closed(target_inst)
-        self._entry_dispatcher.on_position_closed(target_inst)
-        self._governance.forward_position_event(PositionLifecycleKind.CLOSED, event)
-        is_primary = inst_id is None or str(inst_id) == str(self._archetype_config.instrument_id)
-        if is_primary and self._open_position_signed_qty(target_inst) == Decimal(0):
-            if self._reentry_lifecycle_policy is ReentryLifecyclePolicy.SINGLE_CYCLE_LOCKED:
-                self._exit_only_mode = True
-            self._stop_manager.on_position_closed(target_inst)
-        if is_primary:
-            self._ratchet.clear_on_flat()
-            self._pending_thesis_exit = False
-            self._event_router.clear_entry_filled_qty()
+        self._event_router.on_position_closed(event)
 
     def _current_tightest_stop_price(
         self, instrument_id: InstrumentId | None = None
