@@ -22,9 +22,7 @@ logger = logging.getLogger(__name__)
 
 _DEFERRED_REPLACE_PREFIX: str = "deferred-replace-"
 _PURE_CANCEL_SUPPRESS_BLOCKERS: tuple[str, ...] = ("REJECTED", "DENIED", "EXPIRED")
-_CLOSED_STOP_STATUSES: frozenset[str] = frozenset(
-    {"CANCELED", "CANCELLED", "PENDING_CANCEL", "REJECTED", "EXPIRED", "DENIED", "FILLED", "CLOSED"}
-)
+_CLOSED_STOP_STATUSES: frozenset[str] = frozenset({"CANCELED", "CANCELLED", "PENDING_CANCEL", "REJECTED", "EXPIRED", "DENIED", "FILLED", "CLOSED"})
 
 
 def _strip_optional_status(status: str | None) -> str | None:
@@ -111,12 +109,7 @@ class StopLegReplaceRequest:
 class ProtectiveStopLegTracker:
     """Tracks active protective stop legs, deferred OCO verifications, and Nautilus cache state."""
 
-    def __init__(
-        self,
-        oco_monitor: ProtectiveOcoMonitor,
-        meta_cache: OrderMetadataCache,
-        on_schedule_verify: Callable[[str, Decimal], bool] | None = None,
-    ) -> None:
+    def __init__(self, oco_monitor: ProtectiveOcoMonitor, meta_cache: OrderMetadataCache, on_schedule_verify: Callable[[str, Decimal], bool] | None = None) -> None:
         self._oco_monitor = oco_monitor
         self._meta_cache = meta_cache
         self._on_schedule_verify = on_schedule_verify
@@ -153,9 +146,7 @@ class ProtectiveStopLegTracker:
             legs.pop(key, None)
             self._active_stop_price_by_leg.pop(key, None)
 
-    def _resolve_replace_stop_price(
-        self, req_px: Decimal | None, prev_stop_px: Decimal, norm_sym: str
-    ) -> Decimal:
+    def _resolve_replace_stop_price(self, req_px: Decimal | None, prev_stop_px: Decimal, norm_sym: str) -> Decimal:
         if req_px is not None and req_px > Decimal(0):
             return req_px
         if prev_stop_px > Decimal(0):
@@ -163,15 +154,11 @@ class ProtectiveStopLegTracker:
         existing_cov = self._oco_monitor.get_coverage(norm_sym)
         return existing_cov.stop_price if existing_cov is not None else Decimal(0)
 
-    def _resolve_leg_stop_price(
-        self, active_leg_id: str, sym: str, fallback: Decimal
-    ) -> Decimal:
+    def _resolve_leg_stop_price(self, active_leg_id: str, sym: str, fallback: Decimal) -> Decimal:
         if (cached_px := self._active_stop_price_by_leg.get(active_leg_id)) is not None and cached_px > Decimal(0):
             return cached_px
         existing_cov = self._oco_monitor.get_coverage(sym)
-        if existing_cov is not None and existing_cov.stop_price > Decimal(0):
-            return existing_cov.stop_price
-        return fallback
+        return existing_cov.stop_price if existing_cov is not None and existing_cov.stop_price > Decimal(0) else fallback
 
     def _retire_invalidated_leg(self, sym: str, cid: str, vid: str) -> None:
         for oid in (cid, vid):
@@ -186,9 +173,17 @@ class ProtectiveStopLegTracker:
         _discard_keys(self._replaced_stop_cids, cid, vid)
         return was_replaced
 
-    def _try_restore_replacing_or_active_cancel(
-        self, sym: str, cid: str, vid: str, pos_qty: Decimal
-    ) -> bool:
+    def _is_safe_exit_active(self, sym: str, cache: Any | None) -> bool:
+        if self._oco_monitor.is_safe_exit_active(sym):
+            return True
+        if cache is not None and callable(getattr(cache, "get", None)):
+            try:
+                return cache.get(f"__nautilus_safe_exit__{sym}") == b"1"
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                logger.debug("Safe-exit cache read skipped for %s: %s", sym, exc)
+        return False
+
+    def _try_restore_replacing_or_active_cancel(self, sym: str, cid: str, vid: str, pos_qty: Decimal) -> bool:
         prev_cov = self._oco_monitor.get_coverage(sym)
         if prev_cov is None:
             return False
@@ -200,9 +195,7 @@ class ProtectiveStopLegTracker:
             return True
         return False
 
-    def _register_replacement_leg(
-        self, norm_sym: str, request: StopLegReplaceRequest, prev_stop_px: Decimal
-    ) -> None:
+    def _register_replacement_leg(self, norm_sym: str, request: StopLegReplaceRequest, prev_stop_px: Decimal) -> None:
         new_cid, qty_dec = request.new_cid, request.new_covered_qty
         _discard_keys(self._terminated_stop_cids, new_cid)
         _discard_keys(self._replaced_stop_cids, new_cid)
@@ -218,10 +211,7 @@ class ProtectiveStopLegTracker:
             self._active_stop_price_by_leg[new_cid] = stop_px_dec
         real_cov = sum((q for k, q in legs.items() if not str(k).startswith(_DEFERRED_REPLACE_PREFIX)), Decimal(0))
         covered_qty = real_cov if real_cov > Decimal(0) else qty_dec
-        self._oco_monitor.register_protective_order(OcoRegistrationRequest(
-            symbol=norm_sym, covered_qty=covered_qty, stop_price=stop_px_dec,
-            broker_order_id=new_cid, status=request.status or ("REPLACING" if is_deferred else "ACTIVE"),
-        ))
+        self._oco_monitor.register_protective_order(OcoRegistrationRequest(symbol=norm_sym, covered_qty=covered_qty, stop_price=stop_px_dec, broker_order_id=new_cid, status=request.status or ("REPLACING" if is_deferred else "ACTIVE")))
 
     def mark_stop_leg_replaced(self, request: StopLegReplaceRequest) -> None:
         """Retire `request.old_cid` and register replacement coverage in `_oco_monitor`."""
@@ -233,17 +223,13 @@ class ProtectiveStopLegTracker:
         if norm_sym and request.new_cid and request.new_covered_qty > Decimal(0):
             self._register_replacement_leg(norm_sym, request, prev_stop_px)
 
-    def _resolve_active_leg_id(
-        self, sym: str, cid: str, vid: str, leaves_qty: Decimal, stop_dec: Decimal
-    ) -> str | None:
+    def _resolve_active_leg_id(self, sym: str, cid: str, vid: str, leaves_qty: Decimal, stop_dec: Decimal) -> str | None:
         leg_id = cid or vid
         if not sym or not leg_id or self._is_terminated(cid, vid):
             return None
         return leg_id if (leaves_qty > Decimal(0) and stop_dec > Decimal(0)) else None
 
-    def register_from_meta(
-        self, meta: OrderMetadataSnapshot, leaves_qty: Decimal, stop_px: Decimal
-    ) -> None:
+    def register_from_meta(self, meta: OrderMetadataSnapshot, leaves_qty: Decimal, stop_px: Decimal) -> None:
         """Record an active protective stop leg from `meta` and update `_oco_monitor`."""
         sym, stop_dec = _meta_symbol(meta), to_decimal(stop_px, "0")
         cid, vid = meta.client_order_id, meta.venue_order_id
@@ -256,48 +242,34 @@ class ProtectiveStopLegTracker:
         for oid in (leg_id, cid, vid):
             if oid:
                 self._active_stop_price_by_leg[oid] = stop_dec
-        self._oco_monitor.register_protective_order(OcoRegistrationRequest(
-            symbol=sym, covered_qty=sum(legs.values(), Decimal(0)),
-            stop_price=stop_dec, broker_order_id=vid or cid, status="ACTIVE",
-        ))
+        self._oco_monitor.register_protective_order(OcoRegistrationRequest(symbol=sym, covered_qty=sum(legs.values(), Decimal(0)), stop_price=stop_dec, broker_order_id=vid or cid, status="ACTIVE"))
 
-    def _register_remaining_sufficient(
-        self, sym: str, meta: OrderMetadataSnapshot, remaining_cov: Decimal
-    ) -> bool:
+    def _register_remaining_sufficient(self, sym: str, meta: OrderMetadataSnapshot, remaining_cov: Decimal) -> bool:
         active_legs = self._active_stop_legs_by_symbol.get(sym, {})
         active_leg_id = next(iter(active_legs.keys()), meta.venue_order_id or meta.client_order_id)
         stop_px = self._resolve_leg_stop_price(active_leg_id, sym, meta.effective_stop_price)
         if stop_px <= Decimal(0):
             return False
-        self._oco_monitor.register_protective_order(OcoRegistrationRequest(
-            symbol=sym, covered_qty=remaining_cov, stop_price=stop_px, broker_order_id=active_leg_id, status="ACTIVE",
-        ))
+        self._oco_monitor.register_protective_order(OcoRegistrationRequest(symbol=sym, covered_qty=remaining_cov, stop_price=stop_px, broker_order_id=active_leg_id, status="ACTIVE"))
         return True
 
-    def _should_suppress_cancel(
-        self, sym: str, meta: OrderMetadataSnapshot, reason: str, remaining_cov: Decimal, pos_qty: Decimal
-    ) -> bool:
-        cid, vid = meta.client_order_id, meta.venue_order_id
+    def _should_suppress_cancel(self, meta: OrderMetadataSnapshot, reason: str, remaining_cov: Decimal, pos_qty: Decimal, cache: Any | None) -> bool:
+        sym, cid, vid = _meta_symbol(meta), meta.client_order_id, meta.venue_order_id
         if self._consume_replaced_flag(cid, vid) and remaining_cov >= pos_qty:
             return True
         reason_upper = reason.upper()
-        if _is_pure_cancel_under_safe_exit(self._oco_monitor.is_safe_exit_active(sym), reason_upper):
+        if _is_pure_cancel_under_safe_exit(self._is_safe_exit_active(sym, cache), reason_upper):
             return True
         if remaining_cov < pos_qty and "CANCELED" in reason_upper:
             return self._try_restore_replacing_or_active_cancel(sym, cid, vid, pos_qty)
         return False
 
-    def _handle_partial_remaining_coverage(
-        self, sym: str, broker_oid: str, remaining_cov: Decimal, pos_qty: Decimal, reason: str
-    ) -> None:
+    def _handle_partial_remaining_coverage(self, sym: str, broker_oid: str, remaining_cov: Decimal, pos_qty: Decimal, reason: str) -> None:
         active_legs = self._active_stop_legs_by_symbol.get(sym, {})
         active_leg_id = next(iter(active_legs.keys()), broker_oid)
         active_stop_px = self._resolve_leg_stop_price(active_leg_id, sym, Decimal(0))
         reduced_cov = self._oco_monitor.reduce_coverage_qty(sym, remaining_cov, active_stop_px, active_leg_id)
-        self._oco_monitor.verify_position_coverage(
-            symbol=sym, pos_qty=pos_qty, item_id=reduced_cov.item_id if reduced_cov is not None else None,
-            override_reason=reason,
-        )
+        self._oco_monitor.verify_position_coverage(symbol=sym, pos_qty=pos_qty, item_id=reduced_cov.item_id if reduced_cov is not None else None, override_reason=reason)
 
     def _schedule_or_invalidate_stop(self, sym: str, broker_oid: str, pos_qty: Decimal, reason: str) -> None:
         if self._on_schedule_verify is not None:
@@ -306,6 +278,17 @@ class ProtectiveStopLegTracker:
                 return
             self._pending_stop_invalidation.pop(sym, None)
         self._oco_monitor.invalidate_protective_order(symbol=sym, broker_order_id=broker_oid, reason=reason)
+
+    def sync_from_meta(self, meta: OrderMetadataSnapshot, zero_leaves_reason: str, cache: Any | None) -> None:
+        """Register active stop coverage or invalidate exposed position when leaves drop to zero."""
+        if not meta.is_protective_stop:
+            return
+        leaves_qty = max(Decimal(0), meta.leaves_qty)
+        stop_px = meta.effective_stop_price
+        if leaves_qty > Decimal(0) and stop_px > Decimal(0):
+            self.register_from_meta(meta, leaves_qty, stop_px)
+        elif leaves_qty <= Decimal(0):
+            self.invalidate_from_meta(meta, zero_leaves_reason, cache)
 
     def invalidate_from_meta(self, meta: OrderMetadataSnapshot, reason: str, cache: Any | None) -> None:
         """Retire a canceled/rejected/expired stop leg and trigger OCO verification if exposed."""
@@ -318,16 +301,14 @@ class ProtectiveStopLegTracker:
         remaining_cov = sum(self._active_stop_legs_by_symbol.get(sym, {}).values(), Decimal(0))
         if _is_fully_covered(remaining_cov, pos_qty) and self._register_remaining_sufficient(sym, meta, remaining_cov):
             return
-        if self._should_suppress_cancel(sym, meta, reason, remaining_cov, pos_qty):
+        if self._should_suppress_cancel(meta, reason, remaining_cov, pos_qty, cache):
             return
         if Decimal(0) < remaining_cov < pos_qty:
             self._handle_partial_remaining_coverage(sym, vid or cid, remaining_cov, pos_qty, reason)
             return
         self._schedule_or_invalidate_stop(sym, vid or cid, pos_qty, reason)
 
-    def handle_stop_fill(
-        self, meta: OrderMetadataSnapshot, last_qty: Decimal, cum_qty: Decimal, cache: Any | None = None
-    ) -> Decimal:
+    def handle_stop_fill(self, meta: OrderMetadataSnapshot, last_qty: Decimal, cum_qty: Decimal, cache: Any | None = None) -> Decimal:
         """Apply protective stop fill against tracked legs and close or update `_oco_monitor`."""
         _ = cache
         sym, cid, vid = _meta_symbol(meta), meta.client_order_id, meta.venue_order_id
@@ -344,10 +325,7 @@ class ProtectiveStopLegTracker:
             legs.clear()
             self._oco_monitor.close_coverage_on_flat(sym, stop_px, vid or cid)
         else:
-            self._oco_monitor.register_protective_order(OcoRegistrationRequest(
-                symbol=sym, covered_qty=sum(legs.values(), Decimal(0)),
-                stop_price=stop_px, broker_order_id=vid or cid, status="ACTIVE",
-            ))
+            self._oco_monitor.register_protective_order(OcoRegistrationRequest(symbol=sym, covered_qty=sum(legs.values(), Decimal(0)), stop_price=stop_px, broker_order_id=vid or cid, status="ACTIVE"))
         return new_pos_qty
 
     def sync_order_object(self, order: Any) -> OrderMetadataSnapshot | None:
@@ -434,6 +412,16 @@ class ProtectiveStopLegTracker:
         if norm_sym := normalize_symbol(symbol):
             self._pending_oco_verify_qty[norm_sym] = qty
 
+    def clear_pending_verify(self, symbol: str) -> None:
+        """Clear deferred OCO verify marker only (preserving stop invalidation entry)."""
+        if norm_sym := normalize_symbol(symbol):
+            self._pending_oco_verify_qty.pop(norm_sym, None)
+
+    def clear_pending(self) -> None:
+        """Clear all deferred OCO verification and stop invalidation markers."""
+        self._pending_oco_verify_qty.clear()
+        self._pending_stop_invalidation.clear()
+
     def clear_pending_for_symbol(self, symbol: str) -> None:
         """Clear pending OCO verify quantity and stop invalidation markers for `symbol`."""
         if norm_sym := normalize_symbol(symbol):
@@ -445,6 +433,14 @@ class ProtectiveStopLegTracker:
         if norm_sym := normalize_symbol(symbol):
             self._active_stop_legs_by_symbol.pop(norm_sym, None)
 
+    def verify_all_pending_oco(self, cache: Any | None) -> bool:
+        """Verify all symbols with pending deferred OCO checks or stop invalidations."""
+        updated = False
+        for sym in sorted(set(self._pending_oco_verify_qty.keys()) | set(self._pending_stop_invalidation.keys())):
+            if self.verify_pending_oco(sym, cache):
+                updated = True
+        return updated
+
     def verify_pending_oco(self, symbol: str, cache: Any | None) -> bool:
         """Execute deferred OCO verification for `symbol`; return True when monitor state updated."""
         norm_sym = normalize_symbol(symbol)
@@ -452,7 +448,7 @@ class ProtectiveStopLegTracker:
             return False
         pending_qty = self._pending_oco_verify_qty.pop(norm_sym, None)
         pending_inv = self._pending_stop_invalidation.pop(norm_sym, None)
-        if (pending_qty is None and pending_inv is None) or self._oco_monitor.is_safe_exit_active(norm_sym):
+        if (pending_qty is None and pending_inv is None) or self._is_safe_exit_active(norm_sym, cache):
             return False
         open_qty = self.sync_open_position_qty_from_cache(cache, norm_sym)
         if open_qty <= Decimal(0):
