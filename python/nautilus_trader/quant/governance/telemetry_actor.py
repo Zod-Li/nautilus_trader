@@ -87,6 +87,7 @@ from nautilus_trader.quant.governance.execution_event_bus import normalize_execu
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
 from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import build_protective_oco_monitor
+from nautilus_trader.quant.governance.protective_oco_store import MissingOcoBreachRecord
 from nautilus_trader.quant.governance.protective_oco_store import OcoCheckResult
 from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOcoPgStore
 from nautilus_trader.quant.governance.protective_oco_store import ProtectiveOcoStoreConfig
@@ -684,66 +685,8 @@ class ProtectiveOcoMonitor:
 
     def _persist_protective_order(self, coverage: ProtectiveOrderCoverage) -> None:
         self._emit_protective_event(coverage, "protective_order_updated")
-        if not self._persist_to_db or self._async_writer is None:
-            return
-
-        def _task(cur: Any) -> None:
-            item_id_val = (
-                str(coverage.item_id)
-                if coverage.item_id is not None
-                else self._resolve_active_item_id(cur, coverage.symbol)
-            )
-            cur.execute(
-                """
-                INSERT INTO protective_orders (
-                    broker, symbol, item_id, broker_order_id,
-                    qty, stop_price, take_profit_price, status, updated_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, NOW()
-                )
-                ON CONFLICT (broker, symbol) DO UPDATE SET
-                    item_id = COALESCE(EXCLUDED.item_id, protective_orders.item_id),
-                    broker_order_id = CASE
-                        WHEN EXCLUDED.broker_order_id <> '' THEN EXCLUDED.broker_order_id
-                        ELSE protective_orders.broker_order_id
-                    END,
-                    qty = EXCLUDED.qty,
-                    stop_price = EXCLUDED.stop_price,
-                    take_profit_price = COALESCE(EXCLUDED.take_profit_price, protective_orders.take_profit_price),
-                    status = EXCLUDED.status,
-                    updated_at = NOW()
-                """,
-                (
-                    coverage.broker,
-                    coverage.symbol,
-                    item_id_val,
-                    coverage.broker_order_id,
-                    coverage.covered_qty,
-                    coverage.stop_price,
-                    coverage.take_profit_price,
-                    coverage.status,
-                ),
-            )
-
-        self._async_writer.submit(_task)
-
-    def _resolve_active_item_id(self, cur: Any, symbol: str) -> str | None:
-        cur.execute(
-            """
-            SELECT i.item_id
-            FROM trading_plan_items i
-            JOIN trading_plans p ON p.plan_id = i.plan_id
-            WHERE i.symbol = %s
-              AND p.status = 'LOCKED'
-              AND UPPER(p.market) = UPPER(%s)
-              AND LOWER(i.broker) = LOWER(%s)
-            ORDER BY p.trading_date DESC, p.locked_at DESC NULLS LAST
-            LIMIT 1
-            """,
-            (symbol, self._market, self._broker),
-        )
-        row = cur.fetchone()
-        return str(row["item_id"]) if row and row.get("item_id") else None
+        if self._persist_to_db and self._store is not None:
+            self._store.persist_coverage(coverage)
 
     def _trigger_missing_oco_fail_closed(
         self,
@@ -753,109 +696,21 @@ class ProtectiveOcoMonitor:
         reason: str,
     ) -> None:
         self._emit_protective_event(coverage, "protective_order_missing")
-        if not self._persist_to_db or self._async_writer is None:
+        if not self._persist_to_db or self._store is None:
             return
-
-        def _task(cur: Any) -> None:
-            item_id_val = (
-                str(coverage.item_id)
-                if coverage.item_id is not None
-                else self._resolve_active_item_id(cur, coverage.symbol)
+        dedup_key = (
+            f"oco_mismatch:{coverage.broker}:{coverage.symbol}:"
+            f"{pos_qty}:{coverage.covered_qty}"
+        )
+        self._store.persist_missing_breach(
+            MissingOcoBreachRecord(
+                coverage=coverage,
+                pos_qty=pos_qty,
+                uncovered_qty=uncovered_qty,
+                reason=reason,
+                dedup_key=dedup_key,
             )
-            cur.execute(
-                """
-                INSERT INTO protective_orders (
-                    broker, symbol, item_id, broker_order_id,
-                    qty, stop_price, take_profit_price, status, updated_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, 'MISSING', NOW()
-                )
-                ON CONFLICT (broker, symbol) DO UPDATE SET
-                    item_id = COALESCE(EXCLUDED.item_id, protective_orders.item_id),
-                    broker_order_id = CASE
-                        WHEN EXCLUDED.broker_order_id <> '' THEN EXCLUDED.broker_order_id
-                        ELSE protective_orders.broker_order_id
-                    END,
-                    qty = EXCLUDED.qty,
-                    stop_price = EXCLUDED.stop_price,
-                    take_profit_price = COALESCE(EXCLUDED.take_profit_price, protective_orders.take_profit_price),
-                    status = 'MISSING',
-                    updated_at = NOW()
-                """,
-                (
-                    coverage.broker,
-                    coverage.symbol,
-                    item_id_val,
-                    coverage.broker_order_id,
-                    coverage.covered_qty,
-                    coverage.stop_price,
-                    coverage.take_profit_price,
-                ),
-            )
-            cur.execute(
-                """
-                INSERT INTO system_flags (
-                    flag, active, reason, set_by, updated_at
-                ) VALUES (
-                    'ENTRY_FREEZE', TRUE, %s, 'nautilus:protective_oco_monitor', NOW()
-                )
-                ON CONFLICT (flag) DO UPDATE SET
-                    active = TRUE,
-                    reason = EXCLUDED.reason,
-                    set_by = EXCLUDED.set_by,
-                    updated_at = NOW()
-                """,
-                (reason,),
-            )
-            cur.execute(
-                """
-                INSERT INTO system_flag_events (
-                    flag, active, reason, set_by, ts
-                ) VALUES (
-                    'ENTRY_FREEZE', TRUE, %s, 'nautilus:protective_oco_monitor', NOW()
-                )
-                """,
-                (reason,),
-            )
-            payload = {
-                "broker": coverage.broker,
-                "symbol": coverage.symbol,
-                "pos_qty": str(pos_qty),
-                "covered_qty": str(coverage.covered_qty),
-                "uncovered_qty": str(uncovered_qty),
-                "stop_price": str(coverage.stop_price),
-                "status": "MISSING",
-                "entry_freeze": True,
-                "reason": reason,
-            }
-            dedup_key = (
-                f"oco_mismatch:{coverage.broker}:{coverage.symbol}:"
-                f"{pos_qty}:{coverage.covered_qty}"
-            )
-            cur.execute(
-                """
-                INSERT INTO alert_outbox (
-                    event_type, severity, source, title, body, payload, dedup_key, status
-                ) VALUES (
-                    'RECONCILIATION_MISMATCH',
-                    'CRITICAL',
-                    'nautilus:protective_oco_monitor',
-                    %s,
-                    %s,
-                    %s::jsonb,
-                    %s,
-                    'PENDING'
-                )
-                """,
-                (
-                    f"Protective OCO coverage missing for {coverage.symbol}",
-                    reason,
-                    json.dumps(payload),
-                    dedup_key,
-                ),
-            )
-
-        self._async_writer.submit(_task)
+        )
 
 
 def _derive_default_quote_stale_ms() -> int:
@@ -2984,7 +2839,7 @@ class PostgresTelemetryActor(DataActor):
             self._sync_order_object(order)
 
     def _sync_open_position_qty_from_cache(self, symbol: str) -> Decimal:
-        """Ensures `_oco_monitor._positions_qty[symbol]` reflects open positions in `self.cache`."""
+        """Ensures `self._oco_monitor` position qty for `symbol` reflects open positions in `self.cache`."""
         norm_sym = _normalize_symbol(symbol)
         if not norm_sym:
             return Decimal(0)
@@ -3010,7 +2865,7 @@ class PostgresTelemetryActor(DataActor):
             total_open += abs(_to_decimal(getattr(pos, "quantity", None), "0"))
         if found_symbol:
             self._oco_monitor.record_position_qty_sync(norm_sym, total_open)
-            self._oco_monitor._positions_qty[norm_sym] = total_open
+            self._oco_monitor.sync_position_qty(norm_sym, total_open)
             return total_open
         return existing_qty
 
@@ -4433,7 +4288,7 @@ class PostgresTelemetryActor(DataActor):
             self._pending_oco_verify_qty.pop(symbol, None)
             self._pending_stop_invalidation.pop(symbol, None)
             self.end_safe_exit(symbol)
-            self._oco_monitor._positions_qty[symbol] = Decimal(0)
+            self._oco_monitor.sync_position_qty(symbol, Decimal(0))
             if not self._has_open_protective_stop_for_symbol(symbol):
                 self._active_stop_legs_by_symbol.pop(symbol, None)
                 self._oco_monitor.verify_position_coverage(
@@ -4446,7 +4301,7 @@ class PostgresTelemetryActor(DataActor):
         elif self.is_safe_exit_active(symbol):
             self._pending_oco_verify_qty.pop(symbol, None)
             self._pending_stop_invalidation.pop(symbol, None)
-            self._oco_monitor._positions_qty[symbol] = qty
+            self._oco_monitor.sync_position_qty(symbol, qty)
         elif self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None:
             self._sync_protective_orders_from_cache(symbol)
             cov = self._oco_monitor.get_coverage(symbol)
@@ -4465,9 +4320,9 @@ class PostgresTelemetryActor(DataActor):
             ):
                 self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=qty)
             else:
-                self._oco_monitor._positions_qty[symbol] = qty
+                self._oco_monitor.sync_position_qty(symbol, qty)
         else:
-            self._oco_monitor._positions_qty[symbol] = qty
+            self._oco_monitor.sync_position_qty(symbol, qty)
         self._flush_backend_mutations()
 
     def _sync_position_snapshot(self, pos: Any) -> None:
@@ -4487,12 +4342,12 @@ class PostgresTelemetryActor(DataActor):
         if synth_event_id in self._processed_event_ids:
             if not is_closed:
                 self._oco_monitor.record_position_qty_sync(symbol, qty)
-                self._oco_monitor._positions_qty[symbol] = qty
+                self._oco_monitor.sync_position_qty(symbol, qty)
             return
         self._oco_monitor.record_position_qty_sync(symbol, qty)
         if is_closed:
             self.end_safe_exit(symbol)
-            self._oco_monitor._positions_qty[symbol] = Decimal(0)
+            self._oco_monitor.sync_position_qty(symbol, Decimal(0))
             if not self._has_open_protective_stop_for_symbol(symbol):
                 self._active_stop_legs_by_symbol.pop(symbol, None)
                 self._oco_monitor.verify_position_coverage(
@@ -4546,12 +4401,12 @@ class PostgresTelemetryActor(DataActor):
         )
         if not is_closed:
             if self.is_safe_exit_active(symbol):
-                self._oco_monitor._positions_qty[symbol] = qty
+                self._oco_monitor.sync_position_qty(symbol, qty)
             elif self._enforce_oco_on_pos or self._oco_monitor.get_coverage(symbol) is not None:
                 self._sync_protective_orders_from_cache(symbol)
                 self._oco_monitor.verify_position_coverage(symbol=symbol, pos_qty=qty)
             else:
-                self._oco_monitor._positions_qty[symbol] = qty
+                self._oco_monitor.sync_position_qty(symbol, qty)
 
     def _upsert_order_and_plan_event(
         self,
