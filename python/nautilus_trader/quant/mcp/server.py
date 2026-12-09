@@ -1,4 +1,4 @@
-"""Controlled `NautilusMcpServer` thin JSON-RPC/HTTP protocol host exposing the 5 isomorphic tools."""
+"""Controlled `NautilusMcpServer` thin JSON-RPC/HTTP protocol host exposing the 6 isomorphic tools."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import uuid
 from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
-from datetime import date
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
@@ -279,7 +278,7 @@ def _normalize_event_windows(windows: Sequence[object], default_symbol: str) -> 
 
 
 class NautilusMcpServer:
-    """Session-attested thin MCP protocol host exposing strictly 5 controlled Nautilus tools."""
+    """Session-attested thin MCP protocol host exposing strictly 6 controlled Nautilus tools."""
 
     _MAX_VERIFIED_ALPHA_EXPECTANCY_PCT: float = MAX_VERIFIED_ALPHA_EXPECTANCY_PCT
 
@@ -344,8 +343,9 @@ class NautilusMcpServer:
             env = self._verified_falsification_envelopes.get(fp) or self._verified_falsification_envelopes.get(base_fp)
         return entry, env
 
-    def _load_current_portfolio_exposure(self, *, trading_date: date | None = None, market: str = "US_EQUITY") -> dict[str, object]:
-        return self._exposure_loader.load_exposure(PortfolioExposureQuery(trading_date=trading_date, market=market)).to_dict()
+    def query_portfolio_exposure(self, request: PortfolioExposureQuery | None = None) -> dict[str, object]:
+        """Read-only dispatch to `PortfolioExposureLoader.load_exposure(...)` returning JSON dict."""
+        return self._exposure_loader.load_exposure(request or PortfolioExposureQuery()).to_dict()
 
     @staticmethod
     def _clear_runner_last_refs(runner: Any | None) -> None:
@@ -407,7 +407,7 @@ class NautilusMcpServer:
         return self._fetch_intraday_defense_from_live_healthz(live_url) if live_url else IntradayDefenseTelemetry.offline().to_dict()
 
     def list_tools(self) -> list[dict[str, Any]]:
-        """Return the 5 MCP tool JSON schemas."""
+        """Return the 6 MCP tool JSON schemas."""
         return get_mcp_tool_input_schemas()
 
     def call_tool(self, tool_name: str, arguments: Mapping[str, object] | None = None) -> dict[str, Any]:
@@ -424,6 +424,8 @@ class NautilusMcpServer:
             return self.list_strategy_archetypes()
         if name == "query_datainfra_bars_summary":
             return self.query_datainfra_bars_summary(BarsSummaryRequest.from_mapping(args)).to_dict()
+        if name == "query_portfolio_exposure":
+            return self.query_portfolio_exposure(PortfolioExposureQuery.from_mapping(args))
         if name == "run_archetype_backtest":
             return self.run_archetype_backtest(BacktestToolRequest.from_mapping(args)).to_dict()
         if name == "run_stress_falsification":
@@ -484,24 +486,12 @@ class NautilusMcpServer:
 
     @staticmethod
     def _run_on_runner(
-        runner: IsomorphicBacktestRunner,
-        plan_item: PlanItemContract,
-        data: tuple[Sequence[Bar], Sequence[Equity] | None],
-        eff_trials: int,
-        mode: BacktestExecutionMode,
+        runner: IsomorphicBacktestRunner, plan_item: PlanItemContract, data: tuple[Sequence[Bar], Sequence[Equity] | None], eff_trials: int, mode: BacktestExecutionMode,
     ) -> IsomorphicBacktestMetrics:
         bars, equities = data
         if mode is BacktestExecutionMode.WALK_FORWARD:
-            return runner.run_walk_forward(
-                WalkForwardRequest(plan_item=plan_item, bars=bars, equities=equities, effective_trials=eff_trials)
-            )
-        return runner.run_backtest(
-            BacktestRunRequest(
-                plan_item=plan_item,
-                inputs=BacktestBarInputs(bars=bars, equities=equities),
-                effective_trials=eff_trials,
-            )
-        )
+            return runner.run_walk_forward(WalkForwardRequest(plan_item=plan_item, bars=bars, equities=equities, effective_trials=eff_trials))
+        return runner.run_backtest(BacktestRunRequest(plan_item=plan_item, inputs=BacktestBarInputs(bars=bars, equities=equities), effective_trials=eff_trials))
 
     def run_stress_falsification(self, request: StressFalsificationToolRequest) -> StressFalsificationToolResult:
         """Execute `StressFalsifier` (`2x` friction, `+1 bar` delay, tail gap shock) on candidate."""
@@ -547,24 +537,13 @@ class NautilusMcpServer:
         bar_inputs = BacktestBarInputs(bars=list(bars), equities=list(equities) if equities is not None else None)
         if cond_wins:
             eff_plan = attach_verified_edge_override(plan_item, edge_pct)
-            return falsifier.run_falsification(
-                StressFalsificationRequest(
-                    plan_item=eff_plan,
-                    inputs=bar_inputs,
-                    bars_by_symbol={sym: list(bars)},
-                    conditional_windows=_normalize_event_windows(cond_wins, sym),
-                    effective_trials=int(eff_trials),
-                    verified_alpha_expectancy_pct=edge_pct,
-                )
-            )
-        return falsifier.run_falsification(
-            StressFalsificationRequest(
-                plan_item=plan_item,
-                inputs=bar_inputs,
-                effective_trials=int(eff_trials),
-                verified_alpha_expectancy_pct=edge_pct,
-            )
-        )
+            return falsifier.run_falsification(StressFalsificationRequest(
+                plan_item=eff_plan, inputs=bar_inputs, bars_by_symbol={sym: list(bars)},
+                conditional_windows=_normalize_event_windows(cond_wins, sym), effective_trials=int(eff_trials), verified_alpha_expectancy_pct=edge_pct,
+            ))
+        return falsifier.run_falsification(StressFalsificationRequest(
+            plan_item=plan_item, inputs=bar_inputs, effective_trials=int(eff_trials), verified_alpha_expectancy_pct=edge_pct,
+        ))
 
     def _record_falsification_cache(self, fp: str, base_fp: str, env: PlanRiskEnvelope, report: StressFalsificationReport) -> str:
         with self._lock:
@@ -673,11 +652,7 @@ def create_production_mcp_server(dsn: str | None = None, environment: str | None
     capital_basis = Decimal(raw_cap) if raw_cap else None
     resolved_env = str(environment or resolve_trading_mode()).strip().upper()
     cfg = McpServerConfig(
-        dsn=resolved_dsn,
-        datainfra_config=datainfra_cfg,
-        capital_basis_usd=capital_basis,
-        venue_name=os.environ.get("DEFAULT_VENUE", "ALPACA"),
-        environment=resolved_env,
-        live_healthz_url=live_healthz_url,
+        dsn=resolved_dsn, datainfra_config=datainfra_cfg, capital_basis_usd=capital_basis,
+        venue_name=os.environ.get("DEFAULT_VENUE", "ALPACA"), environment=resolved_env, live_healthz_url=live_healthz_url,
     )
     return NautilusMcpServer(cfg)

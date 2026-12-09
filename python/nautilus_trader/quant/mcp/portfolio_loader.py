@@ -30,6 +30,14 @@ from nautilus_trader.quant.mcp.mcp_models import PortfolioExposureSnapshot
 from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
 
 
+__all__ = [
+    "HttpControlPlaneCapitalProvider",
+    "MarketDataSectorResolver",
+    "PortfolioExposureLoader",
+    "PortfolioExposureQuery",
+    "PortfolioExposureSnapshot",
+]
+
 logger = logging.getLogger(__name__)
 
 _FLAT_STATUSES = frozenset({"CLOSED", "FLAT", "CANCELED", "CANCELLED", "EXPIRED"})

@@ -151,13 +151,13 @@ def _check_unit_scale(raw_val: float | None, name: str) -> float:
     return val
 
 
-def _check_downscale_parity(item: ValidatedCandidateInput, req_env: PlanRiskEnvelope, falsified_env: PlanRiskEnvelope, eff_scale: float) -> bool:
-    if not ((item.scaled_by_m_regime and 0.0 < eff_scale < 1.0) or item.scaled_by_headroom):
-        return False
+def _check_downscale_parity(req_env: PlanRiskEnvelope, falsified_env: PlanRiskEnvelope) -> bool:
+    """Verify monotonic risk-reduction invariant against the falsified envelope (no flag gates)."""
     for attr in _PARITY_EQ_FIELDS:
         if getattr(req_env, attr) != getattr(falsified_env, attr):
             return False
-    return all(getattr(req_env, attr) <= getattr(falsified_env, attr) for attr in _PARITY_LE_FIELDS)
+    zero = Decimal(0)
+    return all(zero < getattr(req_env, attr) <= getattr(falsified_env, attr) for attr in _PARITY_LE_FIELDS)
 
 
 def _extract_co_decision_status(matched_co: Mapping[str, object]) -> str:
@@ -328,7 +328,7 @@ class TradingPlanCompiler:
             raise McpPlanLockRejectedError(f"Candidate {sym} ({item.archetype_id}) FAILED run_stress_falsification: {list(fals_report.failure_reasons)}")
         eff_m = _check_unit_scale(item.m_regime if item.m_regime is not None else request.committee_attestation.m_regime, "m_regime")
         eff_scale = eff_m * _check_unit_scale(item.circuit_multiplier, "circuit_multiplier") * _check_unit_scale(item.alpha_diversification_scale, "alpha_diversification_scale")
-        self._verify_envelope_and_token(item, strat_cfg, req_env, fals_env, (fp, eff_scale, exp_token))
+        self._verify_envelope_and_token(item, strat_cfg, req_env, fals_env, (fp, exp_token))
         entry_ref = self._deps.envelope_builder.resolve_entry_reference_price(sym, req_env, item.risk_envelope)
         return _ValidatedItemContext(sym, sector, strat_cfg, conviction, req_env, exp_token, fals_report, eff_m, eff_scale, entry_ref)
 
@@ -338,13 +338,13 @@ class TradingPlanCompiler:
         strat_cfg: ArchetypeStrategyConfig,
         req_env: PlanRiskEnvelope,
         fals_env: PlanRiskEnvelope | None,
-        token_meta: tuple[str, float, str],
+        token_meta: tuple[str, str],
     ) -> None:
-        fp, eff_scale, exp_token = token_meta
+        fp, exp_token = token_meta
         sym = item.symbol.strip().upper()
         if fals_env is not None:
             fals_fp = compute_strategy_fingerprint(sym, strat_cfg, risk_envelope=fals_env)
-            if fp != fals_fp and not _check_downscale_parity(item, req_env, fals_env, eff_scale):
+            if fp != fals_fp and not _check_downscale_parity(req_env, fals_env):
                 raise McpPlanLockRejectedError(f"Candidate {sym} ({item.archetype_id}) risk_envelope does not match falsified risk_envelope (fingerprint={fp[:12]} vs {fals_fp[:12]})")
         if item.falsification_token and item.falsification_token != exp_token:
             raise McpPlanLockRejectedError(f"Invalid falsification_token for {sym}: {item.falsification_token!r}")

@@ -1,4 +1,4 @@
-"""JSON Schema definitions and security validators for the 5 controlled `nautilus-mcp` tools."""
+"""JSON Schema definitions and security validators for the 6 controlled `nautilus-mcp` tools."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ ALLOWED_MCP_TOOL_NAMES: FrozenSet[str] = frozenset(
     {
         "list_strategy_archetypes",
         "query_datainfra_bars_summary",
+        "query_portfolio_exposure",
         "run_archetype_backtest",
         "run_stress_falsification",
         "compile_and_lock_trading_plan",
@@ -74,8 +75,68 @@ def assert_no_code_injection(payload: Any, path: str = "root") -> None:
             assert_no_code_injection(item, f"{path}[{idx}]")
 
 
+def _build_compile_and_lock_schema(
+    archetype_enum: List[str],
+    strategy_params_schema: Dict[str, Any],
+    risk_envelope_schema: Dict[str, Any],
+    execution_spec_schema: Dict[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "name": "compile_and_lock_trading_plan",
+        "description": (
+            "Verify all candidate items passed backtest and stress falsification, "
+            "apply deterministic capital sizing, and atomically lock the TradingPlan "
+            "in PostgreSQL trading_plans (status=LOCKED)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["plan_date", "validated_items", "committee_attestation"],
+            "properties": {
+                "plan_date": {"type": "string"},
+                "market": {"type": "string"},
+                "validated_items": {
+                    "type": "array",
+                    "minItems": 0,
+                    "items": {
+                        "type": "object",
+                        "required": ["symbol", "archetype_id", "params", "risk_envelope"],
+                        "properties": {
+                            "item_id": {"type": "string"}, "plan_id": {"type": "string"},
+                            "symbol": {"type": "string"}, "archetype_id": {"type": "string", "enum": archetype_enum},
+                            "params": strategy_params_schema, "risk_envelope": risk_envelope_schema,
+                            "execution_spec": execution_spec_schema,
+                            "daily_atr_14": {"type": ["number", "string", "null"]},
+                            "conviction": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                            "sector": {"type": "string"}, "falsification_token": {"type": "string"},
+                            "backtest_attestation_id": {"type": "string"},
+                            "backtest_metrics": {"type": "object"}, "falsification_report": {"type": "object"},
+                            "synthesis_rationale": {"type": "string"}, "calibration_rationale": {"type": "string"},
+                            "red_team_rationale": {"type": "string"}, "macro_regime": {"type": "string"},
+                            "m_regime": {"type": ["number", "string"]}, "circuit_multiplier": {"type": ["number", "string"]},
+                            "alpha_diversification_scale": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                            "_env_already_scaled_by_m_regime": {"type": "boolean"},
+                        },
+                    },
+                },
+                "committee_attestation": {
+                    "type": "object",
+                    "required": ["macro_catalyst_summary", "quant_research_summary", "adversarial_risk_summary", "portfolio_chair_decision"],
+                    "properties": {
+                        "macro_catalyst_summary": {"type": "string"}, "quant_research_summary": {"type": "string"},
+                        "adversarial_risk_summary": {"type": "string"}, "portfolio_chair_decision": {"type": "string"},
+                        "all_candidates_vetoed": {"type": "boolean"}, "zero_item_reason_code": {"type": "string"},
+                        "carry_over_decisions": {"type": "array"}, "sdk_agent_specs": {"type": "array"},
+                        "agent_tool_audit_log": {"type": "object"},
+                    },
+                },
+            },
+        },
+    }
+
+
 def get_mcp_tool_input_schemas() -> List[Dict[str, Any]]:
-    """Returns MCP-compliant tool descriptors for the 5 controlled tools."""
+    """Returns MCP-compliant tool descriptors for the 6 controlled tools."""
     archetype_enum = [a.value for a in StrategyArchetypeId]
     timeframe_enum = list(ALLOWED_BAR_TIMEFRAMES)
     trigger_policy_enum = [p.value for p in TriggerPolicy]
@@ -209,6 +270,21 @@ def get_mcp_tool_input_schemas() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "query_portfolio_exposure",
+            "description": (
+                "Read-only query returning authoritative PortfolioExposureSnapshot "
+                "(equity, cash, open_buy, gross/symbol/sector exposure) without side effects."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "plan_date": {"type": ["string", "null"]},
+                    "market": {"type": "string", "default": "US_EQUITY"},
+                },
+            },
+        },
+        {
             "name": "run_archetype_backtest",
             "description": (
                 "Run a 1:1 isomorphic backtest in Nautilus BacktestEngine with "
@@ -283,77 +359,7 @@ def get_mcp_tool_input_schemas() -> List[Dict[str, Any]]:
                 },
             },
         },
-        {
-            "name": "compile_and_lock_trading_plan",
-            "description": (
-                "Verify all candidate items passed backtest and stress falsification, "
-                "apply deterministic capital sizing, and atomically lock the TradingPlan "
-                "in PostgreSQL trading_plans (status=LOCKED)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["plan_date", "validated_items", "committee_attestation"],
-                "properties": {
-                    "plan_date": {"type": "string"},
-                    "market": {"type": "string"},
-                    "validated_items": {
-                        "type": "array",
-                        "minItems": 0,
-                        "items": {
-                            "type": "object",
-                            "required": [
-                                "symbol",
-                                "archetype_id",
-                                "params",
-                                "risk_envelope",
-                            ],
-                            "properties": {
-                                "item_id": {"type": "string"},
-                                "plan_id": {"type": "string"},
-                                "symbol": {"type": "string"},
-                                "archetype_id": {"type": "string", "enum": archetype_enum},
-                                "params": strategy_params_schema,
-                                "risk_envelope": risk_envelope_schema,
-                                "execution_spec": execution_spec_schema,
-                                "daily_atr_14": {"type": ["number", "string", "null"]},
-                                "conviction": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                                "sector": {"type": "string"},
-                                "falsification_token": {"type": "string"},
-                                "backtest_attestation_id": {"type": "string"},
-                                "backtest_metrics": {"type": "object"},
-                                "falsification_report": {"type": "object"},
-                                "synthesis_rationale": {"type": "string"},
-                                "calibration_rationale": {"type": "string"},
-                                "red_team_rationale": {"type": "string"},
-                                "macro_regime": {"type": "string"},
-                                "m_regime": {"type": ["number", "string"]},
-                                "circuit_multiplier": {"type": ["number", "string"]},
-                                "_env_already_scaled_by_m_regime": {"type": "boolean"},
-                            },
-                        },
-                    },
-                    "committee_attestation": {
-                        "type": "object",
-                        "required": [
-                            "macro_catalyst_summary",
-                            "quant_research_summary",
-                            "adversarial_risk_summary",
-                            "portfolio_chair_decision",
-                        ],
-                        "properties": {
-                            "macro_catalyst_summary": {"type": "string"},
-                            "quant_research_summary": {"type": "string"},
-                            "adversarial_risk_summary": {"type": "string"},
-                            "portfolio_chair_decision": {"type": "string"},
-                            "all_candidates_vetoed": {"type": "boolean"},
-                            "zero_item_reason_code": {"type": "string"},
-                            "carry_over_decisions": {"type": "array"},
-                            "sdk_agent_specs": {"type": "array"},
-                            "agent_tool_audit_log": {"type": "object"},
-                        },
-                    },
-                },
-            },
-        },
+        _build_compile_and_lock_schema(
+            archetype_enum, strategy_params_schema, risk_envelope_schema, execution_spec_schema,
+        ),
     ]

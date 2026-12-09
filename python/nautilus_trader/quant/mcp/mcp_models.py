@@ -11,6 +11,7 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import date
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -175,6 +176,20 @@ class ControlPlaneSnapshotRequest:
 class PortfolioExposureQuery:
     trading_date: date | None = None
     market: str = "US_EQUITY"
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> PortfolioExposureQuery:
+        raw_date = raw.get("plan_date") if raw.get("plan_date") is not None else raw.get("trading_date")
+        if isinstance(raw_date, datetime):
+            resolved_date: date | None = raw_date.date()
+        elif isinstance(raw_date, date):
+            resolved_date = raw_date
+        elif raw_date is not None and str(raw_date).strip():
+            resolved_date = date.fromisoformat(str(raw_date).strip()[:10])
+        else:
+            resolved_date = None
+        resolved_market = str(raw.get("market") or "US_EQUITY").strip().upper() or "US_EQUITY"
+        return cls(trading_date=resolved_date, market=resolved_market)
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,7 +408,6 @@ class ValidatedCandidateInput:
     circuit_multiplier: float | None = None
     alpha_diversification_scale: float | None = None
     scaled_by_m_regime: bool = False
-    scaled_by_headroom: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> ValidatedCandidateInput:
@@ -408,7 +422,6 @@ class ValidatedCandidateInput:
             m_regime=_opt(raw, "m_regime", float), circuit_multiplier=_opt(raw, "circuit_multiplier", float),  # type: ignore[arg-type]
             alpha_diversification_scale=_opt(raw, "alpha_diversification_scale", float),  # type: ignore[arg-type]
             scaled_by_m_regime=bool(raw.get("_env_already_scaled_by_m_regime", raw.get("scaled_by_m_regime", False))),
-            scaled_by_headroom=bool(raw.get("_env_already_scaled_by_headroom", raw.get("scaled_by_headroom", False))),
         )
 
 
