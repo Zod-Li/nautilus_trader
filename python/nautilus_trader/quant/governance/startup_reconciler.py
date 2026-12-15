@@ -24,11 +24,13 @@ from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRe
 from nautilus_trader.quant.contracts.execution_seams import SymbolReservationReconcileRequest
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
+from nautilus_trader.quant.governance.order_meta_cache import has_reconciliation_tag
 from nautilus_trader.quant.governance.order_meta_cache import is_protective_stop_order_type
 from nautilus_trader.quant.governance.order_meta_cache import normalize_order_type_str
 from nautilus_trader.quant.governance.order_meta_cache import normalize_side_str
 from nautilus_trader.quant.governance.order_meta_cache import normalize_symbol
 from nautilus_trader.quant.governance.order_meta_cache import to_decimal
+from nautilus_trader.quant.governance.position_netting import net_open_qty_from_positions
 from nautilus_trader.quant.governance.protective_oco_store import pg_table_exists
 
 
@@ -76,8 +78,8 @@ WHERE p.trading_date = %s
 
 
 def is_entry_order_obj(order: Any) -> bool:
-    """Return True when `order` is an entry order rather than reduce-only, stop, or exit."""
-    if bool(getattr(order, "is_reduce_only", False)):
+    """Return True when `order` is an entry order rather than reduce-only, stop, exit, or synthetic reconciliation."""
+    if has_reconciliation_tag(order) or bool(getattr(order, "is_reduce_only", False)):
         return False
     otype = normalize_order_type_str(getattr(order, "order_type", "MARKET"))
     if is_protective_stop_order_type(otype):
@@ -279,14 +281,7 @@ def _sum_cache_fills_today(
 
 
 def _sum_broker_open_position(open_positions: list[Any], sym: str) -> Decimal:
-    total = Decimal(0)
-    for pos in open_positions:
-        if bool(getattr(pos, "is_closed", False)):
-            continue
-        p_sym = normalize_symbol(getattr(pos, "instrument_id", "") or getattr(pos, "symbol", ""))
-        if p_sym == sym:
-            total += abs(to_decimal(getattr(pos, "quantity", None), "0"))
-    return total
+    return net_open_qty_from_positions(open_positions, sym)
 
 
 def _collect_open_entry_leaves(

@@ -15,6 +15,7 @@ from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnaps
 from nautilus_trader.quant.governance.order_meta_cache import normalize_symbol
 from nautilus_trader.quant.governance.order_meta_cache import to_decimal
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
+from nautilus_trader.quant.governance.position_netting import signed_position_qty
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
 
 
@@ -364,14 +365,15 @@ class ProtectiveStopLegTracker:
             positions = cache.positions() or []
         except Exception:
             return existing_qty
-        found_symbol, total_open = False, Decimal(0)
+        found_symbol, net_signed = False, Decimal(0)
         for pos in positions:
             if normalize_symbol(getattr(pos, "instrument_id", "") or getattr(pos, "symbol", "")) != norm_sym:
                 continue
             found_symbol = True
             if not bool(getattr(pos, "is_closed", False)):
-                total_open += abs(to_decimal(getattr(pos, "quantity", None), "0"))
+                net_signed += signed_position_qty(pos)
         if found_symbol:
+            total_open = abs(net_signed)
             self._oco_monitor.record_position_qty_sync(norm_sym, total_open)
             self._oco_monitor.sync_position_qty(norm_sym, total_open)
             return total_open

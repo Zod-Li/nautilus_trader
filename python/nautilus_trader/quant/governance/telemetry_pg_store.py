@@ -34,15 +34,25 @@ from nautilus_trader.quant.governance.tca_repository import OrderTcaUpsertReques
 logger = logging.getLogger(__name__)
 _DEFAULT_INITIAL_CAPITAL = 100000.0
 
+_BROKER_AUTHORITATIVE_ENVS: frozenset[str] = frozenset({"PAPER", "LIVE"})
+
 _SELECT_ACCOUNT_SQL = (
     "SELECT account_id, currency, initial_capital, cash_balance, realized_pnl, "
     "unrealized_pnl, total_market_value, total_cost_basis, equity, buying_power "
-    "FROM trading_accounts WHERE broker = %s AND environment = %s LIMIT 1"
+    "FROM trading_accounts WHERE LOWER(broker) = LOWER(%s) AND UPPER(environment) = UPPER(%s) "
+    "ORDER BY updated_at DESC LIMIT 1"
 )
 _SELECT_POS_AGG_SQL = (
     "SELECT "
-    "COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN COALESCE(market_value, qty * COALESCE(current_price, avg_entry_price, 0.0)) ELSE 0.0 END), 0.0) AS pos_mv, "
+    "COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN ("
+    "CASE WHEN LOWER(side) = 'short' THEN -ABS(COALESCE(market_value, qty * COALESCE(current_price, avg_entry_price, 0.0))) "
+    "ELSE ABS(COALESCE(market_value, qty * COALESCE(current_price, avg_entry_price, 0.0))) END"
+    ") ELSE 0.0 END), 0.0) AS pos_mv, "
     "COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN COALESCE(cost_basis, ABS(qty) * COALESCE(avg_entry_price, 0.0)) ELSE 0.0 END), 0.0) AS pos_cb, "
+    "COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN ("
+    "CASE WHEN LOWER(side) = 'short' THEN -ABS(COALESCE(cost_basis, ABS(qty) * COALESCE(avg_entry_price, 0.0))) "
+    "ELSE ABS(COALESCE(cost_basis, ABS(qty) * COALESCE(avg_entry_price, 0.0))) END"
+    ") ELSE 0.0 END), 0.0) AS pos_net_cb, "
     "COALESCE(SUM(CASE WHEN ABS(qty) > 1e-9 THEN COALESCE(unrealized_pl, 0.0) ELSE 0.0 END), 0.0) AS pos_upnl, "
     "COALESCE(SUM(COALESCE(realized_pl, 0.0)), 0.0) AS pos_rpnl "
     "FROM trading_positions WHERE LOWER(broker) = LOWER(%s) AND UPPER(environment) = UPPER(%s)"
@@ -270,12 +280,29 @@ def _extract_first_balance(balances: Any, currency: str) -> tuple[Decimal | None
     return _bal_dec(b0, "total"), _bal_dec(b0, "free"), cur
 
 
-def _query_position_aggregates(cur: Any, cfg: TelemetryStoreConfig) -> tuple[float, float, float, float]:
+@dataclass(frozen=True, slots=True)
+class _PositionAggregates:
+    pos_mv: float = 0.0
+    pos_cb: float = 0.0
+    pos_upnl: float = 0.0
+    pos_rpnl: float = 0.0
+    pos_net_cb: float = 0.0
+
+
+def _query_position_aggregates(cur: Any, cfg: TelemetryStoreConfig) -> _PositionAggregates:
     if not pg_table_exists(cur, "trading_positions"):
-        return 0.0, 0.0, 0.0, 0.0
+        return _PositionAggregates()
     cur.execute(_SELECT_POS_AGG_SQL, (cfg.broker, cfg.environment))
     row = cur.fetchone() or {}
-    return (float(row.get("pos_mv") or 0.0), float(row.get("pos_cb") or 0.0), float(row.get("pos_upnl") or 0.0), float(row.get("pos_rpnl") or 0.0))
+    pos_cb = float(row.get("pos_cb") or 0.0)
+    raw_net_cb = row.get("pos_net_cb")
+    return _PositionAggregates(
+        pos_mv=float(row.get("pos_mv") or 0.0),
+        pos_cb=pos_cb,
+        pos_upnl=float(row.get("pos_upnl") or 0.0),
+        pos_rpnl=float(row.get("pos_rpnl") or 0.0),
+        pos_net_cb=float(raw_net_cb) if raw_net_cb is not None else pos_cb,
+    )
 
 
 def _query_fill_flow(cur: Any, cfg: TelemetryStoreConfig) -> tuple[float, float]:
@@ -292,29 +319,37 @@ def _pick_snap_decimal(snap: AccountSnapshot | None, attr: str, fallback: float)
 
 
 def _resolve_cash_fallback(
-    cur: Any, cfg: TelemetryStoreConfig, existing: Mapping[str, Any], totals: tuple[float, float, float, float]
+    cur: Any, cfg: TelemetryStoreConfig, totals: tuple[float, float, float, float, float]
 ) -> tuple[float, float, float]:
-    init_cap, mv, cb, rpnl = totals
+    init_cap, mv, cb, rpnl, net_cb = totals
     net_out, net_mv = _query_fill_flow(cur, cfg)
     if net_out != 0.0:
         return init_cap - net_out, (net_mv if mv == 0.0 else mv), (net_mv if cb == 0.0 else cb)
-    cash = float(existing["cash_balance"]) if existing.get("cash_balance") is not None else (init_cap - cb + rpnl)
-    return cash, mv, cb
+    return init_cap - net_cb + rpnl, mv, cb
+
+
+def _resolve_cash_without_snapshot(
+    cur: Any, cfg: TelemetryStoreConfig, existing: Mapping[str, Any], totals: tuple[float, float, float, float, float]
+) -> tuple[float, float, float]:
+    init_cap, mv, cb, rpnl, net_cb = totals
+    env_u = str(cfg.environment or "PAPER").strip().upper()
+    if env_u in _BROKER_AUTHORITATIVE_ENVS and existing.get("cash_balance") is not None:
+        return float(existing["cash_balance"]), mv, cb
+    if cb > 0.0 or mv != 0.0 or rpnl != 0.0:
+        return init_cap - net_cb + rpnl, mv, cb
+    return _resolve_cash_fallback(cur, cfg, totals)
 
 
 def _resolve_cash_and_totals(
-    cur: Any, cfg: TelemetryStoreConfig, snap: AccountSnapshot | None, existing: Mapping[str, Any], pos_agg: tuple[float, float, float, float]
+    cur: Any, cfg: TelemetryStoreConfig, snap: AccountSnapshot | None, existing: Mapping[str, Any], pos_agg: _PositionAggregates
 ) -> tuple[float, float, float, float, float]:
-    pos_mv, pos_cb, _, pos_rpnl = pos_agg
     init_cap = _pick_snap_decimal(snap, "initial_capital", float(existing.get("initial_capital") or _DEFAULT_INITIAL_CAPITAL))
-    mv, cb = _pick_snap_decimal(snap, "total_market_value", pos_mv), _pick_snap_decimal(snap, "total_cost_basis", pos_cb)
-    rpnl_default = pos_rpnl if pos_rpnl != 0.0 else float(existing.get("realized_pnl") or 0.0)
+    mv, cb = _pick_snap_decimal(snap, "total_market_value", pos_agg.pos_mv), _pick_snap_decimal(snap, "total_cost_basis", pos_agg.pos_cb)
+    rpnl_default = pos_agg.pos_rpnl if pos_agg.pos_rpnl != 0.0 else float(existing.get("realized_pnl") or 0.0)
     rpnl = _pick_snap_decimal(snap, "realized_pnl", rpnl_default)
     if snap and snap.cash_balance is not None:
         return init_cap, float(snap.cash_balance), mv, cb, rpnl
-    if pos_cb > 0.0 or pos_mv > 0.0 or pos_rpnl != 0.0:
-        return init_cap, init_cap - cb + rpnl, mv, cb, rpnl
-    cash, mv, cb = _resolve_cash_fallback(cur, cfg, existing, (init_cap, mv, cb, rpnl))
+    cash, mv, cb = _resolve_cash_without_snapshot(cur, cfg, existing, (init_cap, mv, cb, rpnl, pos_agg.pos_net_cb))
     return init_cap, cash, mv, cb, rpnl
 
 
@@ -326,16 +361,18 @@ def _pick_snap_text(snap: Any, attr: str, fallback: str) -> str:
 def _upsert_trading_account_in_tx(cur: Any, cfg: TelemetryStoreConfig, snap: AccountSnapshot | None = None) -> None:
     if not pg_table_exists(cur, "trading_accounts"):
         return
-    cur.execute(_SELECT_ACCOUNT_SQL, (cfg.broker, cfg.environment))
+    broker_norm = str(cfg.broker or "alpaca").strip().lower()
+    env_norm = str(cfg.environment or "PAPER").strip().upper()
+    cur.execute(_SELECT_ACCOUNT_SQL, (broker_norm, env_norm))
     existing = cur.fetchone() or {}
     pos_agg = _query_position_aggregates(cur, cfg)
     init_cap, cash, mv, cb, rpnl = _resolve_cash_and_totals(cur, cfg, snap, existing, pos_agg)
-    account_id = _pick_snap_text(snap, "account_id", str(existing.get("account_id") or f"{cfg.broker.upper()}-{cfg.environment}"))
+    account_id = _pick_snap_text(snap, "account_id", str(existing.get("account_id") or f"{broker_norm.upper()}-{env_norm}"))
     currency = _pick_snap_text(snap, "currency", str(existing.get("currency") or "USD")).strip().upper()
-    upnl = _pick_snap_decimal(snap, "unrealized_pnl", pos_agg[2])
+    upnl = _pick_snap_decimal(snap, "unrealized_pnl", pos_agg.pos_upnl)
     equity = _pick_snap_decimal(snap, "equity", cash + mv)
     bp = _pick_snap_decimal(snap, "buying_power", max(0.0, cash))
-    cur.execute(_UPSERT_ACCOUNT_SQL, (cfg.broker, cfg.environment, account_id, currency, init_cap, cash, rpnl, upnl, mv, cb, equity, bp))
+    cur.execute(_UPSERT_ACCOUNT_SQL, (broker_norm, env_norm, account_id, currency, init_cap, cash, rpnl, upnl, mv, cb, equity, bp))
 
 
 def _insert_alert_if_absent(cur: Any, alert: AlertOutboxRequest, payload_json: str) -> None:
@@ -376,7 +413,11 @@ class TelemetryPgStore:
     """Unified PostgreSQL persistence coordinator for orders, fills, positions, accounts, and alerts."""
 
     def __init__(self, config: TelemetryStoreConfig, worker: AsyncPgWorker | None) -> None:
-        self._config = config
+        self._config = replace(
+            config,
+            broker=str(config.broker or "alpaca").strip().lower(),
+            environment=str(config.environment or "PAPER").strip().upper(),
+        )
         self._worker = worker
         self._plan_item_cache: _BoundedFifoDict = _BoundedFifoDict(2048)
         self._persisted_plan_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
@@ -457,9 +498,12 @@ class TelemetryPgStore:
         """Persist `AccountSnapshot` asynchronously into `trading_accounts`."""
         self._submit(lambda cur: _upsert_trading_account_in_tx(cur, self._config, snapshot))
 
-    def submit_position_upsert(self, request: PositionUpsertRequest) -> None:
-        """Persist position state, matching plan event, and recalculated account totals."""
-        cost_basis = float(request.qty * request.avg_entry_price)
+    def submit_position_upsert(
+        self, request: PositionUpsertRequest, row_request: PositionUpsertRequest | None = None
+    ) -> None:
+        """Persist aggregated symbol position row, matching plan event, and recalculated account totals."""
+        row = row_request or request
+        cost_basis = float(row.qty * row.avg_entry_price)
         payload = json.dumps({
             "event_id": request.event_id, "position_id": request.position_id, "symbol": request.symbol,
             "side": request.side, "qty": str(request.qty), "avg_px_open": str(request.avg_entry_price), "realized_pnl": str(request.realized_pnl),
@@ -472,9 +516,9 @@ class TelemetryPgStore:
 
         def _task(cur: Any) -> None:
             cur.execute(_UPSERT_POSITION_SQL, (
-                self._config.broker, self._config.environment, request.symbol, request.strategy_id, request.side,
-                float(request.qty), float(request.avg_entry_price), cost_basis, float(request.avg_entry_price), cost_basis,
-                float(request.realized_pnl), request.last_bar_ts,
+                self._config.broker, self._config.environment, row.symbol, row.strategy_id, row.side,
+                float(row.qty), float(row.avg_entry_price), cost_basis, float(row.avg_entry_price), cost_basis,
+                float(row.realized_pnl), row.last_bar_ts,
             ))
             self._insert_plan_event_in_tx(cur, plan_req, pre)
             _upsert_trading_account_in_tx(cur, self._config)

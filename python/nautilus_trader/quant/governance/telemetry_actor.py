@@ -32,7 +32,6 @@ from zoneinfo import ZoneInfo
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import DataActorConfig
 from nautilus_trader.model import ActorId
-from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderCanceled
 from nautilus_trader.model import OrderDenied
@@ -68,11 +67,16 @@ from nautilus_trader.quant.governance.execution_event_bus import normalize_execu
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataCache
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
 from nautilus_trader.quant.governance.order_meta_cache import normalize_symbol as _normalize_symbol
+from nautilus_trader.quant.governance.order_meta_cache import (
+    read_cached_order_status_and_vid as _read_cached_order_status_and_vid,
+)
 from nautilus_trader.quant.governance.order_meta_cache import to_decimal as _to_decimal
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryCoordinator
 from nautilus_trader.quant.governance.plan_expiry_coordinator import PlanExpiryHooks
 from nautilus_trader.quant.governance.plan_gate_backend import EXIT_INTENT_TAGS
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
+from nautilus_trader.quant.governance.position_netting import aggregate_symbol_position_row
+from nautilus_trader.quant.governance.position_netting import safe_cache_list as _safe_cache_list
 from nautilus_trader.quant.governance.protective_oco_monitor import OcoMonitorConfig
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoMonitor
 from nautilus_trader.quant.governance.protective_oco_monitor import ProtectiveOcoStoreConfig
@@ -173,23 +177,6 @@ def _derive_default_quote_stale_ms() -> int:
     return max(1, int(round(DEFAULT_QUOTE_STALE_SECS * 1000.0)))
 
 
-def _read_cached_order_status_and_vid(cache: Any | None, cid: str) -> tuple[str, str]:
-    if cache is None or not cid:
-        return "", ""
-    try:
-        cached_order = cache.order(ClientOrderId(cid))
-        if cached_order is None:
-            return "", ""
-        raw_status = str(getattr(cached_order, "status", "") or "").upper()
-        cached_status = raw_status.rsplit(".", 1)[-1] if "." in raw_status else raw_status
-        raw_vid = getattr(cached_order, "venue_order_id", None)
-        cached_vid = str(raw_vid) if raw_vid is not None and str(raw_vid) not in ("", "None") else ""
-        return cached_status, cached_vid
-    except Exception as exc:
-        logger.warning("Failed reading cached order %s in _is_local_initialized_parent_update: %s", cid, exc, exc_info=True)
-        return "", ""
-
-
 _ORDER_EVENT_DISPATCH: tuple[tuple[type[Any], str], ...] = (
     (OrderInitialized, "on_order_initialized"),
     (OrderSubmitted, "on_order_submitted"),
@@ -208,16 +195,6 @@ _POSITION_EVENT_DISPATCH: tuple[tuple[type[Any], str], ...] = (
     (PositionClosed, "on_position_closed"),
 )
 _ACCOUNT_DICT_KEYS: tuple[str, ...] = ("cash_balance", "equity", "buying_power", "balances")
-
-
-def _safe_cache_list(cache: Any, attr: str) -> list[Any]:
-    fn = getattr(cache, attr, None)
-    if not callable(fn):
-        return []
-    try:
-        return list(fn() or [])
-    except Exception:
-        return []
 
 
 def _is_account_state_event(event: Any) -> bool:
@@ -1059,11 +1036,20 @@ class PostgresTelemetryActor(DataActor):
         self._meta_cache.resolve_event_metadata(event, self._safe_cache())
         self._flush_backend_mutations()
 
+    def _should_skip_order_event(self, meta: OrderMetadataSnapshot, event_id: str, event_name: str) -> bool:
+        if event_id in self._processed_event_ids:
+            return True
+        if not meta.is_synthetic_reconciliation:
+            return False
+        logger.warning("Skipping DB order/fill/TCA persistence for synthetic RECONCILIATION order %s (%s, %s)", meta.client_order_id or meta.venue_order_id, meta.symbol, event_name)
+        self._processed_event_ids.add(event_id)
+        return True
+
     def _handle_active_order_event(self, event: Any, spec: _ActiveOrderSpec) -> None:
         meta = self._meta_cache.resolve_event_metadata(event, self._safe_cache())
         cid = meta.client_order_id
         event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
-        if event_id in self._processed_event_ids:
+        if self._should_skip_order_event(meta, event_id, spec.plan_event_type):
             return
         self._upsert_order_and_plan_event(
             meta=meta, status=spec.status, plan_event_type=spec.plan_event_type,
@@ -1100,7 +1086,7 @@ class PostgresTelemetryActor(DataActor):
         if self._is_local_initialized_parent_update(event, meta):
             return
         event_id = str(getattr(event, "event_id", "") or f"upd:{meta.client_order_id}")
-        if event_id in self._processed_event_ids:
+        if self._should_skip_order_event(meta, event_id, "ORDER_UPDATED"):
             return
         self._upsert_order_and_plan_event(
             meta=meta, status="ACCEPTED", plan_event_type="ORDER_UPDATED",
@@ -1133,7 +1119,7 @@ class PostgresTelemetryActor(DataActor):
         cid, sym = meta.client_order_id, meta.symbol
         reason = spec.fixed_reason or str(getattr(event, "reason", spec.fallback_reason) or spec.fallback_reason)
         event_id = str(getattr(event, "event_id", "") or f"{spec.event_prefix}:{cid}")
-        if event_id in self._processed_event_ids:
+        if self._should_skip_order_event(meta, event_id, spec.plan_event_type):
             return
         alert_req = (
             AlertOutboxRequest(
@@ -1186,7 +1172,7 @@ class PostgresTelemetryActor(DataActor):
         vid = str(getattr(event, "venue_order_id", "") or meta.venue_order_id or "")
         trade_id = str(getattr(event, "trade_id", "") or "")
         event_id = str(getattr(event, "event_id", "") or f"fill:{cid}:{trade_id}")
-        if event_id in self._processed_event_ids:
+        if self._should_skip_order_event(meta, event_id, "ORDER_FILLED"):
             return
         last_qty, last_px = _to_decimal(getattr(event, "last_qty", None), "0"), _to_decimal(getattr(event, "last_px", None), "0")
         commission = _to_decimal(getattr(event, "commission", None), "0")
@@ -1230,17 +1216,16 @@ class PostgresTelemetryActor(DataActor):
     def on_position_closed(self, event: PositionClosed) -> None:
         self._handle_position_lifecycle_event(event, "POSITION_CLOSED")
 
-    def _submit_position_upsert_request(self, req: PositionUpsertRequest) -> None:
-        self._pg_store.submit_position_upsert(req)
-        self._emit_execution_event(
-            event_type=req.event_type, symbol=req.symbol, event_id=req.event_id,
-            payload={
-                "event_id": req.event_id, "symbol": req.symbol, "strategy_id": req.strategy_id,
-                "position_id": req.position_id, "side": req.side, "qty": float(req.qty),
-                "avg_entry_price": float(req.avg_entry_price), "realized_pl": float(req.realized_pnl),
-                "is_closed": req.qty <= Decimal(0),
-            },
-        )
+    def _submit_position_upsert_request(self, req: PositionUpsertRequest, row_req: PositionUpsertRequest | None = None) -> None:
+        eff_row = row_req or req
+        self._pg_store.submit_position_upsert(req, row_request=eff_row)
+        payload = {
+            "event_id": req.event_id, "symbol": eff_row.symbol, "strategy_id": eff_row.strategy_id,
+            "position_id": req.position_id, "side": eff_row.side, "qty": float(eff_row.qty),
+            "avg_entry_price": float(eff_row.avg_entry_price), "realized_pl": float(eff_row.realized_pnl),
+            "is_closed": eff_row.qty <= Decimal(0),
+        }
+        self._emit_execution_event(event_type=req.event_type, symbol=eff_row.symbol, event_id=req.event_id, payload=payload)
         self._processed_event_ids.add(req.event_id)
 
     def _close_position_oco_coverage(self, symbol: str) -> None:
@@ -1277,41 +1262,53 @@ class PostgresTelemetryActor(DataActor):
         if req.event_id in self._processed_event_ids:
             return
         is_closed = plan_event_type == "POSITION_CLOSED"
+        row_req = aggregate_symbol_position_row(self._safe_cache(), req)
         self._processed_event_ids.add(f"pos_snap:{req.position_id}:{req.qty}:{is_closed}:{req.last_bar_ts}")
         if plan_event_type == "POSITION_OPENED" and req.position_id:
             self._opened_position_ids.add(req.position_id)
-        self._submit_position_upsert_request(req)
-        self._oco_monitor.record_position_qty_sync(req.symbol, req.qty)
-        if is_closed:
+        self._submit_position_upsert_request(req, row_req=row_req)
+        self._oco_monitor.record_position_qty_sync(req.symbol, row_req.qty)
+        if row_req.qty > Decimal(0):
+            self._sync_open_position_oco_coverage(req.symbol, row_req.qty, defer_ts_ns=req.last_bar_ts)
+        else:
             self._stop_tracker.clear_pending_for_symbol(req.symbol)
             self._close_position_oco_coverage(req.symbol)
-            if self._plan_gate_backend is not None and hasattr(self._plan_gate_backend, "release_closed_position_capacity"):
+            if is_closed and self._plan_gate_backend is not None and hasattr(self._plan_gate_backend, "release_closed_position_capacity"):
                 self._plan_gate_backend.release_closed_position_capacity(req.symbol)
-        else:
-            self._sync_open_position_oco_coverage(req.symbol, req.qty, defer_ts_ns=req.last_bar_ts)
         self._flush_backend_mutations()
+
+    def _sync_net_position_oco(self, symbol: str, qty: Decimal, *, defer_ts_ns: int | None) -> None:
+        if qty > Decimal(0):
+            self._sync_open_position_oco_coverage(symbol, qty, defer_ts_ns=defer_ts_ns)
+            return
+        self._stop_tracker.clear_pending_for_symbol(symbol)
+        self._close_position_oco_coverage(symbol)
+
+    def _sync_closed_position_snapshot(self, pos: Any, req: PositionUpsertRequest, row_req: PositionUpsertRequest) -> None:
+        if req.position_id and req.position_id not in self._opened_position_ids:
+            self._opened_position_ids.add(req.position_id)
+            self._submit_position_upsert_request(req.to_synthetic_open_snapshot(pos), row_req=row_req)
+        self._submit_position_upsert_request(req, row_req=row_req)
+        self._sync_net_position_oco(req.symbol, row_req.qty, defer_ts_ns=None)
 
     def _sync_position_snapshot(self, pos: Any) -> None:
         req = PositionUpsertRequest.from_cache_snapshot(pos, self._trading_date)
         if not req.symbol:
             return
+        row_req = aggregate_symbol_position_row(self._safe_cache(), req)
         if req.event_id in self._processed_event_ids:
-            if req.event_type != "POSITION_CLOSED":
-                self._oco_monitor.record_position_qty_sync(req.symbol, req.qty)
-                self._oco_monitor.sync_position_qty(req.symbol, req.qty)
+            if row_req.qty > Decimal(0):
+                self._oco_monitor.record_position_qty_sync(req.symbol, row_req.qty)
+                self._oco_monitor.sync_position_qty(req.symbol, row_req.qty)
             return
-        self._oco_monitor.record_position_qty_sync(req.symbol, req.qty)
+        self._oco_monitor.record_position_qty_sync(req.symbol, row_req.qty)
         if req.event_type == "POSITION_CLOSED":
-            self._close_position_oco_coverage(req.symbol)
-            if req.position_id and req.position_id not in self._opened_position_ids:
-                self._opened_position_ids.add(req.position_id)
-                self._submit_position_upsert_request(req.to_synthetic_open_snapshot(pos))
-            self._submit_position_upsert_request(req)
+            self._sync_closed_position_snapshot(pos, req, row_req)
             return
         if req.event_type == "POSITION_OPENED" and req.position_id:
             self._opened_position_ids.add(req.position_id)
-        self._submit_position_upsert_request(req)
-        self._sync_open_position_oco_coverage(req.symbol, req.qty, defer_ts_ns=None)
+        self._submit_position_upsert_request(req, row_req=row_req)
+        self._sync_net_position_oco(req.symbol, row_req.qty, defer_ts_ns=None)
 
     def prepare_entry_reanchor(self, request: PlanGateOrderRequest) -> None:
         """Forward flat entry re-anchor preparation strictly to backtest re-anchor adapters."""

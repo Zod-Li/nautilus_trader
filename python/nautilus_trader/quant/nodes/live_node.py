@@ -126,6 +126,7 @@ from nautilus_trader.quant.nodes.live_node_types import RolloverLifecycleState
 from nautilus_trader.quant.nodes.live_node_types import SipFeederConfigPolicy
 from nautilus_trader.quant.nodes.live_node_types import SymbolRolloverDecision
 from nautilus_trader.quant.nodes.live_node_types import TelemetryPersistenceMode
+from nautilus_trader.quant.nodes.live_node_types import resolve_position_check_interval_secs
 from nautilus_trader.quant.nodes.plan_rollover_listener import DailyPlanRolloverListener
 from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
@@ -601,9 +602,7 @@ class NautilusLiveNodeAssembler:
         self._open_check_interval_secs = (
             float(cfg.open_check_interval_secs) if cfg.open_check_interval_secs is not None else default_reconcile_secs
         )
-        self._position_check_interval_secs = (
-            float(cfg.position_check_interval_secs) if cfg.position_check_interval_secs is not None else default_reconcile_secs
-        )
+        self._position_check_interval_secs: float | None = resolve_position_check_interval_secs(cfg.position_check_interval_secs, os.environ.get("NAUTILUS_POSITION_CHECK_INTERVAL_SECS"))
         self._cache_config = cfg.cache_config
         self._historical_bar_loader = d.historical_bar_loader
         self._warmup_on_build = (

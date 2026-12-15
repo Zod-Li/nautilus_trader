@@ -24,6 +24,7 @@ TERMINAL_ORDER_STATUSES: frozenset[str] = frozenset({"FILLED", "CANCELED", "REJE
 EXPLICIT_EXIT_INTENTS: frozenset[str] = frozenset({"EXIT", "FLATTEN", "CLOSE"})
 _PROTECTIVE_STOP_TOKENS: tuple[str, ...] = ("STOP", "STOP_MARKET", "STOP_LIMIT", "TRAILING_STOP")
 _STOP_TAG_TOKENS: frozenset[str] = frozenset({"PROTECTIVE_STOP", "STOP_LOSS", "EXIT"})
+_RECONCILIATION_TAG: str = "RECONCILIATION"
 
 
 def to_decimal(value: Any, default: str = "0") -> Decimal:
@@ -123,6 +124,16 @@ def _extract_plan_ids(
     plan_id = _exec_param_text(exec_params, "plan_id") or prev_pid or None
     plan_item_id = _exec_param_text(exec_params, "plan_item_id", "item_id") or prev_iid or None
     return plan_id, plan_item_id
+
+
+def has_reconciliation_tag(obj: Any) -> bool:
+    """Return True when `obj.tags` contains Nautilus's synthetic `RECONCILIATION` order tag."""
+    tags_raw = getattr(obj, "tags", None)
+    if not tags_raw:
+        return False
+    if isinstance(tags_raw, str):
+        return tags_raw.strip().upper() == _RECONCILIATION_TAG
+    return any(str(tag).strip().upper() == _RECONCILIATION_TAG for tag in tags_raw)
 
 
 def _extract_order_intent(order: Any, exec_params: Any) -> str:
@@ -294,6 +305,7 @@ class OrderMetadataSnapshot:
     signal_ts_ns: int | None
     gate_admitted_ts_ns: int | None
     broker_ack_ts_ns: int | None
+    is_synthetic_reconciliation: bool = False
 
     @property
     def is_terminal(self) -> bool:
@@ -354,6 +366,7 @@ def _build_cached_snapshot(
         signal_ts_ns=_resolve_cached_signal_ts(order, exec_params, prev),
         gate_admitted_ts_ns=prev.gate_admitted_ts_ns if prev is not None else None,
         broker_ack_ts_ns=prev.broker_ack_ts_ns if prev is not None else None,
+        is_synthetic_reconciliation=has_reconciliation_tag(order) or bool(prev and prev.is_synthetic_reconciliation),
     )
 
 
@@ -381,6 +394,7 @@ def _merge_event_snapshot(
         parent_order_id=_ev_str(event, cached, "parent_order_id"),
         plan_id=plan_id, plan_item_id=plan_item_id, intent=_resolve_event_intent(ev_exec_params, cached),
         signal_ts_ns=signal_ts, gate_admitted_ts_ns=gate_ts, broker_ack_ts_ns=ack_ts,
+        is_synthetic_reconciliation=has_reconciliation_tag(event) or bool(cached and cached.is_synthetic_reconciliation),
     )
 
 
@@ -482,9 +496,27 @@ class OrderMetadataCache:
             self._fills_by_cid.clear()
 
 
+def read_cached_order_status_and_vid(cache: Any | None, cid: str) -> tuple[str, str]:
+    """Read `(status, venue_order_id)` for `cid` directly from a Nautilus `Cache`."""
+    if cache is None or not cid:
+        return "", ""
+    try:
+        cached_order = cache.order(ClientOrderId(cid))
+        if cached_order is None:
+            return "", ""
+        cached_status = _extract_order_status(cached_order)
+        raw_vid = getattr(cached_order, "venue_order_id", None)
+        cached_vid = str(raw_vid) if raw_vid is not None and str(raw_vid) not in ("", "None") else ""
+        return cached_status, cached_vid
+    except Exception as exc:
+        logger.warning("Failed reading cached order %s from Nautilus cache: %s", cid, exc, exc_info=True)
+        return "", ""
+
+
 __all__ = [
     "EXPLICIT_EXIT_INTENTS", "TERMINAL_ORDER_STATUSES",
     "CumulativeFillSummary", "OrderMetadataCache", "OrderMetadataSnapshot",
-    "is_protective_stop_order_type", "normalize_order_type_str",
-    "normalize_side_str", "normalize_symbol", "positive_ns", "to_decimal",
+    "has_reconciliation_tag", "is_protective_stop_order_type", "normalize_order_type_str",
+    "normalize_side_str", "normalize_symbol", "positive_ns",
+    "read_cached_order_status_and_vid", "to_decimal",
 ]

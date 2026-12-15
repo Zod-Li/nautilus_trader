@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -304,6 +305,29 @@ class ReconcileOptions:
     pre_resolved_instruments: Mapping[str, ResolvedInstrumentEntry] | None = None
 
 
+_INTERVAL_DISABLE_TOKENS: frozenset[str] = frozenset({"", "0", "false", "off", "none", "disabled"})
+
+
+def _validate_finite_interval(val: float, source: str) -> float | None:
+    if not math.isfinite(val):
+        raise ValueError(f"{source} must be a finite number, got {val!r}")
+    return val if val > 0.0 else None
+
+
+def resolve_position_check_interval_secs(explicit: float | None, env_raw: str | None = None) -> float | None:
+    """Resolve optional continuous position-check interval; defaults to None unless explicitly enabled."""
+    if explicit is not None:
+        return _validate_finite_interval(float(explicit), "position_check_interval_secs")
+    raw = str(env_raw or "").strip()
+    if raw.lower() in _INTERVAL_DISABLE_TOKENS:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid NAUTILUS_POSITION_CHECK_INTERVAL_SECS={raw!r}") from exc
+    return _validate_finite_interval(parsed, "NAUTILUS_POSITION_CHECK_INTERVAL_SECS")
+
+
 @dataclass(frozen=True, slots=True)
 class LiveNodeAssemblerConfig:
     """Immutable infrastructure configuration bundle for `NautilusLiveNodeAssembler`."""
@@ -416,5 +440,5 @@ class AssembledLiveNodeBundle:
 __all__ = [
     "PLAN_LOCKED_NOTIFY_CHANNEL", "AccountEquityMetadataRecord", "AssembledLiveNodeBundle", "DailyPlanReconcilerConfig", "DailyPlanReconcilerDeps", "DailyPlanRolloverReport", "ExtraVenueClientSpec", "FreezeErrorPolicy", "InstrumentCriticalAlert", "InstrumentPersistencePolicy",
     "InstrumentReadinessContext", "LiveNodeAlertRecord", "LiveNodeAssemblerConfig", "LiveNodeAssemblerDeps", "LiveNodeBuildOptions", "LiveReconcileStopPolicy", "OcoPositionEnforcementPolicy", "OrderSubmissionPolicy", "PlanRolloverListenerConfig", "ReconcileOptions",
-    "ReloadStopMode", "ResolveInstrumentsFn", "ResolvedInstrumentEntry", "RolloverLifecycleState", "SipFeederConfigPolicy", "SipFeederSyncResult", "SymbolRolloverDecision", "TelemetryPersistenceMode", "ThesisExitDispatchMode", "WarmupBarQuerySpec",
+    "ReloadStopMode", "ResolveInstrumentsFn", "ResolvedInstrumentEntry", "RolloverLifecycleState", "SipFeederConfigPolicy", "SipFeederSyncResult", "SymbolRolloverDecision", "TelemetryPersistenceMode", "ThesisExitDispatchMode", "WarmupBarQuerySpec", "resolve_position_check_interval_secs",
 ]
