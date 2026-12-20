@@ -17,11 +17,14 @@
 
 pub mod client;
 pub mod models;
+mod pagination;
 pub mod parse;
+mod response;
 
 pub use client::{ALPACA_ORDERS_PAGE_LIMIT, AlpacaHttpClient};
 pub use models::{
-    AlpacaAccountResponse, AlpacaApiErrorPayload, AlpacaAssetResponse, AlpacaOrderRequest,
+    AlpacaAccountConfigurationsResponse, AlpacaAccountResponse, AlpacaAccountRestrictions,
+    AlpacaAccountStatus, AlpacaApiErrorPayload, AlpacaAssetResponse, AlpacaOrderRequest,
     AlpacaOrderResponse, AlpacaPositionResponse, AlpacaReplaceOrderRequest, AlpacaStopLossSpec,
     AlpacaTakeProfitSpec,
 };

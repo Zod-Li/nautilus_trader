@@ -50,6 +50,7 @@ from typing import Set
 from typing import Tuple
 
 import psycopg2
+from quant_kernel.contracts import ModeDecision
 
 from nautilus_trader.quant.contracts.execution_seams import BackendProbeStatus
 from nautilus_trader.quant.contracts.execution_seams import FreezeClearRequest
@@ -58,6 +59,8 @@ from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import FreezeState
 from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import IntradayDefenseDeps
+from nautilus_trader.quant.nodes._live_mode_facts_helper import LocalModeJoinEvaluator
+from nautilus_trader.quant.nodes._live_mode_facts_helper import record_intraday_defense_fact
 
 
 logger = logging.getLogger(__name__)
@@ -194,6 +197,9 @@ def emit_intraday_critical_alert(
                         ) VALUES (
                             %s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s, 'PENDING'
                         )
+                        ON CONFLICT (dedup_key)
+                            WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED')
+                        DO NOTHING
                         """,
                     (
                         str(event_type)[:48],
@@ -410,33 +416,30 @@ class FreezeReasonCoordinator:
        macro window are preserved when the macro window releases.
     """
 
-    def __init__(self, freeze_port: FreezeControlPort) -> None:
+    def __init__(self, freeze_port: FreezeControlPort, dsn: str | None = None) -> None:
         """Initialize ref-counted coordinator bound to `FreezeControlPort`."""
         if freeze_port is None:
             raise ValueError("FreezeReasonCoordinator requires freeze_port")
         self._freeze_port = freeze_port
+        self._dsn = str(dsn or "").strip() or None
+        self._mode_evaluator = LocalModeJoinEvaluator(self._dsn)
         self._lock = threading.RLock()
         self._reason_counts: Dict[str, int] = {}
         self._preserved_external_reasons: Set[str] = set()
         self._last_written_reason: str = ""
 
+    def evaluate_joined_mode(self, current_session: date, now_ns: int, *, pg_decision: ModeDecision | None = None) -> ModeDecision:
+        """Evaluate active defense facts via `evaluate_mode` and join `max(PG, local)`."""
+        with self._lock:
+            if self._reason_counts:
+                record_intraday_defense_fact(self._mode_evaluator, self._dsn)
+        return self._mode_evaluator.evaluate_joined(current_session, now_ns, pg_decision=pg_decision)
+
     @staticmethod
     def _is_coordinator_managed_reason(reason: str) -> bool:
-        norm = str(reason or "").strip()
-        if not norm:
-            return False
-        parts = [p.strip() for p in norm.split("|") if p.strip()]
-        if not parts:
-            return False
-        for part in parts:
-            if not (
-                part.startswith(REASON_MACRO_PRE_RELEASE_PREFIX)
-                or part == REASON_MACRO_CALENDAR_UNAVAILABLE
-                or part == REASON_NEWS_CONSUMER_DEGRADED
-                or part == REASON_NEWS_FEEDER_UNAVAILABLE
-            ):
-                return False
-        return True
+        parts = [p.strip() for p in str(reason or "").strip().split("|") if p.strip()]
+        managed = {REASON_MACRO_CALENDAR_UNAVAILABLE, REASON_NEWS_CONSUMER_DEGRADED, REASON_NEWS_FEEDER_UNAVAILABLE}
+        return bool(parts) and all(p.startswith(REASON_MACRO_PRE_RELEASE_PREFIX) or p in managed for p in parts)
 
     def _read_backend_state(self) -> FreezeStateSnapshot:
         try:
@@ -525,6 +528,7 @@ class FreezeReasonCoordinator:
             self._snapshot_external_freeze_locked()
             self._reason_counts[norm_reason] = self._reason_counts.get(norm_reason, 0) + 1
             self._latch_combined_locked(updated_by)
+        record_intraday_defense_fact(self._mode_evaluator, self._dsn)
 
     def release(self, reason: str, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> bool:
         """Releases one ref-count for `reason`. Returns True iff backend was unfrozen."""
@@ -981,7 +985,7 @@ class IntradayCatalystDefenseConsumer:
         self._exit_executor = eff_deps.exit_executor
         self._dsn = str(dsn or "").strip() or None
 
-        self._freeze_coordinator = FreezeReasonCoordinator(freeze_port)
+        self._freeze_coordinator = FreezeReasonCoordinator(freeze_port, dsn=self._dsn)
         self._macro_scheduler = MacroCalendarWindowScheduler(
             self._config, self._freeze_coordinator, dsn=self._dsn,
         )
@@ -1138,23 +1142,15 @@ class IntradayCatalystDefenseConsumer:
                     trigger_fn = getattr(strategy, "trigger_thesis_invalidated_exit", None)
                     if not callable(trigger_fn):
                         continue
-                    exit_cid = trigger_fn(
-                        execute_immediately=True,
-                        reason_tag=reason_tag,
-                    )
-
+                    exit_cid = trigger_fn(execute_immediately=True, reason_tag=reason_tag)
                 with self._lock:
                     if dedup_token:
                         if len(self._triggered_dedup_keys) >= 4096:
                             self._triggered_dedup_keys.clear()
                         self._triggered_dedup_keys.add(dedup_token)
                     self._exits_triggered += 1
-
-                alert_dedup = (
-                    f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{news_id}"
-                    if news_id
-                    else f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{uuid.uuid4().hex[:12]}"
-                )
+                record_intraday_defense_fact(self._freeze_coordinator._mode_evaluator, self._dsn)
+                alert_dedup = f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{news_id}" if news_id else f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{uuid.uuid4().hex[:12]}"
                 emit_intraday_critical_alert(
                     self._dsn, event_type=ALERT_EVENT_CATALYST_EXIT_TRIGGERED,
                     title=f"Intraday Catalyst Exit Triggered for {sym} ({severe_tag})",

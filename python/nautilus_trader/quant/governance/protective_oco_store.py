@@ -8,6 +8,7 @@ import logging
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Any
@@ -15,6 +16,7 @@ from uuid import UUID
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from quant_kernel.contracts import is_go_broker_truth_writer as _is_go_broker_truth_writer
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.contracts.execution_seams import DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE
@@ -195,6 +197,9 @@ def _upsert_coverage_row(
     market: str,
     status_override: str | None = None,
 ) -> None:
+    if _is_go_broker_truth_writer(cur):
+        cur.execute("SELECT pg_notify('broker_truth_refresh', 'protective_oco')")
+        return
     item_id_val = (
         str(coverage.item_id)
         if coverage.item_id is not None
@@ -207,27 +212,38 @@ def _upsert_coverage_row(
     )
 
 
+def _upsert_exit_failed_fact(cur: Any, symbol: str) -> None:
+    if not pg_table_exists(cur, "health_facts"):
+        return
+    from datetime import datetime
+
+    from quant_kernel.contracts import ClearPolicyKind
+    from quant_kernel.contracts import FactOwner
+    from quant_kernel.contracts import HealthDetailCode
+    from quant_kernel.contracts import HealthFactKind
+    from quant_kernel.contracts import HealthFactWrite
+    from quant_kernel.contracts import HealthScope
+    from quant_kernel.contracts import raise_health_fact_in_tx
+
+    now_dt = datetime.now(tz=UTC)
+    raise_health_fact_in_tx(
+        cur,
+        HealthFactWrite(
+            kind=HealthFactKind.EXIT_EXECUTION_FAILED,
+            scope=HealthScope.symbol_scope(symbol.strip().upper()),
+            owner=FactOwner.NAUTILUS_EXIT,
+            detail=HealthDetailCode.STOP_QTY_OR_PRICE_DEFICIT,
+            clear_policy=ClearPolicyKind.HUMAN_ACK,
+            observed_session=now_dt.date(),
+            observed_at_ns=int(now_dt.timestamp() * 1_000_000_000),
+        ),
+    )
+
+
 def _insert_entry_freeze_and_alert(cur: Any, breach: MissingOcoBreachRecord) -> None:
     cov = breach.coverage
-    cur.execute(
-        """
-        INSERT INTO system_flags (flag, active, reason, set_by, updated_at)
-        VALUES ('ENTRY_FREEZE', TRUE, %s, 'nautilus:protective_oco_monitor', NOW())
-        ON CONFLICT (flag) DO UPDATE SET
-            active = TRUE,
-            reason = EXCLUDED.reason,
-            set_by = EXCLUDED.set_by,
-            updated_at = NOW()
-        """,
-        (breach.reason,),
-    )
-    cur.execute(
-        """
-        INSERT INTO system_flag_events (flag, active, reason, set_by, ts)
-        VALUES ('ENTRY_FREEZE', TRUE, %s, 'nautilus:protective_oco_monitor', NOW())
-        """,
-        (breach.reason,),
-    )
+    _upsert_exit_failed_fact(cur, cov.symbol)
+    cur.execute("SELECT pg_notify('nautilus_plan_gate_sync', 'protective_oco_exit_failed')")
     payload = {
         "broker": cov.broker,
         "symbol": cov.symbol,
@@ -247,6 +263,9 @@ def _insert_entry_freeze_and_alert(cur: Any, breach: MissingOcoBreachRecord) -> 
             'RECONCILIATION_MISMATCH', 'CRITICAL', 'nautilus:protective_oco_monitor',
             %s, %s, %s::jsonb, %s, 'PENDING'
         )
+        ON CONFLICT (dedup_key)
+            WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED')
+        DO NOTHING
         """,
         (f"Protective OCO coverage missing for {cov.symbol}", breach.reason, json.dumps(payload), breach.dedup_key),
     )

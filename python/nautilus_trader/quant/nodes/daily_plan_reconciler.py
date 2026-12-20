@@ -97,6 +97,7 @@ class DailyPlanReconciler:
         self._deferred_reload_stop = self._defer_reload_stop_during_reconcile = self._node_reload_required = False
         self._stopped_symbols: set[str] = set()
         self._intraday_defense_ref: weakref.ref[object] | None = None
+        self._safety_spine: Any = None
         self.sync_owner_thread_state()
 
     def _get_node_handle_fn(self) -> Callable[[], object] | None:
@@ -174,6 +175,10 @@ class DailyPlanReconciler:
     def last_report(self) -> _types.DailyPlanRolloverReport | None:
         return self._last_report
 
+    def bind_safety_spine(self, safety_spine: Any) -> None:
+        """Bind `LiveSafetySpine` so rollover reconciliations rebind sleeves and mount them."""
+        self._safety_spine = safety_spine
+
     def bind_intraday_defense(self, defense: object | None) -> None:
         """Bind a weak reference to `IntradayCatalystDefenseConsumer`."""
         self._intraday_defense_ref = weakref.ref(defense) if defense is not None else None
@@ -211,7 +216,7 @@ class DailyPlanReconciler:
         """Release references to LiveNode, telemetry actor, strategies, and collaborators."""
         self._node = self._node_handle = self._node_cache = self._telemetry_actor = None
         self._resolve_instruments_fn = self._event_loop = self._deferred_sip_sync_args = None
-        self._intraday_defense_ref = self._guard_coordinator = self._routed_alpaca_config = None
+        self._intraday_defense_ref = self._guard_coordinator = self._routed_alpaca_config = self._safety_spine = None
         self._deferred_reload_stop = self._defer_reload_stop_during_reconcile = False
         for coll in (self._strategies_by_symbol, self._stopped_symbols, self._pending_node_strategies, self._pending_cache_instruments):
             coll.clear()
@@ -461,6 +466,16 @@ class DailyPlanReconciler:
         if self._telemetry_actor is not None and hasattr(self._telemetry_actor, "set_trading_date"):
             self._telemetry_actor.set_trading_date(trading_date)
         self._refresh_intraday_defense_calendar(trading_date, prior_trading_date)
+        if self._safety_spine is not None and hasattr(self._safety_spine, "bind_strategies"):
+            from nautilus_trader.quant.nodes._live_spine_co_decisions import (
+                load_locked_carry_over_decisions_for_session,
+            )
+
+            locked_co = load_locked_carry_over_decisions_for_session(self._dsn, trading_date, self._market)
+            self._safety_spine.bind_strategies(
+                list(self._plan_items_by_symbol.values()), list(self._strategies_by_symbol.values()),
+                node=self._node, carry_over_decisions=locked_co,
+            )
         if self._is_owner_thread():
             self.sync_owner_thread_state()
 

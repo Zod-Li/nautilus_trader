@@ -21,7 +21,7 @@ use std::{fmt::Debug, num::NonZeroU32, time::Duration};
 use ahash::AHashSet;
 use http::Method;
 use nautilus_network::{
-    http::{HttpClient, HttpRedirectPolicy, HttpResponse, create_standard_nautilus_headers},
+    http::{HttpClient, HttpRedirectPolicy, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryManager},
 };
@@ -30,9 +30,17 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::{
     config::AlpacaConfig,
     error::{AlpacaError, AlpacaResult},
-    http::models::{
-        AlpacaAccountResponse, AlpacaApiErrorPayload, AlpacaAssetResponse, AlpacaOrderRequest,
-        AlpacaOrderResponse, AlpacaPositionResponse, AlpacaReplaceOrderRequest,
+    http::{
+        models::{
+            AlpacaAccountConfigurationsResponse, AlpacaAccountResponse, AlpacaAssetResponse,
+            AlpacaOrderRequest, AlpacaOrderResponse, AlpacaPositionResponse,
+            AlpacaReplaceOrderRequest,
+        },
+        pagination::{OrdersPageCursor, append_unique_orders, order_cursor_timestamp},
+        response::{
+            SubmitRetryState, classify_response, handle_probe_miss_error,
+            is_replace_conflict, should_probe_post_error,
+        },
     },
 };
 
@@ -127,8 +135,16 @@ impl AlpacaHttpClient {
     ///
     /// Returns [`AlpacaError`] if transport, authentication, or deserialization fails.
     pub async fn get_account(&self) -> AlpacaResult<AlpacaAccountResponse> {
-        self.request_json::<(), AlpacaAccountResponse>(Method::GET, "/v2/account", None, None)
-            .await
+        self.request_json::<(), AlpacaAccountResponse>(Method::GET, "/v2/account", None, None).await
+    }
+
+    /// Queries `GET /v2/account/configurations`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpacaError`] if transport, authentication, or deserialization fails.
+    pub async fn get_account_configurations(&self) -> AlpacaResult<AlpacaAccountConfigurationsResponse> {
+        self.request_json::<(), AlpacaAccountConfigurationsResponse>(Method::GET, "/v2/account/configurations", None, None).await
     }
 
     /// Queries `GET /v2/positions` for all open positions.
@@ -137,13 +153,7 @@ impl AlpacaHttpClient {
     ///
     /// Returns [`AlpacaError`] if transport, authentication, or deserialization fails.
     pub async fn list_positions(&self) -> AlpacaResult<Vec<AlpacaPositionResponse>> {
-        self.request_json::<(), Vec<AlpacaPositionResponse>>(
-            Method::GET,
-            "/v2/positions",
-            None,
-            None,
-        )
-        .await
+        self.request_json::<(), Vec<AlpacaPositionResponse>>(Method::GET, "/v2/positions", None, None).await
     }
 
     /// Queries `GET /v2/orders` with `limit=500` and automatic timestamp-cursor pagination
@@ -162,86 +172,45 @@ impl AlpacaHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns [`AlpacaError`] if transport, authentication, or deserialization fails.
+    /// Returns [`AlpacaError`] if transport, authentication, deserialization, or page limit fails.
     pub async fn list_orders_paginated(
-        &self,
-        status: Option<&str>,
-        after: Option<&str>,
-        until: Option<&str>,
-        page_limit: usize,
+        &self, status: Option<&str>, after: Option<&str>, until: Option<&str>, page_limit: usize,
     ) -> AlpacaResult<Vec<AlpacaOrderResponse>> {
         let effective_limit = page_limit.clamp(1, ALPACA_ORDERS_PAGE_LIMIT);
         let mut all_orders = Vec::new();
         let mut seen_ids = AHashSet::new();
-        let mut cursor_after = after.map(str::to_string);
-        let mut cursor_until = until.map(str::to_string);
-        let mut is_ascending = after.is_some() && until.is_none();
-
-        for _page_idx in 0..MAX_ORDER_PAGINATION_PAGES {
-            let mut params = Vec::with_capacity(5);
-            if let Some(s) = status {
-                params.push(("status".to_string(), s.to_string()));
+        let mut cursor = OrdersPageCursor::new(after, until);
+        for _ in 0..MAX_ORDER_PAGINATION_PAGES {
+            let page = self.fetch_orders_page(status, &cursor, effective_limit).await?;
+            let raw_len = page.len();
+            let first_ts = page.first().map(|o| order_cursor_timestamp(o).to_string());
+            let last_ts = page.last().map(|o| order_cursor_timestamp(o).to_string());
+            let added = append_unique_orders(&mut all_orders, &mut seen_ids, page);
+            if raw_len < effective_limit {
+                return Ok(all_orders);
             }
-            params.push(("limit".to_string(), effective_limit.to_string()));
-            if let Some(ref a) = cursor_after {
-                params.push(("after".to_string(), a.clone()));
-            }
-            if let Some(ref u) = cursor_until {
-                params.push(("until".to_string(), u.clone()));
-            }
-            params.push(("nested".to_string(), "true".to_string()));
-
-            let page = self
-                .request_json::<(), Vec<AlpacaOrderResponse>>(
-                    Method::GET,
-                    "/v2/orders",
-                    Some(params),
-                    None,
-                )
-                .await?;
-
-            let raw_page_len = page.len();
-            let first_created = page.first().map(|o| o.created_at.clone());
-            let last_created = page.last().map(|o| o.created_at.clone());
-
-            let mut newly_added = 0usize;
-            for order in page {
-                if seen_ids.insert(order.id.trim().to_string()) {
-                    all_orders.push(order);
-                    newly_added += 1;
-                }
-            }
-
-            if raw_page_len < effective_limit || newly_added == 0 {
-                break;
-            }
-
-            if let (Some(first_ts), Some(last_ts)) = (first_created, last_created) {
-                if first_ts == last_ts {
-                    break;
-                }
-                if first_ts < last_ts {
-                    is_ascending = true;
-                }
-                let next_cursor = offset_pagination_cursor(&last_ts, if is_ascending { 1 } else { -1 });
-                if cursor_after.as_deref() == Some(next_cursor.as_str())
-                    || cursor_until.as_deref() == Some(next_cursor.as_str())
-                {
-                    break;
-                }
-                if is_ascending {
-                    cursor_after = Some(next_cursor);
-                    cursor_until = None;
-                } else {
-                    cursor_until = Some(next_cursor);
-                    cursor_after = None;
-                }
-            } else {
-                break;
+            if added == 0 || !cursor.advance(first_ts.as_deref(), last_ts.as_deref()) {
+                return Err(AlpacaError::Transport(format!(
+                    "Alpaca list_orders_paginated stalled on full page (limit={effective_limit}, added={added}); reconciliation incomplete"
+                )));
             }
         }
+        Err(AlpacaError::Transport(format!(
+            "Alpaca list_orders_paginated exceeded MAX_ORDER_PAGINATION_PAGES ({MAX_ORDER_PAGINATION_PAGES}); reconciliation truncated"
+        )))
+    }
 
-        Ok(all_orders)
+    async fn fetch_orders_page(
+        &self, status: Option<&str>, cursor: &OrdersPageCursor, limit: usize,
+    ) -> AlpacaResult<Vec<AlpacaOrderResponse>> {
+        let mut params = Vec::with_capacity(6);
+        if let Some(s) = status { params.push(("status".to_string(), s.to_string())); }
+        params.push(("limit".to_string(), limit.to_string()));
+        params.push(("direction".to_string(), cursor.direction().to_string()));
+        if let Some(ref a) = cursor.after { params.push(("after".to_string(), a.clone())); }
+        if let Some(ref u) = cursor.until { params.push(("until".to_string(), u.clone())); }
+        params.push(("nested".to_string(), "true".to_string()));
+        self.request_json::<(), Vec<AlpacaOrderResponse>>(Method::GET, "/v2/orders", Some(params), None).await
     }
 
     /// Queries open orders via `GET /v2/orders?status=open` and automatically paginates
@@ -318,102 +287,103 @@ impl AlpacaHttpClient {
         request: &AlpacaOrderRequest,
     ) -> AlpacaResult<AlpacaOrderResponse> {
         let cid = request.client_order_id.trim();
-        let mut need_pre_post_probe = false;
-        let mut last_err: Option<AlpacaError> = None;
+        let mut state = SubmitRetryState::default();
 
         for attempt in 0..=self.config.max_retries {
             if attempt > 0 {
-                let delay = self.compute_backoff_delay(attempt);
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(self.compute_backoff_delay(attempt)).await;
             }
-
-            if need_pre_post_probe {
-                match self.get_order_by_client_id_once(cid).await {
-                    Ok(existing_order) => {
-                        log::warn!(
-                            "Recovered Alpaca order id={} (client_order_id={cid}, status={}) on pre-POST probe (attempt={attempt})",
-                            existing_order.id,
-                            existing_order.status
-                        );
-                        return Ok(existing_order);
-                    }
-                    Err(AlpacaError::DeterministicReject { status: 404, .. }) => {
-                        if let Some(prev_err) = &last_err
-                            && !prev_err.is_retryable()
-                        {
-                            return Err(last_err.take().expect("checked Some"));
-                        }
-                    }
-                    Err(probe_err) => {
-                        if !probe_err.is_retryable() {
-                            return Err(probe_err);
-                        }
-                        last_err = Some(probe_err);
-                        continue;
-                    }
-                }
-            }
-
-            match self
-                .request_once_json::<AlpacaOrderRequest, AlpacaOrderResponse>(
-                    Method::POST,
-                    "/v2/orders",
-                    None,
-                    Some(request),
-                )
-                .await
+            if let Some(order) = self
+                .try_submit_order_attempt(request, cid, attempt, &mut state)
+                .await?
             {
-                Ok(order_resp) => return Ok(order_resp),
-                Err(post_err) => {
-                    let should_probe = !cid.is_empty()
-                        && match &post_err {
-                            AlpacaError::Transport(_)
-                            | AlpacaError::RetryableServer { .. }
-                            | AlpacaError::RateLimited { .. } => true,
-                            AlpacaError::DeterministicReject { status, .. } => {
-                                *status == 409
-                                    || (*status == 422
-                                        && (attempt > 0
-                                            || is_duplicate_client_order_id_error(&post_err)))
-                            }
-                            _ => false,
-                        };
-                    if !should_probe {
-                        return Err(post_err);
-                    }
-
-                    match self.get_order_by_client_id_once(cid).await {
-                        Ok(existing_order) => {
-                            log::warn!(
-                                "Recovered Alpaca order id={} (client_order_id={cid}, status={}) via get_order_by_client_id after POST /v2/orders error: {post_err}",
-                                existing_order.id,
-                                existing_order.status
-                            );
-                            return Ok(existing_order);
-                        }
-                        Err(AlpacaError::DeterministicReject { status: 404, .. }) => {
-                            if !post_err.is_retryable() {
-                                return Err(post_err);
-                            }
-                            need_pre_post_probe = true;
-                            last_err = Some(post_err);
-                        }
-                        Err(probe_err) => {
-                            let is_dup_cid = is_duplicate_client_order_id_error(&post_err);
-                            if !post_err.is_retryable() && !is_dup_cid {
-                                return Err(post_err);
-                            }
-                            need_pre_post_probe = true;
-                            last_err = Some(if is_dup_cid { probe_err } else { post_err });
-                        }
-                    }
-                }
+                return Ok(order);
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            AlpacaError::Transport("Alpaca submit_order exhausted retry attempts".to_string())
-        }))
+        Err(state.into_exhausted_error())
+    }
+
+    async fn try_submit_order_attempt(
+        &self,
+        request: &AlpacaOrderRequest,
+        cid: &str,
+        attempt: u32,
+        state: &mut SubmitRetryState,
+    ) -> AlpacaResult<Option<AlpacaOrderResponse>> {
+        if state.need_pre_post_probe {
+            match self.probe_pre_post_order(cid, attempt, &mut state.last_err).await {
+                Ok(Some(existing)) => return Ok(Some(existing)),
+                Ok(None) => {}
+                Err(probe_err) if probe_err.is_retryable() => {
+                    state.last_err = Some(probe_err);
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match self
+            .request_once_json::<AlpacaOrderRequest, AlpacaOrderResponse>(
+                Method::POST,
+                "/v2/orders",
+                None,
+                Some(request),
+            )
+            .await
+        {
+            Ok(order_resp) => Ok(Some(order_resp)),
+            Err(post_err) => self.recover_submit_post_error(cid, attempt, post_err, state).await,
+        }
+    }
+
+    async fn probe_pre_post_order(
+        &self,
+        cid: &str,
+        attempt: u32,
+        last_err: &mut Option<AlpacaError>,
+    ) -> AlpacaResult<Option<AlpacaOrderResponse>> {
+        match self.get_order_by_client_id_once(cid).await {
+            Ok(existing_order) => {
+                log::warn!(
+                    "Recovered Alpaca order id={} (client_order_id={cid}, status={}) on pre-POST probe (attempt={attempt})",
+                    existing_order.id,
+                    existing_order.status
+                );
+                Ok(Some(existing_order))
+            }
+            Err(AlpacaError::DeterministicReject { status: 404, .. }) => {
+                if last_err.as_ref().is_some_and(|e| !e.is_retryable())
+                    && let Some(prev_err) = last_err.take()
+                {
+                    return Err(prev_err);
+                }
+                Ok(None)
+            }
+            Err(probe_err) => Err(probe_err),
+        }
+    }
+
+    async fn recover_submit_post_error(
+        &self,
+        cid: &str,
+        attempt: u32,
+        post_err: AlpacaError,
+        state: &mut SubmitRetryState,
+    ) -> AlpacaResult<Option<AlpacaOrderResponse>> {
+        if !should_probe_post_error(cid, attempt, &post_err) {
+            return Err(post_err);
+        }
+        match self.get_order_by_client_id_once(cid).await {
+            Ok(existing_order) => {
+                log::warn!(
+                    "Recovered Alpaca order id={} (client_order_id={cid}, status={}) via get_order_by_client_id after POST /v2/orders error: {post_err}",
+                    existing_order.id,
+                    existing_order.status
+                );
+                Ok(Some(existing_order))
+            }
+            Err(probe_err) => handle_probe_miss_error(post_err, probe_err, state),
+        }
     }
 
     /// Modifies/replaces an existing order via `PATCH /v2/orders/{venue_order_id}` with
@@ -434,10 +404,8 @@ impl AlpacaHttpClient {
 
         for attempt in 0..=self.config.max_retries {
             if attempt > 0 {
-                let delay = self.compute_backoff_delay(attempt);
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(self.compute_backoff_delay(attempt)).await;
             }
-
             match self
                 .request_once_json::<AlpacaReplaceOrderRequest, AlpacaOrderResponse>(
                     Method::PATCH,
@@ -451,46 +419,17 @@ impl AlpacaHttpClient {
                 Err(patch_err) => {
                     if attempt > 0
                         && !trimmed_vid.is_empty()
-                        && matches!(
-                            &patch_err,
-                            AlpacaError::DeterministicReject { status, .. }
-                                if *status == 409 || *status == 422
-                        )
-                        && let Ok(old_resp) = self
-                            .request_once_json::<(), AlpacaOrderResponse>(
-                                Method::GET,
+                        && is_replace_conflict(&patch_err)
+                        && let Some(new_resp) = self
+                            .probe_replaced_order_after_conflict(
+                                trimmed_vid,
                                 &path,
-                                None,
-                                None,
+                                request.client_order_id.as_deref(),
                             )
                             .await
-                        && old_resp.status.trim().eq_ignore_ascii_case("replaced")
-                        && let Some(ref new_id) = old_resp.replaced_by
-                        && !new_id.trim().is_empty()
                     {
-                        let new_path = format!("/v2/orders/{}", new_id.trim());
-                        if let Ok(new_resp) = self
-                            .request_once_json::<(), AlpacaOrderResponse>(
-                                Method::GET,
-                                &new_path,
-                                None,
-                                None,
-                            )
-                            .await
-                        {
-                            let cid_matches = request.client_order_id.as_deref().is_none_or(
-                                |req_cid| new_resp.client_order_id == req_cid.trim(),
-                            );
-                            if cid_matches {
-                                log::warn!(
-                                    "Recovered Alpaca replace_order old_id={trimmed_vid} -> new_id={} via post-retry 409/422 probe",
-                                    new_resp.id
-                                );
-                                return Ok(new_resp);
-                            }
-                        }
+                        return Ok(new_resp);
                     }
-
                     if !patch_err.is_retryable() {
                         return Err(patch_err);
                     }
@@ -502,6 +441,38 @@ impl AlpacaHttpClient {
         Err(last_err.unwrap_or_else(|| {
             AlpacaError::Transport("Alpaca replace_order exhausted retry attempts".to_string())
         }))
+    }
+
+    async fn probe_replaced_order_after_conflict(
+        &self,
+        trimmed_vid: &str,
+        path: &str,
+        expected_cid: Option<&str>,
+    ) -> Option<AlpacaOrderResponse> {
+        let old_resp = self
+            .request_once_json::<(), AlpacaOrderResponse>(Method::GET, path, None, None)
+            .await
+            .ok()?;
+        if !old_resp.status.trim().eq_ignore_ascii_case("replaced") {
+            return None;
+        }
+        let new_id = old_resp.replaced_by.as_deref()?.trim();
+        if new_id.is_empty() {
+            return None;
+        }
+        let new_path = format!("/v2/orders/{new_id}");
+        let new_resp = self
+            .request_once_json::<(), AlpacaOrderResponse>(Method::GET, &new_path, None, None)
+            .await
+            .ok()?;
+        if !expected_cid.is_none_or(|req_cid| new_resp.client_order_id == req_cid.trim()) {
+            return None;
+        }
+        log::warn!(
+            "Recovered Alpaca replace_order old_id={trimmed_vid} -> new_id={} via post-retry 409/422 probe",
+            new_resp.id
+        );
+        Some(new_resp)
     }
 
     /// Cancels an open order via `DELETE /v2/orders/{venue_order_id}`.
@@ -717,80 +688,4 @@ impl AlpacaHttpClient {
             .await?;
         Ok(())
     }
-}
-
-fn classify_response(resp: HttpResponse) -> AlpacaResult<HttpResponse> {
-    let code = resp.status.as_u16();
-    if (200..300).contains(&code) {
-        return Ok(resp);
-    }
-
-    let parsed_err = serde_json::from_slice::<AlpacaApiErrorPayload>(&resp.body).ok();
-    let err_code = parsed_err.as_ref().and_then(|p| p.code);
-    let message = parsed_err
-        .map(|p| p.message)
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
-
-    match code {
-        401 => Err(AlpacaError::AuthError {
-            status: code,
-            message,
-        }),
-        403 => {
-            if err_code.is_some() {
-                Err(AlpacaError::DeterministicReject {
-                    status: code,
-                    code: err_code,
-                    message,
-                })
-            } else {
-                Err(AlpacaError::AuthError {
-                    status: code,
-                    message,
-                })
-            }
-        }
-        400 | 404 | 409 | 422 => Err(AlpacaError::DeterministicReject {
-            status: code,
-            code: err_code,
-            message,
-        }),
-        429 => Err(AlpacaError::RateLimited { message }),
-        500..=599 => Err(AlpacaError::RetryableServer {
-            status: code,
-            message,
-        }),
-        _ => Err(AlpacaError::DeterministicReject {
-            status: code,
-            code: err_code,
-            message,
-        }),
-    }
-}
-
-fn is_duplicate_client_order_id_error(err: &AlpacaError) -> bool {
-    match err {
-        AlpacaError::DeterministicReject {
-            status: 409 | 422,
-            message,
-            ..
-        } => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("client_order_id")
-                || lower.contains("unique")
-                || lower.contains("duplicate")
-                || lower.contains("already exists")
-        }
-        _ => false,
-    }
-}
-
-fn offset_pagination_cursor(raw_rfc3339: &str, delta_millis: i64) -> String {
-    if let Ok(ts) = raw_rfc3339.trim().parse::<jiff::Timestamp>()
-        && let Ok(shifted) = ts.checked_add(jiff::Span::new().milliseconds(delta_millis))
-    {
-        return shifted.to_string();
-    }
-    raw_rfc3339.to_string()
 }

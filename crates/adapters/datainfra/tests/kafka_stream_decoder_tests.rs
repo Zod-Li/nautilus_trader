@@ -819,6 +819,26 @@ fn test_kafka_broker_envelope_and_canonical_wire_frame_serialization() {
     );
 }
 
+async fn connect_test_kafka_client(live_addr: &str) -> rskafka::client::Client {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ClientBuilder::new(vec![live_addr.to_string()]).build(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out after 5s connecting to local Kafka broker at {live_addr}; \
+             start local Kafka (e.g. `docker start evo-test-kafka`) or set KAFKA_BROKERS"
+        )
+    })
+    .unwrap_or_else(|err| {
+        panic!(
+            "failed to connect to local Kafka broker at {live_addr}: {err}; \
+             start local Kafka (e.g. `docker start evo-test-kafka`) or set KAFKA_BROKERS"
+        )
+    })
+}
+
 #[tokio::test]
 async fn test_tcp_kafka_payload_source_ephemeral_broker_streaming_failover_and_close() {
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -877,10 +897,7 @@ async fn test_tcp_kafka_payload_source_ephemeral_broker_streaming_failover_and_c
     assert!(matches!(missing_err, DataInfraError::Transport(_)));
 
     // 3. Create topics and verify OffsetAt::Latest initialization + offset persistence across reconnects
-    let producer_client = ClientBuilder::new(vec![live_addr.clone()])
-        .build()
-        .await
-        .expect("connect to local Kafka broker on 127.0.0.1:9092");
+    let producer_client = connect_test_kafka_client(&live_addr).await;
     if let Ok(ctrl) = producer_client.controller_client() {
         for t in [&bar_topic, &quote_topic, &status_topic] {
             let _ = ctrl.create_topic(t.as_str(), 1, 1, 5_000).await;
@@ -1011,10 +1028,7 @@ async fn test_kafka_partition_polling_priority_batch_cap_and_poison_pill_offset_
     let bar_topic = TOPIC_SIP_BARS_1M.to_string();
     let status_topic = TOPIC_SIP_STATUSES.to_string();
 
-    let producer_client = ClientBuilder::new(vec![live_addr.clone()])
-        .build()
-        .await
-        .expect("connect to local Kafka broker on 127.0.0.1:9092");
+    let producer_client = connect_test_kafka_client(&live_addr).await;
     if let Ok(ctrl) = producer_client.controller_client() {
         for t in [&quote_topic, &bar_topic, &status_topic] {
             let _ = ctrl.create_topic(t.as_str(), 1, 1, 5_000).await;

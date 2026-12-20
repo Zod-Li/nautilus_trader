@@ -301,6 +301,9 @@ fn is_matching_extra_unlinked_sibling(target: &OrderAny, other: &OrderAny) -> bo
         && !is_mutually_oco_or_ouo_linked(target, other)
 }
 
+type SiblingLeaves<'a> = (&'a OrderAny, Decimal);
+type ParentSiblingMap<'a> = AHashMap<ClientOrderId, (Decimal, Vec<SiblingLeaves<'a>>)>;
+
 pub(crate) fn open_unlinked_exit_qty_with_oto_spillover(
     engine: &RustPlanGateEngine,
     target: &OrderAny,
@@ -312,7 +315,7 @@ pub(crate) fn open_unlinked_exit_qty_with_oto_spillover(
     let cached_refs = cache.orders(None, Some(&inst_id), None, None, Some(side));
     let target_is_prefill_oto = is_prefill_oto_child(target, cache, scope.extra_orders);
     let mut direct_siblings: Vec<(&OrderAny, Decimal)> = Vec::new();
-    let mut by_other_parent: AHashMap<ClientOrderId, (Decimal, Vec<(&OrderAny, Decimal)>)> = AHashMap::new();
+    let mut by_other_parent: ParentSiblingMap<'_> = AHashMap::new();
 
     let all_siblings = cached_refs
         .iter()
@@ -531,10 +534,6 @@ fn check_verified_exit_with_capacity(
     total_opp: Decimal,
 ) -> Result<bool, String> {
     let order_qty = order.quantity().as_decimal();
-    let safe_exit = is_safe_exit_active(cache, &normalize_symbol(&order.instrument_id()));
-    if safe_exit {
-        return Ok(true);
-    }
     let unlinked = open_unlinked_exit_qty_with_oto_spillover(engine, order, cache, scope);
     if order.is_reduce_only() {
         if unlinked + order_qty > total_opp {

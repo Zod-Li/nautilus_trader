@@ -277,6 +277,19 @@ fn require_admissible_entry_item<'a>(
         );
         return Err((reason, "WARN", item_id_opt, plan_id_opt));
     }
+    if let Some(owner) = guard
+        .owner_strategy_by_symbol
+        .get(&request.symbol.trim().to_ascii_uppercase())
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        && request.strategy_id.trim() != owner
+    {
+        let reason = format!(
+            "STRATEGY_OWNER_MISMATCH: strategy_id '{}' does not own symbol {} (expected '{}')",
+            request.strategy_id, request.symbol, owner
+        );
+        return Err((reason, "WARN", item_id_opt, plan_id_opt));
+    }
     if plan_item.valid_until_ns <= 0
         || request.evaluation_ts_ns <= 0
         || request.evaluation_ts_ns > plan_item.valid_until_ns

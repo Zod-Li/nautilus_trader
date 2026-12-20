@@ -362,7 +362,7 @@ class FrozenRegimeParamTable:
         return self._dsn
 
     def _connect(self):
-        return psycopg2.connect(self._dsn)
+        return psycopg2.connect(self._dsn, connect_timeout=5)
 
     @staticmethod
     def _normalize_cell_lookup_keys(

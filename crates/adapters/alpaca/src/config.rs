@@ -35,10 +35,13 @@ pub const MAX_TIMEOUT_SECS: u64 = 120;
 /// Maximum retry count for transient HTTP failures.
 pub const MAX_RETRIES: u32 = 10;
 
+/// Type alias for the WebSocket lifecycle fault handler function.
+pub type WsFaultCallbackFn = dyn Fn(&str, &str) + Send + Sync;
+
 /// Non-blocking callback invoked on Alpaca `trade_updates` WebSocket lifecycle faults
 /// (`"ALPACA_WS_RECONNECTING"`, `"ALPACA_WS_AUTH_FAILED"`, `"ALPACA_WS_DISCONNECTED"`).
 #[derive(Clone)]
-pub struct AlpacaWsFaultCallback(pub Arc<dyn Fn(&str, &str) + Send + Sync>);
+pub struct AlpacaWsFaultCallback(pub Arc<WsFaultCallbackFn>);
 
 impl fmt::Debug for AlpacaWsFaultCallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

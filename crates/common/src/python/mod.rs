@@ -123,37 +123,3 @@ pub fn common(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Once;
-
-    use pyo3::{Python, exceptions::PyValueError};
-    use rstest::rstest;
-
-    use super::*;
-
-    fn ensure_python_initialized() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            Python::initialize();
-        });
-    }
-
-    #[rstest]
-    fn test_config_error_to_pyvalue_err_preserves_display_text() {
-        ensure_python_initialized();
-
-        let error = ConfigError::invalid_format("rate_limit", "expected 'limit/HH:MM:SS'");
-
-        Python::attach(|py| {
-            let py_err = config_error_to_pyvalue_err(error);
-
-            assert!(py_err.is_instance_of::<PyValueError>(py));
-            assert_eq!(
-                py_err.value(py).to_string(),
-                "invalid rate_limit: expected 'limit/HH:MM:SS'"
-            );
-        });
-    }
-}

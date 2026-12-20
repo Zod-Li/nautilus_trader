@@ -34,6 +34,7 @@ pub(crate) struct PlanGateMemoryState {
     pub admitted_entry_reservations: AHashMap<String, (String, Decimal)>,
     pub admitted_exit_cids: AHashSet<String>,
     pub borrow_eligibility_by_symbol: AHashMap<String, SecurityBorrowEligibility>,
+    pub owner_strategy_by_symbol: AHashMap<String, String>,
     pub pdt_account_state: Option<PdtAccountGuardState>,
     pub pending_mutations: VecDeque<String>,
 }
@@ -115,6 +116,7 @@ pub(crate) fn remove_plan_item_locked(guard: &mut PlanGateMemoryState, symbol: &
     guard.items_by_symbol.remove(symbol);
     guard.reserved_qty_by_symbol.remove(symbol);
     guard.reserved_notional_by_symbol.remove(symbol);
+    guard.owner_strategy_by_symbol.remove(&symbol.trim().to_ascii_uppercase());
     guard
         .admitted_entry_reservations
         .retain(|_, (sym, _)| sym != symbol);
@@ -124,6 +126,7 @@ pub(crate) fn clear_plan_items_locked(guard: &mut PlanGateMemoryState) {
     guard.items_by_symbol.clear();
     guard.reserved_qty_by_symbol.clear();
     guard.reserved_notional_by_symbol.clear();
+    guard.owner_strategy_by_symbol.clear();
     guard.admitted_entry_reservations.clear();
 }
 
@@ -137,7 +140,8 @@ pub(crate) fn admitted_reservations_for_symbol_locked(
     guard
         .admitted_entry_reservations
         .iter()
-        .filter_map(|(cid, (sym, qty))| (sym == symbol).then(|| (cid.clone(), *qty)))
+        .filter(|(_, (sym, _))| sym == symbol)
+        .map(|(cid, (_, qty))| (cid.clone(), *qty))
         .collect()
 }
 

@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from typing import TypeVar
 
 import psycopg2
 
@@ -119,9 +120,13 @@ def build_alpha_swing_candidate_grid(
     )
 
 
-def _subset_mapping[TVal](
-    mapping: Mapping[str, TVal], keys: Sequence[str],
-) -> dict[str, TVal]:
+_TVal = TypeVar("_TVal")
+_TSummary = TypeVar("_TSummary")
+
+
+def _subset_mapping(
+    mapping: Mapping[str, _TVal], keys: Sequence[str],
+) -> dict[str, _TVal]:
     return {k: mapping[k] for k in keys if k in mapping}
 
 
@@ -408,13 +413,13 @@ def build_alpha_swing_task_dict(
     }
 
 
-def assemble_quarterly_summary[TSummary](
-    summary_cls: type[TSummary],
+def assemble_quarterly_summary(
+    summary_cls: type[_TSummary],
     quarter_date: tuple[str, date],
     final_res: Sequence[object],
     departing_len: int,
     staged_prop: object | None,
-) -> TSummary:
+) -> _TSummary:
     """Assemble `QuarterlyPanelCalibrationSummary` from finalized cell results."""
     eff_quarter, eff_as_of = quarter_date
     return summary_cls(  # type: ignore[call-arg]

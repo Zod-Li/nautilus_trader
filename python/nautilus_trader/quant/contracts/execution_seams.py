@@ -26,6 +26,40 @@ if TYPE_CHECKING:
 from nautilus_trader._libnautilus.quant_execution import canonical_exit_intent_tags
 from nautilus_trader._libnautilus.quant_execution import canonical_exit_order_tags
 from nautilus_trader._libnautilus.quant_execution import default_quote_stale_secs
+from nautilus_trader.quant.contracts.ports import ArmStopAction
+from nautilus_trader.quant.contracts.ports import BrokerOpenOrderView
+from nautilus_trader.quant.contracts.ports import BrokerOrderSide
+from nautilus_trader.quant.contracts.ports import BrokerOrderStatus
+from nautilus_trader.quant.contracts.ports import BrokerOrderType
+from nautilus_trader.quant.contracts.ports import BrokerPositionProbe
+from nautilus_trader.quant.contracts.ports import BrokerProbeResult
+from nautilus_trader.quant.contracts.ports import CancelRemainingEntryAction
+from nautilus_trader.quant.contracts.ports import CorporateActionAdjustment
+from nautilus_trader.quant.contracts.ports import EntryFillView
+from nautilus_trader.quant.contracts.ports import EntryWindow
+from nautilus_trader.quant.contracts.ports import EntryWindowAnchor
+from nautilus_trader.quant.contracts.ports import ExitFillView
+from nautilus_trader.quant.contracts.ports import ExitRouterDeps
+from nautilus_trader.quant.contracts.ports import ExitStatus
+from nautilus_trader.quant.contracts.ports import ExitTicket
+from nautilus_trader.quant.contracts.ports import ExitTicketJournalPort
+from nautilus_trader.quant.contracts.ports import FactorLinkageShare
+from nautilus_trader.quant.contracts.ports import LimitOrderPrice
+from nautilus_trader.quant.contracts.ports import LotLedgerPort
+from nautilus_trader.quant.contracts.ports import NoOrderPrice
+from nautilus_trader.quant.contracts.ports import NoProtectionAction
+from nautilus_trader.quant.contracts.ports import OrderEventView
+from nautilus_trader.quant.contracts.ports import OrderPriceSpec
+from nautilus_trader.quant.contracts.ports import ProbeUnavailable
+from nautilus_trader.quant.contracts.ports import ProtectionAction
+from nautilus_trader.quant.contracts.ports import ProtectionActionKind
+from nautilus_trader.quant.contracts.ports import SessionCalendarView
+from nautilus_trader.quant.contracts.ports import SessionInstant
+from nautilus_trader.quant.contracts.ports import StopLimitOrderPrice
+from nautilus_trader.quant.contracts.ports import StopOrderPrice
+from nautilus_trader.quant.contracts.ports import StopRatchetOutcome
+from nautilus_trader.quant.contracts.ports import StopRatchetResult
+from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.strategy_governance import FreezeLatchRequest
 from nautilus_trader.quant.contracts.strategy_governance import OcoRegistrationRequest
 from nautilus_trader.quant.contracts.strategy_governance import OcoStopLegStatus
@@ -427,37 +461,12 @@ class PendingStopModify:
     timeout_timer_name: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "client_order_id",
-            _require_non_empty_text(self.client_order_id, "client_order_id"),
-        )
-        object.__setattr__(
-            self,
-            "instrument_id",
-            _require_non_empty_text(self.instrument_id, "instrument_id"),
-        )
-        object.__setattr__(
-            self,
-            "timeout_timer_name",
-            _require_non_empty_text(self.timeout_timer_name, "timeout_timer_name"),
-        )
+        for attr in ("client_order_id", "instrument_id", "timeout_timer_name"):
+            object.__setattr__(self, attr, _require_non_empty_text(getattr(self, attr), attr))
         object.__setattr__(self, "prior_qty", _require_decimal(self.prior_qty, "prior_qty"))
-        object.__setattr__(
-            self, "prior_stop_price", _require_decimal(self.prior_stop_price, "prior_stop_price")
-        )
-        object.__setattr__(
-            self,
-            "attempted_qty",
-            _require_decimal(self.attempted_qty, "attempted_qty", strictly_positive=True),
-        )
-        object.__setattr__(
-            self,
-            "attempted_stop_price",
-            _require_decimal(
-                self.attempted_stop_price, "attempted_stop_price", strictly_positive=True
-            ),
-        )
+        object.__setattr__(self, "prior_stop_price", _require_decimal(self.prior_stop_price, "prior_stop_price"))
+        object.__setattr__(self, "attempted_qty", _require_decimal(self.attempted_qty, "attempted_qty", strictly_positive=True))
+        object.__setattr__(self, "attempted_stop_price", _require_decimal(self.attempted_stop_price, "attempted_stop_price", strictly_positive=True))
         ts_ns = int(self.submitted_ts_ns)
         if ts_ns < 0:
             raise ValueError(f"submitted_ts_ns must be >= 0: {ts_ns}")
@@ -474,21 +483,11 @@ class StopModifyAckCommand:
     event_ts_ns: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "client_order_id",
-            _require_non_empty_text(self.client_order_id, "client_order_id"),
-        )
+        object.__setattr__(self, "client_order_id", _require_non_empty_text(self.client_order_id, "client_order_id"))
         if self.confirmed_qty is not None:
-            object.__setattr__(
-                self, "confirmed_qty", _require_decimal(self.confirmed_qty, "confirmed_qty")
-            )
+            object.__setattr__(self, "confirmed_qty", _require_decimal(self.confirmed_qty, "confirmed_qty"))
         if self.confirmed_stop_price is not None:
-            object.__setattr__(
-                self,
-                "confirmed_stop_price",
-                _require_decimal(self.confirmed_stop_price, "confirmed_stop_price"),
-            )
+            object.__setattr__(self, "confirmed_stop_price", _require_decimal(self.confirmed_stop_price, "confirmed_stop_price"))
         ts_ns = int(self.event_ts_ns)
         if ts_ns < 0:
             raise ValueError(f"event_ts_ns must be >= 0: {ts_ns}")
@@ -642,15 +641,33 @@ __all__ = [
     "DEFAULT_TELEMETRY_RETRY_BUFFER_SIZE",
     "EXIT_INTENT_TAGS",
     "EXIT_ORDER_TAGS",
+    "ArmStopAction",
     "BackendProbeStatus",
     "BorrowEligibilityUpdate",
+    "BrokerOpenOrderView",
+    "BrokerOrderSide",
+    "BrokerOrderStatus",
+    "BrokerOrderType",
+    "BrokerPositionProbe",
+    "BrokerProbeResult",
     "CancelDispatchOutcome",
     "CancelFailureCallback",
     "CancelFailureContext",
+    "CancelRemainingEntryAction",
     "CancelThreadContext",
     "CapitalSnapshotQuery",
+    "CorporateActionAdjustment",
     "DeferredPlanGateFreezeAdapter",
+    "EntryFillView",
     "EntryGuardSink",
+    "EntryWindow",
+    "EntryWindowAnchor",
+    "ExitFillView",
+    "ExitRouterDeps",
+    "ExitStatus",
+    "ExitTicket",
+    "ExitTicketJournalPort",
+    "FactorLinkageShare",
     "FreezeClearRequest",
     "FreezeControlPort",
     "FreezeLatchRequest",
@@ -662,10 +679,16 @@ __all__ = [
     "IntradayDefenseDeps",
     "LifecycleFaultEvent",
     "LifecycleFaultSource",
+    "LimitOrderPrice",
+    "LotLedgerPort",
     "McpAuthDecision",
     "McpServerSecurityConfig",
+    "NoOrderPrice",
+    "NoProtectionAction",
     "OcoRegistrationRequest",
     "OcoStopLegStatus",
+    "OrderEventView",
+    "OrderPriceSpec",
     "PdtAccountStateUpdate",
     "PendingStopModify",
     "PersistenceMode",
@@ -674,21 +697,31 @@ __all__ = [
     "PlanSyncCallback",
     "PlanSyncReservationPolicy",
     "PositionLifecycleKind",
+    "ProbeUnavailable",
+    "ProtectionAction",
+    "ProtectionActionKind",
     "ProtectiveStopConfirmState",
     "ReentryLifecyclePolicy",
     "ReleaseReservationRequest",
     "SafeExitCancelContext",
     "SafeExitCancelDecision",
     "SafeExitCancelDisposition",
+    "SessionCalendarView",
+    "SessionInstant",
+    "StopLimitOrderPrice",
     "StopModifyAckCommand",
     "StopModifyAckOutcome",
     "StopModifyAckResult",
     "StopModifyRollbackResult",
+    "StopOrderPrice",
+    "StopRatchetOutcome",
+    "StopRatchetResult",
     "StopReplacementNotice",
     "StopTcaRecordRequest",
     "StrategyGovernancePort",
     "SymbolReservationReconcileRequest",
     "TelemetryActorGovernanceAdapter",
+    "TradingHaltState",
     "TrialCountQuery",
     "UnboundGovernanceAdapter",
     "ValidatedPortfolioExposure",

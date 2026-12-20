@@ -332,7 +332,7 @@ impl OrderFillDedupState {
         }
 
         let delta_px_dec = if is_delta && delta_notional > Decimal::ZERO && delta_dec > Decimal::ZERO {
-            let dp = u32::from(input.price_precision.max(DEFAULT_EQUITY_PRICE_PRECISION).min(9));
+            let dp = u32::from(input.price_precision.clamp(DEFAULT_EQUITY_PRICE_PRECISION, 9));
             (delta_notional / delta_dec).round_dp(dp)
         } else {
             input.filled_avg_price

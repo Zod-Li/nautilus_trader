@@ -5,12 +5,24 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass
+from datetime import date
+from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Any
 from typing import Mapping
 from typing import Sequence
+from zoneinfo import ZoneInfo
+
+from quant_kernel.contracts import FactOwner
+from quant_kernel.contracts import HealthDetailCode
+from quant_kernel.contracts import HealthFact
+from quant_kernel.contracts import HealthFactKind
+from quant_kernel.contracts import HealthScope
+from quant_kernel.contracts import ModeDecision
+from quant_kernel.contracts import ScopeKind
 
 from nautilus_trader.adapters.alpaca import AlpacaAssetCatalogEntry
 from nautilus_trader.adapters.alpaca import AlpacaExecClientConfig
@@ -26,6 +38,9 @@ from nautilus_trader.quant.contracts.execution_seams import LifecycleFaultEvent
 from nautilus_trader.quant.contracts.execution_seams import LifecycleFaultSource
 from nautilus_trader.quant.contracts.execution_seams import PdtAccountStateUpdate
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.nodes._live_mode_facts_helper import LocalModeJoinEvaluator
+from nautilus_trader.quant.nodes._live_mode_facts_helper import clear_feed_disconnect_fact
+from nautilus_trader.quant.nodes._live_mode_facts_helper import emit_feed_disconnect_fact
 
 
 FINRA_PDT_EQUITY_FLOOR_USD = Decimal(25000)
@@ -64,6 +79,9 @@ def record_critical_alert_outbox(dsn: str | None, record: CriticalAlertRecord) -
                 """
                 INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key)
                 VALUES (%s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (dedup_key)
+                    WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED')
+                DO NOTHING
                 """,
                 (
                     record.event_type,
@@ -166,6 +184,7 @@ class LiveGuardCoordinator:
         self._dsn = str(dsn).strip() if dsn else None
         self._lock = threading.Lock()
         self._latched_fault_keys: set[tuple[str, str]] = set()
+        self._mode_evaluator = LocalModeJoinEvaluator(self._dsn)
 
     def sync_borrow_from_catalog(
         self,
@@ -207,6 +226,7 @@ class LiveGuardCoordinator:
         if update is None:
             return False
         self.sync_pdt_snapshot(update)
+        self.clear_feed_disconnect()
         return True
 
     def handle_lifecycle_fault(self, fault: LifecycleFaultEvent) -> None:
@@ -218,6 +238,24 @@ class LiveGuardCoordinator:
                 updated_by=f"nautilus:lifecycle_fault:{fault.source.value.lower()}",
             )
         )
+        now_ns = time.time_ns()
+        session_date = datetime.now(ZoneInfo("America/New_York")).date()
+        self._mode_evaluator.record_local_fact(
+            HealthFact(
+                kind=HealthFactKind.LOCAL_FEED_DISCONNECT,
+                scope=HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
+                owner=FactOwner.NAUTILUS_FEED,
+                detail=HealthDetailCode.DATA_WS_DISCONNECTED,
+                observed_session=session_date,
+                first_observed_ns=now_ns,
+                last_observed_ns=now_ns,
+            )
+        )
+        if self._dsn:
+            try:
+                emit_feed_disconnect_fact(self._dsn, session_date, now_ns)
+            except Exception as exc:
+                logger.warning("Failed publishing LOCAL_FEED_DISCONNECT fact: %s", exc)
         dedup_pair = (fault.source.value, fault.endpoint)
         with self._lock:
             if dedup_pair in self._latched_fault_keys:
@@ -237,6 +275,37 @@ class LiveGuardCoordinator:
                 dedup_key=f"{fault.alert_event_type}:{fault.source.value}:{fault.endpoint}",
                 source=f"nautilus:lifecycle_fault:{fault.source.value.lower()}",
             ),
+        )
+
+    def clear_feed_disconnect(self) -> None:
+        """Clear `LOCAL_FEED_DISCONNECT` local state, latched fault dedup keys, and HealthFactStore row."""
+        with self._lock:
+            had_faults = bool(self._latched_fault_keys)
+            self._latched_fault_keys.clear()
+        self._mode_evaluator.clear_local_fact(
+            HealthFactKind.LOCAL_FEED_DISCONNECT,
+            HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
+        )
+        if had_faults and self._dsn:
+            try:
+                clear_feed_disconnect_fact(self._dsn)
+            except Exception as exc:
+                logger.warning("Failed clearing LOCAL_FEED_DISCONNECT fact: %s", exc)
+
+    def evaluate_joined_mode(
+        self,
+        current_session: date,
+        now_ns: int,
+        *,
+        pg_decision: ModeDecision | None = None,
+    ) -> ModeDecision:
+        """Evaluate local feed facts via `evaluate_mode` and join `max(PG, local)`."""
+        with self._lock:
+            has_faults = bool(self._latched_fault_keys)
+        if has_faults and self._dsn:
+            emit_feed_disconnect_fact(self._dsn, current_session, now_ns)
+        return self._mode_evaluator.evaluate_joined(
+            current_session, now_ns, pg_decision=pg_decision
         )
 
     def latch_guard_sync_failure(

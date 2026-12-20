@@ -15,6 +15,7 @@
 
 //! Risk management engine implementation.
 
+mod balance_checks;
 pub mod config;
 
 use std::{cell::RefCell, fmt::Debug, rc::Rc, sync::Arc};
@@ -72,7 +73,6 @@ type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
 /// balance verification, position sizing limits, and trading state management. It acts as
 /// a gateway between strategy orders and execution, ensuring all trades comply with
 /// defined risk parameters and regulatory constraints.
-#[allow(dead_code)]
 pub struct RiskEngine {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -2276,74 +2276,75 @@ impl AccountRisk<'_> {
         }
     }
 
-    fn check_order(&mut self, order: &OrderAny, market_price: Option<Price>) -> bool {
-        let Ok(last_px) = self.order_price(order, market_price) else {
-            return false;
+    fn resolve_effective_quantity(
+        &self,
+        order: &OrderAny,
+        last_px: Option<Price>,
+    ) -> Result<Quantity, ()> {
+        let raw_qty = if matches!(self.check, RiskCheck::Modify(_)) {
+            order.leaves_qty()
+        } else {
+            order.quantity()
         };
-
-        let Some(last_px) = last_px else {
-            self.engine
-                .deny_no_market_price(self.instrument.id(), order, self.check);
-            return false;
+        let Some(px) = last_px else {
+            return if self.check_order_quantity_bounds(order, order.quantity()) {
+                Ok(raw_qty)
+            } else {
+                Err(())
+            };
         };
-
-        let Ok(effective_quantity) = self.engine.order_risk_quantity(
+        let base_qty = self.engine.order_risk_quantity(
             self.check,
             self.instrument,
             order,
             order.quantity(),
-            last_px,
-        ) else {
+            px,
+        )?;
+        if !self.check_order_limits(order, base_qty, px) {
+            return Err(());
+        }
+        if matches!(self.check, RiskCheck::Modify(_)) {
+            self.engine
+                .order_risk_quantity(self.check, self.instrument, order, raw_qty, px)
+        } else {
+            Ok(base_qty)
+        }
+    }
+
+    fn check_order(&mut self, order: &OrderAny, market_price: Option<Price>) -> bool {
+        let Ok(last_px) = self.order_price(order, market_price) else {
             return false;
         };
-
-        if !self.check_order_limits(order, effective_quantity, last_px) {
+        if last_px.is_none() && !self.can_bypass_no_market_price(order) {
+            self.engine
+                .deny_no_market_price(self.instrument.id(), order, self.check);
             return false;
         }
-
-        // Caps apply to total size, but only unfilled exposure needs funds on amendment
-        let effective_quantity = if matches!(self.check, RiskCheck::Modify(_)) {
-            let Ok(quantity) = self.engine.order_risk_quantity(
-                self.check,
-                self.instrument,
-                order,
-                order.leaves_qty(),
-                last_px,
-            ) else {
+        let Ok(effective_quantity) = self.resolve_effective_quantity(order, last_px) else {
+            return false;
+        };
+        let original = if last_px.is_some() {
+            let Ok(orig) = self.original_exposure(order, market_price) else {
                 return false;
             };
-
-            quantity
+            orig
         } else {
-            effective_quantity
+            None
         };
-
-        let Ok(original) = self.original_exposure(order, market_price) else {
-            return false;
-        };
-
+        let original_leaves_raw = self
+            .check
+            .original(order)
+            .filter(|orig| orig.is_open())
+            .map_or(0, |orig| orig.leaves_qty().raw());
         // Pending reductions cannot release closing capacity for other amendments
-        let reserved_quantity = original.map_or(effective_quantity.raw(), |(_, quantity, _)| {
-            quantity.raw().max(effective_quantity.raw())
-        });
-
+        let reserved_quantity = original.map_or_else(
+            || effective_quantity.raw().max(original_leaves_raw),
+            |(_, quantity, _)| quantity.raw().max(effective_quantity.raw()),
+        );
         if matches!(self.account, AccountAny::Margin(_)) {
-            return self.check_margin(
-                order,
-                effective_quantity,
-                last_px,
-                original,
-                reserved_quantity,
-            );
+            return self.check_margin(order, effective_quantity, last_px, original, reserved_quantity);
         }
-
-        self.check_balance(
-            order,
-            effective_quantity,
-            last_px,
-            original,
-            reserved_quantity,
-        )
+        self.check_balance(order, effective_quantity, last_px, original, reserved_quantity)
     }
 
     fn original_exposure(
@@ -2403,31 +2404,10 @@ impl AccountRisk<'_> {
             OrderAny::MarketToLimit(_) if order.price().is_some() => Ok(order.price()),
             OrderAny::Market(_) | OrderAny::MarketToLimit(_) => {
                 let Some(price) = market_price else {
-                    let is_reducing = !matches!(self.account, AccountAny::Wallet(_))
-                        && (order.is_reduce_only()
-                            || (order.is_sell()
-                                && (self.cum_sell_qty_raw + order.quantity().raw())
-                                    <= self.available_long_qty_raw));
-
-                    if !order.is_quote_quantity()
-                        && order.is_sell()
-                        && !is_reducing
-                        && let Some(unleveraged) = cash_or_wallet_account(&self.account)
-                        && unleveraged.base_currency().is_none()
-                        && let Some(base_currency) = self.instrument.base_currency()
-                    {
-                        let base_free = self.balance_free(order, base_currency)?;
-                        self.engine.check_cash_sell_balance(
-                            self.check,
-                            unleveraged,
-                            self.allow_borrowing,
-                            order,
-                            order.quantity(),
-                            base_free,
-                            &mut self.cum_notional_sell,
-                        )?;
+                    if self.can_bypass_no_market_price(order) {
+                        return Ok(None);
                     }
-
+                    self.maybe_check_unpriced_spot_sell(order)?;
                     self.engine
                         .deny_no_market_price(self.instrument.id(), order, self.check);
                     return Err(());
@@ -2559,17 +2539,7 @@ impl AccountRisk<'_> {
         Ok(None)
     }
 
-    fn check_order_limits(
-        &self,
-        order: &OrderAny,
-        effective_quantity: Quantity,
-        last_px: Price,
-    ) -> bool {
-        // Base-quantity bounds (`min_quantity`/`max_quantity`) do not apply to
-        // quote-denominated orders: the client-side conversion uses an estimated
-        // price and may differ from the venue fill, and some venues enforce
-        // distinct per-order-type minimums. The venue is authoritative for
-        // quote-denominated sizing; rely on `min_notional`/`max_notional` below.
+    fn check_order_quantity_bounds(&self, order: &OrderAny, effective_quantity: Quantity) -> bool {
         if !order.is_quote_quantity() && !self.full_position_exit {
             if let Some(max_quantity) = self.instrument.max_quantity()
                 && effective_quantity > max_quantity
@@ -2602,6 +2572,23 @@ impl AccountRisk<'_> {
 
                 return false; // Denied
             }
+        }
+        true
+    }
+
+    fn check_order_limits(
+        &self,
+        order: &OrderAny,
+        effective_quantity: Quantity,
+        last_px: Price,
+    ) -> bool {
+        // Base-quantity bounds (`min_quantity`/`max_quantity`) do not apply to
+        // quote-denominated orders: the client-side conversion uses an estimated
+        // price and may differ from the venue fill, and some venues enforce
+        // distinct per-order-type minimums. The venue is authoritative for
+        // quote-denominated sizing; rely on `min_notional`/`max_notional` below.
+        if !self.check_order_quantity_bounds(order, effective_quantity) {
+            return false;
         }
 
         // Limits apply to exposure, so a negative price must not reduce the notional
@@ -2694,10 +2681,24 @@ impl AccountRisk<'_> {
         &mut self,
         order: &OrderAny,
         quantity: Quantity,
-        price: Price,
+        price: Option<Price>,
         original: Option<(Price, Quantity, bool)>,
         reserved_quantity: QuantityRaw,
     ) -> bool {
+        let Some(price) = price else {
+            if self.can_bypass_no_market_price(order)
+                && self.reserve_position(order, quantity, reserved_quantity)
+            {
+                if self.engine.config.debug {
+                    log::debug!("Position-reducing order skips margin check");
+                }
+                return true;
+            }
+            self.engine
+                .deny_no_market_price(self.instrument.id(), order, self.check);
+            return false;
+        };
+
         let Ok(required) = self.initial_margin(order, quantity, price) else {
             return false;
         };
@@ -2835,389 +2836,4 @@ impl AccountRisk<'_> {
         self.reserve_balance(order, required);
         true
     }
-
-    fn check_balance(
-        &mut self,
-        order: &OrderAny,
-        quantity: Quantity,
-        price: Price,
-        original: Option<(Price, Quantity, bool)>,
-        reserved_quantity: QuantityRaw,
-    ) -> bool {
-        let Ok((notional, impact)) = self.balance_impact(order, quantity, price) else {
-            return false;
-        };
-
-        if self.engine.config.debug {
-            log::debug!("Balance impact: {impact}");
-        }
-
-        if self.reserve_position(order, quantity, reserved_quantity) {
-            if self.engine.config.debug {
-                log::debug!("Position-reducing order skips balance check");
-            }
-
-            return true;
-        }
-
-        let Ok(impact) = self.balance_increase(order, impact, original) else {
-            return false;
-        };
-
-        let is_debit = order.is_buy() || matches!(self.account, AccountAny::Betting(_));
-        if matches!(self.check, RiskCheck::Modify(_))
-            && impact.is_zero()
-            && (is_debit || self.account.base_currency().is_some())
-        {
-            return true;
-        }
-
-        let Ok(impact) = self.account_currency_amount(order, impact) else {
-            return false;
-        };
-
-        let Ok(free) = self.balance_free(order, impact.currency) else {
-            return false;
-        };
-
-        if !self.allow_borrowing && free.as_decimal() + impact.as_decimal() < Decimal::ZERO {
-            self.check.reject(
-                self.engine,
-                order,
-                &OrderDeniedReason::NotionalExceedsFreeBalance {
-                    free_balance: free,
-                    notional,
-                }
-                .to_string(),
-            );
-
-            return false;
-        }
-
-        if is_debit {
-            return self.check_cumulative_balance(order, -impact);
-        }
-
-        // Without an instrument base currency there is no asset to check, so fall through to
-        // `check_asset_balance` rather than comparing sale proceeds against free collateral.
-        if self.instrument.base_currency().is_some() && self.account.base_currency().is_some() {
-            return self.check_cumulative_balance(order, impact);
-        }
-
-        self.check_asset_balance(order, quantity, original)
-    }
-
-    fn reserve_position(
-        &mut self,
-        order: &OrderAny,
-        quantity: Quantity,
-        reserved: QuantityRaw,
-    ) -> bool {
-        let (cumulative, available) = match order.order_side() {
-            OrderSide::Buy => (&mut self.cum_buy_qty_raw, self.available_short_qty_raw),
-            OrderSide::Sell => (&mut self.cum_sell_qty_raw, self.available_long_qty_raw),
-        };
-
-        let reducing = self.full_position_exit
-            || (order.is_reduce_only()
-                && (matches!(self.account, AccountAny::Margin(_)) || order.is_sell()))
-            || *cumulative + quantity.raw() <= available;
-        *cumulative += reserved;
-        reducing && !matches!(self.account, AccountAny::Wallet(_))
-    }
-
-    fn balance_impact(
-        &mut self,
-        order: &OrderAny,
-        quantity: Quantity,
-        price: Price,
-    ) -> Result<(Money, Money), ()> {
-        let notional = self
-            .instrument
-            .try_calculate_notional_value(quantity, price, None)
-            .map_err(|e| {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::NotionalCalculationFailed {
-                        detail: e.to_string(),
-                    }
-                    .to_string(),
-                );
-            })?;
-
-        let impact = if let AccountAny::Betting(betting) = &mut self.account {
-            -betting
-                .calculate_balance_locked(
-                    self.instrument,
-                    order.order_side(),
-                    quantity,
-                    price,
-                    None,
-                )
-                .map_err(|e| {
-                    self.check.reject(
-                        self.engine,
-                        order,
-                        &OrderDeniedReason::BettingBalanceLockedCalculationFailed {
-                            detail: e.to_string(),
-                        }
-                        .to_string(),
-                    );
-                })?
-        } else if let Some(funding) =
-            self.wallet_buy_funding(order, quantity, price, notional.currency)
-        {
-            let funding = funding.map_err(|detail| {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::NotionalCalculationFailed { detail }.to_string(),
-                );
-            })?;
-
-            // Denials report the amount checked against free balance
-            return Ok((funding, -funding));
-        } else {
-            match order.order_side() {
-                OrderSide::Buy => -notional,
-                OrderSide::Sell => notional,
-            }
-        };
-
-        Ok((notional, impact))
-    }
-
-    // A wallet locks the quote amount of a quote-quantity buy, and the notional of any other buy
-    // rounded up at the observed balance precision, so that amount is checked and reserved.
-    // Without an observed balance in the funding currency, the buy is checked against zero free
-    // balance
-    fn wallet_buy_funding(
-        &self,
-        order: &OrderAny,
-        quantity: Quantity,
-        price: Price,
-        notional_currency: Currency,
-    ) -> Option<Result<Money, String>> {
-        let AccountAny::Wallet(wallet) = &self.account else {
-            return None;
-        };
-
-        if !order.is_buy() {
-            return None;
-        }
-
-        if order.is_quote_quantity() {
-            let quote_currency = self.instrument.quote_currency();
-            let currency = wallet
-                .balance_total(Some(quote_currency))
-                .map_or(quote_currency, |observed| observed.currency);
-            return Some(
-                Money::from_quantity(order.leaves_qty(), currency).map_err(|e| e.to_string()),
-            );
-        }
-
-        wallet.balance_total(Some(notional_currency))?;
-        Some(
-            wallet
-                .calculate_balance_locked(self.instrument, OrderSide::Buy, quantity, price, None)
-                .map_err(|e| e.to_string()),
-        )
-    }
-
-    fn balance_increase(
-        &mut self,
-        order: &OrderAny,
-        impact: Money,
-        original: Option<(Price, Quantity, bool)>,
-    ) -> Result<Money, ()> {
-        let Some((price, quantity, was_reducing)) = original else {
-            return Ok(impact);
-        };
-
-        let previous = if was_reducing {
-            Ok(Money::zero(impact.currency))
-        } else if let AccountAny::Betting(betting) = &mut self.account {
-            betting
-                .calculate_balance_locked(
-                    self.instrument,
-                    order.order_side(),
-                    quantity,
-                    price,
-                    None,
-                )
-                .map_err(|e| e.to_string())
-        } else if let Some(funding) = self.check.original(order).and_then(|original| {
-            self.wallet_buy_funding(original, quantity, price, impact.currency)
-        }) {
-            funding
-        } else {
-            self.instrument
-                .try_calculate_notional_value(quantity, price, None)
-                .map_err(|e| e.to_string())
-        }
-        .map_err(|detail| {
-            self.check.reject(
-                self.engine,
-                order,
-                &OrderDeniedReason::NotionalCalculationFailed { detail }.to_string(),
-            );
-        })?;
-
-        let is_debit = order.is_buy() || matches!(self.account, AccountAny::Betting(_));
-        let current = if is_debit { -impact } else { impact };
-        let increase = self
-            .engine
-            .check_risk_increase(self.check, order, current, previous)
-            .ok_or(())?;
-        Ok(if is_debit { -increase } else { increase })
-    }
-
-    fn check_cumulative_balance(&mut self, order: &OrderAny, required: Money) -> bool {
-        let cumulative = match order.order_side() {
-            OrderSide::Buy => &mut self.cum_notional_buy,
-            OrderSide::Sell => &mut self.cum_notional_sell,
-        };
-
-        if !self
-            .engine
-            .accumulate_notional(self.check, order, cumulative, required)
-        {
-            return false;
-        }
-
-        if self.engine.config.debug {
-            log::debug!(
-                "Cumulative balance required for {}: {cumulative:?}",
-                order.order_side()
-            );
-        }
-
-        let cumulative = *cumulative;
-        let Ok(free) = self.balance_free(order, required.currency) else {
-            return false;
-        };
-
-        if !self.allow_borrowing
-            && let Some(total) = cumulative
-            && total > free
-        {
-            self.check.reject(
-                self.engine,
-                order,
-                &OrderDeniedReason::CumulativeNotionalExceedsFreeBalance {
-                    free_balance: free,
-                    cumulative_notional: total,
-                }
-                .to_string(),
-            );
-
-            return false;
-        }
-
-        self.reserve_balance(order, required);
-        true
-    }
-
-    fn account_currency_amount(&self, order: &OrderAny, amount: Money) -> Result<Money, ()> {
-        let Some(currency) = self.account.base_currency() else {
-            return Ok(amount);
-        };
-
-        if amount.currency == currency {
-            return Ok(amount);
-        }
-
-        if amount.is_zero() {
-            return Ok(Money::zero(currency));
-        }
-
-        // Match the portfolio's order-funding conversion convention
-        let price_type = match order.order_side() {
-            OrderSide::Buy => PriceType::Bid,
-            OrderSide::Sell => PriceType::Ask,
-        };
-
-        let xrate = self.engine.cache.borrow().try_get_xrate(
-            self.instrument.id().venue,
-            amount.currency,
-            currency,
-            price_type,
-        );
-        xrate
-            .map_err(|e| e.to_string())
-            .and_then(|xrate| {
-                let xrate = xrate.ok_or_else(|| {
-                    format!("No exchange rate from {} to {currency}", amount.currency)
-                })?;
-
-                let value = amount.as_decimal().checked_mul(xrate).ok_or_else(|| {
-                    "Account currency conversion exceeds Decimal bounds".to_string()
-                })?;
-
-                Money::from_decimal(value, currency).map_err(|e| e.to_string())
-            })
-            .map_err(|e| {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::ValidationFailed {
-                        detail: format!("Account currency conversion failed: {e}"),
-                    }
-                    .to_string(),
-                );
-            })
-    }
-
-    fn check_asset_balance(
-        &mut self,
-        order: &OrderAny,
-        quantity: Quantity,
-        original: Option<(Price, Quantity, bool)>,
-    ) -> bool {
-        let Some(base_currency) = self.instrument.base_currency() else {
-            return true;
-        };
-
-        let Ok(base_free) = self.balance_free(order, base_currency) else {
-            return false;
-        };
-
-        let Some(account) = cash_or_wallet_account(&self.account) else {
-            unreachable!()
-        };
-
-        let quantity = match original {
-            Some((_, previous, false)) => quantity.saturating_sub(previous),
-            _ => quantity,
-        };
-
-        let Ok(cash_value) = self.engine.check_cash_sell_balance(
-            self.check,
-            account,
-            self.allow_borrowing,
-            order,
-            quantity,
-            base_free,
-            &mut self.cum_notional_sell,
-        ) else {
-            return false;
-        };
-
-        self.reserve_balance(order, cash_value);
-        true
-    }
 }
-
-// Returns cash and wallet accounts for sell-balance checks; margin and betting accounts
-// follow their own sell paths.
-fn cash_or_wallet_account(account: &AccountAny) -> Option<&dyn Account> {
-    match account {
-        AccountAny::Cash(cash) => Some(cash),
-        AccountAny::Wallet(wallet) => Some(wallet),
-        AccountAny::Margin(_) | AccountAny::Betting(_) => None,
-    }
-}
-
-#[cfg(test)]
-mod tests;

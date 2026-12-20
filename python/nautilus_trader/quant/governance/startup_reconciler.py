@@ -23,6 +23,14 @@ from nautilus_trader.quant.contracts.execution_seams import PlanGateBackend
 from nautilus_trader.quant.contracts.execution_seams import ReleaseReservationRequest
 from nautilus_trader.quant.contracts.execution_seams import SymbolReservationReconcileRequest
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.governance._startup_safety_recovery import (
+    StartupOrderSupersetMismatchError,
+)
+from nautilus_trader.quant.governance._startup_safety_recovery import (
+    StartupSafetyRecoveryCoordinator,
+)
+from nautilus_trader.quant.governance._startup_safety_recovery import StartupSafetyRecoveryDeps
+from nautilus_trader.quant.governance._startup_safety_recovery import StartupSafetyRecoveryReport
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
 from nautilus_trader.quant.governance.order_meta_cache import has_reconciliation_tag
 from nautilus_trader.quant.governance.order_meta_cache import is_protective_stop_order_type
@@ -409,6 +417,19 @@ class StartupReservationReconciler:
             reconciled_syms.append(sym)
         return StartupReconcileOutcome(reconciled_symbols=tuple(reconciled_syms), unadmitted_entry_orders=unadmitted)
 
+    @staticmethod
+    def recover_safety_spine(
+        deps: StartupSafetyRecoveryDeps,
+        cache: object | None,
+        session_date: date,
+        now_ns: int,
+        corporate_actions: tuple[object, ...] = (),
+    ) -> StartupSafetyRecoveryReport:
+        """Execute ordered LRC-A startup recovery (`LivePositionBook` -> Superset -> CA -> Stops)."""
+        return StartupSafetyRecoveryCoordinator(deps).run(
+            cache, session_date, now_ns, corporate_actions=corporate_actions,  # type: ignore[arg-type]
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class TerminalEntryReleaseRequest:
@@ -458,9 +479,13 @@ def release_terminal_entry_reservation(
 
 
 __all__ = [
+    "StartupOrderSupersetMismatchError",
     "StartupReconcileConfig",
     "StartupReconcileOutcome",
     "StartupReservationReconciler",
+    "StartupSafetyRecoveryCoordinator",
+    "StartupSafetyRecoveryDeps",
+    "StartupSafetyRecoveryReport",
     "TerminalEntryReleaseRequest",
     "is_entry_order_obj",
     "release_terminal_entry_reservation",

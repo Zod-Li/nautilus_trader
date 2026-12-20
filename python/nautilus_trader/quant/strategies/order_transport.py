@@ -511,30 +511,36 @@ class StrategyOrderTransport:
         canceled = self._cancel_tracker.terminal_canceled_audit
         return tuple(o for o in orders if str(getattr(o, "client_order_id", "") or "") not in canceled)
 
-    def is_order_denied_or_rejected(self, cid: str) -> bool:
-        if not cid:
-            return True
-        base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
-        if {cid, base_cid} & (self._denied_cids | self._rejected_cids):
-            return True
+    def _lookup_effective_order(self, cid: str) -> Any | None:
         order_obj = self._orders_by_cid.get(cid)
         cached = self.lookup_order_in_cache(cid if order_obj is None else order_obj)
-        eff_obj = cached if cached is not None else order_obj
-        return eff_obj is not None and normalized_order_status(eff_obj) in _TERMINAL_FAILURE_STATUSES
+        return cached if cached is not None else order_obj
+
+    def is_order_denied_or_rejected(self, cid: str) -> bool:
+        if not cid or cid in self._denied_cids or cid in self._rejected_cids:
+            return True
+        eff_obj = self._lookup_effective_order(cid)
+        if eff_obj is not None:
+            if normalized_order_status(eff_obj) in _TERMINAL_FAILURE_STATUSES:
+                return True
+            if "-E" in cid and not bool(getattr(eff_obj, "is_closed", False)):
+                return False
+        base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
+        return base_cid in self._denied_cids or base_cid in self._rejected_cids
 
     def _has_open_sibling_exec_order(self, cid: str, base_cid: str) -> bool:
         cache_obj = self.registered_owner_cache()
         if cache_obj is None:
             return False
         try:
-            open_orders = cache_obj.orders_open() or ()
+            open_orders = list(cache_obj.orders_open() or ()) + list(cache_obj.orders_inflight() or ())
         except Exception:
             return False
         prefix = f"{base_cid}-E"
         return any(_is_open_sibling_order(sib, cid, prefix) for sib in open_orders)
 
     def is_parent_open_for_child_terminal(self, cid: str, base_cid: str, norm_status: str) -> bool:
-        if "-E" not in cid or norm_status not in _TERMINAL_FAILURE_STATUSES:
+        if "-E" not in cid or (norm_status not in _TERMINAL_FAILURE_STATUSES and norm_status != "FILLED"):
             return False
         parent = self.lookup_order_in_cache(base_cid)
         if parent is not None and not bool(getattr(parent, "is_closed", False)):

@@ -75,6 +75,65 @@ def assert_no_code_injection(payload: Any, path: str = "root") -> None:
             assert_no_code_injection(item, f"{path}[{idx}]")
 
 
+def _build_validated_item_schema(
+    archetype_enum: list[str],
+    strategy_params_schema: dict[str, object],
+    risk_envelope_schema: dict[str, object],
+    execution_spec_schema: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "type": "object",
+        "required": ["symbol", "archetype_id", "params", "risk_envelope"],
+        "properties": {
+            "item_id": {"type": "string"}, "plan_id": {"type": "string"},
+            "symbol": {"type": "string"}, "archetype_id": {"type": "string", "enum": archetype_enum},
+            "params": strategy_params_schema, "risk_envelope": risk_envelope_schema,
+            "execution_spec": execution_spec_schema,
+            "daily_atr_14": {"type": ["number", "string", "null"]},
+            "conviction": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "sector": {"type": "string"}, "falsification_token": {"type": "string"},
+            "backtest_attestation_id": {"type": "string"},
+            "backtest_metrics": {"type": "object"}, "falsification_report": {"type": "object"},
+            "synthesis_rationale": {"type": "string"}, "calibration_rationale": {"type": "string"},
+            "red_team_rationale": {"type": "string"}, "macro_regime": {"type": "string"},
+            "m_regime": {"type": ["number", "string"]}, "circuit_multiplier": {"type": ["number", "string"]},
+            "alpha_diversification_scale": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "_env_already_scaled_by_m_regime": {"type": "boolean"},
+            "scaled_by_m_regime": {"type": "boolean"},
+            "gap_risk_stats": {"type": ["object", "null"], "additionalProperties": True},
+            "stress_verdict": {"type": ["object", "null"], "additionalProperties": True},
+            "impact_model": {"type": ["object", "null"], "additionalProperties": True},
+            "max_qty_liquidity": {"type": ["number", "string", "null"]},
+            "cost_r_at_reference": {"type": ["number", "string", "null"]},
+            "ramp_tier": {"type": ["string", "integer", "null"]},
+            "experiment_caps": {"type": ["object", "null"], "additionalProperties": True},
+            "paid_experiment_budget": {"type": ["object", "null"], "additionalProperties": True},
+            "target_breadth": {"type": ["integer", "null"]},
+            "used_open_risk_pct": {"type": ["number", "string", "null"]},
+            "used_gross_pct": {"type": ["number", "string", "null"]},
+        },
+    }
+
+
+def _build_committee_attestation_schema() -> dict[str, object]:
+    return {
+        "type": "object",
+        "required": ["macro_catalyst_summary", "quant_research_summary", "adversarial_risk_summary", "portfolio_chair_decision"],
+        "properties": {
+            "macro_catalyst_summary": {"type": "string"}, "quant_research_summary": {"type": "string"},
+            "adversarial_risk_summary": {"type": "string"}, "portfolio_chair_decision": {"type": "string"},
+            "all_candidates_vetoed": {"type": "boolean"}, "zero_item_reason_code": {"type": "string"},
+            "carry_over_decisions": {"type": "array"}, "sdk_agent_specs": {"type": "array"},
+            "agent_tool_audit_log": {"type": "object"},
+            "k_max": {"type": ["integer", "null"]},
+            "m_regime": {"type": ["number", "string", "null"]},
+            "macro_regime": {"type": "string"},
+            "ramp_tier": {"type": ["string", "integer", "null"]},
+            "paid_experiment_budget": {"type": ["object", "null"], "additionalProperties": True},
+        },
+    }
+
+
 def _build_compile_and_lock_schema(
     archetype_enum: List[str],
     strategy_params_schema: Dict[str, Any],
@@ -94,42 +153,18 @@ def _build_compile_and_lock_schema(
             "required": ["plan_date", "validated_items", "committee_attestation"],
             "properties": {
                 "plan_date": {"type": "string"},
+                "plan_id": {"type": ["string", "null"]},
                 "market": {"type": "string"},
+                "target_book_plan": {"type": ["object", "null"], "additionalProperties": True},
+                "portfolio_construct_request": {"type": ["object", "null"], "additionalProperties": True},
                 "validated_items": {
                     "type": "array",
                     "minItems": 0,
-                    "items": {
-                        "type": "object",
-                        "required": ["symbol", "archetype_id", "params", "risk_envelope"],
-                        "properties": {
-                            "item_id": {"type": "string"}, "plan_id": {"type": "string"},
-                            "symbol": {"type": "string"}, "archetype_id": {"type": "string", "enum": archetype_enum},
-                            "params": strategy_params_schema, "risk_envelope": risk_envelope_schema,
-                            "execution_spec": execution_spec_schema,
-                            "daily_atr_14": {"type": ["number", "string", "null"]},
-                            "conviction": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                            "sector": {"type": "string"}, "falsification_token": {"type": "string"},
-                            "backtest_attestation_id": {"type": "string"},
-                            "backtest_metrics": {"type": "object"}, "falsification_report": {"type": "object"},
-                            "synthesis_rationale": {"type": "string"}, "calibration_rationale": {"type": "string"},
-                            "red_team_rationale": {"type": "string"}, "macro_regime": {"type": "string"},
-                            "m_regime": {"type": ["number", "string"]}, "circuit_multiplier": {"type": ["number", "string"]},
-                            "alpha_diversification_scale": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                            "_env_already_scaled_by_m_regime": {"type": "boolean"},
-                        },
-                    },
+                    "items": _build_validated_item_schema(
+                        archetype_enum, strategy_params_schema, risk_envelope_schema, execution_spec_schema,
+                    ),
                 },
-                "committee_attestation": {
-                    "type": "object",
-                    "required": ["macro_catalyst_summary", "quant_research_summary", "adversarial_risk_summary", "portfolio_chair_decision"],
-                    "properties": {
-                        "macro_catalyst_summary": {"type": "string"}, "quant_research_summary": {"type": "string"},
-                        "adversarial_risk_summary": {"type": "string"}, "portfolio_chair_decision": {"type": "string"},
-                        "all_candidates_vetoed": {"type": "boolean"}, "zero_item_reason_code": {"type": "string"},
-                        "carry_over_decisions": {"type": "array"}, "sdk_agent_specs": {"type": "array"},
-                        "agent_tool_audit_log": {"type": "object"},
-                    },
-                },
+                "committee_attestation": _build_committee_attestation_schema(),
             },
         },
     }

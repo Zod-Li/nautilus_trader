@@ -562,7 +562,13 @@ class NautilusMcpServer:
 
     def compile_and_lock_trading_plan(self, request: CompileAndLockPlanRequest) -> CompiledTradingPlanResult:
         """Validate falsification gate, size deterministically, and atomically lock `TradingPlan`."""
-        return self._plan_compiler.compile_and_lock(request)
+        result = self._plan_compiler.compile_and_lock(request)
+        logger.info(
+            "MCP compile_and_lock_trading_plan plan_id=%s PRICE_BIAS_LOT_REJECTION_RATE=%.6f",
+            result.plan_id,
+            result.price_bias_lot_rejection_rate,
+        )
+        return result
 
     def handle_jsonrpc_request(self, request: Mapping[str, object]) -> dict[str, Any]:
         """Handle a JSON-RPC 2.0 MCP request (`initialize`, `tools/list`, `tools/call`)."""

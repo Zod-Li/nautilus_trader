@@ -51,18 +51,25 @@ try:
 except ImportError:  # pragma: no cover
     AccountState = None  # type: ignore[assignment,misc]
 
+from quant_kernel.contracts import require_runtime_environment
 from quant_kernel.contracts import resolve_database_dsn
 from quant_kernel.contracts import resolve_fee_policy
 
 from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.execution_seams import StopTcaRecordRequest
+from nautilus_trader.quant.contracts.ports import SafetySpineRuntimePort
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
+from nautilus_trader.quant.governance._telemetry_actor_builders import (
+    build_default_pg_store as _build_default_pg_store,
+)
+from nautilus_trader.quant.governance._telemetry_actor_builders import (
+    build_telemetry_execution_publisher as _build_execution_publisher,
+)
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
 from nautilus_trader.quant.governance.execution_event_bus import DEFAULT_EXECUTION_EVENT_TOPIC
 from nautilus_trader.quant.governance.execution_event_bus import ExecutionEvent
 from nautilus_trader.quant.governance.execution_event_bus import KafkaExecutionEventPublisher
-from nautilus_trader.quant.governance.execution_event_bus import build_execution_event_publisher
 from nautilus_trader.quant.governance.execution_event_bus import normalize_execution_event_type
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataCache
 from nautilus_trader.quant.governance.order_meta_cache import OrderMetadataSnapshot
@@ -95,7 +102,6 @@ from nautilus_trader.quant.governance.telemetry_pg_store import AlertOutboxReque
 from nautilus_trader.quant.governance.telemetry_pg_store import OrderEventUpsertRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import PositionUpsertRequest
 from nautilus_trader.quant.governance.telemetry_pg_store import TelemetryPgStore
-from nautilus_trader.quant.governance.telemetry_pg_store import TelemetryStoreConfig
 
 
 logger = logging.getLogger(__name__)
@@ -209,7 +215,7 @@ class PostgresTelemetryActorConfig(DataActorConfig):
     def __new__(
         cls,
         actor_id: str | ActorId | None = None, dsn: str | None = None,
-        broker: str = "alpaca", environment: str = "PAPER", market: str = "US_EQUITY",
+        broker: str = "alpaca", environment: str = "", market: str = "US_EQUITY",
         trading_date: date | None = None, connect_timeout_secs: int = 3,
         enforce_protective_oco_on_position_events: bool = True, persist_to_db: bool = True,
         broker_profile: str = "ALPACA_REG_ONLY", shadow_broker_profile: str = "IBKR_PRO_FIXED",
@@ -222,7 +228,7 @@ class PostgresTelemetryActorConfig(DataActorConfig):
     def __init__(
         self,
         actor_id: str | ActorId | None = None, dsn: str | None = None,
-        broker: str = "alpaca", environment: str = "PAPER", market: str = "US_EQUITY",
+        broker: str = "alpaca", environment: str = "", market: str = "US_EQUITY",
         trading_date: date | None = None, connect_timeout_secs: int = 3,
         enforce_protective_oco_on_position_events: bool = True, persist_to_db: bool = True,
         broker_profile: str = "ALPACA_REG_ONLY", shadow_broker_profile: str = "IBKR_PRO_FIXED",
@@ -231,7 +237,7 @@ class PostgresTelemetryActorConfig(DataActorConfig):
     ) -> None:
         self.dsn = dsn
         self.broker = str(broker or "alpaca").strip().lower()
-        self.environment = str(environment or "PAPER").strip().upper()
+        self.environment = require_runtime_environment(environment or None).value
         self.market = str(market or "US_EQUITY").strip().upper()
         self.trading_date = trading_date
         self.connect_timeout_secs = max(1, int(connect_timeout_secs))
@@ -283,29 +289,6 @@ def _build_default_oco_monitor(config: PostgresTelemetryActorConfig, dsn: str) -
     return build_protective_oco_monitor(OcoMonitorConfig(broker=config.broker, market=config.market, persistence=mode), store_config=store_cfg)
 
 
-def _build_default_pg_store(config: PostgresTelemetryActorConfig, dsn: str, worker: Any | None) -> TelemetryPgStore:
-    mode = PersistenceMode.PERSIST if bool(getattr(config, "persist_to_db", True)) else PersistenceMode.MEMORY_ONLY
-    return TelemetryPgStore(
-        TelemetryStoreConfig(broker=config.broker, environment=config.environment, market=config.market, dsn=dsn, persistence=mode),
-        worker=worker,
-    )
-
-
-def _build_execution_publisher(
-    config: PostgresTelemetryActorConfig,
-    execution_publisher: KafkaExecutionEventPublisher | None,
-) -> tuple[KafkaExecutionEventPublisher | None, bool]:
-    if execution_publisher is not None:
-        return execution_publisher, False
-    if not bool(getattr(config, "persist_to_db", True)):
-        return None, False
-    publisher = build_execution_event_publisher(
-        brokers=getattr(config, "kafka_brokers", None),
-        topic=getattr(config, "kafka_execution_topic", DEFAULT_EXECUTION_EVENT_TOPIC),
-    )
-    return publisher, publisher is not None
-
-
 class PostgresTelemetryActor(DataActor):
     """
     Nautilus v2 `DataActor` that synchronizes orders, fills, positions, plan events,
@@ -339,8 +322,7 @@ class PostgresTelemetryActor(DataActor):
         self._broker, self._environment, self._market = (
             effective_config.broker, effective_config.environment, effective_config.market,
         )
-        self._trading_date = effective_config.trading_date
-        self._connect_timeout_secs = effective_config.connect_timeout_secs
+        self._trading_date, self._connect_timeout_secs = effective_config.trading_date, effective_config.connect_timeout_secs
         self.tca_registry: OrderTcaContextRegistry = tca_registry or OrderTcaContextRegistry()
         self._fee_policy = resolve_fee_policy(getattr(effective_config, "broker_profile", None))
         self._shadow_fee_policy = resolve_fee_policy(getattr(effective_config, "shadow_broker_profile", "IBKR_PRO_FIXED"))
@@ -352,6 +334,7 @@ class PostgresTelemetryActor(DataActor):
         self._plan_gate_backend: Any | None = plan_gate_backend
         self._plan_repo: PlanContractRepository | None = plan_repo
         self._live_guard_coordinator: Any | None = None
+        self._safety_spine_runtime: SafetySpineRuntimePort | None = None
         self._cancel_symbol_entries_callback: Callable[[str], Any] | None = cancel_symbol_entries_callback
         self._processed_event_ids: _BoundedFifoSet = _BoundedFifoSet(16384)
         self._released_entry_cids: _BoundedFifoSet = _BoundedFifoSet(16384)
@@ -363,8 +346,7 @@ class PostgresTelemetryActor(DataActor):
         self._subscribed_msgbuses: Set[int] = set()
         self._is_started: bool = False
         self._owner_thread_id: int = threading.get_ident()
-        self._cached_cache: Any | None = None
-        self._cached_clock: Any | None = None
+        self._cached_cache, self._cached_clock = None, None
         self._cache_identity_key: str = f"__nautilus_telemetry_actor__{id(self)}"
         self._cache_identity_bytes: bytes = str(id(self)).encode("utf-8")
         self._async_writer = self._oco_monitor.async_writer
@@ -443,6 +425,7 @@ class PostgresTelemetryActor(DataActor):
         self._cached_cache = None
         self._cached_clock = None
         self._cancel_symbol_entries_callback = None
+        self._safety_spine_runtime = None
         self._expiry_coordinator.set_cancel_callback(None)
         self.attach_plan_gate_backend(None)
         self.attach_plan_repo(None)
@@ -671,6 +654,8 @@ class PostgresTelemetryActor(DataActor):
         self.sync_from_cache()
         self.reconcile_startup_reservations()
         self.sync_plan_expiry_timers()
+        if self._safety_spine_runtime is not None:
+            self._safety_spine_runtime.start_timer(self._safe_clock())
         self._flush_backend_mutations()
 
     def _flush_backend_mutations(self) -> int:
@@ -724,11 +709,12 @@ class PostgresTelemetryActor(DataActor):
             self._latch_backend_freeze(reason=outcome.db_error_reason, updated_by="nautilus:telemetry_actor:startup_reconcile")
             return
         self._startup_entry_reservations.update(outcome.unadmitted_entry_orders)
+        if self._safety_spine_runtime is not None:
+            self._safety_spine_runtime.recover_on_startup(self._safe_cache())
 
     def sync_plan_expiry_timers(self) -> None:
         """Schedules `valid_until` expiry alerts for active plan items via `self.clock.set_time_alert_ns`."""
-        clk = self._safe_clock()
-        if clk is not None:
+        if (clk := self._safe_clock()) is not None:
             self._expiry_coordinator.sync_expiry_timers(clk, cache=self._safe_cache())
 
     def flush(self, timeout_secs: float = 5.0) -> None:
@@ -799,15 +785,11 @@ class PostgresTelemetryActor(DataActor):
         self.flush(timeout_secs=2.0)
         self._expiry_coordinator.cancel_all_timers(self._safe_clock())
         self._unsubscribe_message_buses()
-        self._cached_cache = None
-        self._cached_clock = None
+        self._cached_cache = self._cached_clock = None
 
     def _finalize_teardown(self, phase: str) -> None:
-        self._pg_store.set_worker(None)
-        self.set_cancel_symbol_entries_callback(None)
-        self.attach_plan_gate_backend(None)
-        self.attach_plan_repo(None)
-        self._close_owned_publisher(phase)
+        for fn in (lambda: self._pg_store.set_worker(None), lambda: self.set_cancel_symbol_entries_callback(None), lambda: self.attach_plan_gate_backend(None), lambda: self.attach_plan_repo(None), lambda: self._close_owned_publisher(phase)):
+            fn()
         self._msgbus_subscriptions.clear()
         self._subscribed_msgbuses.clear()
         self._clear_runtime_collections()
@@ -838,34 +820,29 @@ class PostgresTelemetryActor(DataActor):
         self._stop_tracker.clear_pending()
         self._expiry_coordinator.cancel_all_timers(self._safe_clock())
 
-    def on_dispose(self) -> None:
+    def _teardown(self, phase: str, *, close_oco: bool, flush_owner: bool) -> None:
         self._is_started = False
         _ACTIVE_TELEMETRY_ACTORS.discard(self)
-        if self._is_owner_thread():
+        if flush_owner and self._is_owner_thread():
             self._flush_owner_handles_on_teardown()
-        self._detach_oco_freeze_callback("on_dispose")
-        if self._oco_monitor is None or self._owns_oco_monitor:
-            self._close_oco_monitor("on_dispose")
-            self._async_writer = None
-        self._finalize_teardown("on_dispose")
-
-    def close(self, *, _from_gc: bool = False) -> None:
-        self._is_started = False
-        _ACTIVE_TELEMETRY_ACTORS.discard(self)
-        if not _from_gc and self._is_owner_thread():
-            self._flush_owner_handles_on_teardown()
-        else:
-            self._cached_cache = None
-            self._cached_clock = None
+        elif not flush_owner:
+            self._cached_cache = self._cached_clock = None
             if self._async_writer is not None:
                 try:
                     self._async_writer.flush(timeout_secs=2.0)
                 except Exception as exc:
-                    logger.warning("Async writer flush on close failed: %s", exc)
-        self._detach_oco_freeze_callback("close")
-        self._close_oco_monitor("close")
-        self._async_writer = None
-        self._finalize_teardown("close")
+                    logger.warning("Async writer flush on %s failed: %s", phase, exc)
+        self._detach_oco_freeze_callback(phase)
+        if close_oco:
+            self._close_oco_monitor(phase)
+            self._async_writer = None
+        self._finalize_teardown(phase)
+
+    def on_dispose(self) -> None:
+        self._teardown("on_dispose", close_oco=(self._oco_monitor is None or self._owns_oco_monitor), flush_owner=True)
+
+    def close(self, *, _from_gc: bool = False) -> None:
+        self._teardown("close", close_oco=True, flush_owner=not _from_gc)
 
     def __del__(self) -> None:
         try:
@@ -915,7 +892,15 @@ class PostgresTelemetryActor(DataActor):
         if self._stop_tracker.verify_pending_oco(symbol, self._safe_cache()):
             self._flush_backend_mutations()
 
+    def _dispatch_safety_spine_tick(self, event: object) -> bool:
+        if self._safety_spine_runtime is None or str(getattr(event, "name", "") or "") != "safety_spine_tick":
+            return False
+        self._safety_spine_runtime.on_clock_tick(int(getattr(event, "ts_event", 0) or 0) or None)
+        return True
+
     def on_time_event(self, event: Any) -> None:
+        if self._dispatch_safety_spine_tick(event):
+            return
         timer_name = str(getattr(event, "name", "") or "")
         if timer_name.startswith("oco_verify_"):
             self._verify_pending_oco_for_symbol(timer_name[len("oco_verify_"):])
@@ -967,6 +952,10 @@ class PostgresTelemetryActor(DataActor):
         """Binds an optional `LiveGuardCoordinator` to sync intraday PDT `AccountState` events."""
         self._live_guard_coordinator = coordinator
 
+    def bind_safety_spine_runtime(self, spine: SafetySpineRuntimePort | None) -> None:
+        """Binds an optional `SafetySpineRuntimePort` for startup recovery, clock ticks, and exits."""
+        self._safety_spine_runtime = spine
+
     def _sync_live_guard_pdt(self, event: Any) -> None:
         if self._live_guard_coordinator is not None:
             self._live_guard_coordinator.sync_pdt_from_account_event(event)
@@ -1004,7 +993,9 @@ class PostgresTelemetryActor(DataActor):
         for ev_cls, method_name in _ORDER_EVENT_DISPATCH:
             if isinstance(event, ev_cls):
                 getattr(self, method_name)(event)
-                return
+                break
+        if self._safety_spine_runtime is not None:
+            self._safety_spine_runtime.on_nautilus_order_event(event)
 
     def on_position_event(self, event: Any) -> None:
         """Routes a position lifecycle event to its specific handler."""

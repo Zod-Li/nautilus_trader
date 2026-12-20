@@ -25,6 +25,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from quant_kernel.contracts import Envelope
+from quant_kernel.contracts import StrategyArchetypeId
 from quant_kernel.contracts import SystemConfig
 from quant_kernel.contracts import load_envelope
 
@@ -200,13 +201,7 @@ def assert_paper_mode_for_manual_item(
             )
 
 
-class StrategyArchetypeId(str, Enum):
-    """Pre-audited pure Long-Only Nautilus Strategy archetypes eligible for offline regime calibration and live execution."""
-
-    TREND_MOMENTUM = "TREND_MOMENTUM"
-    VOLATILITY_BREAKOUT = "VOLATILITY_BREAKOUT"
-    MEAN_REVERSION = "MEAN_REVERSION"
-    ALPHA_SWING_EXECUTION = "ALPHA_SWING_EXECUTION"
+# StrategyArchetypeId is re-exported from L0 `quant_kernel.contracts` (includes COMPOSABLE_SLEEVE).
 
 
 BREAKOUT_ARCHETYPE_IDS = frozenset(

@@ -14,12 +14,16 @@ from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from dataclasses import dataclass
+from dataclasses import field
+from decimal import Decimal
 from typing import Any
 
 
 CARRY_OVER_INVALIDATED_STATES: frozenset[str] = frozenset(
     {
         "THESIS_INVALIDATED_EXIT",
+        "EXIT_THESIS_SEVERE",
         "EXIT_AT_OPEN",
         "VETO",
         "VETOED",
@@ -33,6 +37,22 @@ CARRY_OVER_RETAINED_STATES: frozenset[str] = frozenset(
     {
         "CARRY_OVER_EXIT_ONLY",
         "RENEWED_ACTIVE",
+        "TIGHTEN_STOP",
+        "TRIM_REBALANCE",
+        "EXIT_HORIZON",
+        "EXIT_ALPHA_DECAY",
+        "EXIT_CIRCUIT",
+    }
+)
+
+_ACTIONABLE_DIRECTIVE_STATES: frozenset[str] = frozenset(
+    {
+        "EXIT_HORIZON",
+        "EXIT_ALPHA_DECAY",
+        "EXIT_CIRCUIT",
+        "EXIT_THESIS_SEVERE",
+        "TRIM_REBALANCE",
+        "TIGHTEN_STOP",
     }
 )
 
@@ -51,17 +71,102 @@ def extract_symbol_token(raw: Any) -> str:
 
 
 def _extract_decision_label(entry: Mapping[str, Any]) -> str:
+    raw_dir = str(entry.get("directive") or "").strip().upper()
+    if raw_dir in _ACTIONABLE_DIRECTIVE_STATES:
+        return raw_dir
     return (
         str(
             entry.get("decision")
             or entry.get("lifecycle_state")
             or entry.get("action")
             or entry.get("status")
+            or raw_dir
             or ""
         )
         .strip()
         .upper()
     )
+
+
+def _ingest_detail_mapping(
+    raw_map: Mapping[str, Any],
+    details_by_symbol: dict[str, dict[str, str]],
+) -> None:
+    if "carry_over_decisions" in raw_map:
+        ingest_carry_over_details(raw_map.get("carry_over_decisions"), details_by_symbol)
+        return
+    for key, val in raw_map.items():
+        if isinstance(val, Mapping) and (sym_k := str(key).strip().upper()):
+            details_by_symbol[sym_k] = _extract_detail_fields(val)
+
+
+@dataclass
+class CarryOverDecisionAccumulator:
+    """Mutable accumulator for carry-over decisions, vetoes, and lossless directives."""
+
+    decisions: dict[str, str] = field(default_factory=dict)
+    vetoes: set[str] = field(default_factory=set)
+    details: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+def ingest_plan_row_decisions(plan_row: Mapping[str, Any], acc: CarryOverDecisionAccumulator) -> None:
+    """Ingest carry-over decisions, vetoes, and lossless details from a `trading_plans` row."""
+    raw_rej = plan_row.get("rejections")
+    if isinstance(raw_rej, str):
+        try:
+            raw_rej = json.loads(raw_rej)
+        except (TypeError, ValueError):
+            raw_rej = []
+    for item in raw_rej if isinstance(raw_rej, list) else ():
+        if isinstance(item, str) and item.strip():
+            acc.vetoes.add(item.strip().upper())
+        elif isinstance(item, Mapping):
+            ingest_carry_over_decisions([item], acc.decisions, acc.vetoes)
+            ingest_carry_over_details([item], acc.details)
+    for col in ("regime_consensus_json", "carry_over_decisions", "review"):
+        if plan_row.get(col) is not None:
+            ingest_carry_over_decisions(plan_row.get(col), acc.decisions, acc.vetoes)
+            ingest_carry_over_details(plan_row.get(col), acc.details)
+
+
+def apply_tightened_stop(stop: Decimal | None, detail: Mapping[str, str], side: str) -> Decimal | None:
+    """Apply lossless `tightened_stop` metadata conservatively in the protective direction."""
+    raw = detail.get("tightened_stop")
+    if not raw:
+        return stop
+    tight = Decimal(str(raw))
+    if tight <= Decimal(0):
+        return stop
+    if stop is None:
+        return tight
+    return max(stop, tight) if str(side).strip().lower() == "long" else min(stop, tight)
+
+
+def ingest_carry_over_details(
+    raw_decisions: Any,
+    details_by_symbol: dict[str, dict[str, str]],
+) -> None:
+    """Extract lossless per-symbol carry-over metadata (`directive`, `tightened_stop`, `trim_qty`)."""
+    if isinstance(raw_decisions, str):
+        try:
+            raw_decisions = json.loads(raw_decisions)
+        except (TypeError, ValueError):
+            return
+    if isinstance(raw_decisions, Mapping):
+        _ingest_detail_mapping(raw_decisions, details_by_symbol)
+        return
+    if isinstance(raw_decisions, Sequence) and not isinstance(raw_decisions, (str, bytes)):
+        for entry in raw_decisions:
+            if isinstance(entry, Mapping) and (sym_e := extract_symbol_token(entry)):
+                details_by_symbol[sym_e] = _extract_detail_fields(entry)
+
+
+def _extract_detail_fields(entry: Mapping[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k in ("directive", "tightened_stop", "trim_qty", "severe_class", "lot", "evidence_source", "evidence_source_id"):
+        if (val := entry.get(k)) is not None and str(val).strip():
+            out[k] = str(val).strip()
+    return out
 
 
 def _ingest_envelope_mapping(
@@ -142,10 +247,10 @@ def resolve_carry_over_status(
     """Resolves carry-over lifecycle state with explicit decision precedence."""
     sym = str(symbol or "").strip().upper()
     dec = str(decisions_by_symbol.get(sym, "") or "").strip().upper()
-    if dec in CARRY_OVER_INVALIDATED_STATES:
+    if dec in CARRY_OVER_INVALIDATED_STATES or dec == "EXIT_THESIS_SEVERE":
         return "THESIS_INVALIDATED_EXIT"
     if dec in CARRY_OVER_RETAINED_STATES:
-        return "CARRY_OVER_EXIT_ONLY"
+        return dec
     normalized_vetoes = {
         tok for tok in (extract_symbol_token(v) for v in vetoed_symbols) if tok
     }

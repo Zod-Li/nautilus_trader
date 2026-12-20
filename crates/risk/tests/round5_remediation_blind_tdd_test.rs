@@ -110,16 +110,16 @@ impl PreTradeRiskGate for ExactOncePreTradeGate {
         self.check_calls.fetch_add(1, Ordering::SeqCst);
         match command {
             TradingCommand::SubmitOrder(cmd) => {
-                let qty = cache
-                    .order(&cmd.client_order_id)
-                    .map(|o| {
+                let qty = cache.order(&cmd.client_order_id).map_or_else(
+                    || cmd.order_init.quantity.as_decimal(),
+                    |o| {
                         if o.is_reduce_only() {
                             Decimal::ZERO
                         } else {
                             o.quantity().as_decimal()
                         }
-                    })
-                    .unwrap_or_else(|| cmd.order_init.quantity.as_decimal());
+                    },
+                );
                 if qty > Decimal::ZERO {
                     self.reserved_by_cid
                         .lock()
@@ -129,16 +129,16 @@ impl PreTradeRiskGate for ExactOncePreTradeGate {
             }
             TradingCommand::SubmitOrderList(cmd) => {
                 for init in &cmd.order_inits {
-                    let qty = cache
-                        .order(&init.client_order_id)
-                        .map(|o| {
+                    let qty = cache.order(&init.client_order_id).map_or_else(
+                        || init.quantity.as_decimal(),
+                        |o| {
                             if o.is_reduce_only() {
                                 Decimal::ZERO
                             } else {
                                 o.quantity().as_decimal()
                             }
-                        })
-                        .unwrap_or_else(|| init.quantity.as_decimal());
+                        },
+                    );
                     if qty > Decimal::ZERO {
                         self.reserved_by_cid
                             .lock()

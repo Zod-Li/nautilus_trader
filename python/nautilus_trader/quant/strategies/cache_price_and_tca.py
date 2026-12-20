@@ -416,17 +416,14 @@ def _snapshot_cache_quote(cache_obj: Any, target_inst: InstrumentId, plan_side: 
 
 def _snapshot_cache_trade(cache_obj: Any, target_inst: InstrumentId) -> tuple[float, int]:
     trade_px, trade_ts = 0.0, 0
-    for attr in ("trade_tick", "trade"):
-        fn = getattr(cache_obj, attr, None)
-        if not callable(fn):
-            continue
+    fn = getattr(cache_obj, "trade", None)
+    if callable(fn):
         try:
             tt = fn(target_inst)
         except Exception:
             tt = None
         if tt is not None:
             trade_ts = extract_cache_obj_ts_ns(tt)
-            break
     if hasattr(cache_obj, "price"):
         try:
             trade_px = max(0.0, extract_price_float(cache_obj.price(target_inst, PriceType.LAST)))

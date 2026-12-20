@@ -320,7 +320,7 @@ fn check_reduce_only_modify(
 fn check_entry_modify_against_engine(
     engine: &RustPlanGateEngine,
     cache: &Cache,
-    input: EntryModifyInput<'_>,
+    input: &EntryModifyInput<'_>,
 ) -> Result<(), String> {
     let norm_sym = normalize_symbol(&input.order.instrument_id());
     if let Some(item) = input.plan_item
@@ -372,7 +372,7 @@ pub(crate) fn check_single_modify(
     check_entry_modify_against_engine(
         engine,
         cache,
-        EntryModifyInput { modify, order, current_qty: order.quantity().as_decimal(), ts_now, plan_item: plan_item.as_ref() },
+        &EntryModifyInput { modify, order, current_qty: order.quantity().as_decimal(), ts_now, plan_item: plan_item.as_ref() },
     )
 }
 
@@ -399,16 +399,22 @@ fn check_single_batch_exit_modify(
 fn check_single_batch_entry_modify(
     engine: &RustPlanGateEngine,
     cache: &Cache,
-    input: EntryModifyInput<'_>,
+    input: &EntryModifyInput<'_>,
     state: &mut BatchEntryModifyState,
 ) -> Result<(), String> {
     let cid = input.order.client_order_id();
     let prev_qty = state.latest_by_cid.get(&cid).map_or_else(|| input.order.quantity().as_decimal(), |(_, _, q)| *q);
-    let step_input = EntryModifyInput { current_qty: prev_qty, ..input };
+    let step_input = EntryModifyInput {
+        modify: input.modify,
+        order: input.order,
+        current_qty: prev_qty,
+        ts_now: input.ts_now,
+        plan_item: input.plan_item,
+    };
     let next_qty = step_input.modify.quantity.map_or(prev_qty, |q| q.as_decimal());
     let order_clone = step_input.order.clone();
     let norm_sym = normalize_symbol(&order_clone.instrument_id());
-    check_entry_modify_against_engine(engine, cache, step_input)?;
+    check_entry_modify_against_engine(engine, cache, &step_input)?;
     state.latest_by_cid.insert(cid, (norm_sym, order_clone, next_qty));
     Ok(())
 }
@@ -506,7 +512,7 @@ pub(crate) fn check_modify_orders_batch(
                 ts_now,
                 plan_item: plan_item.as_ref(),
             };
-            check_single_batch_entry_modify(engine, cache, input, &mut entry_state)?;
+            check_single_batch_entry_modify(engine, cache, &input, &mut entry_state)?;
         }
     }
     check_batch_entry_symbol_caps(engine, &entry_state, cache)?;

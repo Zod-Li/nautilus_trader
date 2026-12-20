@@ -57,7 +57,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _INSERT_CRITICAL_ALERT_SQL = (
     "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-    "VALUES (%s, 'CRITICAL', 'nautilus:live_node', %s, %s, %s::jsonb, %s, 'PENDING')"
+    "VALUES (%s, 'CRITICAL', 'nautilus:live_node', %s, %s, %s::jsonb, %s, 'PENDING') "
+    "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED') DO NOTHING"
 )
 
 
@@ -222,7 +223,7 @@ def emit_critical_instrument_alert(dsn: str | None, alert: InstrumentCriticalAle
     if not dsn:
         return
     try:
-        conn = psycopg2.connect(dsn)
+        conn = psycopg2.connect(dsn, connect_timeout=5)
         try:
             with conn, conn.cursor() as cur:
                 cur.execute("SELECT to_regclass('public.alert_outbox')")

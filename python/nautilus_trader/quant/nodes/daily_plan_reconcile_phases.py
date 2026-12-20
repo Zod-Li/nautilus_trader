@@ -194,7 +194,10 @@ def _upsert_runtime_plan_item(
     reserved_qty: Decimal,
 ) -> None:
     if ctx.backend is not None and hasattr(ctx.backend, "upsert_runtime_plan_item"):
-        ctx.backend.upsert_runtime_plan_item(item, reserved_qty=reserved_qty)
+        from nautilus_trader.quant.nodes._live_spine_co_decisions import resolve_strategy_owner_id
+
+        owner_id = resolve_strategy_owner_id(ctx.strategies_by_symbol.get(symbol))
+        ctx.backend.upsert_runtime_plan_item(item, reserved_qty=reserved_qty, owner_strategy_id=owner_id)
     ctx.plan_items_by_symbol[symbol] = item
 
 

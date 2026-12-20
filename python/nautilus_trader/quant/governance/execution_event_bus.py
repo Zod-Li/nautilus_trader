@@ -22,6 +22,8 @@ from dataclasses import field
 from typing import Any
 from typing import Dict
 
+from quant_kernel.contracts import parse_environment
+
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +46,7 @@ class ExecutionEvent:
     event_type: str
     symbol: str = ""
     broker: str = "alpaca"
-    environment: str = "PAPER"
+    environment: str = ""
     market: str = "US_EQUITY"
     payload: Dict[str, Any] = field(default_factory=dict)
     event_id: str = ""
@@ -62,7 +64,7 @@ class ExecutionEvent:
             "event_type": normalize_execution_event_type(self.event_type),
             "ts_ms": int(self.ts_ms),
             "broker": str(self.broker or "alpaca").strip().lower(),
-            "environment": str(self.environment or "PAPER").strip().upper(),
+            "environment": parse_environment(self.environment).value,
             "market": str(self.market or "US_EQUITY").strip().upper(),
             "symbol": str(self.symbol or "").strip().upper(),
             "payload": dict(self.payload) if isinstance(self.payload, dict) else {},

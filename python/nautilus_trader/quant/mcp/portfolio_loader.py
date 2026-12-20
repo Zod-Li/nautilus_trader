@@ -18,6 +18,7 @@ from market_data_service.contracts import get_gics_sector_map
 from psycopg2.extras import RealDictCursor
 from quant_kernel.contracts import PortfolioState
 from quant_kernel.contracts import SectorResolver
+from quant_kernel.contracts import require_runtime_environment
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.contracts.execution_seams import CapitalSnapshotQuery
@@ -127,7 +128,7 @@ class PortfolioExposureLoader:
     ) -> None:
         self._dsn = resolve_database_dsn(config.dsn) if config.dsn is not None else None
         self._venue_name = str(config.venue_name or "ALPACA").strip().upper()
-        self._environment = str(config.environment).strip().upper() if config.environment and str(config.environment).strip() else None
+        self._environment = require_runtime_environment(config.environment or None).value
         self._capital_basis_usd = config.capital_basis_usd
         self._capital_provider = capital_provider
         self._validator = CapitalSnapshotValidator()
@@ -273,7 +274,7 @@ class PortfolioExposureLoader:
         if row_broker and row_broker != broker_filter:
             return False
         row_env = str(row.get("environment") or "").strip().upper()
-        return not (self._environment is not None and row_env and row_env != self._environment)
+        return row_env == self._environment
 
     @staticmethod
     def _compute_position_mv(row: Mapping[str, object]) -> float:
@@ -340,13 +341,9 @@ class PortfolioExposureLoader:
     def _load_open_buy_orders(self, cur: Any, reg: Mapping[str, object], broker_filter: str) -> float:
         if reg.get("ord_reg") is None:
             return 0.0
-        params: list[object] = [broker_filter, broker_filter]
-        env_clause = ""
-        if self._environment is not None:
-            env_clause = " AND UPPER(COALESCE(environment, %s)) = %s"
-            params.extend([self._environment, self._environment])
+        params: list[object] = [broker_filter, broker_filter, self._environment]
         cur.execute(
-            f"SELECT * FROM orders WHERE UPPER(COALESCE(status, '')) IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED', 'NEW', 'OPEN', 'PENDING', 'WORKING') AND LOWER(COALESCE(broker, %s)) = %s{env_clause}",
+            "SELECT * FROM orders WHERE UPPER(COALESCE(status, '')) IN ('SUBMITTED', 'ACCEPTED', 'PARTIALLY_FILLED', 'NEW', 'OPEN', 'PENDING', 'WORKING') AND LOWER(COALESCE(broker, %s)) = %s AND UPPER(environment) = %s",
             tuple(params),
         )
         return sum(self._open_order_notional(row) for row in (cur.fetchall() or ()))

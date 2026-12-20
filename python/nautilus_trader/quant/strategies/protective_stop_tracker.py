@@ -58,7 +58,7 @@ class ProtectiveStopRegistry:
         self._gone: dict[str, None] = {}
         self._bar_seqs: dict[str, int] = {}
         self._venue_ids: dict[str, object] = {}
-        self._pending_sync: tuple[float, float] | None = None
+        self._pending_sync_by_inst: dict[str, tuple[float, float]] = {}
         self._def_groups: dict[str, _m.DeferredReplaceGroup] = {}
         self._def_by_cid: dict[str, _m.DeferredReplaceGroup] = {}
         self._def_fallback: tuple[float, float] | None = None
@@ -90,14 +90,25 @@ class ProtectiveStopRegistry:
 
     @property
     def pending_stop_sync(self) -> tuple[float, float] | None:
-        return self._pending_sync
+        if "*" in self._pending_sync_by_inst:
+            return self._pending_sync_by_inst["*"]
+        return next(iter(self._pending_sync_by_inst.values()), None)
 
-    def set_pending_stop_sync(self, qty: float, stop_px: float) -> None:
-        self._pending_sync = (float(qty), float(stop_px))
+    def pending_stop_sync_for(self, inst_key: str) -> tuple[float, float] | None:
+        return self._pending_sync_by_inst.get(inst_key) or self._pending_sync_by_inst.get("*")
 
-    def pop_pending_stop_sync(self) -> tuple[float, float] | None:
-        pending, self._pending_sync = self._pending_sync, None
-        return pending
+    def set_pending_stop_sync(self, qty: float, stop_px: float, inst_key: str = "") -> None:
+        self._pending_sync_by_inst[inst_key or "*"] = (float(qty), float(stop_px))
+
+    def pop_pending_stop_sync(self, inst_key: str = "") -> tuple[float, float] | None:
+        if inst_key and inst_key in self._pending_sync_by_inst:
+            return self._pending_sync_by_inst.pop(inst_key)
+        if "*" in self._pending_sync_by_inst:
+            return self._pending_sync_by_inst.pop("*")
+        if not inst_key and self._pending_sync_by_inst:
+            first_key = next(iter(self._pending_sync_by_inst))
+            return self._pending_sync_by_inst.pop(first_key)
+        return None
 
     def active_stops_for(self, inst_key: str) -> tuple[str, ...]:
         return tuple(self._active_by_inst.get(inst_key, ()))
@@ -230,8 +241,11 @@ class ProtectiveStopRegistry:
         return affected
 
     def remove_tracked_stop(self, cid: str, instrument_id: InstrumentId | None, host: _m.ProtectiveStopHostPort) -> None:
-        for m in (self._orders, self._qtys, self._prices, self._unconfirmed, self._bar_seqs):
+        for m in (self._orders, self._qtys, self._prices, self._unconfirmed, self._accepted, self._bar_seqs):
             m.pop(cid, None)
+        if (pending := self._pending_modifies.pop(cid, None)) is not None:
+            self._timer_to_cid.pop(pending.timeout_timer_name, None)
+            host.cancel_ack_timeout(pending.timeout_timer_name)
         if self._primary_cid == cid:
             self._primary_cid, self._primary_qty = None, 0.0
         primary_inst = host.primary_instrument_id()
@@ -244,6 +258,9 @@ class ProtectiveStopRegistry:
     def record_order_accepted(self, cid: str) -> None:
         _fifo_put(self._accepted, cid, None)
         self._unconfirmed.pop(cid, None)
+
+    def is_order_accepted(self, cid: str) -> bool:
+        return bool(cid and cid in self._accepted)
 
     def record_venue_order_id(self, cid: str, venue_id: object) -> None:
         if venue_id is None:
@@ -288,19 +305,38 @@ class ProtectiveStopRegistry:
     def is_tracked_stop(self, cid: str) -> bool:
         if not cid:
             return False
-        if cid == self._primary_cid or cid in self._pending_modifies or cid in self._orders or cid in self._qtys:
+        if cid == self._primary_cid or cid in self._pending_modifies or cid in self._orders or cid in self._qtys or cid in self._def_by_cid:
             return True
         return any(cid in cids for cids in self._active_by_inst.values())
 
-    def is_protective_stop_order(self, order: object, host: _m.ProtectiveStopHostPort, active_set: set[str] | None = None) -> bool:
+    @staticmethod
+    def _qualifies_as_working_hard_stop(order: object) -> bool:
+        status_u = _m.normalize_order_status(order)
+        if status_u in _TERMINAL_STATUSES or status_u in ("HELD", "PENDING_CANCEL"):
+            return False
+        otype_u = str(getattr(order, "order_type", "") or "").upper()
+        if not otype_u:
+            return False
+        if "TRAILING" in otype_u:
+            return False
+        if "STOP_LIMIT" in otype_u:
+            return status_u in ("TRIGGERED", "STOPPED", "PARTIALLY_FILLED")
+        return "STOP" in otype_u
+
+    def _matches_tracked_stop_identity(self, order: object, active_set: set[str] | None) -> bool:
         cid = _m.order_cid(order)
         if bool(cid) and ((active_set is not None and cid in active_set) or cid.startswith("prot_") or cid == self._primary_cid):
             return True
-        if _m.matches_stop_tags_or_intent(order):
+        return _m.matches_stop_tags_or_intent(order)
+
+    def is_protective_stop_order(self, order: object, host: _m.ProtectiveStopHostPort, active_set: set[str] | None = None) -> bool:
+        if not self._qualifies_as_working_hard_stop(order):
+            return False
+        if self._matches_tracked_stop_identity(order, active_set):
             return True
         if "STOP" not in str(getattr(order, "order_type", "") or "").upper():
             return False
-        return True if getattr(order, "is_reduce_only", False) else _matches_stop_side(order, host)
+        return bool(getattr(order, "is_reduce_only", False)) or _matches_stop_side(order, host)
 
     def is_order_unconfirmed_submitted(self, order: object, host: _m.ProtectiveStopHostPort) -> bool:
         if order is None:
@@ -417,7 +453,7 @@ class ProtectiveStopRegistry:
     def resolve_resync_target(self, inst: InstrumentId, cid: str, base_px: float, host: _m.ProtectiveStopHostPort) -> tuple[Decimal, float] | None:
         stop_f = float(self._qtys.get(cid, Decimal(0)) or self._primary_qty)
         cur_px = base_px or self._prices.get(cid, 0.0) or float(self._confirmed_px or 0.0)
-        pending = self.pop_pending_stop_sync()
+        pending = self.pop_pending_stop_sync(str(inst))
         t_qty, t_px = (float(pending[0]), float(pending[1])) if pending is not None else self._default_resync_pair(inst, stop_f, cur_px, host)
         if t_qty > 0.0 and t_px > 0.0 and _m.resync_needed(t_qty, stop_f, t_px, cur_px, float(host.resolve_tick_size(inst))):
             return Decimal(f"{t_qty:.6f}"), t_px
@@ -436,6 +472,42 @@ class ProtectiveStopRegistry:
 
     def active_covered_qty(self, inst_key: str) -> Decimal:
         return sum((self._qtys.get(sc, Decimal(0)) for sc in self._active_by_inst.get(inst_key, ())), Decimal(0))
+
+    def working_covered_qty(self, open_stops: Sequence[object]) -> Decimal:
+        total = Decimal(0)
+        for stop_ord in open_stops:
+            cid = _m.order_cid(stop_ord)
+            qty = self._qtys.get(cid, Decimal(0)) or _m.order_qty_or_default(stop_ord, Decimal(0))
+            if qty > Decimal(0):
+                total += qty
+        return total
+
+    def has_pending_coverage_transition(self, inst_key: str) -> bool:
+        if inst_key in self._def_groups or inst_key in self._pending_sync_by_inst:
+            return True
+        if any(str(g.instrument_id) == inst_key for g in self._def_by_cid.values()):
+            return True
+        if any(p.instrument_id == inst_key for p in self._pending_modifies.values()):
+            return True
+        return "*" in self._pending_sync_by_inst and (
+            self._primary_cid is None or self._primary_cid in self._active_by_inst.get(inst_key, ())
+        )
+
+    def is_entry_coverage_satisfied(
+        self, spec: _m.PendingEntryStopSpec, new_cov: Decimal, open_stops: Sequence[object]
+    ) -> bool:
+        if new_cov > spec.covered_qty_dec or spec.target_qty_dec <= Decimal(0):
+            return False
+        return bool(open_stops) and self.working_covered_qty(open_stops) >= spec.initial_pos_qty_dec + new_cov
+
+    def should_clear_entry_stop(
+        self, spec: _m.PendingEntryStopSpec, new_cov: Decimal, synced_cid: str, host: _m.ProtectiveStopHostPort
+    ) -> bool:
+        if spec.target_qty_dec > Decimal(0) and new_cov < spec.target_qty_dec:
+            return False
+        if self.has_pending_coverage_transition(str(spec.instrument_id)):
+            return False
+        return self.is_order_accepted(synced_cid) or not self.is_order_unconfirmed_submitted(self._orders.get(synced_cid), host)
 
     def clear_instrument_stops(self, instrument_id: InstrumentId, open_stops: Sequence[object], host: _m.ProtectiveStopHostPort) -> None:
         self.clear_pending_entry_stops_for(instrument_id)
@@ -509,20 +581,23 @@ class ProtectiveStopRegistry:
 
     def reset_instrument_on_flat(self, inst_key: str) -> tuple[str, ...]:
         for old_cid in list(self._active_by_inst.pop(inst_key, ())):
-            for m in (self._orders, self._qtys, self._prices, self._unconfirmed, self._bar_seqs):
+            for m in (self._orders, self._qtys, self._prices, self._unconfirmed, self._accepted, self._bar_seqs):
                 m.pop(old_cid, None)
         self._primary_cid, self._primary_qty, self._confirmed_px = None, 0.0, None
-        self._pending_sync, self._def_fallback = None, None
-        self._def_groups.clear()
-        self._def_by_cid.clear()
+        self._pending_sync_by_inst.pop(inst_key, None)
+        self._pending_sync_by_inst.pop("*", None)
+        self._def_groups.pop(inst_key, None)
+        for def_cid in [c for c, g in self._def_by_cid.items() if str(g.instrument_id) == inst_key]:
+            self._def_by_cid.pop(def_cid, None)
+        if not self._def_groups and not self._def_by_cid:
+            self._def_fallback = None
         return self.clear_pending_modifies(inst_key)
 
     def reset_all(self) -> tuple[str, ...]:
         timers = self.clear_pending_modifies("")
-        for store in (self._entry_stops, self._active_by_inst, self._orders, self._qtys, self._prices, self._unconfirmed, self._accepted, self._replaced, self._gone, self._bar_seqs, self._venue_ids, self._def_groups, self._def_by_cid, self._audit_cids):
+        for store in (self._entry_stops, self._active_by_inst, self._orders, self._qtys, self._prices, self._unconfirmed, self._accepted, self._replaced, self._gone, self._bar_seqs, self._venue_ids, self._pending_sync_by_inst, self._def_groups, self._def_by_cid, self._audit_cids):
             store.clear()
-        self._primary_cid, self._primary_qty, self._confirmed_px = None, 0.0, None
-        self._pending_sync, self._def_fallback = None, None
+        self._primary_cid, self._primary_qty, self._confirmed_px, self._def_fallback = None, 0.0, None, None
         return timers
 
 

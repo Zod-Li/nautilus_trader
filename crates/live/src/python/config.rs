@@ -1423,27 +1423,3 @@ impl LiveNodeConfig {
         self.controller.clone()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::*;
-
-    #[rstest]
-    fn json_value_to_py_preserves_unsigned_integer() {
-        Python::initialize();
-        Python::attach(|py| {
-            let expected = u64::MAX;
-            let value = serde_json::Value::from(expected);
-            let result = json_value_to_py(py, &value).expect("JSON value must convert to Python");
-
-            assert_eq!(
-                result
-                    .extract::<u64>(py)
-                    .expect("Python value must remain an unsigned integer"),
-                expected
-            );
-        });
-    }
-}

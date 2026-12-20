@@ -308,13 +308,18 @@ class ChandelierTrailingRatchet:
         self._host.submit_protection_exit(SafeExitInitiationRequest(instrument_id=req.instrument_id, exit_side=exit_side, quantity=qty_dec, reference_price=req.close_px, reason_tag="TAKE_PROFIT_REACHED"))
         return True
 
+    def _is_bar_protection_skipped(self, req: BarProtectionCheckInput) -> bool:
+        if self._host.is_safe_exit_active_for(req.instrument_id):
+            return True
+        return req.bar_ts_ns > 0 and self._host.is_owner_thread() and self._host.has_same_or_pre_entry_open_position(req.instrument_id, req.bar_ts_ns, req.step_ns)
+
     def evaluate_bar_protection(self, req: BarProtectionCheckInput) -> BarProtectionAction:
         """Evaluate stop-loss breach and take-profit target against dual-track bar extremes."""
+        if self._is_bar_protection_skipped(req):
+            return BarProtectionAction.NONE
         signed_pos = self._host.open_position_signed_qty(req.instrument_id)
         pos_qty = float(abs(signed_pos)) if signed_pos != Decimal(0) else self._host.current_position_qty(req.instrument_id)
         if pos_qty <= 0.0:
-            return BarProtectionAction.NONE
-        if req.bar_ts_ns > 0 and self._host.is_owner_thread() and self._host.has_same_or_pre_entry_open_position(req.instrument_id, req.bar_ts_ns, req.step_ns):
             return BarProtectionAction.NONE
         is_long = signed_pos > Decimal(0) if signed_pos != Decimal(0) else (self._host.entry_policy().plan_side == PlanSide.LONG)
         qty_dec = abs(signed_pos) if signed_pos != Decimal(0) else Decimal(str(pos_qty))

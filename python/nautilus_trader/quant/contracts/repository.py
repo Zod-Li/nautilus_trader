@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -24,9 +25,19 @@ from quant_kernel.contracts import Envelope
 from quant_kernel.contracts import load_envelope
 from quant_kernel.contracts import resolve_database_dsn
 
+from nautilus_trader.quant.contracts.carry_over_policy import (
+    CarryOverDecisionAccumulator as _DecisionAccumulator,
+)
+from nautilus_trader.quant.contracts.carry_over_policy import (
+    apply_tightened_stop as _apply_tightened_stop,
+)
 from nautilus_trader.quant.contracts.carry_over_policy import extract_symbol_token
 from nautilus_trader.quant.contracts.carry_over_policy import filter_effective_rollover_vetoes
 from nautilus_trader.quant.contracts.carry_over_policy import ingest_carry_over_decisions
+from nautilus_trader.quant.contracts.carry_over_policy import ingest_carry_over_details
+from nautilus_trader.quant.contracts.carry_over_policy import (
+    ingest_plan_row_decisions as _ingest_plan_decisions,
+)
 from nautilus_trader.quant.contracts.carry_over_policy import resolve_carry_over_status
 from nautilus_trader.quant.contracts.models import VALID_ITEM_STATUSES
 from nautilus_trader.quant.contracts.models import ExecutionSpec
@@ -66,6 +77,7 @@ class _CarryOverBatchContext:
     fallback_map: Dict[str, Mapping[str, Any]]
     prot_map: Dict[str, List[Mapping[str, Any]]]
     broker: str | None
+    details: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
 
 def _decode_json(raw: Any, fallback: Any) -> Any:
@@ -109,38 +121,26 @@ def _pick_prot_row(
     return next((r for r in prot_rows if str(r.get("broker") or "").strip().lower() == prot_broker), None)
 
 
-def _ingest_plan_decisions(plan_row: Mapping[str, Any], decisions: Dict[str, str], vetoes: set[str]) -> None:
-    for item in _decode_json(plan_row.get("rejections"), []):
-        if isinstance(item, str) and item.strip():
-            vetoes.add(item.strip().upper())
-        elif isinstance(item, Mapping):
-            ingest_carry_over_decisions([item], decisions, vetoes)
-    for col in ("regime_consensus_json", "carry_over_decisions", "review"):
-        if plan_row.get(col) is not None:
-            ingest_carry_over_decisions(plan_row.get(col), decisions, vetoes)
-
-
 def _assemble_carry_over_contract(pos: Mapping[str, Any], ctx: _CarryOverBatchContext) -> PlanItemContract:
     sym = str(pos["symbol"]).strip().upper()
     pos_side, pos_qty, abs_qty = _normalize_pos_side_qty(pos)
     co_st = resolve_carry_over_status(sym, ctx.decisions, ctx.vetoes)
-    hist = ctx.hist_map.get(sym)
-    if hist is None and pos.get("plan_item_id") is not None:
-        hist = ctx.fallback_map.get(str(pos["plan_item_id"]).strip().lower())
+    hist = ctx.hist_map.get(sym) or (ctx.fallback_map.get(str(pos["plan_item_id"]).strip().lower()) if pos.get("plan_item_id") is not None else None)
     if hist is None:
         raise RuntimeError(f"Open carry-over position for {sym} has no historical LOCKED trading_plan_items contract in PostgreSQL (fail-closed)")
-    prot = _pick_prot_row(ctx.prot_map.get(sym, ()), ctx.broker, pos)
-    rd = dict(hist)
+    prot, rd = _pick_prot_row(ctx.prot_map.get(sym, ()), ctx.broker, pos), dict(hist)
     hist_pid = str(rd.get("plan_id") or "")
     if ctx.today_plan_id is not None:
         rd["plan_id"] = ctx.today_plan_id
-    rside = PlanSide(str(rd.get("side") or pos_side.value).lower())
-    stop = _resolve_co_stop(pos, prot, hist, rside)
-    if stop is not None:
+    rside, detail = PlanSide(str(rd.get("side") or pos_side.value).lower()), ctx.details.get(sym, {})
+    if (stop := _apply_tightened_stop(_resolve_co_stop(pos, prot, hist, rside), detail, rside.value)) is not None:
         rd["current_stop_price"] = stop
     rd.update({"approved_qty_cap": Decimal(0), "status": "EXPIRED", "filled_qty": abs_qty, "carry_over_status": co_st})
     tr = dict(_decode_json(rd.get("sizing_trace"), {}))
     tr.update({"carry_over_status": co_st, "carry_over_position_qty": str(pos_qty), "carry_over_position_side": pos_side.value, "carry_over_from_plan_id": hist_pid, "max_new_orders": 0})
+    for src_k, dst_k in (("directive", "carry_over_directive"), ("tightened_stop", "tightened_stop"), ("trim_qty", "trim_qty"), ("severe_class", "severe_class"), ("lot", "lot"), ("evidence_source", "evidence_source"), ("evidence_source_id", "evidence_source_id")):
+        if detail.get(src_k):
+            tr[dst_k] = detail[src_k]
     rd["sizing_trace"] = tr
     return PlanItemContract.from_db_row(rd)
 
@@ -382,32 +382,15 @@ class PlanContractRepository:
                     )
 
                     notify_payload: Dict[str, Any] = {
-                        "plan_id": str(resolved_plan_id),
-                        "trading_date": trading_date.isoformat(),
-                        "market": market,
-                        "vetoed_symbols": vetoed_carry_over_symbols,
-                        "carry_over_decisions": [
-                            {
-                                "symbol": str(c.get("symbol") or ""),
-                                "decision": str(
-                                    c.get("decision")
-                                    or c.get("lifecycle_state")
-                                    or c.get("action")
-                                    or ""
-                                ),
-                            }
-                            for c in serialized_carry_over
-                        ],
+                        "plan_id": str(resolved_plan_id), "trading_date": trading_date.isoformat(),
+                        "market": market, "carry_over_count": len(serialized_carry_over), "vetoed_count": len(vetoed_carry_over_symbols),
                     }
                     if not rebound_items:
-                        notify_payload["zero_item_reason_code"] = (
-                            zero_item_reason_code or "ALL_CANDIDATES_VETOED"
-                        )
-
-                    cur.execute(
-                        "SELECT pg_notify('nautilus_plan_locked', %s)",
-                        (json.dumps(notify_payload),),
-                    )
+                        notify_payload["zero_item_reason_code"] = zero_item_reason_code or "ALL_CANDIDATES_VETOED"
+                    notify_raw = json.dumps(notify_payload, separators=(",", ":"))
+                    if len(notify_raw.encode("utf-8")) > 4096:
+                        raise ValueError(f"nautilus_plan_locked pointer payload oversized: {len(notify_raw)} bytes")
+                    cur.execute("SELECT pg_notify('nautilus_plan_locked', %s)", (notify_raw,))
         finally:
             conn.close()
 
@@ -661,11 +644,11 @@ class PlanContractRepository:
     ) -> List[Mapping[str, Any]]:
         if not self._table_exists(cur, "trading_positions"):
             return []
-        filters, params = ["ABS(qty) > 1e-9"], []
-        for expr, val in (("LOWER(broker) = LOWER(%s)", broker), ("UPPER(environment) = UPPER(%s)", env)):
-            if val is not None and str(val).strip():
-                filters.append(expr)
-                params.append(str(val).strip())
+        eff_env = self._resolve_repo_env(env)
+        filters, params = ["ABS(qty) > 1e-9", "UPPER(environment) = %s"], [eff_env]
+        if broker is not None and str(broker).strip():
+            filters.append("LOWER(broker) = LOWER(%s)")
+            params.append(str(broker).strip())
         cur.execute(
             f"SELECT * FROM trading_positions WHERE {' AND '.join(filters)} ORDER BY symbol ASC",
             tuple(params),
@@ -677,34 +660,26 @@ class PlanContractRepository:
                 out.append(row)
         return out
 
-    def _load_today_plan_decisions(
-        self, cur: Any, td: date, mkt: str, decisions: Dict[str, str], vetoes: set[str],
-    ) -> UUID | None:
+    def _load_today_plan_decisions(self, cur: Any, td: date, mkt: str, acc: _DecisionAccumulator) -> UUID | None:
         if not self._table_exists(cur, "trading_plans"):
             return None
         cur.execute(
-            "SELECT * FROM trading_plans WHERE trading_date = %s::date "
-            "AND (market = %s OR (%s IN ('US', 'US_EQUITY') AND market IN ('US', 'US_EQUITY'))) "
-            "ORDER BY locked_at DESC NULLS LAST, created_at DESC NULLS LAST LIMIT 1",
+            "SELECT * FROM trading_plans WHERE trading_date = %s::date AND (market = %s OR (%s IN ('US', 'US_EQUITY') AND market IN ('US', 'US_EQUITY'))) ORDER BY locked_at DESC NULLS LAST, created_at DESC NULLS LAST LIMIT 1",
             (td, mkt, mkt),
         )
-        plan_row = cur.fetchone()
-        if plan_row is None:
+        if (plan_row := cur.fetchone()) is None:
             return None
         plan_id = UUID(str(plan_row["plan_id"])) if plan_row.get("plan_id") is not None else None
-        _ingest_plan_decisions(plan_row, decisions, vetoes)
+        _ingest_plan_decisions(plan_row, acc)
         if plan_id is not None and self._table_exists(cur, "trading_plan_events"):
-            cur.execute(
-                "SELECT payload FROM trading_plan_events WHERE plan_id = %s AND event_type = 'PLAN_LOCKED' ORDER BY ts DESC NULLS LAST LIMIT 1",
-                (plan_id,),
-            )
-            ev = cur.fetchone()
-            if ev is not None and ev.get("payload") is not None:
-                ingest_carry_over_decisions(ev.get("payload"), decisions, vetoes)
+            cur.execute("SELECT payload FROM trading_plan_events WHERE plan_id = %s AND event_type = 'PLAN_LOCKED' ORDER BY ts DESC NULLS LAST LIMIT 1", (plan_id,))
+            if (ev := cur.fetchone()) is not None and ev.get("payload") is not None:
+                ingest_carry_over_decisions(ev.get("payload"), acc.decisions, acc.vetoes)
+                ingest_carry_over_details(ev.get("payload"), acc.details)
         return plan_id
 
     def _load_deliberation_decisions(
-        self, cur: Any, td: date, decisions: Dict[str, str], vetoes: set[str],
+        self, cur: Any, td: date, acc: _DecisionAccumulator,
     ) -> None:
         if not self._table_exists(cur, "committee_deliberation_runs"):
             return
@@ -716,10 +691,11 @@ class PlanContractRepository:
         row = cur.fetchone()
         if row is None:
             return
-        ingest_carry_over_decisions(row.get("carry_over_decisions"), decisions, vetoes)
+        ingest_carry_over_decisions(row.get("carry_over_decisions"), acc.decisions, acc.vetoes)
+        ingest_carry_over_details(row.get("carry_over_decisions"), acc.details)
         for vs in _decode_json(row.get("vetoed_symbols"), []):
             if str(vs).strip():
-                vetoes.add(str(vs).strip().upper())
+                acc.vetoes.add(str(vs).strip().upper())
 
     def _fetch_hist_items(self, cur: Any, td: date, mkt: str, symbols: Sequence[str]) -> Dict[str, Mapping[str, Any]]:
         if not symbols:
@@ -751,25 +727,47 @@ class PlanContractRepository:
         cur.execute("SELECT * FROM trading_plan_items WHERE item_id = ANY(%s)", (norm,))
         return {str(r["item_id"]).strip().lower(): r for r in (cur.fetchall() or ()) if r.get("item_id") is not None}
 
-    def _fetch_prot_stops(self, cur: Any, syms: Sequence[str]) -> Dict[str, List[Mapping[str, Any]]]:
-        if not syms:
+    @staticmethod
+    def _resolve_repo_env(env: str | None) -> str:
+        from quant_kernel.contracts import require_runtime_environment
+
+        return require_runtime_environment(env).value
+
+    def _exec_prot_stops_query(self, cur: Any, norm_syms: list[str], eff_env: str) -> bool:
+        if self._table_exists(cur, "v_active_protective_stops"):
+            cur.execute("SELECT symbol, broker, stop_price, status FROM v_active_protective_stops WHERE symbol = ANY(%s) AND environment = %s ORDER BY symbol ASC", (norm_syms, eff_env))
+            return True
+        if self._table_exists(cur, "broker_open_orders"):
+            cur.execute(
+                "SELECT o.symbol, o.broker, o.stop_price, o.status FROM broker_open_orders o "
+                "WHERE UPPER(o.symbol) = ANY(%s) AND UPPER(o.environment) = %s AND LOWER(o.side) = 'sell' AND (o.qty - o.filled_qty) > 0 "
+                "AND LOWER(o.status) IN ('new', 'accepted', 'pending_new', 'accepted_for_bidding', 'stopped', 'calculated', 'partially_filled', 'pending_replace') "
+                "AND ((LOWER(o.order_type) = 'stop') OR (LOWER(o.order_type) = 'stop_limit' AND LOWER(o.status) IN ('stopped', 'partially_filled'))) "
+                "AND COALESCE(o.stop_price, 0) > 0 AND (o.parent_venue_order_id IS NULL OR NOT EXISTS ("
+                "SELECT 1 FROM broker_open_orders p_buy WHERE LOWER(p_buy.broker) = LOWER(o.broker) AND UPPER(p_buy.environment) = UPPER(o.environment) "
+                "AND p_buy.venue_order_id = o.parent_venue_order_id AND LOWER(p_buy.side) = 'buy')) ORDER BY UPPER(o.symbol) ASC, o.taken_at DESC NULLS LAST",
+                (norm_syms, eff_env),
+            )
+            return True
+        if self._table_exists(cur, "protective_orders"):
+            cur.execute("SELECT symbol, broker, stop_price, status FROM protective_orders WHERE UPPER(symbol) = ANY(%s) AND status IN ('ACTIVE', 'WORKING', 'PENDING_NEW', 'REPLACING') ORDER BY UPPER(symbol) ASC, updated_at DESC NULLS LAST", (norm_syms,))
+            return True
+        return False
+
+    def _fetch_prot_stops(self, cur: Any, syms: Sequence[str], env: str | None = None) -> Dict[str, List[Mapping[str, Any]]]:
+        if not syms or not self._exec_prot_stops_query(cur, [str(s).upper() for s in syms], self._resolve_repo_env(env)):
             return {}
-        cur.execute(
-            "SELECT symbol, broker, stop_price, status FROM protective_orders WHERE UPPER(symbol) = ANY(%s) "
-            "AND status IN ('ACTIVE', 'WORKING', 'PENDING_NEW', 'REPLACING') ORDER BY UPPER(symbol) ASC, updated_at DESC NULLS LAST",
-            (list(syms),),
-        )
         out: Dict[str, List[Mapping[str, Any]]] = {}
         for row in cur.fetchall() or ():
-            s = str(row.get("symbol") or "").strip().upper()
-            if s:
+            if s := str(row.get("symbol") or "").strip().upper():
                 out.setdefault(s, []).append(row)
         return out
 
-    def _load_batch_ctx(self, cur: Any, open_pos: Sequence[Mapping[str, Any]], td: date, mkt: str, broker: str | None) -> _CarryOverBatchContext:
-        decisions, vetoes = {}, set()
-        plan_id = self._load_today_plan_decisions(cur, td, mkt, decisions, vetoes)
-        self._load_deliberation_decisions(cur, td, decisions, vetoes)
+    def _load_batch_ctx(self, cur: Any, open_pos: Sequence[Mapping[str, Any]], td: date, mkt: str, scope: tuple[str | None, str | None]) -> _CarryOverBatchContext:
+        broker, env = scope
+        acc = _DecisionAccumulator()
+        plan_id = self._load_today_plan_decisions(cur, td, mkt, acc)
+        self._load_deliberation_decisions(cur, td, acc)
         syms = sorted({str(r["symbol"]).strip().upper() for r in open_pos})
         hist_map, fallback_map = {}, {}
         if self._table_exists(cur, "trading_plan_items"):
@@ -777,8 +775,8 @@ class PlanContractRepository:
             missing = [p["plan_item_id"] for p in open_pos if str(p["symbol"]).strip().upper() not in hist_map and p.get("plan_item_id") is not None]
             if missing:
                 fallback_map = self._fetch_items_by_ids(cur, missing)
-        prot_map = self._fetch_prot_stops(cur, syms) if self._table_exists(cur, "protective_orders") else {}
-        return _CarryOverBatchContext(plan_id, decisions, vetoes, hist_map, fallback_map, prot_map, broker)
+        prot_map = self._fetch_prot_stops(cur, syms, env=env)
+        return _CarryOverBatchContext(plan_id, acc.decisions, acc.vetoes, hist_map, fallback_map, prot_map, broker, acc.details)
 
     def load_carry_over_items_for_open_positions(
         self, trading_date: date | str, market: str = "US_EQUITY", excluded_symbols: Iterable[str] | None = None, broker: str | None = None, environment: str | None = None,
@@ -793,7 +791,7 @@ class PlanContractRepository:
                 open_pos = self._query_open_positions(cur, excluded, broker, environment)
                 if not open_pos:
                     return []
-                ctx = self._load_batch_ctx(cur, open_pos, td, mkt, broker)
+                ctx = self._load_batch_ctx(cur, open_pos, td, mkt, (broker, environment))
                 return [_assemble_carry_over_contract(p, ctx) for p in open_pos]
         finally:
             conn.close()

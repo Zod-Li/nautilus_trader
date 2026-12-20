@@ -18,8 +18,12 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import PaidExperimentBudget
+from quant_kernel.contracts import PortfolioConstructRequest
 from quant_kernel.contracts import PortfolioState
+from quant_kernel.contracts import RampTier
 from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import TargetPortfolioPlan
 
 from nautilus_trader.adapters.datainfra import DataInfraConfig
 from nautilus_trader.model import Bar
@@ -31,6 +35,13 @@ from nautilus_trader.quant.contracts.models import MarketableLimitCollar
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.mcp._target_book_codec import CandidateRiskBudgetInputs
+from nautilus_trader.quant.mcp._target_book_codec import parse_candidate_risk_inputs
+from nautilus_trader.quant.mcp._target_book_codec import parse_paid_experiment_budget
+from nautilus_trader.quant.mcp._target_book_codec import parse_portfolio_construct_request
+from nautilus_trader.quant.mcp._target_book_codec import parse_ramp_tier
+from nautilus_trader.quant.mcp._target_book_codec import parse_strict_bool
+from nautilus_trader.quant.mcp._target_book_codec import parse_target_portfolio_plan
 from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
 from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestMetrics
 from nautilus_trader.quant.nodes.backtest_runner import IsomorphicBacktestRunner
@@ -57,9 +68,37 @@ class BacktestExecutionMode(StrEnum):
     WALK_FORWARD = "WALK_FORWARD"
 
 
-def _opt(raw: Mapping[str, object], key: str, cast: Callable[[object], object]) -> object:
+def _opt_str(raw: Mapping[str, object], key: str) -> str | None:
     val = raw.get(key)
-    return cast(val) if val is not None else None
+    return str(val) if val is not None else None
+
+
+def _opt_int(raw: Mapping[str, object], key: str) -> int | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, (float, str)):
+        return int(val)
+    raise ValueError(f"Expected int for {key}, got {type(val).__name__}")
+
+
+def _opt_float(raw: Mapping[str, object], key: str) -> float | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"Expected float for {key}, got bool")
+    if isinstance(val, (int, float, str)):
+        return float(val)
+    raise ValueError(f"Expected float for {key}, got {type(val).__name__}")
+
+
+def _require_mapping(val: object, field_name: str) -> Mapping[str, object]:
+    if not isinstance(val, Mapping):
+        raise McpPlanLockRejectedError(f"{field_name} must be a dictionary")
+    return val
 
 
 def _opt_dict(raw: Mapping[str, object], key: str) -> dict[str, object] | None:
@@ -326,12 +365,13 @@ class BacktestToolRequest:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> BacktestToolRequest:
-        mode = BacktestExecutionMode.WALK_FORWARD if bool(raw.get("walk_forward", False)) else BacktestExecutionMode.SINGLE_PASS
+        wf = parse_strict_bool(raw.get("walk_forward"), field_name="walk_forward", default=False)
+        mode = BacktestExecutionMode.WALK_FORWARD if wf else BacktestExecutionMode.SINGLE_PASS
         return cls(
             symbol=str(raw["symbol"]), archetype_id=str(raw["archetype_id"]), params=_opt_dict(raw, "params") or {},
-            start_date=_opt(raw, "start_date", str), end_date=_opt(raw, "end_date", str),  # type: ignore[arg-type]
+            start_date=_opt_str(raw, "start_date"), end_date=_opt_str(raw, "end_date"),
             risk_envelope=_opt_dict(raw, "risk_envelope"), execution_spec=_opt_dict(raw, "execution_spec"),
-            execution_mode=mode, lookback_days=int(raw.get("lookback_days", 60)), effective_trials=_opt(raw, "effective_trials", int),  # type: ignore[arg-type]
+            execution_mode=mode, lookback_days=_opt_int(raw, "lookback_days") or 60, effective_trials=_opt_int(raw, "effective_trials"),
         )
 
 
@@ -367,8 +407,8 @@ class StressFalsificationToolRequest:
             symbol=str(raw["symbol"]), archetype_id=str(raw["archetype_id"]),
             params=_opt_dict(raw, "params") or {}, risk_envelope=_opt_dict(raw, "risk_envelope") or {},
             execution_spec=_opt_dict(raw, "execution_spec"), conditional_event_windows=wins,
-            lookback_days=int(raw.get("lookback_days", 60)), effective_trials=_opt(raw, "effective_trials", int),  # type: ignore[arg-type]
-            calibrated_friction=_opt_dict(raw, "calibrated_friction"), verified_alpha_expectancy_pct=raw.get("verified_alpha_expectancy_pct"),
+            lookback_days=_opt_int(raw, "lookback_days") or 60, effective_trials=_opt_int(raw, "effective_trials"),
+            calibrated_friction=_opt_dict(raw, "calibrated_friction"), verified_alpha_expectancy_pct=_opt_float(raw, "verified_alpha_expectancy_pct"),
         )
 
 
@@ -408,20 +448,27 @@ class ValidatedCandidateInput:
     circuit_multiplier: float | None = None
     alpha_diversification_scale: float | None = None
     scaled_by_m_regime: bool = False
+    risk_inputs: CandidateRiskBudgetInputs | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> ValidatedCandidateInput:
+        risk_env = _opt_dict(raw, "risk_envelope") or {}
         return cls(
             symbol=_clean_str(raw, "symbol").upper(), archetype_id=_clean_str(raw, "archetype_id"),
-            params=_opt_dict(raw, "params") or {}, risk_envelope=_opt_dict(raw, "risk_envelope") or {},
+            params=_opt_dict(raw, "params") or {}, risk_envelope=risk_env,
             execution_spec=_opt_dict(raw, "execution_spec"), daily_atr_14=_opt_dec(raw, "daily_atr_14"),
-            conviction=_opt(raw, "conviction", float), sector=_clean_str(raw, "sector").upper(),  # type: ignore[arg-type]
+            conviction=_opt_float(raw, "conviction"), sector=_clean_str(raw, "sector").upper(),
             falsification_token=_clean_str(raw, "falsification_token"), backtest_metrics=_opt_dict(raw, "backtest_metrics"),
             synthesis_rationale=_clean_str(raw, "synthesis_rationale"), calibration_rationale=_clean_str(raw, "calibration_rationale"),
             red_team_rationale=_clean_str(raw, "red_team_rationale"), macro_regime=_clean_str(raw, "macro_regime"),
-            m_regime=_opt(raw, "m_regime", float), circuit_multiplier=_opt(raw, "circuit_multiplier", float),  # type: ignore[arg-type]
-            alpha_diversification_scale=_opt(raw, "alpha_diversification_scale", float),  # type: ignore[arg-type]
-            scaled_by_m_regime=bool(raw.get("_env_already_scaled_by_m_regime", raw.get("scaled_by_m_regime", False))),
+            m_regime=_opt_float(raw, "m_regime"), circuit_multiplier=_opt_float(raw, "circuit_multiplier"),
+            alpha_diversification_scale=_opt_float(raw, "alpha_diversification_scale"),
+            scaled_by_m_regime=parse_strict_bool(
+                raw.get("_env_already_scaled_by_m_regime", raw.get("scaled_by_m_regime")),
+                field_name="scaled_by_m_regime",
+                default=False,
+            ),
+            risk_inputs=parse_candidate_risk_inputs(raw, risk_env),
         )
 
 
@@ -438,19 +485,26 @@ class CommitteeAttestationInput:
     zero_item_reason_code: str | None = None
     carry_over_decisions: tuple[Mapping[str, object], ...] = ()
     raw_payload: Mapping[str, object] = field(default_factory=dict)
+    ramp_tier: RampTier | None = None
+    paid_experiment_budget: PaidExperimentBudget | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> CommitteeAttestationInput:
         if not isinstance(raw, Mapping):
             raise McpPlanLockRejectedError("committee_attestation must be a dictionary")
-        raw_co = tuple(dict(d) for d in (raw.get("carry_over_decisions") or ()) if isinstance(d, Mapping))
-        raw_reason = _opt(raw, "zero_item_reason_code", str)
+        raw_co_in = raw.get("carry_over_decisions")
+        if raw_co_in is not None and (isinstance(raw_co_in, (str, bytes)) or not isinstance(raw_co_in, Sequence) or not all(isinstance(d, Mapping) for d in raw_co_in)):
+            raise McpPlanLockRejectedError("carry_over_decisions must be a sequence of dictionaries")
+        raw_co = tuple(dict(d) for d in (raw_co_in or ()))
+        raw_reason = _opt_str(raw, "zero_item_reason_code")
         return cls(
             macro_catalyst_summary=_clean_str(raw, "macro_catalyst_summary"), quant_research_summary=_clean_str(raw, "quant_research_summary"),
             adversarial_risk_summary=_clean_str(raw, "adversarial_risk_summary"), portfolio_chair_decision=_clean_str(raw, "portfolio_chair_decision"),
-            all_candidates_vetoed=bool(raw.get("all_candidates_vetoed", False)), k_max=_opt(raw, "k_max", int), m_regime=_opt(raw, "m_regime", float),  # type: ignore[arg-type]
+            all_candidates_vetoed=parse_strict_bool(raw.get("all_candidates_vetoed"), field_name="all_candidates_vetoed", default=False), k_max=_opt_int(raw, "k_max"), m_regime=_opt_float(raw, "m_regime"),
             macro_regime=_clean_str(raw, "macro_regime").upper(), zero_item_reason_code=str(raw_reason).strip() if raw_reason is not None else None,
             carry_over_decisions=raw_co, raw_payload=dict(raw),
+            ramp_tier=parse_ramp_tier(raw.get("ramp_tier")),
+            paid_experiment_budget=parse_paid_experiment_budget(raw.get("paid_experiment_budget")),
         )
 
 
@@ -461,15 +515,46 @@ class CompileAndLockPlanRequest:
     committee_attestation: CommitteeAttestationInput
     market: str = "US_EQUITY"
     plan_id: UUID | None = None
+    target_book_plan: TargetPortfolioPlan | None = None
+    portfolio_construct_request: PortfolioConstructRequest | None = None
+
+    def __post_init__(self) -> None:
+        if (self.target_book_plan is None) != (self.portfolio_construct_request is None):
+            raise McpPlanLockRejectedError(
+                "target_book_plan and portfolio_construct_request must either both be provided or both be None"
+            )
+
+    @classmethod
+    def _parse_validated_items(cls, raw_items: object) -> tuple[ValidatedCandidateInput, ...]:
+        items_src = raw_items or ()
+        if not isinstance(items_src, Sequence) or isinstance(items_src, (str, bytes)):
+            raise McpPlanLockRejectedError("validated_items must be a sequence")
+        return tuple(
+            item
+            if isinstance(item, ValidatedCandidateInput)
+            else ValidatedCandidateInput.from_mapping(_require_mapping(item, "validated_item"))
+            for item in items_src
+        )
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> CompileAndLockPlanRequest:
         raw_date, raw_pid, raw_att = raw["plan_date"], raw.get("plan_id"), raw["committee_attestation"]
         resolved_date = raw_date if isinstance(raw_date, date) else date.fromisoformat(str(raw_date).strip()[:10])
         resolved_pid = raw_pid if isinstance(raw_pid, UUID) else (UUID(str(raw_pid)) if raw_pid is not None else None)
-        att = raw_att if isinstance(raw_att, CommitteeAttestationInput) else CommitteeAttestationInput.from_mapping(raw_att)  # type: ignore[arg-type]
-        items = tuple(item if isinstance(item, ValidatedCandidateInput) else ValidatedCandidateInput.from_mapping(item) for item in (raw.get("validated_items") or ()))  # type: ignore[arg-type]
-        return cls(plan_date=resolved_date, validated_items=items, committee_attestation=att, market=str(raw.get("market") or "US_EQUITY").strip().upper(), plan_id=resolved_pid)
+        att = (
+            raw_att
+            if isinstance(raw_att, CommitteeAttestationInput)
+            else CommitteeAttestationInput.from_mapping(_require_mapping(raw_att, "committee_attestation"))
+        )
+        return cls(
+            plan_date=resolved_date,
+            validated_items=cls._parse_validated_items(raw.get("validated_items")),
+            committee_attestation=att,
+            market=str(raw.get("market") or "US_EQUITY").strip().upper(),
+            plan_id=resolved_pid,
+            target_book_plan=parse_target_portfolio_plan(raw.get("target_book_plan")),
+            portfolio_construct_request=parse_portfolio_construct_request(raw.get("portfolio_construct_request")),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +585,7 @@ class CompiledTradingPlanResult:
     locked_items: tuple[PlanItemContract, ...]
     sizing_decisions: Mapping[str, SizingDecisionRecord]
     committee_attestation: Mapping[str, object]
+    price_bias_lot_rejection_rate: float = 0.0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -508,6 +594,7 @@ class CompiledTradingPlanResult:
             "plan_id": str(self.plan_id), "market": self.market, "trading_date": self.trading_date.isoformat(), "capital_basis_usd": str(self.capital_basis_usd),
             "locked_item_count": len(self.locked_items), "items": [_serialize_plan_item(item, self.plan_id) for item in self.locked_items],
             "sizing_decisions": {sym: rec.to_dict() for sym, rec in self.sizing_decisions.items()}, "committee_attestation": dict(self.committee_attestation),
+            "price_bias_lot_rejection_rate": round(float(self.price_bias_lot_rejection_rate), 6),
         }
 
 

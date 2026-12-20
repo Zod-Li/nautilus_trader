@@ -520,5 +520,5 @@ impl AlpacaCancelCoordinator {
 
 fn resolve_active_vid(resp: &AlpacaOrderResponse, fallback_vid: Option<VenueOrderId>) -> Option<VenueOrderId> {
     let trimmed = resp.id.trim();
-    if !trimmed.is_empty() { Some(VenueOrderId::new(trimmed)) } else { fallback_vid }
+    if trimmed.is_empty() { fallback_vid } else { Some(VenueOrderId::new(trimmed)) }
 }

@@ -452,7 +452,19 @@ async fn test_factory_create_connect_and_ws_trade_updates_fills_dst() {
         write_http_response(
             &mut s1,
             "200 OK",
-            r#"{"id":"acc-dst-1","account_number":"PA777","status":"ACTIVE","currency":"USD","cash":"100000.00","equity":"120000.00","buying_power":"200000.00","initial_margin":"10000.00","maintenance_margin":"5000.00"}"#,
+            r#"{"id":"acc-dst-1","account_number":"PA777","status":"ACTIVE","currency":"USD","cash":"100000.00","equity":"120000.00","buying_power":"200000.00","initial_margin":"10000.00","maintenance_margin":"5000.00","shorting_enabled":false}"#,
+        )
+        .await;
+
+        // 1b. GET /v2/account/configurations on connect() (INV-G1)
+        let (mut s1b, _) = http_listener.accept().await.unwrap();
+        let (method1b, path1b, _) = read_http_request(&mut s1b).await;
+        assert_eq!(method1b, "GET");
+        assert_eq!(path1b, "/v2/account/configurations");
+        write_http_response(
+            &mut s1b,
+            "200 OK",
+            r#"{"no_shorting":true,"suspend_trade":false,"dtbp_check":"both"}"#,
         )
         .await;
 
@@ -1693,17 +1705,21 @@ async fn test_reconciliation_order_fill_position_reports_and_mass_status_dst() {
     ]"#;
 
     let http_server = tokio::spawn(async move {
-        // Serve 9 requests:
-        // 1. generate_order_status_reports -> GET /v2/orders?status=all
+        // Serve 12 requests:
+        // 1. generate_order_status_reports -> GET /v2/orders?status=all + GET /v2/orders?status=open
         // 2. generate_fill_reports -> GET /v2/orders?status=all
         // 3. generate_position_status_reports -> GET /v2/positions
-        // 4..=6. generate_mass_status (same client -> 0 duplicate fills)
-        // 7..=9. generate_mass_status (fresh client -> 1 fill report)
-        for _ in 0..9 {
+        // 4..=7. generate_mass_status (same client -> 0 duplicate fills; includes status=open union)
+        // 8..=11. generate_mass_status (fresh client -> 1 fill report; includes status=open union)
+        for _ in 0..12 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (_method, path, _) = read_http_request(&mut sock).await;
             if path.starts_with("/v2/orders") {
-                write_http_response(&mut sock, "200 OK", orders_payload).await;
+                if path.contains("status=open") {
+                    write_http_response(&mut sock, "200 OK", "[]").await;
+                } else {
+                    write_http_response(&mut sock, "200 OK", orders_payload).await;
+                }
             } else if path.starts_with("/v2/positions") {
                 write_http_response(&mut sock, "200 OK", positions_payload).await;
             } else {
@@ -1878,12 +1894,16 @@ async fn test_generate_fill_reports_and_mass_status_with_uuid_order_id_and_empty
 
     let http_server = tokio::spawn(async move {
         // 1. generate_fill_reports -> GET /v2/orders?status=all
-        // 2..=4. generate_mass_status -> GET /v2/orders?status=all (x2) + GET /v2/positions (x1)
-        for _ in 0..4 {
+        // 2..=5. generate_mass_status -> GET /v2/orders?status=all + status=open + status=all + GET /v2/positions
+        for _ in 0..5 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (_method, path, _) = read_http_request(&mut sock).await;
             if path.starts_with("/v2/orders") {
-                write_http_response(&mut sock, "200 OK", orders_payload).await;
+                if path.contains("status=open") {
+                    write_http_response(&mut sock, "200 OK", "[]").await;
+                } else {
+                    write_http_response(&mut sock, "200 OK", orders_payload).await;
+                }
             } else if path.starts_with("/v2/positions") {
                 write_http_response(&mut sock, "200 OK", positions_payload).await;
             } else {
@@ -2594,13 +2614,17 @@ async fn test_cross_path_ws_and_rest_fill_reconciliation_dedup_and_delta_notiona
                     "status":"filled"
                 }
             ]"#;
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (m, p, _) = read_http_request(&mut sock).await;
             assert_eq!(m, "GET");
             if p.starts_with("/v2/orders") {
-                assert!(p.starts_with("/v2/orders?status=all&limit=500"));
-                write_http_response(&mut sock, "200 OK", sweep2_orders).await;
+                assert!(p.starts_with("/v2/orders?status=all&limit=500") || p.starts_with("/v2/orders?status=open&limit=500"));
+                if p.contains("status=open") {
+                    write_http_response(&mut sock, "200 OK", "[]").await;
+                } else {
+                    write_http_response(&mut sock, "200 OK", sweep2_orders).await;
+                }
             } else if p.starts_with("/v2/positions") {
                 write_http_response(&mut sock, "200 OK", "[]").await;
             } else {

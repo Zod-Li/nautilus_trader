@@ -40,6 +40,7 @@ from quant_kernel.contracts import ConfigSnapshot
 from quant_kernel.contracts import ConfigState
 from quant_kernel.contracts import ConfigUnavailableError
 from quant_kernel.contracts import apply_migrations
+from quant_kernel.contracts import require_runtime_environment
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.common import Environment
@@ -102,7 +103,7 @@ class LiveHealthState:
         self,
         *,
         git_sha: str | None = None,
-        trading_mode: str = "PAPER",
+        trading_mode: str = "",
         trading_date: date | None = None,
     ) -> None:
         self._lock = threading.Lock()
@@ -110,7 +111,7 @@ class LiveHealthState:
             git_sha if git_sha is not None else os.environ.get("GIT_SHA", "unknown")
         )
         self._git_sha = str(resolved_sha or "unknown").strip() or "unknown"
-        self._trading_mode = str(trading_mode or "PAPER").strip().upper()
+        self._trading_mode = require_runtime_environment(trading_mode or None).value
         self._trading_date: date | None = trading_date
         self._intraday_defense_provider: Callable[[], Mapping[str, Any]] | None = None
 

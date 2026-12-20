@@ -429,9 +429,6 @@ class TwoPhaseSafeExitMachine(SafeExitPort):
         self._pending_safe_exits.pop(inst_key, None)
         self.reset_cancel_retries(spec.symbol)
         self._governance.end_safe_exit(spec.symbol)
-        if ctx.open_stop_count == 0 and ctx.open_position_qty > Decimal(0):
-            tags = (f"{spec.reason_tag}_CANCEL_REJECT_FORCE_EXIT", *spec.signal_tags)
-            spec.submitted_exit_cid = self._submit_market_exit_order(spec.instrument_id, spec.exit_side, ctx.open_position_qty, spec.reference_price, tags)
 
     def on_stop_cancel_rejected(self, cid: str, reason: str, cached_status: str, filled_qty: Decimal) -> SafeExitCancelDisposition:
         """Handle venue stop-cancel rejection deterministically without silently dropping exit intent."""
@@ -508,14 +505,13 @@ class TwoPhaseSafeExitMachine(SafeExitPort):
         for cid, _status, _qty in terminal_stops:
             self._host.remove_tracked_stop(cid, spec.instrument_id)
         unresolved = still_open_cids or pending_cids
-        logger.error("Safe-exit TTL (15s) expired for %s awaiting stop cancel %s; forcing fail-closed exit", spec.symbol, unresolved)
+        logger.error("Safe-exit TTL (15s) expired for %s awaiting stop cancel %s; failing closed without forced market exit", spec.symbol, unresolved)
         self._host.enter_exit_only_mode()
+        for open_cid in still_open_cids:
+            self._host.cancel_stop_by_cid(open_cid)
         current_abs_pos = abs(self._host.open_position_signed_qty(spec.instrument_id))
-        exit_qty = _compute_remaining_exit_qty(current_abs_pos, spec.initial_abs_pos_qty, spec.stop_filled_qty_dec, spec.had_open_position_in_cache, spec.quantity)
         self._governance.end_safe_exit(spec.symbol)
-        if exit_qty > Decimal(0):
-            spec.submitted_exit_cid = self._submit_market_exit_order(spec.instrument_id, spec.exit_side, exit_qty, spec.reference_price, (f"{spec.reason_tag}_TTL_TIMEOUT", *spec.signal_tags))
-        notify_oco_fail_closed(self._governance, symbol=spec.symbol, broker_order_id=unresolved[0] if unresolved else "", pos_qty=max(current_abs_pos, exit_qty), reason=f"SAFE_EXIT_TTL_TIMEOUT:{','.join(unresolved)}")
+        notify_oco_fail_closed(self._governance, symbol=spec.symbol, broker_order_id=unresolved[0] if unresolved else "", pos_qty=max(current_abs_pos, spec.quantity), reason=f"SAFE_EXIT_TTL_TIMEOUT:{','.join(unresolved)}")
 
     def _process_single_ttl_expiry(self, inst_key: str) -> None:
         self._safe_exit_ttl_alert_names.pop(inst_key, None)

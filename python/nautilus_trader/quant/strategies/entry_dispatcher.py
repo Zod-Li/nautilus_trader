@@ -4,26 +4,53 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
+from datetime import date
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
+
+from quant_kernel.contracts import Environment
+from quant_kernel.contracts import LotId
+from quant_kernel.contracts import ModeDecision
+from quant_kernel.contracts import OrderClass
+from quant_kernel.contracts import permits
 
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.contracts.models import ExecAlgorithm
-from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import TriggerPolicy
 from nautilus_trader.quant.contracts.models import default_limit_collar_for_archetype
+from nautilus_trader.quant.contracts.ports import ProtectionAction
 from nautilus_trader.quant.execution_algorithms.collared_twap import COLLARED_TWAP_EXEC_ALGORITHM_ID
 from nautilus_trader.quant.strategies import entry_models as em
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryCancelRejectEvent
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryFillUpdate
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryProtectionEvalInput
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryProtectionWiring
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import (
+    TrackedEntryRecord as _EntryRec,
+)
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import bar_ts_ns as _ts_ns
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import build_tracked_entry_record
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import evaluate_record_protection
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import inst_symbol as _sym
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import positive_float as _pos
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import reanchor_delayed_entry
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import (
+    root_client_order_id as _root_cid,
+)
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import valid_until_ns as _vu_ns
+from nautilus_trader.quant.strategies._entry_protection_fsm import EntryProtectionCoordinator
+from nautilus_trader.quant.strategies._entry_protection_fsm import EntryRetireOptions
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
 from nautilus_trader.quant.strategies.entry_models import EntryHostPort
+from nautilus_trader.quant.strategies.entry_protection import EntryProtectionProtocol
 from nautilus_trader.quant.strategies.protective_stop_models import FillCompleteness
 from nautilus_trader.quant.strategies.protective_stop_models import PendingEntryStopSpec
 from nautilus_trader.quant.strategies.safe_exit_machine import SafeExitInitiationRequest
@@ -37,66 +64,12 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 _EPOCH_NS = 100_000_000_000_000_000
 _NS_SEC = 1_000_000_000.0
-_MIN_DELAY_STOP = 0.01
-_TERM = frozenset({"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"})
+_ET_ZONE = ZoneInfo("America/New_York")
 _REQ = "REQUIRED"
-
-
-@dataclass
-class _EntryRec:
-    cid: str
-    inst: InstrumentId
-    bar_seq: int
-    target_qty: Decimal
-    filled_qty: Decimal = Decimal(0)
-    canceling: bool = False
 
 
 def _dir_stop(s: float, ref: float, side: OrderSide) -> bool:
     return s > 0.0 and ((s < ref) if side == OrderSide.BUY else (s > ref))
-
-
-def _ts_ns(bar: object) -> int:
-    ev = int(getattr(bar, "ts_event", 0) or 0)
-    return ev if ev > 0 else int(getattr(bar, "ts_init", 0) or 0)
-
-
-def _sym(inst: InstrumentId) -> str:
-    return str(inst).strip().upper().split(".", 1)[0]
-
-
-def _pos(raw: object) -> float | None:
-    if raw is None:
-        return None
-    try:
-        v = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return v if (math.isfinite(v) and v > 0.0) else None
-
-
-def _vu_ns(env: PlanRiskEnvelope | None) -> int:
-    vu = getattr(env, "valid_until", None) if env is not None else None
-    if isinstance(vu, datetime):
-        return int((vu if vu.tzinfo is not None else vu.replace(tzinfo=UTC)).timestamp() * _NS_SEC)
-    return int(vu) if isinstance(vu, (int, float)) else 0
-
-
-def _leaves_qty(obj: object) -> tuple[bool, Decimal]:
-    raw_l = getattr(obj, "leaves_qty", None)
-    tot = Decimal(str(getattr(obj, "quantity", 0) or 0))
-    fld = Decimal(str(getattr(obj, "filled_qty", 0) or 0))
-    if raw_l is not None:
-        v = raw_l.as_decimal() if hasattr(raw_l, "as_decimal") else raw_l
-        return True, Decimal(str(v or 0))
-    if tot > Decimal(0):
-        return True, max(Decimal(0), tot - fld)
-    return (fld > Decimal(0)), Decimal(0)
-
-
-def _status(obj: object) -> str:
-    st = getattr(obj, "status", "")
-    return (st.name if hasattr(st, "name") else str(st or "")).strip().upper().split(".")[-1]
 
 
 def _algo_id(p: EntryPolicyConfig) -> ExecAlgorithmId | None:
@@ -104,10 +77,6 @@ def _algo_id(p: EntryPolicyConfig) -> ExecAlgorithmId | None:
     if a == ExecAlgorithm.COLLARED_TWAP and p.exec_algorithm_id is not None:
         return COLLARED_TWAP_EXEC_ALGORITHM_ID
     return None if a == ExecAlgorithm.DIRECT_COLLARED_LIMIT else p.exec_algorithm_id
-
-
-def _root_cid(cid: str) -> str:
-    return cid.rsplit("-E", 1)[0] if "-E" in cid else cid
 
 
 class PlanGatedEntryDispatcher:
@@ -118,9 +87,63 @@ class PlanGatedEntryDispatcher:
         self._gov = governance
         self._fw = feature_window
         self._armed: em.ArmedEntrySignal | None = None
-        self._active: dict[str, _EntryRec] = {}
+        self._fsm = EntryProtectionCoordinator()
+        self._active: dict[str, _EntryRec] = self._fsm.active
         self._queue: list[em.DelayedOrderItem] = []
         self._flushing: bool = False
+        self._mode_decision: ModeDecision | None = None
+        self._protection = EntryProtectionProtocol()
+        self._protection_wiring: EntryProtectionWiring | None = None
+        self._protection_env: Environment = Environment.PAPER
+        self._exec_param_overrides: dict[str, dict[str, str]] = {}
+        self._lot_id_by_cid: dict[str, LotId] = {}
+
+    def bind_safety_spine(self, wiring: EntryProtectionWiring, *, environment: Environment | None = None) -> None:
+        """Bind broker, ExitRouter, stop-coverage, and stop-arm callbacks for T_naked enforcement."""
+        self._protection_wiring = wiring
+        if environment is not None:
+            self._protection_env = environment
+
+    def _effective_wiring(self) -> EntryProtectionWiring | None:
+        w = self._protection_wiring
+        if w is None:
+            return EntryProtectionWiring(cancel_symbol_entries_fn=self._gov.cancel_symbol_entries)
+        return w if w.cancel_symbol_entries_fn is not None else replace(w, cancel_symbol_entries_fn=self._gov.cancel_symbol_entries)
+
+    def _now_ns(self, explicit_ns: int = 0) -> int:
+        return explicit_ns if explicit_ns > 0 else (self._h.current_clock_ns() or max(self._fw.last_exec_bar_ts_ns, self._fw.last_bar_ts_ns))
+
+    def set_exec_param(
+        self,
+        key: str,
+        value: str,
+        instrument_id: InstrumentId | None = None,
+    ) -> None:
+        """Set execution algorithm parameter override (e.g. `adverse_drop_floor_price`)."""
+        bucket = str(instrument_id) if instrument_id is not None else "*"
+        self._exec_param_overrides.setdefault(bucket, {})[str(key)] = str(value)
+
+    def record_entry_fill_from_event(self, event: object, cid: str = "") -> LotId | None:
+        """Persist entry fill via bound `LotLedger` callback and bind real UUID `LotId`."""
+        wiring = self._protection_wiring
+        if wiring is None:
+            return None
+        lot_id = wiring.record_entry_fill_fn(event)
+        if lot_id is None:
+            return None
+        rcid = _root_cid(cid) if cid else ""
+        if cid:
+            self._lot_id_by_cid[cid] = lot_id
+        if rcid:
+            self._lot_id_by_cid[rcid] = lot_id
+        for rec in self._active.values():
+            if not cid or rec.cid in (cid, rcid):
+                rec.lot_id = lot_id
+        return lot_id
+
+    def bind_mode_decision(self, decision: ModeDecision | None) -> None:
+        """Update active `ModeDecision` lattice controlling NEW_ENTRY admission."""
+        self._mode_decision = decision
 
     @property
     def armed_entry_signal(self) -> em.ArmedEntrySignal | None:
@@ -272,30 +295,34 @@ class PlanGatedEntryDispatcher:
             "intent": "ENTRY", "reference_price": f"{r.reference_price:.6f}", "worst_limit_price": lpx_str,
             "limit_collar_pct": str(col.limit_collar_pct), "limit_collar_atr": str(col.limit_collar_atr),
             "exec_algorithm": es.exec_algorithm.value, "trigger_policy": es.trigger_policy.value, "archetype_id": p.archetype_id.value,
-            "horizon_secs": str(float(getattr(es, "twap_horizon_secs", 900) or 900.0)),
-            "interval_secs": str(float(getattr(es, "twap_interval_secs", 60) or 60.0)),
+            "horizon_secs": str(float(es.twap_horizon_secs)),
+            "interval_secs": str(float(es.twap_interval_secs)),
         }
+        d.update(self._exec_param_overrides.get("*", {}))
+        d.update(self._exec_param_overrides.get(str(inst), {}))
         self._add_opt_params(d, atr, spx, inst)
         return d
 
-    def _sync_active(self, spec: em.LimitEntryBuildSpec, cid: str, out: em.EntrySubmitOutcome, tq: Decimal) -> None:
-        if out.status is em.EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL:
-            self._h.sync_stop_on_immediate_fill(cid, out.filled_qty, out.avg_fill_px, out.fill_ts_ns)
-            if out.filled_qty >= tq:
-                self._active.pop(str(spec.instrument_id), None)
-                return
-        self._active[str(spec.instrument_id)] = _EntryRec(cid=cid, inst=spec.instrument_id, bar_seq=self._h.post_warmup_bar_seq(), target_qty=tq, filled_qty=out.filled_qty)
+    def _sync_active(self, spec: em.LimitEntryBuildSpec, cid: str, out: em.EntrySubmitOutcome, tq: Decimal, init_pos: Decimal) -> None:
+        lot_id = self._lot_id_by_cid.get(cid)
+        if lot_id is None and self._protection_wiring is not None:
+            lot_id = self._protection_wiring.resolve_lot_fn(spec.instrument_id, cid)
+        eff_ts = self._now_ns(int(out.fill_ts_ns or 0))
+        rec = build_tracked_entry_record(spec, cid, out, (self._h.post_warmup_bar_seq(), tq, init_pos, lot_id, eff_ts))
+        self._fsm.register_active(rec)
+        if rec.filled_qty > Decimal(0):
+            self.evaluate_entry_protection_now(eff_ts)
 
     def _finalize(self, spec: em.LimitEntryBuildSpec, out: em.EntrySubmitOutcome, tq: Decimal, init_pos: Decimal) -> str:
         cid = out.client_order_id or ""
         if out.status is em.EntrySubmissionStatus.REJECTED_OR_FAILED or not cid:
             if cid:
                 self._h.clear_pending_entry_stop(cid)
-            self._active.pop(str(spec.instrument_id), None)
+            self._fsm.clear_instrument(spec.instrument_id, self._protection_wiring)
             return ""
         if spec.stop_loss_price is not None and spec.stop_loss_price > 0.0:
             self._h.register_pending_entry_stop(cid, PendingEntryStopSpec(instrument_id=spec.instrument_id, entry_side=spec.order_side, target_qty_dec=tq, stop_loss_price=spec.stop_loss_price, parent_entry_cid=cid, initial_pos_qty_dec=init_pos))
-        self._sync_active(spec, cid, out, tq)
+        self._sync_active(spec, cid, out, tq, init_pos)
         return cid
 
     def _sanitize(self, r: em.PlanGatedEntryRequest, inst: InstrumentId) -> em.PlanGatedEntryRequest | None:
@@ -330,7 +357,22 @@ class PlanGatedEntryDispatcher:
             return None
         return self._build_spec(cr, atr, spx, q_dec)
 
+    def _is_fence_epoch_valid(self) -> bool:
+        wiring = self._protection_wiring
+        if wiring is None or wiring.lease_guard is None or wiring.pinned_fence_epoch is None:
+            return True
+        try:
+            wiring.lease_guard.assert_fence_epoch_current(wiring.pinned_fence_epoch)
+            return True
+        except Exception as exc:
+            log.critical("EntryDispatcher blocked by BROKER_FENCE_EPOCH advance: %s", exc)
+            return False
+
     def _blocked(self, inst: InstrumentId) -> bool:
+        if not self._is_fence_epoch_valid():
+            return True
+        if self._mode_decision is not None and not permits(self._mode_decision, _sym(inst), OrderClass.NEW_ENTRY):
+            return True
         return self._h.is_warmup_or_halted_or_frozen(inst) or self.is_entry_past_valid_until() or self._h.is_same_bar_stop_exit_blocked(self._fw.last_bar_ts_ns)
 
     def submit_plan_gated_entry(self, request: em.PlanGatedEntryRequest) -> str:
@@ -373,7 +415,7 @@ class PlanGatedEntryDispatcher:
             if (res := _pos(self._fw.resolve_daily_atr_14())) is not None:
                 return res
         es, mult = self._env_stop_px(sc), float(sc.atr_stop_multiplier)
-        return _pos(abs(ref - es) / mult) if (es > 0.0 and ref != es and mult > 0.0) else None
+        return _pos(abs(ref - es) / mult) if (es > 0.0 and not math.isclose(ref, es, rel_tol=1e-9, abs_tol=1e-12) and mult > 0.0) else None
 
     def submit_entry(self, request: em.PlanGatedEntryRequest) -> str:
         """Resolve fallback ref/ATR/stop and submit entry."""
@@ -406,19 +448,10 @@ class PlanGatedEntryDispatcher:
         self._queue.append(em.DelayedOrderItem(due_bar_seq=due, kind=em.DelayedOrderKind.EXIT, exit_req=exit_req))
         return f"DELAYED-EXIT-{due}"
 
-    def _reanchor(self, req: em.PlanGatedEntryRequest, px: float) -> em.PlanGatedEntryRequest:
-        if px <= 0.0:
-            return req
-        spx = req.stop_loss_price
-        if spx is not None and spx > 0.0:
-            d = abs(float(req.reference_price) - float(spx))
-            spx = em.format_entry_stop_price(max(_MIN_DELAY_STOP, px - d) if req.order_side == OrderSide.BUY else (px + d))
-        return replace(req, reference_price=px, limit_price=px, stop_loss_price=spx)
-
     def _run_delayed(self, it: em.DelayedOrderItem, px: float, ts: int) -> None:
         if it.kind is em.DelayedOrderKind.ENTRY and it.entry_req is not None:
             if not self.is_entry_past_valid_until(ts):
-                self.submit_plan_gated_entry(self._reanchor(it.entry_req, px))
+                self.submit_plan_gated_entry(reanchor_delayed_entry(it.entry_req, px))
         elif it.kind is em.DelayedOrderKind.EXIT and it.exit_req is not None:
             self._h.forward_delayed_exit(it.exit_req, px if px > 0.0 else it.exit_req.reference_price)
 
@@ -439,49 +472,29 @@ class PlanGatedEntryDispatcher:
         finally:
             self._flushing = prev
 
-    def _prune_entry(self, k: str, rec: _EntryRec, now: int, vu: int) -> None:
-        if rec.canceling:
-            return
-        if (obj := self._h.lookup_order(rec.cid)) is None:
-            self._active.pop(k, None)
-            return
-        has_l, l_dec = _leaves_qty(obj)
-        if _status(obj) in _TERM or (has_l and l_dec <= Decimal(0)):
-            self._active.pop(k, None)
-        elif vu > 0 and now > vu:
-            self.cancel_open_entries(rec.inst)
-
     def expire_stale_entries(self, now_ts_ns: int | None = None) -> None:
-        """Prune completed entries and cancel open entry orders past `valid_until`."""
+        """Prune completed zero-fill entries and cancel open entries past `valid_until`."""
         if not self._active:
             return
         vu = _vu_ns(self._h.stop_ratchet_config().plan_risk_envelope)
-        now = int(now_ts_ns) if (now_ts_ns is not None and int(now_ts_ns) > 0) else max(self._fw.last_exec_bar_ts_ns, self._fw.last_bar_ts_ns)
-        for k, rec in list(self._active.items()):
-            self._prune_entry(k, rec, now, vu)
+        now = int(now_ts_ns) if (now_ts_ns is not None and int(now_ts_ns) > 0) else max(self._fw.last_exec_bar_ts_ns, self._fw.last_bar_ts_ns, self._h.current_clock_ns())
+        wiring = self._effective_wiring()
+        for k in list(self._active.keys()):
+            self._fsm.prune_entry(self._h, k, now, vu, wiring)
 
     def cancel_open_entries(self, instrument_id: InstrumentId) -> None:
-        """Clear armed/delayed/open venue entries and notify governance."""
+        """Clear armed/delayed entries and cancel open venue entries without dropping partial fills."""
         self._armed = None
         self._queue = [it for it in self._queue if it.kind is not em.DelayedOrderKind.ENTRY]
-        if (rec := self._active.pop(str(instrument_id), None)) is not None:
-            self._h.dispatch_cancel_order(rec.cid)
-        for o in self._h.list_open_entry_orders(instrument_id):
-            self._h.dispatch_cancel_order(o)
-        if sym := _sym(instrument_id):
-            self._gov.cancel_symbol_entries(sym)
+        self._fsm.request_cancel(self._h, instrument_id, self._now_ns(), self._effective_wiring())
 
     def has_inflight_or_open_entry(self, instrument_id: InstrumentId) -> bool:
-        """Return True if any delayed, tracked, open, or inflight entry exists."""
+        """Pure read-only check for delayed, tracked, open, or unarmed partially filled entries."""
         k = str(instrument_id)
         for it in self._queue:
             if it.kind is em.DelayedOrderKind.ENTRY and it.entry_req is not None and str(it.entry_req.instrument_id or self._h.entry_policy().instrument_id) == k:
                 return True
-        if (rec := self._active.get(k)) is not None:
-            if (obj := self._h.lookup_order(rec.cid)) is not None and _status(obj) not in _TERM:
-                return True
-            self._active.pop(k, None)
-        return bool(self._h.list_open_entry_orders(instrument_id))
+        return self._fsm.has_active_or_unprotected(self._h, instrument_id)
 
     def has_pending_delayed_exit(self, instrument_id: InstrumentId) -> bool:
         """Return True when a delayed exit is queued for `instrument_id`."""
@@ -492,44 +505,116 @@ class PlanGatedEntryDispatcher:
         """Return True if `instrument_id` has a tracked active entry."""
         return str(instrument_id) in self._active
 
+    def is_tracking_cid(self, cid: str) -> bool:
+        """Return True if `cid` (or parent root) is currently tracked by the entry FSM."""
+        return self._fsm.is_tracking_cid(cid)
+
+    def last_fill_context(self, cid: str) -> tuple[float | None, int]:
+        """Return `(last_fill_price, last_fill_ts_ns)` for tracked entry `cid`."""
+        return self._fsm.last_fill_context(cid)
+
+    def initial_pos_qty_for(self, cid: str) -> Decimal:
+        """Return pre-entry open position quantity recorded when `cid` was submitted."""
+        return self._fsm.initial_pos_qty_for(cid)
+
     def resolve_latest_market_price(self, instrument_id: InstrumentId) -> float:
         """Resolve freshest market price via `BarFeatureWindow` and cache snapshot."""
         p = self._h.entry_policy()
         sc = em.InstrumentScope.PRIMARY if str(instrument_id) == str(p.instrument_id) else em.InstrumentScope.AUXILIARY
         return em.resolve_latest_market_price(self._fw.latest_price_snapshot(), self._h.snapshot_cache_prices(instrument_id), p.plan_side, scope=sc)
 
-    def on_entry_fill_progress(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness) -> None:
-        """Advance filled quantity or retire record when parent entry completes."""
-        rcid = _root_cid(cid)
-        for k, rec in list(self._active.items()):
-            if rec.cid in (cid, rcid):
-                rec.filled_qty += max(Decimal(0), fill_qty)
-                if (cid == rec.cid and completeness is FillCompleteness.FULL) or (
-                    rec.target_qty > Decimal(0) and rec.filled_qty >= rec.target_qty
-                ):
-                    self._active.pop(k, None)
+    def record_entry_fill_update(self, update: EntryFillUpdate) -> bool:
+        """Advance filled quantity (or resurrect tombstone) without dropping unarmed records."""
+        return self._fsm.on_fill(update, self._now_ns()) is not None
 
-    def on_entry_terminal(self, cid: str) -> tuple[str, ...]:
-        """Remove `cid` or parent from tracked entries and return keys."""
-        rcid, retired = _root_cid(cid), []
+    def on_entry_fill_progress(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, event_ts_ns: int = 0) -> None:
+        """Advance filled quantity and terminal flags via unified entry protection FSM."""
+        self.record_entry_fill_update(
+            EntryFillUpdate(cid=cid, fill_qty=fill_qty, is_full=(completeness is FillCompleteness.FULL), event_ts_ns=event_ts_ns)
+        )
+
+    @property
+    def wash_trade_policy(self) -> object:
+        """Return active `WashTradePolicy` enforced by `EntryProtectionProtocol`."""
+        return self._protection._wash_trade_policy
+
+    def has_partial_fill_for_cid(self, cid: str) -> bool:
+        """Return True if tracked entry `cid` has positive filled quantity awaiting stop arming."""
+        return self._fsm.has_partial_fill_for_cid(cid)
+
+    def record_stop_price_hint(self, cid: str, stop_price: Decimal) -> None:
+        """Record authoritative plan stop price onto tracked entry record for protection ticks."""
+        if stop_price > Decimal(0) and (found := self._fsm.find_by_cid(cid)) is not None:
+            found[1].stop_price_hint = stop_price
+
+    def evaluate_entry_protection_now(self, now_ns: int = 0, environment: Environment | None = None) -> tuple[ProtectionAction, ...]:
+        """Evaluate entry protection immediately using `now_ns` (or host clock) and active env."""
+        eff_ns = self._now_ns(now_ns)
+        if eff_ns <= 0 or not self._active:
+            return ()
+        session_date = datetime.fromtimestamp(eff_ns / _NS_SEC, tz=_ET_ZONE).date()
+        return self.evaluate_entry_protection(eff_ns, session_date, environment=environment or self._protection_env)
+
+    def evaluate_entry_protection(
+        self,
+        now_ns: int,
+        issued_session: date,
+        environment: Environment = Environment.PAPER,
+    ) -> tuple[ProtectionAction, ...]:
+        """Enforce `T_naked <= 60s` remainder cancel + protective stop arming for active entries."""
+        self._protection_env = environment
+        actions: list[ProtectionAction] = []
+        wiring = self._effective_wiring()
         for k, rec in list(self._active.items()):
-            if rec.cid in (cid, rcid):
-                self._active.pop(k, None)
-                retired.append(k)
-        return tuple(retired)
+            if rec.filled_qty <= Decimal(0):
+                continue
+            inp = EntryProtectionEvalInput(rec=rec, first_fill_ns=rec.first_fill_ns or now_ns, now_ns=now_ns, issued_session=issued_session, environment=environment)
+            actions.extend(evaluate_record_protection(self._h, self._protection, inp, wiring))
+            if rec.flat_closed:
+                self._fsm.retire_record(k, wiring)
+            elif self._fsm.should_retire_armed(self._h, rec, wiring):
+                self._fsm.retire_record(k, wiring, EntryRetireOptions(save_tombstone=True))
+        return tuple(actions)
+
+    def on_entry_terminal(self, cid: str, *, preserve_partial_fill: bool = False, cached_filled_qty: Decimal = Decimal(0)) -> tuple[str, ...]:
+        """Mark terminal remainder or retire confirmed zero-fill entry (NEVER drops partial fills)."""
+        _ = preserve_partial_fill
+        return self._fsm.on_entry_terminal(self._h, cid, cached_filled_qty, self._effective_wiring())
+
+    def on_entry_cancel_rejected(self, event: EntryCancelRejectEvent) -> None:
+        """Reset cancel-pending deadlock on transient reject or finalize already-gone order."""
+        if self._fsm.on_entry_cancel_rejected(event):
+            self.evaluate_entry_protection_now(event.event_ts_ns)
+
+    def on_stop_accepted(self, cid: str, event_ts_ns: int = 0) -> None:
+        """Retire `ARMING_PENDING_ACK` entry once broker acknowledges protective stop."""
+        if self._fsm.on_stop_accepted(cid):
+            self.evaluate_entry_protection_now(event_ts_ns)
+
+    def rebind_armed_stop_cid(self, old_cid: str, new_cid: str, event_ts_ns: int = 0, inst_key: str = "") -> None:
+        """Rebind tracked `ARMING_PENDING_ACK` stop cid after legitimate deferred stop replacement."""
+        if self._fsm.rebind_armed_stop_cid(old_cid, new_cid, inst_key):
+            self.evaluate_entry_protection_now(event_ts_ns)
+
+    def on_stop_rejected(self, cid: str, event_ts_ns: int = 0) -> None:
+        """Transition rejected protective stop into `StopCoverageState.REJECTED` and escalate."""
+        if self._fsm.on_stop_rejected(cid, self._effective_wiring()):
+            self.evaluate_entry_protection_now(event_ts_ns)
 
     def on_position_closed(self, instrument_id: InstrumentId) -> None:
         """Clear tracked entry and primary armed signal on flat close."""
-        self._active.pop(str(instrument_id), None)
+        self._fsm.clear_instrument(instrument_id, self._protection_wiring)
+        self._exec_param_overrides.pop(str(instrument_id), None)
         if str(instrument_id) == str(self._h.entry_policy().instrument_id):
             self._armed = None
 
     def reset_all(self) -> None:
         """Clear armed entry state, active entries, and delay queue."""
-        self._armed = None
-        self._active.clear()
+        self._armed, self._flushing = None, False
+        self._fsm.clear_all()
         self._queue.clear()
-        self._flushing = False
+        self._exec_param_overrides.clear()
+        self._lot_id_by_cid.clear()
 
 
 __all__ = [

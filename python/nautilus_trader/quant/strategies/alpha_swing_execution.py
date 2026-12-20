@@ -25,6 +25,8 @@ from typing import Set
 from typing import Tuple
 from zoneinfo import ZoneInfo
 
+from quant_kernel.contracts import OrderClass
+from quant_kernel.contracts import permits
 from quant_kernel.contracts import quantile_to_float
 
 from nautilus_trader.model import Bar
@@ -192,6 +194,11 @@ class AlphaSwingExecutionStrategy(BaseArchetypeStrategy):
 
     def _can_attempt_opening_entry(self, sess_date: date, rth_slot: int, close_px: float, daily_atr: float) -> bool:
         cfg = self._archetype_config
+        mode_dec = self._entry_dispatcher._mode_decision
+        if mode_dec is not None and not permits(
+            mode_dec, self._symbol_from_instrument_id(cfg.instrument_id), OrderClass.NEW_ENTRY
+        ):
+            return False
         if (
             self._exit_only_mode
             or self._thesis_invalidated

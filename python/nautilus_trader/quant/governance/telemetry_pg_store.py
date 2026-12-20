@@ -14,6 +14,9 @@ from typing import Any
 from uuid import UUID
 
 import psycopg2
+from quant_kernel.contracts import is_go_broker_truth_writer as _l0_is_go_broker_truth_writer
+from quant_kernel.contracts import parse_environment
+from quant_kernel.contracts import require_runtime_environment
 
 from nautilus_trader.quant.contracts.execution_seams import PersistenceMode
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
@@ -93,7 +96,11 @@ _SELECT_PLAN_LATEST_SQL = (
     "ORDER BY (i.item_id IS NOT NULL) DESC, (p.status = 'LOCKED') DESC, p.trading_date DESC, p.locked_at DESC NULLS LAST LIMIT 1"
 )
 _INSERT_PLAN_EVENT_SQL = "INSERT INTO trading_plan_events (plan_id, item_id, event_type, actor, reason, payload) VALUES (%s, %s, %s, %s, %s, %s::jsonb)"
-_INSERT_ALERT_SQL = "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) VALUES (%s, %s, 'nautilus:telemetry_actor', %s, %s, %s::jsonb, %s, 'PENDING')"
+_INSERT_ALERT_SQL = (
+    "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
+    "VALUES (%s, %s, 'nautilus:telemetry_actor', %s, %s, %s::jsonb, %s, 'PENDING') "
+    "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED') DO NOTHING"
+)
 _UPSERT_ORDER_SQL = (
     "INSERT INTO orders (order_id, client_order_id, strategy_id, broker, environment, symbol, action, qty, order_type, "
     "limit_price, status, filled_qty, filled_avg_price, signal_ts_ns, gate_admitted_ts_ns, broker_ack_ts_ns, raw_response, updated_at) "
@@ -332,7 +339,7 @@ def _resolve_cash_without_snapshot(
     cur: Any, cfg: TelemetryStoreConfig, existing: Mapping[str, Any], totals: tuple[float, float, float, float, float]
 ) -> tuple[float, float, float]:
     init_cap, mv, cb, rpnl, net_cb = totals
-    env_u = str(cfg.environment or "PAPER").strip().upper()
+    env_u = parse_environment(cfg.environment).value
     if env_u in _BROKER_AUTHORITATIVE_ENVS and existing.get("cash_balance") is not None:
         return float(existing["cash_balance"]), mv, cb
     if cb > 0.0 or mv != 0.0 or rpnl != 0.0:
@@ -358,11 +365,22 @@ def _pick_snap_text(snap: Any, attr: str, fallback: str) -> str:
     return str(val) if val else fallback
 
 
+def _is_go_broker_truth_writer(cur: Any, cfg: TelemetryStoreConfig) -> bool:
+    """Return True when Go `BrokerTruthProjector` owns `trading_accounts` / `trading_positions`."""
+    env_u = parse_environment(cfg.environment).value
+    if env_u not in _BROKER_AUTHORITATIVE_ENVS or not pg_table_exists(cur, "system_flags"):
+        return False
+    return _l0_is_go_broker_truth_writer(cur)
+
+
 def _upsert_trading_account_in_tx(cur: Any, cfg: TelemetryStoreConfig, snap: AccountSnapshot | None = None) -> None:
     if not pg_table_exists(cur, "trading_accounts"):
         return
+    if _is_go_broker_truth_writer(cur, cfg):
+        cur.execute("SELECT pg_notify('broker_truth_refresh', 'nautilus_telemetry')")
+        return
     broker_norm = str(cfg.broker or "alpaca").strip().lower()
-    env_norm = str(cfg.environment or "PAPER").strip().upper()
+    env_norm = parse_environment(cfg.environment).value
     cur.execute(_SELECT_ACCOUNT_SQL, (broker_norm, env_norm))
     existing = cur.fetchone() or {}
     pos_agg = _query_position_aggregates(cur, cfg)
@@ -376,9 +394,7 @@ def _upsert_trading_account_in_tx(cur: Any, cfg: TelemetryStoreConfig, snap: Acc
 
 
 def _insert_alert_if_absent(cur: Any, alert: AlertOutboxRequest, payload_json: str) -> None:
-    cur.execute("SELECT 1 FROM alert_outbox WHERE dedup_key = %s LIMIT 1", (alert.dedup_key,))
-    if cur.fetchone() is None:
-        cur.execute(_INSERT_ALERT_SQL, (alert.event_type, alert.severity, alert.title, alert.body, payload_json, alert.dedup_key))
+    cur.execute(_INSERT_ALERT_SQL, (alert.event_type, alert.severity, alert.title, alert.body, payload_json, alert.dedup_key))
 
 
 def _serialize_order_raw(session_trading_date: date | None, raw_response: Mapping[str, Any]) -> str:
@@ -416,7 +432,7 @@ class TelemetryPgStore:
         self._config = replace(
             config,
             broker=str(config.broker or "alpaca").strip().lower(),
-            environment=str(config.environment or "PAPER").strip().upper(),
+            environment=require_runtime_environment(config.environment or None).value,
         )
         self._worker = worker
         self._plan_item_cache: _BoundedFifoDict = _BoundedFifoDict(2048)
@@ -515,11 +531,14 @@ class TelemetryPgStore:
         pre = (request.plan_id, request.item_id) if request.plan_id else None
 
         def _task(cur: Any) -> None:
-            cur.execute(_UPSERT_POSITION_SQL, (
-                self._config.broker, self._config.environment, row.symbol, row.strategy_id, row.side,
-                float(row.qty), float(row.avg_entry_price), cost_basis, float(row.avg_entry_price), cost_basis,
-                float(row.realized_pnl), row.last_bar_ts,
-            ))
+            if _is_go_broker_truth_writer(cur, self._config):
+                cur.execute("SELECT pg_notify('broker_truth_refresh', 'nautilus_position')")
+            else:
+                cur.execute(_UPSERT_POSITION_SQL, (
+                    self._config.broker, self._config.environment, row.symbol, row.strategy_id, row.side,
+                    float(row.qty), float(row.avg_entry_price), cost_basis, float(row.avg_entry_price), cost_basis,
+                    float(row.realized_pnl), row.last_bar_ts,
+                ))
             self._insert_plan_event_in_tx(cur, plan_req, pre)
             _upsert_trading_account_in_tx(cur, self._config)
 

@@ -22,7 +22,9 @@ logger = logging.getLogger(__name__)
 
 TERMINAL_ORDER_STATUSES: frozenset[str] = frozenset({"FILLED", "CANCELED", "REJECTED", "EXPIRED", "DENIED"})
 EXPLICIT_EXIT_INTENTS: frozenset[str] = frozenset({"EXIT", "FLATTEN", "CLOSE"})
-_PROTECTIVE_STOP_TOKENS: tuple[str, ...] = ("STOP", "STOP_MARKET", "STOP_LIMIT", "TRAILING_STOP")
+_PROTECTIVE_STOP_TOKENS: tuple[str, ...] = ("STOP", "STOP_MARKET", "STOP_LIMIT")
+_TRIGGERED_STOP_LIMIT_STATUSES: frozenset[str] = frozenset({"TRIGGERED", "STOPPED", "PARTIALLY_FILLED"})
+_NON_WORKING_STOP_STATUSES: frozenset[str] = frozenset({"HELD", "PENDING_CANCEL"}) | TERMINAL_ORDER_STATUSES
 _STOP_TAG_TOKENS: frozenset[str] = frozenset({"PROTECTIVE_STOP", "STOP_LOSS", "EXIT"})
 _RECONCILIATION_TAG: str = "RECONCILIATION"
 
@@ -75,8 +77,10 @@ def normalize_order_type_str(raw_type: Any) -> str:
 
 
 def is_protective_stop_order_type(order_type_str: str) -> bool:
-    """Return True when `order_type_str` denotes a stop or trailing-stop order type."""
+    """Return True when `order_type_str` denotes a hard stop order type (never trailing_stop)."""
     normalized = str(order_type_str or "").upper()
+    if not normalized or "TRAILING" in normalized:
+        return False
     return any(token in normalized for token in _PROTECTIVE_STOP_TOKENS)
 
 
@@ -314,8 +318,13 @@ class OrderMetadataSnapshot:
 
     @property
     def is_protective_stop(self) -> bool:
-        """Return True when this order represents protective stop coverage rather than an entry."""
+        """Return True when this order represents working hard-stop coverage rather than an entry."""
         if not is_protective_stop_order_type(self.order_type):
+            return False
+        status_u = str(self.status or "").upper()
+        if status_u in _NON_WORKING_STOP_STATUSES:
+            return False
+        if "STOP_LIMIT" in str(self.order_type or "").upper() and status_u not in _TRIGGERED_STOP_LIMIT_STATUSES:
             return False
         return not (self.intent == "ENTRY" and not self.reduce_only_intent)
 
@@ -328,7 +337,7 @@ class OrderMetadataSnapshot:
     def effective_stop_price(self) -> Decimal:
         """Return stop price following canonical trigger -> limit -> stop_loss fallback order."""
         for candidate in (self.trigger_price, self.limit_price, self.stop_loss_price):
-            if candidate is not None:
+            if candidate is not None and candidate > Decimal(0):
                 return candidate
         return Decimal(0)
 

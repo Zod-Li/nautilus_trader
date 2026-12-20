@@ -212,7 +212,8 @@ class DailyPlanRolloverListener:
                 if isinstance(db_payload, Mapping):
                     ingest_carry_over_decisions(db_payload, decisions_by_symbol, raw_vetoes)
             except Exception as exc:
-                logger.debug("Skipped DB rollover veto payload merge for %s: %s", target_date.isoformat(), exc)
+                logger.error("Failed authoritative DB rollover veto payload load for %s: %s", target_date.isoformat(), exc)
+                raise
         return filter_effective_rollover_vetoes(sorted(raw_vetoes), carry_over_decisions=decisions_by_symbol)
 
     def _refresh_processed_metadata(self, target_date: date, items: list[PlanItemContract]) -> None:

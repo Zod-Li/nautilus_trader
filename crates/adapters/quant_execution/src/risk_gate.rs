@@ -180,10 +180,10 @@ impl PreTradeRiskGate for RustPlanGateEngine {
     }
 
     fn on_order_denied(&self, client_order_id: &ClientOrderId) {
-        self.on_order_denied_rollback(&client_order_id.to_string());
+        self.on_order_denied_rollback(client_order_id.as_ref());
     }
 
     fn on_order_updated(&self, client_order_id: &ClientOrderId, new_qty: Decimal) {
-        self.reconcile_order_updated(&client_order_id.to_string(), "", new_qty);
+        self.reconcile_order_updated(client_order_id.as_ref(), "", new_qty);
     }
 }

@@ -2,36 +2,46 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import uuid
 from collections.abc import Callable
 from collections.abc import Mapping
-from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from decimal import ROUND_DOWN
 from decimal import Decimal
 from uuid import UUID
 
-import psycopg2
-from market_data_service.contracts import get_gics_sector_map
+from market_data_service.contracts.security_master import get_gics_sector_map
 from quant_kernel.contracts import ConfigCenterPort
-from quant_kernel.contracts import LotRoundingMode
+from quant_kernel.contracts import RampTier
 from quant_kernel.contracts import SizingDecision
-from quant_kernel.contracts import SizingRequest
+from quant_kernel.contracts import StrategyArchetypeId as L0StrategyArchetypeId
 from quant_kernel.contracts import SystemConfig
 from quant_kernel.contracts import load_envelope
 from quant_kernel.contracts import resolve_database_dsn
-from quant_kernel.contracts import size_position
 
+from nautilus_trader.quant.backtest.requests import StressFalsificationReport
 from nautilus_trader.quant.contracts.models import ArchetypeStrategyConfig
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.repository import PlanContractRepository
+from nautilus_trader.quant.mcp._plan_compiler_helpers import attach_co_match_trace
+from nautilus_trader.quant.mcp._plan_compiler_helpers import audit_sizing_trace
+from nautilus_trader.quant.mcp._plan_compiler_helpers import collect_subscription_symbols
+from nautilus_trader.quant.mcp._plan_compiler_helpers import compute_trace_atr
+from nautilus_trader.quant.mcp._plan_compiler_helpers import sync_plan_sip_feeder_or_abort
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import AllocationBuildInput
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import RiskResolutionInput
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import allocate_and_verify_sizing
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import build_allocation_request
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import build_five_risk_scalars
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import compute_and_emit_price_bias_rate
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import resolve_real_risk_parts
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import verify_target_book_if_present
 from nautilus_trader.quant.mcp._security_and_capital import CapitalSnapshotValidator
 from nautilus_trader.quant.mcp.bars_summary_service import DataInfraBarsSummaryService
 from nautilus_trader.quant.mcp.mcp_models import REQUIRED_ATTESTATION_KEYS
@@ -45,14 +55,12 @@ from nautilus_trader.quant.mcp.mcp_models import PortfolioExposureSnapshot
 from nautilus_trader.quant.mcp.mcp_models import SizingDecisionRecord
 from nautilus_trader.quant.mcp.mcp_models import ValidatedCandidateInput
 from nautilus_trader.quant.mcp.mcp_models import compute_strategy_fingerprint
-from nautilus_trader.quant.mcp.portfolio_loader import MarketDataSectorResolver
 from nautilus_trader.quant.mcp.portfolio_loader import PortfolioExposureLoader
 from nautilus_trader.quant.mcp.risk_envelope_builder import EnvelopeBuildRequest
 from nautilus_trader.quant.mcp.risk_envelope_builder import RiskEnvelopeBuilder
 from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
 from nautilus_trader.quant.nodes._config_center_wiring import mcp_active_config_scope
 from nautilus_trader.quant.nodes._config_center_wiring import resolve_mcp_compile_config
-from nautilus_trader.quant.nodes.backtest_runner import StressFalsificationReport
 from nautilus_trader.quant.nodes.live_node import SipFeederSubscriptionClient
 
 
@@ -88,11 +96,13 @@ class _CompileLedgerState:
     co_dec_map: dict[str, Mapping[str, object]]
     committed_by_symbol: dict[str, float] = field(default_factory=dict)
     committed_by_sector: dict[str, float] = field(default_factory=dict)
-    committed_by_venue: dict[str, float] = field(default_factory=lambda: {"alpaca": 0.0})
+    committed_by_venue: dict[str, float] = field(default_factory=lambda: {"ALPACA": 0.0})
     new_risk_used_today: float = 0.0
     locked_items: list[PlanItemContract] = field(default_factory=list)
     sizing_decisions: dict[str, SizingDecisionRecord] = field(default_factory=dict)
     scaled_to_zero_items: int = 0
+    whole_share_rejected_items: int = 0
+    total_attempted_items: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +115,8 @@ class _ValidatedItemContext:
     expected_token: str
     falsification_report: StressFalsificationReport
     eff_m_regime: float
-    eff_scale: float
+    circuit_multiplier: float
+    alpha_diversification_scale: float
     entry_ref: float
 
 
@@ -138,10 +149,6 @@ class _SizedQuantities:
     co_unclamped_notional: float | None
     effective_tp_px: Decimal | None
     tp_cleared: bool
-
-
-def _audit_sizing_trace(decision: SizingDecision) -> dict[str, object]:
-    return dict(decision.trace.to_audit_dict()) if decision.trace is not None else {}
 
 
 def _check_unit_scale(raw_val: float | None, name: str) -> float:
@@ -209,15 +216,6 @@ def _compute_hard_notional_ceiling(active_sys_cfg: SystemConfig, equity_usd: flo
     return min_order_notional, ceiling
 
 
-def _compute_trace_atr(ctx: _ValidatedItemContext, co_ctx: _CarryOverContext) -> float | None:
-    if ctx.req_env.daily_atr_14 is not None:
-        return float(ctx.req_env.daily_atr_14)
-    stop_f = float(co_ctx.effective_stop_px)
-    if ctx.entry_ref <= 0.0 or stop_f <= 0.0 or abs(ctx.entry_ref - stop_f) <= 0.0:
-        return None
-    return abs(ctx.entry_ref - stop_f) / max(1.0, float(ctx.strat_cfg.atr_stop_multiplier))
-
-
 class TradingPlanCompiler:
     """Fail-closed trading plan compiler, deterministic capital sizer, and PG atomic lock."""
 
@@ -242,7 +240,12 @@ class TradingPlanCompiler:
         active_sys_cfg = resolve_mcp_compile_config(self._config_port, self._config_port_ownership, raw_items_for_cfg, co_dec_map, self._deps.fallback_system_config)
         items_to_compile, all_vetoed = self._validate_attestation_and_quota(request.validated_items, att, active_sys_cfg)
         exposure = self._deps.exposure_loader.load_exposure(PortfolioExposureQuery(trading_date=request.plan_date, market=request.market))
-        ledger = _CompileLedgerState(exposure=exposure, active_sys_cfg=active_sys_cfg, plan_uuid=request.plan_id or uuid.uuid4(), co_dec_map=co_dec_map)
+        ledger = _CompileLedgerState(exposure=exposure, active_sys_cfg=active_sys_cfg, plan_uuid=request.plan_id or uuid.uuid4(), co_dec_map=co_dec_map, total_attempted_items=len(items_to_compile))
+        pre_lock_state = ledger.exposure.to_portfolio_state(
+            committed_by_symbol={}, committed_by_sector={}, committed_by_venue={}, new_risk_used_today_usd=0.0,
+        )
+        verify_target_book_if_present(request.target_book_plan, request.portfolio_construct_request, pre_lock_state, ledger.active_sys_cfg, str(ledger.plan_uuid))
+        self._precommit_target_book_buys(request, items_to_compile, ledger)
         for item in items_to_compile:
             self._compile_single_item(item, request, ledger)
         all_scaled_to_zero = bool(items_to_compile) and ledger.scaled_to_zero_items == len(items_to_compile)
@@ -281,8 +284,9 @@ class TradingPlanCompiler:
         all_vetoed = att.all_candidates_vetoed
         if not validated_items and not (all_vetoed or l0_zero):
             raise McpPlanLockRejectedError("validated_items cannot be empty")
+        items: tuple[ValidatedCandidateInput, ...] = ()
         if l0_zero:
-            items, all_vetoed = (), True
+            all_vetoed = True
         else:
             items = validated_items[: int(att.k_max)] if (att.k_max is not None and int(att.k_max) > 0) else validated_items
         TradingPlanCompiler._require_attestation_keys(att)
@@ -297,12 +301,45 @@ class TradingPlanCompiler:
         self._validator.validate_and_extract(portfolio_state)
         co_ctx = _parse_carry_over_context(ctx.sym, ctx.req_env, ledger.co_dec_map.get(ctx.sym))
         stop_px = self._deps.envelope_builder.normalize_stop_for_sizing(entry_price=ctx.entry_ref, stop_loss_price=float(ctx.req_env.initial_stop_price), side=ctx.req_env.side)
-        sizing_req = SizingRequest(symbol=ctx.sym, broker="alpaca", sector=ctx.sector, archetype=ctx.strat_cfg.archetype_id.value, entry_price=ctx.entry_ref, stop_price=stop_px, conviction=ctx.conviction, rounding_mode=LotRoundingMode.WHOLE_SHARE)
-        decision = size_position(sizing_req, portfolio_state, ledger.active_sys_cfg, sector_resolver=MarketDataSectorResolver(dsn=self._dsn))
-        zero_inc_co = self._check_sizing_approval(ctx.sym, decision, co_ctx)
-        if ctx.eff_scale == 0.0:
+        att = request.committee_attestation
+        ramp_tier, gap_stats, stress_verdict, exp_caps = resolve_real_risk_parts(
+            RiskResolutionInput(
+                symbol=ctx.sym,
+                risk_inputs=item.risk_inputs,
+                attestation_ramp_tier=att.ramp_tier,
+                attestation_budget=att.paid_experiment_budget,
+                reference_risk_usd=float(ctx.req_env.max_risk_budget_usd),
+                falsification_passed=ctx.falsification_report.passed,
+                falsification_failure_reasons=ctx.falsification_report.failure_reasons,
+            )
+        )
+        scalars = build_five_risk_scalars(
+            m_regime=ctx.eff_m_regime,
+            circuit_multiplier=ctx.circuit_multiplier,
+            alpha_diversification_scale=ctx.alpha_diversification_scale,
+            conviction=ctx.conviction,
+            ramp_tier=ramp_tier,
+        )
+        alloc_req = build_allocation_request(
+            AllocationBuildInput(
+                symbol=ctx.sym, sector=ctx.sector, archetype=L0StrategyArchetypeId(ctx.strat_cfg.archetype_id.value),
+                entry_price=ctx.entry_ref, stop_price=stop_px, scalars=scalars,
+                gap=gap_stats, stress=stress_verdict, experiment_caps=exp_caps,
+            )
+        )
+        decision = allocate_and_verify_sizing(alloc_req, portfolio_state, ledger.active_sys_cfg, str(ledger.plan_uuid))
+        if not decision.approved and str(decision.reject_reason or "").strip().upper() == "BELOW_MIN_LOT" and co_ctx.co_filled_qty <= Decimal(0):
+            ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), Decimal("0.00"), Decimal("0.00"), "REJECTED_WHOLE_SHARE_BUDGET", audit_sizing_trace(decision))
+            ledger.scaled_to_zero_items += 1
+            ledger.whole_share_rejected_items += 1
+            return
+        eff_div = 1.0 if ramp_tier is RampTier.MICRO else ctx.alpha_diversification_scale
+        zero_scaled = ramp_tier is RampTier.SHADOW or (ctx.eff_m_regime * ctx.circuit_multiplier * eff_div) <= 1e-12
+        if zero_scaled and co_ctx.co_filled_qty <= Decimal(0):
+            ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), Decimal("0.00"), Decimal("0.00"), "SCALED_TO_ZERO", audit_sizing_trace(decision))
             ledger.scaled_to_zero_items += 1
             return
+        zero_inc_co = self._check_sizing_approval(ctx.sym, decision, co_ctx)
         bundle = _ItemSizingBundle(item, request, ctx, co_ctx, decision, zero_inc_co)
         sized = self._compute_sized_quantities(bundle, ledger)
         if sized is not None:
@@ -310,7 +347,7 @@ class TradingPlanCompiler:
 
     def _validate_and_prepare_item(self, item: ValidatedCandidateInput, request: CompileAndLockPlanRequest, ledger: _CompileLedgerState) -> _ValidatedItemContext:
         sym = item.symbol.strip().upper()
-        sector = item.sector or get_gics_sector_map([sym], dsn=self._dsn).get(sym, "UNCLASSIFIED")
+        sector = str(item.sector or get_gics_sector_map([sym], dsn=self._dsn).get(sym, "UNCLASSIFIED") or "UNCLASSIFIED")
         if not sector or sector in ("UNCLASSIFIED", "UNKNOWN"):
             raise McpPlanLockRejectedError(f"Cannot lock plan for {sym} with unverified or missing GICS sector: {sector!r}")
         strat_cfg = self._deps.envelope_builder.build_strategy_config(sym, item.archetype_id, item.params)
@@ -327,10 +364,11 @@ class TradingPlanCompiler:
         if not fals_report.passed:
             raise McpPlanLockRejectedError(f"Candidate {sym} ({item.archetype_id}) FAILED run_stress_falsification: {list(fals_report.failure_reasons)}")
         eff_m = _check_unit_scale(item.m_regime if item.m_regime is not None else request.committee_attestation.m_regime, "m_regime")
-        eff_scale = eff_m * _check_unit_scale(item.circuit_multiplier, "circuit_multiplier") * _check_unit_scale(item.alpha_diversification_scale, "alpha_diversification_scale")
+        circ_mult = _check_unit_scale(item.circuit_multiplier, "circuit_multiplier")
+        alpha_div = _check_unit_scale(item.alpha_diversification_scale, "alpha_diversification_scale")
         self._verify_envelope_and_token(item, strat_cfg, req_env, fals_env, (fp, exp_token))
         entry_ref = self._deps.envelope_builder.resolve_entry_reference_price(sym, req_env, item.risk_envelope)
-        return _ValidatedItemContext(sym, sector, strat_cfg, conviction, req_env, exp_token, fals_report, eff_m, eff_scale, entry_ref)
+        return _ValidatedItemContext(sym, sector, strat_cfg, conviction, req_env, exp_token, fals_report, eff_m, circ_mult, alpha_div, entry_ref)
 
     @staticmethod
     def _verify_envelope_and_token(
@@ -361,51 +399,51 @@ class TradingPlanCompiler:
     def _compute_sized_quantities(self, bundle: _ItemSizingBundle, ledger: _CompileLedgerState) -> _SizedQuantities | None:
         ctx, co_ctx = bundle.ctx, bundle.co_ctx
         prior_exp = float(ledger.exposure.symbol_exposure_usd.get(ctx.sym, 0.0) or 0.0)
-        scaled_dec_notional = float(bundle.decision.notional_usd) * ctx.eff_scale
+        dec_notional = float(bundle.decision.notional_usd)
         if bundle.zero_inc_co:
             target_qty, approved_cap = co_ctx.co_filled_qty, co_ctx.co_filled_qty
             raw_notional = min(float(ctx.req_env.target_notional_usd), float(target_qty) * ctx.entry_ref)
         else:
-            qty_pair = self._scale_new_order_qtys(bundle, prior_exp, scaled_dec_notional, ledger)
+            qty_pair = self._scale_new_order_qtys(bundle, prior_exp, dec_notional, ledger)
             if qty_pair is None:
                 return None
             target_qty, approved_cap, scaled_env_notional = qty_pair
             env_cap = scaled_env_notional if co_ctx.co_filled_qty <= Decimal(0) else float(ctx.req_env.target_notional_usd)
-            dec_cap = scaled_dec_notional + (prior_exp if co_ctx.co_filled_qty > Decimal(0) else 0.0)
+            dec_cap = dec_notional + (prior_exp if co_ctx.co_filled_qty > Decimal(0) else 0.0)
             raw_notional = min(env_cap, dec_cap, float(target_qty) * ctx.entry_ref)
         return self._apply_ceilings_and_dust_gate(bundle, target_qty, approved_cap, raw_notional, ledger)
 
     @staticmethod
-    def _scaled_env_bounds(req_env: PlanRiskEnvelope, eff_scale: float, should_scale: bool) -> tuple[int, int, float]:
-        if should_scale:
-            return (
-                int(math.floor(float(req_env.target_qty) * eff_scale + 1e-9)),
-                int(math.floor(float(req_env.approved_qty_cap) * eff_scale + 1e-9)),
-                float(req_env.target_notional_usd) * eff_scale,
-            )
-        return int(req_env.target_qty), int(req_env.approved_qty_cap), float(req_env.target_notional_usd)
-
-    @staticmethod
-    def _scale_new_order_qtys(bundle: _ItemSizingBundle, prior_exp: float, scaled_dec_notional: float, ledger: _CompileLedgerState) -> tuple[Decimal, Decimal, float] | None:
+    def _scale_new_order_qtys(bundle: _ItemSizingBundle, prior_exp: float, dec_notional: float, ledger: _CompileLedgerState) -> tuple[Decimal, Decimal, float] | None:
         ctx, co_ctx = bundle.ctx, bundle.co_ctx
-        should_scale = ctx.eff_scale < 1.0 and not bundle.item.scaled_by_m_regime
-        raw_dec_qty = int(math.floor(float(bundle.decision.qty) * ctx.eff_scale + 1e-9))
-        raw_env_tgt, raw_env_cap, scaled_env_notional = TradingPlanCompiler._scaled_env_bounds(ctx.req_env, ctx.eff_scale, should_scale)
-        eff_budget = min(scaled_dec_notional, scaled_env_notional)
-        if TradingPlanCompiler._is_whole_share_budget_rejected(co_ctx, ctx.eff_scale, min(raw_dec_qty, raw_env_tgt, raw_env_cap), eff_budget, ctx.entry_ref):
-            ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), Decimal(f"{eff_budget:.2f}"), Decimal("0.00"), "REJECTED_WHOLE_SHARE_BUDGET", _audit_sizing_trace(bundle.decision))
+        raw_dec_qty = int(math.floor(float(bundle.decision.qty) + 1e-9))
+        raw_env_tgt = int(ctx.req_env.target_qty)
+        raw_env_cap = int(ctx.req_env.approved_qty_cap)
+        env_notional = float(ctx.req_env.target_notional_usd)
+        eff_budget = min(dec_notional, env_notional)
+        if co_ctx.co_filled_qty <= Decimal(0) and min(raw_dec_qty, raw_env_tgt, raw_env_cap) < 1:
+            ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), Decimal(f"{eff_budget:.2f}"), Decimal("0.00"), "REJECTED_WHOLE_SHARE_BUDGET", audit_sizing_trace(bundle.decision))
             ledger.scaled_to_zero_items += 1
+            ledger.whole_share_rejected_items += 1
             return None
-        scaled_dec = Decimal(str(max(1, raw_dec_qty)))
-        total_dec = (scaled_dec + co_ctx.co_filled_qty) if (co_ctx.co_filled_qty > Decimal(0) and prior_exp > 0.0) else scaled_dec
-        s_tgt = Decimal(str(max(1, raw_env_tgt))) if should_scale else ctx.req_env.target_qty
-        s_cap = Decimal(str(max(1, raw_env_cap))) if should_scale else ctx.req_env.approved_qty_cap
+        dec_qty = Decimal(str(raw_dec_qty))
+        total_dec = (dec_qty + co_ctx.co_filled_qty) if (co_ctx.co_filled_qty > Decimal(0) and prior_exp > 0.0) else dec_qty
+        s_tgt, s_cap = ctx.req_env.target_qty, ctx.req_env.approved_qty_cap
         approved_cap = max(min(s_cap, s_tgt, total_dec), co_ctx.co_filled_qty) if co_ctx.co_filled_qty > Decimal(0) else min(s_cap, s_tgt, total_dec)
-        return max(co_ctx.co_filled_qty, min(s_tgt, approved_cap)), approved_cap, scaled_env_notional
+        return max(co_ctx.co_filled_qty, min(s_tgt, approved_cap)), approved_cap, env_notional
 
     @staticmethod
-    def _is_whole_share_budget_rejected(co_ctx: _CarryOverContext, eff_scale: float, min_qty: int, eff_budget: float, entry_ref: float) -> bool:
-        return co_ctx.co_filled_qty <= Decimal(0) and eff_scale < 1.0 and min_qty < 1 and eff_budget < entry_ref - 1e-6
+    def _resolve_approved_risk_budget(bundle: _ItemSizingBundle, approved_notional: Decimal) -> Decimal:
+        ctx = bundle.ctx
+        raw_budget, raw_risk = float(bundle.decision.risk_budget_usd), float(bundle.decision.risk_usd)
+        if not math.isfinite(raw_budget) or raw_budget <= 0.0:
+            raise McpPlanLockRejectedError(f"Non-positive risk_budget_usd for {ctx.sym}: {raw_budget}")
+        if not math.isfinite(raw_risk) or raw_risk > raw_budget + 1e-6:
+            raise McpPlanLockRejectedError(f"Allocated risk_usd ({raw_risk:.4f}) exceeds risk_budget_usd ({raw_budget:.4f}) for {ctx.sym}")
+        risk_usd = Decimal(str(raw_budget)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if risk_usd <= Decimal("0.00"):
+            raise McpPlanLockRejectedError(f"Quantized risk_budget_usd for {ctx.sym} is non-positive: {raw_budget}")
+        return min(ctx.req_env.max_risk_budget_usd, approved_notional, risk_usd)
 
     @staticmethod
     def _apply_ceilings_and_dust_gate(
@@ -428,10 +466,9 @@ class TradingPlanCompiler:
                 approved_cap, target_qty = co_ctx.co_filled_qty, co_ctx.co_filled_qty
         approved_notional = Decimal(f"{raw_notional:.2f}")
         if approved_notional < min_notional and not bundle.zero_inc_co:
-            ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), approved_notional, Decimal("0.00"), "REJECTED_DUST_NOTIONAL", _audit_sizing_trace(bundle.decision))
+            ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), approved_notional, Decimal("0.00"), "REJECTED_DUST_NOTIONAL", audit_sizing_trace(bundle.decision))
             return None
-        risk_usd = Decimal(f"{max(bundle.decision.risk_budget_usd * ctx.eff_scale, bundle.decision.risk_usd * ctx.eff_scale, 1.0):.2f}")
-        approved_risk = min(ctx.req_env.max_risk_budget_usd, approved_notional, risk_usd)
+        approved_risk = TradingPlanCompiler._resolve_approved_risk_budget(bundle, approved_notional)
         return _SizedQuantities(target_qty, approved_cap, approved_notional, approved_risk, bundle.zero_inc_co, co_clamped, co_unclamped, eff_tp, tp_cleared)
 
     def _record_locked_item(self, bundle: _ItemSizingBundle, sized: _SizedQuantities, ledger: _CompileLedgerState) -> None:
@@ -447,17 +484,71 @@ class TradingPlanCompiler:
         ledger.locked_items.append(contract)
         bc = bundle.decision.binding_constraint.value if bundle.decision.binding_constraint is not None else None
         ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(sized.target_qty, sized.approved_qty_cap, sized.approved_notional, sized.approved_risk_budget, bc, trace)
+        from quant_kernel.contracts import norm_group
+
         prior_exp = float(ledger.exposure.symbol_exposure_usd.get(ctx.sym, 0.0) or 0.0)
         inc_usd = max(0.0, float(sized.approved_notional) - prior_exp) if co_ctx.co_filled_qty > Decimal(0) else float(sized.approved_notional)
         ledger.committed_by_symbol[ctx.sym] = ledger.committed_by_symbol.get(ctx.sym, 0.0) + inc_usd
-        ledger.committed_by_sector[ctx.sector] = ledger.committed_by_sector.get(ctx.sector, 0.0) + inc_usd
-        ledger.committed_by_venue["alpaca"] = ledger.committed_by_venue.get("alpaca", 0.0) + inc_usd
+        sec_key = norm_group(ctx.sector)
+        ledger.committed_by_sector[sec_key] = ledger.committed_by_sector.get(sec_key, 0.0) + inc_usd
+        ledger.committed_by_venue["ALPACA"] = ledger.committed_by_venue.get("ALPACA", 0.0) + inc_usd
         ledger.new_risk_used_today += float(sized.approved_risk_budget)
+
+    @staticmethod
+    def _commit_single_target_buy(buy: object, sig: object, ledger: _CompileLedgerState) -> None:
+        from quant_kernel.contracts import buy_per_share_risk_usd
+        from quant_kernel.contracts import norm_group
+
+        sym = buy.symbol.strip().upper()  # type: ignore[attr-defined]
+        notional = float(buy.target_whole_shares) * max(float(buy.worst_limit_price), float(sig.ref_close_price))  # type: ignore[attr-defined]
+        sec = norm_group(sig.gics_sector)  # type: ignore[attr-defined]
+        r_eff = max(
+            0.0,
+            buy_per_share_risk_usd(
+                sig.ref_close_price,  # type: ignore[attr-defined]
+                buy.worst_limit_price,  # type: ignore[attr-defined]
+                buy.disaster_stop_price,  # type: ignore[attr-defined]
+                sig.gap_overshoot_q90_per_share,  # type: ignore[attr-defined]
+            ),
+        )
+        ledger.committed_by_symbol[sym] = ledger.committed_by_symbol.get(sym, 0.0) + notional
+        ledger.committed_by_sector[sec] = ledger.committed_by_sector.get(sec, 0.0) + notional
+        ledger.committed_by_venue["ALPACA"] = ledger.committed_by_venue.get("ALPACA", 0.0) + notional
+        ledger.new_risk_used_today += float(buy.target_whole_shares) * r_eff  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _require_target_book_pair(request: CompileAndLockPlanRequest) -> tuple[object, object] | None:
+        plan, req = request.target_book_plan, request.portfolio_construct_request
+        if (plan is None) != (req is None):
+            raise McpPlanLockRejectedError("target_book_plan and portfolio_construct_request must both be present")
+        if plan is None or req is None or not plan.phase_b_buys:
+            return None
+        return plan, req
+
+    @staticmethod
+    def _precommit_target_book_buys(
+        request: CompileAndLockPlanRequest,
+        items_to_compile: list[object] | tuple[object, ...],
+        ledger: _CompileLedgerState,
+    ) -> None:
+        pair = TradingPlanCompiler._require_target_book_pair(request)
+        if pair is None:
+            return
+        plan, req = pair
+        item_syms = {str(it.symbol or "").strip().upper() for it in items_to_compile}
+        sig_by_sym = {s.symbol.strip().upper(): s for s in req.universe_signals}  # type: ignore[attr-defined]
+        for buy in plan.phase_b_buys:  # type: ignore[attr-defined]
+            sym = buy.symbol.strip().upper()
+            if sym in item_syms:
+                raise McpPlanLockRejectedError(f"Duplicate symbol {sym} present in both target_book_plan and validated_items")
+            sig = sig_by_sym.get(sym)
+            if sig is not None:
+                TradingPlanCompiler._commit_single_target_buy(buy, sig, ledger)
 
     @staticmethod
     def _build_enriched_trace(bundle: _ItemSizingBundle, sized: _SizedQuantities, macro_reg: str) -> dict[str, object]:
         item, ctx, co_ctx = bundle.item, bundle.ctx, bundle.co_ctx
-        trace: dict[str, object] = _audit_sizing_trace(bundle.decision)
+        trace: dict[str, object] = audit_sizing_trace(bundle.decision)
         trace.update({
             "sector": ctx.sector, "conviction": round(ctx.conviction, 4), "m_regime": round(ctx.eff_m_regime, 4), "macro_regime": macro_reg,
             "entry_reference_price": round(ctx.entry_ref, 4), "falsification_token": ctx.expected_token,
@@ -469,7 +560,7 @@ class TradingPlanCompiler:
         if sized.tp_cleared:
             trace["take_profit_cleared_on_stop_tighten"] = True
         TradingPlanCompiler._attach_carry_over_trace(trace, co_ctx, bundle.decision, sized)
-        if (atr := _compute_trace_atr(ctx, co_ctx)) is not None and atr > 0.0 and math.isfinite(atr):
+        if (atr := compute_trace_atr(ctx, co_ctx.effective_stop_px, float(ctx.strat_cfg.atr_stop_multiplier))) is not None:
             trace["atr"] = round(atr, 6)
         return trace
 
@@ -481,16 +572,7 @@ class TradingPlanCompiler:
                 trace["carry_over_headroom_reject_reason"] = str(decision.reject_reason)
         if sized.co_notional_clamped and sized.co_unclamped_notional is not None:
             trace.update({"carry_over_notional_clamped": True, "carry_over_unclamped_notional_usd": round(sized.co_unclamped_notional, 2), "pyramid_enabled": False})
-        TradingPlanCompiler._attach_co_match_trace(trace, co_ctx)
-
-    @staticmethod
-    def _attach_co_match_trace(trace: dict[str, object], co_ctx: _CarryOverContext) -> None:
-        if co_ctx.matched_co is None:
-            return
-        trace["carry_over_status"] = str(co_ctx.matched_co.get("lifecycle_state") or (co_ctx.co_dec_status or "RENEWED_ACTIVE"))
-        for dst, src in (("carry_over_position_qty", "qty"), ("carry_over_avg_entry_price", "avg_entry_price")):
-            if co_ctx.matched_co.get(src) is not None:
-                trace[dst] = str(co_ctx.matched_co.get(src))
+        attach_co_match_trace(trace, co_ctx.matched_co, co_ctx.co_dec_status)
 
     def make_plan_item_contract(
         self,
@@ -511,17 +593,16 @@ class TradingPlanCompiler:
         )
 
     @staticmethod
-    def _collect_subscription_symbols(ledger: _CompileLedgerState, co_list: Sequence[Mapping[str, object]]) -> list[str]:
-        syms = [item.symbol for item in ledger.locked_items]
-        syms.extend(str(d.get("symbol", "")).strip().upper() for d in co_list if str(d.get("symbol", "")).strip())
-        syms.extend(sym for sym, mv in ledger.exposure.symbol_exposure_usd.items() if float(mv or 0.0) > 0.0)
-        return syms
+    def _resolve_zero_item_reason(att: CommitteeAttestationInput, all_vetoed: bool, all_scaled_to_zero: bool) -> str | None:
+        fallback = "ALL_CANDIDATES_VETOED" if (all_vetoed or all_scaled_to_zero) else ""
+        return str(att.zero_item_reason_code or fallback).strip() or None
 
     def _sync_and_persist_plan(self, request: CompileAndLockPlanRequest, ledger: _CompileLedgerState, all_vetoed: bool, all_scaled_to_zero: bool) -> CompiledTradingPlanResult:
         att = request.committee_attestation
         co_list = [dict(d) for d in att.carry_over_decisions]
-        zero_code = str(att.zero_item_reason_code or ("ALL_CANDIDATES_VETOED" if (all_vetoed or all_scaled_to_zero) else "")).strip() or None
-        sip_subs = self._sync_plan_sip_feeder_or_abort(ledger.plan_uuid, self._collect_subscription_symbols(ledger, co_list))
+        zero_code = self._resolve_zero_item_reason(att, all_vetoed, all_scaled_to_zero)
+        sub_syms = collect_subscription_symbols([item.symbol for item in ledger.locked_items], ledger.exposure, co_list)
+        sip_subs = sync_plan_sip_feeder_or_abort(self._deps.sip_feeder_client, self._dsn, ledger.plan_uuid, sub_syms)
         equity_dec, mkt, plan_uuid = Decimal(f"{ledger.exposure.equity_usd:.2f}"), str(request.market or "US_EQUITY").strip().upper(), ledger.plan_uuid
         if self._dsn is not None:
             plan_uuid = PlanContractRepository(dsn=self._dsn).create_and_lock_trading_plan(
@@ -529,42 +610,15 @@ class TradingPlanCompiler:
                 market=mkt, summary=att.portfolio_chair_decision or "LOCKED", plan_id=plan_uuid,
                 actor="nautilus_mcp:epistemic_committee", carry_over_decisions=co_list, zero_item_reason_code=zero_code,
             )
+        rejection_rate = compute_and_emit_price_bias_rate(
+            rejected_whole_share_count=ledger.whole_share_rejected_items,
+            total_attempted_count=ledger.total_attempted_items,
+        )
         return CompiledTradingPlanResult(
             status="LOCKED", plan_status="LOCKED_NO_TRADE" if not ledger.locked_items else "LOCKED",
             all_candidates_vetoed=all_vetoed, zero_item_reason_code=zero_code, carry_over_decisions=tuple(co_list),
             sip_feeder_subscriptions=sip_subs, plan_id=plan_uuid, market=mkt, trading_date=request.plan_date,
             capital_basis_usd=equity_dec, locked_items=tuple(ledger.locked_items), sizing_decisions=ledger.sizing_decisions,
             committee_attestation=dict(att.raw_payload),
+            price_bias_lot_rejection_rate=rejection_rate,
         )
-
-    def _sync_plan_sip_feeder_or_abort(self, plan_uuid: UUID, active_sub_symbols: Sequence[str]) -> dict[str, object]:
-        try:
-            res = self._deps.sip_feeder_client.sync_plan_subscriptions(active_symbols=list(active_sub_symbols))
-            if isinstance(res, Mapping):
-                if str(res.get("status", "")).upper() == "ERROR":
-                    raise RuntimeError(str(res.get("error") or "sip-feeder sync error"))
-                return dict(res)
-            if str(getattr(res, "status", "")).upper() == "ERROR":
-                raise RuntimeError(str(getattr(res, "error", None) or "sip-feeder sync error"))
-            to_dict = getattr(res, "to_dict", None)
-            return dict(to_dict()) if callable(to_dict) else dict(res)  # type: ignore[arg-type]
-        except Exception as exc:
-            logger.critical("Aborted plan lock for %s: sip-feeder sync failed: %s", plan_uuid, exc)
-            self._emit_critical_alert("SIP_FEEDER_PLAN_SYNC_FAILED", "Aborted plan lock: sip-feeder subscription sync failed", str(exc), {"plan_id": str(plan_uuid), "symbols": list(active_sub_symbols), "error": str(exc)})
-            raise McpPlanLockRejectedError(f"sip-feeder subscription sync failed (plan lock aborted): {exc}") from exc
-
-    def _emit_critical_alert(self, event_type: str, title: str, body: str, payload: Mapping[str, object]) -> None:
-        if not self._dsn:
-            return
-        try:
-            with closing(psycopg2.connect(self._dsn)) as conn, conn, conn.cursor() as cur:
-                cur.execute("SELECT to_regclass('public.alert_outbox')")
-                row = cur.fetchone()
-                if row and row[0] is not None:
-                    cur.execute(
-                        "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-                        "VALUES (%s, 'CRITICAL', 'nautilus:mcp', %s, %s, %s::jsonb, %s, 'PENDING')",
-                        (event_type, title, body, json.dumps(dict(payload)), f"{event_type}:{uuid.uuid4().hex[:12]}"),
-                    )
-        except Exception as exc:
-            logger.error("Failed inserting CRITICAL alert %s: %s", event_type, exc)

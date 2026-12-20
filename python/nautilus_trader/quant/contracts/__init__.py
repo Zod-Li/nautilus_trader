@@ -5,6 +5,8 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING
 
+from quant_kernel.contracts import StrategySleeveId  # noqa: F401
+
 from nautilus_trader.quant.contracts.models import BAR_TIMEFRAME_DELTAS  # noqa: F401
 from nautilus_trader.quant.contracts.models import PENNY_TICK_RULE_612  # noqa: F401
 from nautilus_trader.quant.contracts.models import RULE_612_THRESHOLD_USD  # noqa: F401
@@ -67,6 +69,93 @@ if TYPE_CHECKING:
     from nautilus_trader.model import Quantity  # noqa: F401
     from nautilus_trader.quant.backtest import *  # noqa: F403
     from nautilus_trader.quant.contracts.alpha_swing import *  # noqa: F403
+    from nautilus_trader.quant.contracts.control_intent import (
+        ControlIntentConsumerPort as ControlIntentConsumerPort,
+    )
+    from nautilus_trader.quant.contracts.control_intent import (
+        ControlIntentEvent as ControlIntentEvent,
+    )
+    from nautilus_trader.quant.contracts.control_intent import (
+        ControlIntentKind as ControlIntentKind,
+    )
+    from nautilus_trader.quant.contracts.control_intent import (
+        ExecutionLeaseGuardPort as ExecutionLeaseGuardPort,
+    )
+    from nautilus_trader.quant.contracts.directive import CarryOverDecision as CarryOverDecision
+    from nautilus_trader.quant.contracts.directive import CarryOverDirective as CarryOverDirective
+    from nautilus_trader.quant.contracts.directive import (
+        ComposableSleeveConfig as ComposableSleeveConfig,
+    )
+    from nautilus_trader.quant.contracts.directive import DailyDirective as DailyDirective
+    from nautilus_trader.quant.contracts.directive import DirectiveProvenance as DirectiveProvenance
+    from nautilus_trader.quant.contracts.directive import (
+        ExitAlphaDecayCarryOver as ExitAlphaDecayCarryOver,
+    )
+    from nautilus_trader.quant.contracts.directive import (
+        ExitCircuitCarryOver as ExitCircuitCarryOver,
+    )
+    from nautilus_trader.quant.contracts.directive import (
+        ExitHorizonCarryOver as ExitHorizonCarryOver,
+    )
+    from nautilus_trader.quant.contracts.directive import (
+        ExitThesisSevereCarryOver as ExitThesisSevereCarryOver,
+    )
+    from nautilus_trader.quant.contracts.directive import HoldCarryOver as HoldCarryOver
+    from nautilus_trader.quant.contracts.directive import LockedEntryItem as LockedEntryItem
+    from nautilus_trader.quant.contracts.directive import SessionContext as SessionContext
+    from nautilus_trader.quant.contracts.directive import (
+        SleeveRebalanceDirective as SleeveRebalanceDirective,
+    )
+    from nautilus_trader.quant.contracts.directive import (
+        TightenStopCarryOver as TightenStopCarryOver,
+    )
+    from nautilus_trader.quant.contracts.directive import (
+        TrimRebalanceCarryOver as TrimRebalanceCarryOver,
+    )
+    from nautilus_trader.quant.contracts.ports import ArmStopAction as ArmStopAction
+    from nautilus_trader.quant.contracts.ports import BrokerOpenOrderView as BrokerOpenOrderView
+    from nautilus_trader.quant.contracts.ports import BrokerOrderSide as BrokerOrderSide
+    from nautilus_trader.quant.contracts.ports import BrokerOrderStatus as BrokerOrderStatus
+    from nautilus_trader.quant.contracts.ports import BrokerOrderType as BrokerOrderType
+    from nautilus_trader.quant.contracts.ports import BrokerPositionProbe as BrokerPositionProbe
+    from nautilus_trader.quant.contracts.ports import BrokerProbeResult as BrokerProbeResult
+    from nautilus_trader.quant.contracts.ports import (
+        CancelRemainingEntryAction as CancelRemainingEntryAction,
+    )
+    from nautilus_trader.quant.contracts.ports import (
+        CorporateActionAdjustment as CorporateActionAdjustment,
+    )
+    from nautilus_trader.quant.contracts.ports import EntryFillView as EntryFillView
+    from nautilus_trader.quant.contracts.ports import EntryWindow as EntryWindow
+    from nautilus_trader.quant.contracts.ports import EntryWindowAnchor as EntryWindowAnchor
+    from nautilus_trader.quant.contracts.ports import ExitFillView as ExitFillView
+    from nautilus_trader.quant.contracts.ports import ExitRouterDeps as ExitRouterDeps
+    from nautilus_trader.quant.contracts.ports import ExitStatus as ExitStatus
+    from nautilus_trader.quant.contracts.ports import ExitTicket as ExitTicket
+    from nautilus_trader.quant.contracts.ports import ExitTicketJournalPort as ExitTicketJournalPort
+    from nautilus_trader.quant.contracts.ports import FactorLinkageShare as FactorLinkageShare
+    from nautilus_trader.quant.contracts.ports import LimitOrderPrice as LimitOrderPrice
+    from nautilus_trader.quant.contracts.ports import LotLedgerPort as LotLedgerPort
+    from nautilus_trader.quant.contracts.ports import NoOrderPrice as NoOrderPrice
+    from nautilus_trader.quant.contracts.ports import NoProtectionAction as NoProtectionAction
+    from nautilus_trader.quant.contracts.ports import OrderEventView as OrderEventView
+    from nautilus_trader.quant.contracts.ports import OrderPriceSpec as OrderPriceSpec
+    from nautilus_trader.quant.contracts.ports import ProbeUnavailable as ProbeUnavailable
+    from nautilus_trader.quant.contracts.ports import ProtectionAction as ProtectionAction
+    from nautilus_trader.quant.contracts.ports import ProtectionActionKind as ProtectionActionKind
+    from nautilus_trader.quant.contracts.ports import SessionCalendarView as SessionCalendarView
+    from nautilus_trader.quant.contracts.ports import SessionInstant as SessionInstant
+    from nautilus_trader.quant.contracts.ports import StopLimitOrderPrice as StopLimitOrderPrice
+    from nautilus_trader.quant.contracts.ports import StopOrderPrice as StopOrderPrice
+    from nautilus_trader.quant.contracts.ports import StopRatchetOutcome as StopRatchetOutcome
+    from nautilus_trader.quant.contracts.ports import StopRatchetResult as StopRatchetResult
+    from nautilus_trader.quant.contracts.ports import TradingHaltState as TradingHaltState
+    from nautilus_trader.quant.contracts.position_book import BookPosition as BookPosition
+    from nautilus_trader.quant.contracts.position_book import LivePositionBook as LivePositionBook
+    from nautilus_trader.quant.contracts.position_book import (
+        LivePositionBookPort as LivePositionBookPort,
+    )
+    from nautilus_trader.quant.contracts.position_book import LotView as LotView
     from nautilus_trader.quant.mcp.schemas import ALLOWED_MCP_TOOL_NAMES  # noqa: F401
     from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError  # noqa: F401
     from nautilus_trader.quant.mcp.schemas import McpSecurityViolationError  # noqa: F401
@@ -136,7 +225,31 @@ _LAZY_MODS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("nautilus_trader.quant.mcp.schemas", ("ALLOWED_MCP_TOOL_NAMES", "McpPlanLockRejectedError", "McpSecurityViolationError", "assert_no_code_injection")),
     ("nautilus_trader.quant.strategies.registry", ("get_archetype_descriptor",)),
     ("nautilus_trader.quant.strategies.base", ("BaseArchetypeStrategyConfig",)),
-    ("nautilus_trader.quant.nodes.live_node", ("resolve_trading_mode",)),
+    ("nautilus_trader.quant.contracts.ports", (
+        "ArmStopAction", "BrokerOpenOrderView", "BrokerOrderSide", "BrokerOrderStatus", "BrokerOrderType",
+        "BrokerPositionProbe", "BrokerProbeResult", "CancelRemainingEntryAction", "CorporateActionAdjustment",
+        "EntryFillView", "EntryWindow", "EntryWindowAnchor", "ExitFillView", "ExitRouterDeps", "ExitStatus",
+        "ExitTicket", "ExitTicketJournalPort", "FactorLinkageShare", "LimitOrderPrice", "LotLedgerPort",
+        "NoOrderPrice", "NoProtectionAction", "OrderEventView", "OrderPriceSpec", "ProbeUnavailable",
+        "ProtectionAction", "ProtectionActionKind", "SessionCalendarView", "SessionInstant",
+        "StopLimitOrderPrice", "StopOrderPrice", "StopRatchetOutcome", "StopRatchetResult", "TradingHaltState",
+        "TrailingStopOrderPrice",
+    )),
+    ("nautilus_trader.quant.contracts.position_book", (
+        "BookPosition", "LivePositionBook", "LivePositionBookPort", "LotView",
+    )),
+    ("nautilus_trader.quant.contracts.directive", (
+        "NATIVE_SLEEVE_DIRECT_TAG", "CarryOverDecision", "CarryOverDirective", "ComposableSleeveConfig", "DailyDirective",
+        "DirectiveProvenance", "ExitAlphaDecayCarryOver", "ExitCircuitCarryOver", "ExitHorizonCarryOver",
+        "ExitThesisSevereCarryOver", "HoldCarryOver", "LockedEntryItem", "SessionContext",
+        "SleeveRebalanceDirective", "TightenStopCarryOver", "TrimRebalanceCarryOver",
+        "canonical_entry_fill_token", "canonical_fill_timestamp_ns", "canonical_root_client_order_id",
+    )),
+    ("nautilus_trader.quant.contracts.control_intent", (
+        "ControlIntentConsumerPort", "ControlIntentEvent", "ControlIntentKind", "ExecutionLeaseGuardPort",
+    )),
+    ("nautilus_trader.quant.nodes.live_node", ("SipFeederSubscriptionClient", "resolve_trading_mode")),
+    ("nautilus_trader.quant.mcp._plan_compiler_helpers", ("sync_plan_sip_feeder_or_abort",)),
 )
 _LAZY_SEAM_EXPORTS: dict[str, tuple[str, str]] = {sym: (mod, sym) for mod, syms in _LAZY_MODS for sym in syms}
 _DIRECT_EXPORTS: tuple[str, ...] = (
@@ -146,7 +259,8 @@ _DIRECT_EXPORTS: tuple[str, ...] = (
     "PENNY_TICK_RULE_612", "PlanContractRepository", "PlanContractValidationError", "PlanItemContract",
     "PlanRiskEnvelope", "PlanSide", "RULE_612_THRESHOLD_USD", "RegimeBucketAssignment", "RegimeCellQuery",
     "RegimeStressAuditSummary", "RegimeTableReadScope", "SUPPORTED_TIMEFRAMES", "StrategyArchetypeId",
-    "TriggerPolicy", "VALID_ITEM_STATUSES", "VOL_BUCKET_LOWER_TERTILE", "VOL_BUCKET_UPPER_TERTILE", "VolBucket",
+    "StrategySleeveId", "TriggerPolicy", "VALID_ITEM_STATUSES", "VOL_BUCKET_LOWER_TERTILE",
+    "VOL_BUCKET_UPPER_TERTILE", "VolBucket",
     "assert_paper_mode_for_manual_item", "classify_3x2_regime_bucket", "classify_liq_bucket",
     "classify_vol_bucket", "compute_composite_vol_quantile", "compute_intraday_entry_valid_until",
     "default_limit_collar_atr_for_archetype", "quantize_price_rule_612", "records_differ_from_active",

@@ -328,7 +328,7 @@ async fn handle_ws_reconnect(ctx: &WsReaderCtx) {
     let attempt = ctx.reconnect_count.fetch_add(1, Ordering::AcqRel) + 1;
     *ctx.session_state.write() = AlpacaWsSessionState::Reconnecting;
     ctx.auth_tracker.invalidate();
-    let _ = ctx.auth_tracker.begin();
+    std::mem::drop(ctx.auth_tracker.begin());
     ctx.subscriptions.mark_failure(TRADE_UPDATES_STREAM);
     ctx.subscriptions.mark_subscribe(TRADE_UPDATES_STREAM);
     if let Some(ref obs) = ctx.observer {

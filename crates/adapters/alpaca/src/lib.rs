@@ -52,7 +52,7 @@ pub use cancel_coordinator::{
     PostCancelConfirmationTracker,
 };
 pub use error::{AlpacaError, AlpacaResult};
-pub use execution::{AlpacaExecutionClient, AlpacaExecutionWsObserver};
+pub use execution::{AlpacaExecutionClient, AlpacaExecutionWsObserver, retain_order_status_reports};
 pub use factories::AlpacaExecutionClientFactory;
 pub use fees::{AlpacaRegFeeSchedule, IncrementalFillFeeBreakdown, IncrementalFillFeeInput};
 pub use fill_dedup::{

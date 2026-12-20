@@ -33,6 +33,43 @@ pub struct AlpacaApiErrorPayload {
     pub message: String,
 }
 
+/// Alpaca `/v2/account` lifecycle status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AlpacaAccountStatus {
+    /// Account is active and ready to trade.
+    #[default]
+    Active,
+    /// Account onboarding in progress.
+    Onboarding,
+    /// Submission failed.
+    SubmissionFailed,
+    /// Submitted for review.
+    Submitted,
+    /// Account details updated.
+    AccountUpdated,
+    /// Approval pending.
+    ApprovalPending,
+    /// Account rejected.
+    Rejected,
+    /// Account disabled.
+    Disabled,
+    /// Any other status value returned by Alpaca.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Alpaca account-level trading/account block flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlpacaAccountRestrictions {
+    /// Whether trading is blocked on the account.
+    #[serde(default)]
+    pub trading_blocked: bool,
+    /// Whether account is blocked.
+    #[serde(default)]
+    pub account_blocked: bool,
+}
+
 /// Alpaca `/v2/account` response DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlpacaAccountResponse {
@@ -41,7 +78,8 @@ pub struct AlpacaAccountResponse {
     /// Account number (e.g. `"PA12345678"`).
     pub account_number: String,
     /// Account status (e.g. `"ACTIVE"`).
-    pub status: String,
+    #[serde(default)]
+    pub status: AlpacaAccountStatus,
     /// Base currency (e.g. `"USD"`).
     pub currency: String,
     /// Cash balance as exact decimal.
@@ -62,15 +100,38 @@ pub struct AlpacaAccountResponse {
     /// Daytrade count in the rolling 5-day window.
     #[serde(default)]
     pub daytrade_count: u32,
-    /// Whether trading is blocked on the account.
+    /// Trading and account block flags.
+    #[serde(flatten)]
+    pub restrictions: AlpacaAccountRestrictions,
+    /// Whether short selling is enabled on the account.
     #[serde(default)]
-    pub trading_blocked: bool,
-    /// Whether account is blocked.
-    #[serde(default)]
-    pub account_blocked: bool,
+    pub shorting_enabled: bool,
     /// RFC3339 creation timestamp.
     #[serde(default)]
     pub created_at: Option<String>,
+}
+
+/// Alpaca `/v2/account/configurations` response DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlpacaAccountConfigurationsResponse {
+    /// Day trade buying power check (`"both"`, `"entry"`, `"exit"`).
+    #[serde(default)]
+    pub dtbp_check: String,
+    /// Trade confirmation email setting (`"all"`, `"none"`).
+    #[serde(default)]
+    pub trade_confirm_email: String,
+    /// Whether trading is suspended on the account.
+    #[serde(default)]
+    pub suspend_trade: bool,
+    /// Whether short selling is disabled on the account.
+    #[serde(default)]
+    pub no_shorting: bool,
+    /// Maximum margin multiplier string if configured.
+    #[serde(default)]
+    pub max_margin_multiplier: Option<String>,
+    /// PDT check setting if configured.
+    #[serde(default)]
+    pub pdt_check: Option<String>,
 }
 
 /// Alpaca `/v2/positions` item DTO.
@@ -263,7 +324,7 @@ pub struct AlpacaOrderResponse {
     pub extended_hours: bool,
     /// Nested child legs for Bracket / OCO / OTO orders.
     #[serde(default)]
-    pub legs: Option<Vec<AlpacaOrderResponse>>,
+    pub legs: Option<Vec<Self>>,
     /// Trailing stop dollar offset.
     #[serde(default)]
     pub trail_price: Option<Decimal>,

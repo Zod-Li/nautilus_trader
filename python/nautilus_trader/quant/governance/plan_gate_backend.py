@@ -16,6 +16,7 @@ from datetime import date
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from functools import partial
 from typing import Any
 from typing import Callable
 from typing import Dict
@@ -70,6 +71,13 @@ from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import _to_decimal
 from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_item
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import LrcSafetyControls
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import _resolve_intent_mode_str
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import (
+    bind_pg_plan_gate_safety_controls,
+)
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import evaluate_plan_gate_request_lrc
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import upsert_entry_freeze_health_fact
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerCallbacks
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerConfig
@@ -84,23 +92,6 @@ logger = logging.getLogger(__name__)
 ADMISSIBLE_ENTRY_ITEM_STATUSES = ("ARMED", "TRIGGERED", "PARTIALLY_FILLED")
 NOTIFY_CHANNEL = "nautilus_plan_gate_sync"
 _ = (EXIT_INTENT_TAGS, EXIT_ORDER_TAGS)
-
-
-def _resolve_intent_mode_str(
-    is_reduce_only: bool,
-    is_exit_intent: bool,
-    collar_market_order: bool,
-) -> str:
-    if (is_reduce_only or is_exit_intent) and collar_market_order:
-        raise ValueError(
-            "Contradictory order intent: collar_market_order=True cannot be combined with "
-            f"is_reduce_only={is_reduce_only}, is_exit_intent={is_exit_intent}"
-        )
-    if is_reduce_only:
-        return "REDUCE_ONLY_EXIT" if is_exit_intent else "REDUCE_ONLY_ORDER"
-    if is_exit_intent:
-        return "EXIT_INTENT"
-    return "ENTRY_COLLAR_MARKET" if collar_market_order else "ENTRY_EXPLICIT_LIMIT"
 
 
 @dataclass(frozen=True)
@@ -191,31 +182,18 @@ class PlanGateDecision:
 def _plan_item_to_rust_envelope(item: PlanItemContract) -> RustPlanItemEnvelope:
     env = item.risk_envelope
     vu = env.valid_until if env.valid_until.tzinfo is not None else env.valid_until.replace(tzinfo=UTC)
-    item_atr = item.daily_atr_14 if item.daily_atr_14 is not None and item.daily_atr_14 > Decimal(0) else None
-    env_atr = env.daily_atr_14 if env.daily_atr_14 is not None and env.daily_atr_14 > Decimal(0) else None
-    eff_daily_atr = item_atr or env_atr
+    eff_daily_atr = next((a for a in (item.daily_atr_14, env.daily_atr_14) if a is not None and a > Decimal(0)), None)
     identity = RustPlanItemIdentity(
-        item_id=str(item.item_id),
-        plan_id=str(item.plan_id),
-        symbol=item.symbol,
-        side=env.side.value,
-        status=item.status,
+        item_id=str(item.item_id), plan_id=str(item.plan_id), symbol=item.symbol, side=env.side.value, status=item.status,
     )
     bounds = RustPlanSizingBounds(
-        target_qty=str(env.target_qty),
-        approved_qty_cap=str(env.approved_qty_cap),
-        target_notional_usd=str(env.target_notional_usd),
-        filled_qty=str(item.filled_qty),
+        target_qty=str(env.target_qty), approved_qty_cap=str(env.approved_qty_cap),
+        target_notional_usd=str(env.target_notional_usd), filled_qty=str(item.filled_qty),
     )
-    validity = RustPlanValidityWindow(
-        valid_until_ns=int(vu.timestamp() * 1_000_000_000),
-        valid_until_iso=vu.isoformat(),
-    )
+    validity = RustPlanValidityWindow(valid_until_ns=int(vu.timestamp() * 1_000_000_000), valid_until_iso=vu.isoformat())
     risk = RustPlanCollarRisk(
-        limit_collar_pct=str(env.collar.limit_collar_pct),
-        limit_collar_atr=str(env.collar.limit_collar_atr),
-        initial_stop_price=str(env.initial_stop_price),
-        max_risk_budget_usd=str(env.max_risk_budget_usd),
+        limit_collar_pct=str(env.collar.limit_collar_pct), limit_collar_atr=str(env.collar.limit_collar_atr),
+        initial_stop_price=str(env.initial_stop_price), max_risk_budget_usd=str(env.max_risk_budget_usd),
         daily_atr_14=str(eff_daily_atr) if eff_daily_atr is not None else None,
     )
     return RustPlanItemEnvelope(identity, bounds, validity, risk).with_quote_stale_ns(env.quote_stale_ns)
@@ -332,7 +310,7 @@ class PlanGateMutationApplier:
         tag = ""
         if record.kind is PlanGateMutationKind.SET_ENTRY_FREEZE:
             tag = "SET_ENTRY_FREEZE_ACTIVE" if record.freeze_state is FreezeState.FROZEN else "SET_ENTRY_FREEZE_INACTIVE"
-        return TaggedAsyncPgTask(task=lambda cur, rec=record: self._apply_record(cur, rec), tag=tag)
+        return TaggedAsyncPgTask(task=partial(self._apply_record, rec=record), tag=tag)
 
     def _apply_record(self, cur: Any, rec: PlanGateMutationRecord) -> None:
         handlers = {
@@ -369,7 +347,8 @@ class PlanGateMutationApplier:
         })
         cur.execute(
             "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-            "VALUES ('PLAN_GATE_ORDER_DENIED', %s, 'nautilus:plan_gate', %s, %s, %s::jsonb, %s, 'PENDING')",
+            "VALUES ('PLAN_GATE_ORDER_DENIED', %s, 'nautilus:plan_gate', %s, %s, %s::jsonb, %s, 'PENDING') "
+            "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED') DO NOTHING",
             (rec.severity, f"PlanGate denied {rec.order_side} {rec.symbol}", rec.reason or "PLAN_GATE_DENIED", payload, f"plan_gate_deny:{rec.client_order_id}"),
         )
         if rec.plan_id and rec.item_id:
@@ -414,20 +393,15 @@ class PlanGateMutationApplier:
         reason_val = rec.reason
         updated_by_val = rec.updated_by or "nautilus:plan_gate"
         alert_type = rec.alert_event_type or "PLAN_GATE_ENTRY_FREEZE"
-        cur.execute(
-            "INSERT INTO system_flags (flag, active, reason, set_by, updated_at) VALUES ('ENTRY_FREEZE', %s, %s, %s, NOW()) "
-            "ON CONFLICT (flag) DO UPDATE SET active = EXCLUDED.active, reason = EXCLUDED.reason, set_by = EXCLUDED.set_by, updated_at = NOW()",
-            (active_val, reason_val, updated_by_val),
-        )
-        cur.execute(
-            "INSERT INTO system_flag_events (flag, active, reason, set_by, ts) VALUES ('ENTRY_FREEZE', %s, %s, %s, NOW())",
-            (active_val, reason_val, updated_by_val),
-        )
         if active_val:
+            upsert_entry_freeze_health_fact(
+                cur, reason=reason_val, updated_by=updated_by_val, alert_event_type=alert_type
+            )
             payload = json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_val, "updated_by": updated_by_val, "event_type": alert_type})
             cur.execute(
                 "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-                "VALUES (%s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s, 'PENDING')",
+                "VALUES (%s, 'CRITICAL', %s, %s, %s, %s::jsonb, %s, 'PENDING') "
+                "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED') DO NOTHING",
                 (alert_type, updated_by_val, f"PlanGate ENTRY_FREEZE activated ({updated_by_val})", reason_val or "ENTRY_FREEZE activated", payload, f"plan_gate_freeze:{updated_by_val}:{reason_val[:64]}"),
             )
 
@@ -534,16 +508,13 @@ def _collect_plan_sync_deltas(
 
 def _persist_monotonic_latch_sql(cur: Any, reason_to_persist: str) -> None:
     latch_source = "nautilus:plan_gate:monotonic_latch"
-    cur.execute(
-        "INSERT INTO system_flags (flag, active, reason, set_by, updated_at) "
-        "VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW()) ON CONFLICT (flag) DO UPDATE SET "
-        "active = TRUE, reason = EXCLUDED.reason, set_by = EXCLUDED.set_by, updated_at = NOW()",
-        (reason_to_persist, latch_source),
+    upsert_entry_freeze_health_fact(
+        cur, reason=reason_to_persist, updated_by=latch_source, alert_event_type="PLAN_GATE_ENTRY_FREEZE"
     )
-    cur.execute("INSERT INTO system_flag_events (flag, active, reason, set_by, ts) VALUES ('ENTRY_FREEZE', TRUE, %s, %s, NOW())", (reason_to_persist, latch_source))
     cur.execute(
         "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
-        "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', %s, %s::jsonb, %s, 'PENDING')",
+        "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', %s, %s::jsonb, %s, 'PENDING') "
+        "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND status IN ('PENDING', 'FAILED') DO NOTHING",
         (latch_source, reason_to_persist, json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_to_persist}), f"plan_gate_latch:{reason_to_persist[:64]}"),
     )
 
@@ -892,16 +863,23 @@ class PostgresPlanGateSync:
             self._rust_engine.set_backend_unavailable(True, f"PostgreSQL connection failed ({exc})")
             return None
 
+    def _notify_system_flags_sync_callbacks(self, gate: Any) -> None:
+        with gate._sync_lock:
+            cbs = tuple(getattr(gate, "_system_flags_sync_callbacks", ()))
+        for cb in cbs:
+            try:
+                cb()
+            except Exception as exc:
+                logger.warning("system_flags_sync callback failed: %s", exc)
+
     def _sync_flag_and_persist_latch(
         self, gate: Any, cur: Any, freeze_epoch_before: int, can_clear_before: bool
     ) -> None:
         cur.execute("SELECT active, reason FROM system_flags WHERE flag = 'ENTRY_FREEZE'")
         flag_row = cur.fetchone()
-        db_active = bool(flag_row["active"]) if flag_row else False
-        db_reason = str(flag_row["reason"] or "") if flag_row else ""
-        need_latch, reason_to_persist = self._apply_freeze_sync_state(
-            gate, db_active, db_reason, freeze_epoch_before, can_clear_before
-        )
+        db_active = bool(flag_row["active"]) if flag_row else True
+        db_reason = str(flag_row["reason"] or "") if flag_row else "MISSING_ENTRY_FREEZE_FLAG_FAIL_CLOSED"
+        need_latch, reason_to_persist = self._apply_freeze_sync_state(gate, db_active, db_reason, freeze_epoch_before, can_clear_before)
         if need_latch:
             _persist_monotonic_latch_sql(cur, reason_to_persist)
             with gate._freeze_lock:
@@ -909,10 +887,10 @@ class PostgresPlanGateSync:
                     gate._db_freeze_persisted = True
         with gate._freeze_lock:
             if self.snapshot().has_failed_writes:
-                unavail_msg = gate._monotonic_freeze_reason or "ASYNC_DB_WRITER_FAILURE"
-                self._rust_engine.set_backend_unavailable(True, f"ENTRY_FREEZE_ACTIVE: {unavail_msg}")
+                self._rust_engine.set_backend_unavailable(True, f"ENTRY_FREEZE_ACTIVE: {gate._monotonic_freeze_reason or 'ASYNC_DB_WRITER_FAILURE'}")
             else:
                 gate._clear_backend_unavailable()
+        self._notify_system_flags_sync_callbacks(gate)
 
     def _snapshot_prev_reserved(self, gate: Any, rows: Sequence[Any]) -> dict[str, Decimal]:
         syms = set(gate._known_symbols) | set(gate._runtime_items_by_symbol)
@@ -1255,9 +1233,11 @@ class InProcessPlanGate:
         self._runtime_items_by_symbol: Dict[str, Tuple[PlanItemContract, Decimal | None]] = {}
         self._evicted_runtime_item_ids: set[str] = set()
         self._plan_sync_callbacks: List[PlanSyncCallback] = []
+        self._system_flags_sync_callbacks: List[Callable[[], None]] = []
         self._released_cap_by_symbol: Dict[str, Decimal] = {}
         self._closed_cycle_locked_symbols: set[str] = set()
         self._backend_unavailable_reason: str = ""
+        self._lrc_controls: LrcSafetyControls = LrcSafetyControls()
         self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
         for item in cfg.plan_items:
             self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
@@ -1300,6 +1280,11 @@ class InProcessPlanGate:
         with self._sync_lock:
             if callback in self._plan_sync_callbacks:
                 self._plan_sync_callbacks.remove(callback)
+
+    def register_system_flags_sync_callback(self, callback: Callable[[], None]) -> None:
+        with self._sync_lock:
+            if callback not in self._system_flags_sync_callbacks:
+                self._system_flags_sync_callbacks.append(callback)
 
     def set_symbol_borrow_eligibility(self, symbol: str, *, shortable: bool, easy_to_borrow: bool) -> None:
         """Configures O(1) short-borrow eligibility directly in `RustPlanGateEngine`."""
@@ -1451,9 +1436,23 @@ class InProcessPlanGate:
                 self._evicted_runtime_item_ids.clear()
                 self._released_cap_by_symbol.clear()
                 self._closed_cycle_locked_symbols.clear()
+                self._lrc_controls.owner_strategy_by_symbol.clear()
+                if hasattr(self._rust_engine, "clear_symbol_owner_strategies"):
+                    self._rust_engine.clear_symbol_owner_strategies()
+
+    def bind_symbol_owner_strategy(self, symbol: str, strategy_id: str) -> None:
+        """Bind single authoritative owning `strategy_id` for `symbol` in `PlanGate` (survives DB sync)."""
+        norm_sym, clean_owner = str(symbol or "").split(".", 1)[0].strip().upper(), str(strategy_id or "").strip()
+        if not norm_sym or not clean_owner:
+            return
+        with self._sync_lock:
+            self._lrc_controls.owner_strategy_by_symbol[norm_sym] = clean_owner
+            if hasattr(self._rust_engine, "bind_symbol_owner_strategy"):
+                self._rust_engine.bind_symbol_owner_strategy(norm_sym, clean_owner)
 
     def upsert_runtime_plan_item(
-        self, item: PlanItemContract, *, reserved_qty: Decimal | None = None, preserve_higher_reservation: bool = False
+        self, item: PlanItemContract, *, reserved_qty: Decimal | None = None,
+        preserve_higher_reservation: bool = False, owner_strategy_id: str | None = None,
     ) -> None:
         """Upserts an in-memory runtime `PlanItemContract` into `RustPlanGateEngine`."""
         adjusted_item = replace(item, filled_qty=reserved_qty) if reserved_qty is not None else item
@@ -1461,11 +1460,10 @@ class InProcessPlanGate:
         with self._sync_lock:
             self._evicted_runtime_item_ids.discard(str(adjusted_item.item_id))
             self._released_cap_by_symbol.pop(norm_sym, None)
+            if owner_strategy_id and owner_strategy_id.strip():
+                self.bind_symbol_owner_strategy(norm_sym, owner_strategy_id)
             self._runtime_items_by_symbol[norm_sym] = (adjusted_item, reserved_qty)
-            self._rust_engine.upsert_plan_item(
-                _plan_item_to_rust_envelope(adjusted_item),
-                bool(preserve_higher_reservation),
-            )
+            self._rust_engine.upsert_plan_item(_plan_item_to_rust_envelope(adjusted_item), bool(preserve_higher_reservation))
             self._known_symbols.add(norm_sym)
             self._symbol_by_item_id[str(adjusted_item.item_id)] = norm_sym
             self._items_by_symbol[norm_sym] = adjusted_item
@@ -1479,6 +1477,7 @@ class InProcessPlanGate:
             removed_runtime = self._runtime_items_by_symbol.pop(norm_sym, None)
             removed_item = self._items_by_symbol.pop(norm_sym, None)
             self._known_symbols.discard(norm_sym)
+            self._lrc_controls.owner_strategy_by_symbol.pop(norm_sym, None)
             if removed_runtime is not None:
                 rid = str(removed_runtime[0].item_id)
                 self._evicted_runtime_item_ids.add(rid)
@@ -1633,8 +1632,9 @@ class InProcessPlanGate:
             logger.debug("Plan gate cleanup in __del__ skipped: %s", exc)
 
     def evaluate_and_reserve(self, request: PlanGateOrderRequest) -> PlanGateDecision:
-        if request.is_reduce_only or request.is_exit_intent:
-            return PlanGateDecision(allowed=True, reason=None, is_exit_bypass=True)
+        handled, allowed, reason, is_exit = evaluate_plan_gate_request_lrc(self, request)
+        if handled:
+            return PlanGateDecision(allowed=allowed, reason=reason, is_exit_bypass=(is_exit and allowed))
         stop_policy = (
             RustStopFloorPolicy.CollarTranslatedDistance
             if self._reentry_policy is ReentryPolicy.MULTI_CYCLE
@@ -1743,6 +1743,7 @@ class PostgresPlanGateBackend(InProcessPlanGate):
             PostgresPlanGateSyncConfig(dsn=self._dsn, market=self._market, trading_date=self._trading_date, connect_timeout_secs=self._connect_timeout_secs),
         )
         self._pg_sync.start()
+        bind_pg_plan_gate_safety_controls(self, self._dsn, self._connect_timeout_secs)
 
     @property
     def dsn(self) -> str:

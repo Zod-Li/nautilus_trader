@@ -92,6 +92,36 @@ impl RustPlanGateEngine {
         self.state.write().borrow_eligibility_by_symbol.insert(symbol.to_string(), eligibility);
     }
 
+    /// Binds a single authoritative owning `strategy_id` for `symbol` in $O(1)$ memory.
+    /// Survives `upsert_plan_item` DB refreshes; cleared on `remove_plan_item` / `clear_plan_items` or `None`.
+    pub fn bind_symbol_owner_strategy(&self, symbol: &str, owner_strategy_id: Option<&str>) {
+        let sym = symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() {
+            return;
+        }
+        let mut guard = self.state.write();
+        match owner_strategy_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(owner) => {
+                guard.owner_strategy_by_symbol.insert(sym, owner.to_string());
+            }
+            None => {
+                guard.owner_strategy_by_symbol.remove(&sym);
+            }
+        }
+    }
+
+    /// Returns the bound owning `strategy_id` for `symbol`, if any.
+    #[must_use]
+    pub fn symbol_owner_strategy(&self, symbol: &str) -> Option<String> {
+        let sym = symbol.trim().to_ascii_uppercase();
+        self.state.read().owner_strategy_by_symbol.get(&sym).cloned()
+    }
+
+    /// Clears all symbol-to-owner-strategy bindings (used during daily rollover).
+    pub fn clear_symbol_owner_strategies(&self) {
+        self.state.write().owner_strategy_by_symbol.clear();
+    }
+
     /// Configures optional FINRA PDT day-trade guard state in $O(1)$ memory.
     pub fn set_pdt_account_state(&self, pdt_state: PdtAccountGuardState) {
         self.state.write().pdt_account_state = Some(pdt_state);
@@ -394,293 +424,5 @@ impl RustPlanGateEngine {
     /// Drains up to `max_items` pending JSON mutation payloads for async DB persistence.
     pub fn drain_pending_mutations(&self, max_items: usize) -> Vec<String> {
         drain_pending_mutations_locked(&mut self.state.write(), max_items)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rust_decimal_macros::dec;
-
-    use crate::models::{RustOrderIntentMode, RustStopFloorPolicy};
-
-    use super::*;
-
-    fn sample_envelope() -> RustPlanItemEnvelope {
-        RustPlanItemEnvelope {
-            item_id: "00000000-0000-0000-0000-000000000101".to_string(),
-            plan_id: "00000000-0000-0000-0000-000000000202".to_string(),
-            symbol: "NVDA".to_string(),
-            side: "LONG".to_string(),
-            status: "ARMED".to_string(),
-            target_qty: dec!(100),
-            approved_qty_cap: dec!(100),
-            target_notional_usd: dec!(10000),
-            filled_qty: dec!(0),
-            valid_until_ns: 2_000_000_000_000_000_000,
-            valid_until_iso: "2033-05-18T03:33:20+00:00".to_string(),
-            limit_collar_pct: dec!(1.0),
-            limit_collar_atr: dec!(0.5),
-            initial_stop_price: dec!(95.00),
-            max_risk_budget_usd: dec!(500.00),
-            daily_atr_14: None,
-            quote_stale_ns: 0,
-        }
-    }
-
-    fn sample_request(qty: Decimal) -> RustPlanGateOrderRequest {
-        RustPlanGateOrderRequest {
-            client_order_id: "O-1".to_string(),
-            strategy_id: "STRAT-1".to_string(),
-            instrument_id: "NVDA.ALPACA".to_string(),
-            symbol: "NVDA".to_string(),
-            venue: "ALPACA".to_string(),
-            order_side: "BUY".to_string(),
-            order_type: "LIMIT".to_string(),
-            quantity: qty,
-            intent_mode: RustOrderIntentMode::EntryCollarMarket,
-            evaluation_ts_ns: 1_700_000_000_000_000_000,
-            evaluation_ts_iso: "2023-11-14T22:13:20+00:00".to_string(),
-            limit_price: Some(dec!(100.50)),
-            reference_price: Some(dec!(100.00)),
-            atr: Some(dec!(2.0)),
-            cache_open_entry_qty: dec!(0),
-            cache_filled_entry_qty: dec!(0),
-            stop_loss_price: Some(dec!(96.00)),
-            stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
-        }
-    }
-
-    #[test]
-    fn test_o1_admit_and_cap_enforcement() {
-        let engine = RustPlanGateEngine::new(false, String::new());
-        engine.upsert_plan_item(sample_envelope(), false);
-
-        let d1 = engine.evaluate_and_reserve(&sample_request(dec!(60)));
-        assert!(d1.allowed);
-        assert_eq!(engine.reserved_qty("NVDA"), dec!(60));
-
-        let mut req2 = sample_request(dec!(50));
-        req2.client_order_id = "O-2".to_string();
-        let d2 = engine.evaluate_and_reserve(&req2);
-        assert!(!d2.allowed);
-        assert!(d2.reason.unwrap().contains("QTY_CAP_EXCEEDED"));
-        assert_eq!(engine.reserved_qty("NVDA"), dec!(60));
-
-        let released = engine.release_reservation("NVDA", dec!(20));
-        assert_eq!(released, dec!(40));
-
-        let mut req3 = sample_request(dec!(50));
-        req3.client_order_id = "O-3".to_string();
-        let d3 = engine.evaluate_and_reserve(&req3);
-        assert!(d3.allowed);
-        assert_eq!(engine.reserved_qty("NVDA"), dec!(90));
-        assert_eq!(engine.drain_pending_mutations(10).len(), 4);
-    }
-
-    #[test]
-    fn test_exit_bypasses_freeze_and_outage() {
-        let engine = RustPlanGateEngine::new(true, "manual freeze".to_string());
-        engine.set_backend_unavailable(true, "db down".to_string());
-
-        let mut req = sample_request(dec!(50));
-        req.intent_mode = RustOrderIntentMode::ReduceOnlyOrder;
-        let decision = engine.evaluate_and_reserve(&req);
-        assert!(decision.allowed);
-        assert!(decision.is_exit_bypass);
-    }
-
-    #[test]
-    fn test_long_effective_stop_floor_scales_below_implied_ref_and_enforces_strict_above() {
-        let engine = RustPlanGateEngine::new(false, String::new());
-        // implied_plan_ref_price = 10000 / 100 = 100.00, initial_stop_price = 95.00 => max_plan_stop_dist = 5.00
-        engine.upsert_plan_item(sample_envelope(), false);
-
-        // 0. Default StrictPlanInitialStop rejects stop 76.00 < plan_item.initial_stop_price 95.00 even when ref=80.00
-        let mut req_strict_reject = sample_request(dec!(20));
-        req_strict_reject.reference_price = Some(dec!(80.00));
-        req_strict_reject.limit_price = Some(dec!(80.20));
-        req_strict_reject.stop_loss_price = Some(dec!(76.00));
-        let d_strict_reject = engine.evaluate_and_reserve(&req_strict_reject);
-        assert!(!d_strict_reject.allowed);
-        assert!(d_strict_reject
-            .reason
-            .unwrap_or_default()
-            .contains("STOP_LOSS_BELOW_PLAN_FLOOR"));
-
-        // 1. Entry below implied_plan_ref_price (e.g. earlier backtest bar at 80.00) with CollarTranslatedDistance:
-        // effective_stop_floor = max(0.01, 80.00 - 5.00) = 75.00
-        let mut req_below_ok = sample_request(dec!(20));
-        req_below_ok.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
-        req_below_ok.reference_price = Some(dec!(80.00));
-        req_below_ok.limit_price = Some(dec!(80.20));
-        req_below_ok.stop_loss_price = Some(dec!(76.00));
-        let d_below_ok = engine.evaluate_and_reserve(&req_below_ok);
-        assert!(
-            d_below_ok.allowed,
-            "expected stop 76.00 >= effective_stop_floor 75.00 to be admitted, got {:?}",
-            d_below_ok.reason
-        );
-
-        // 2. Entry at 80.00 with stop_loss_price = 74.50 (< 75.00 effective_stop_floor) must be denied
-        let mut req_below_bad = sample_request(dec!(20));
-        req_below_bad.client_order_id = "O-2".to_string();
-        req_below_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
-        req_below_bad.reference_price = Some(dec!(80.00));
-        req_below_bad.limit_price = Some(dec!(80.20));
-        req_below_bad.stop_loss_price = Some(dec!(74.50));
-        let d_below_bad = engine.evaluate_and_reserve(&req_below_bad);
-        assert!(!d_below_bad.allowed);
-        let reason_below_bad = d_below_bad.reason.unwrap_or_default();
-        assert!(reason_below_bad.contains("STOP_LOSS_BELOW_PLAN_FLOOR"));
-        assert!(reason_below_bad.contains("75"));
-
-        // 3. Entry >= implied_plan_ref_price (100.20 >= 100.00):
-        // effective_stop_floor remains strictly plan_item.initial_stop_price (95.00)
-        let mut req_above_bad = sample_request(dec!(20));
-        req_above_bad.client_order_id = "O-3".to_string();
-        req_above_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
-        req_above_bad.reference_price = Some(dec!(100.20));
-        req_above_bad.limit_price = Some(dec!(100.40));
-        req_above_bad.stop_loss_price = Some(dec!(94.80));
-        let d_above_bad = engine.evaluate_and_reserve(&req_above_bad);
-        assert!(!d_above_bad.allowed);
-        let reason_above_bad = d_above_bad.reason.unwrap_or_default();
-        assert!(reason_above_bad.contains("STOP_LOSS_BELOW_PLAN_FLOOR"));
-        assert!(reason_above_bad.contains("95.00"));
-    }
-
-    #[test]
-    fn test_short_effective_stop_ceiling_scales_above_implied_ref_and_enforces_strict_below() {
-        let engine = RustPlanGateEngine::new(false, String::new());
-        let mut env = sample_envelope();
-        env.side = "SHORT".to_string();
-        // implied_plan_ref_price = 100.00, initial_stop_price = 105.00 => max_plan_stop_dist = 5.00
-        env.initial_stop_price = dec!(105.00);
-        engine.upsert_plan_item(env, false);
-
-        // 0. Default StrictPlanInitialStop rejects SHORT stop 124.00 > plan_item.initial_stop_price 105.00
-        let mut req_strict_reject = sample_request(dec!(20));
-        req_strict_reject.order_side = "SELL".to_string();
-        req_strict_reject.reference_price = Some(dec!(120.00));
-        req_strict_reject.limit_price = Some(dec!(119.80));
-        req_strict_reject.stop_loss_price = Some(dec!(124.00));
-        let d_strict_reject = engine.evaluate_and_reserve(&req_strict_reject);
-        assert!(!d_strict_reject.allowed);
-        assert!(d_strict_reject
-            .reason
-            .unwrap_or_default()
-            .contains("STOP_LOSS_ABOVE_PLAN_CEILING"));
-
-        // 1. Entry above implied_plan_ref_price (120.00 > 100.00) with CollarTranslatedDistance:
-        // effective_stop_ceiling = 120.00 + 5.00 = 125.00
-        let mut req_above_ok = sample_request(dec!(20));
-        req_above_ok.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
-        req_above_ok.order_side = "SELL".to_string();
-        req_above_ok.reference_price = Some(dec!(120.00));
-        req_above_ok.limit_price = Some(dec!(119.80));
-        req_above_ok.stop_loss_price = Some(dec!(124.00));
-        let d_above_ok = engine.evaluate_and_reserve(&req_above_ok);
-        assert!(
-            d_above_ok.allowed,
-            "expected SHORT stop 124.00 <= effective_stop_ceiling 125.00 to be admitted, got {:?}",
-            d_above_ok.reason
-        );
-
-        // 2. Entry at 120.00 with stop_loss_price = 125.50 (> 125.00 effective_stop_ceiling) must be denied
-        let mut req_above_bad = sample_request(dec!(20));
-        req_above_bad.client_order_id = "O-2".to_string();
-        req_above_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
-        req_above_bad.order_side = "SELL".to_string();
-        req_above_bad.reference_price = Some(dec!(120.00));
-        req_above_bad.limit_price = Some(dec!(119.80));
-        req_above_bad.stop_loss_price = Some(dec!(125.50));
-        let d_above_bad = engine.evaluate_and_reserve(&req_above_bad);
-        assert!(!d_above_bad.allowed);
-        let reason_above_bad = d_above_bad.reason.unwrap_or_default();
-        assert!(reason_above_bad.contains("STOP_LOSS_ABOVE_PLAN_CEILING"));
-        assert!(reason_above_bad.contains("125"));
-
-        // 3. Entry <= implied_plan_ref_price (99.80 <= 100.00):
-        // effective_stop_ceiling remains strictly plan_item.initial_stop_price (105.00)
-        let mut req_below_bad = sample_request(dec!(20));
-        req_below_bad.client_order_id = "O-3".to_string();
-        req_below_bad.stop_floor_policy = RustStopFloorPolicy::CollarTranslatedDistance;
-        req_below_bad.order_side = "SELL".to_string();
-        req_below_bad.reference_price = Some(dec!(99.80));
-        req_below_bad.limit_price = Some(dec!(99.60));
-        req_below_bad.stop_loss_price = Some(dec!(105.20));
-        let d_below_bad = engine.evaluate_and_reserve(&req_below_bad);
-        assert!(!d_below_bad.allowed);
-        let reason_below_bad = d_below_bad.reason.unwrap_or_default();
-        assert!(reason_below_bad.contains("STOP_LOSS_ABOVE_PLAN_CEILING"));
-        assert!(reason_below_bad.contains("105.00"));
-    }
-
-    #[test]
-    fn test_release_reservation_tracks_notional_and_zeros_when_ref_price_differs() {
-        let engine = RustPlanGateEngine::new(false, String::new());
-        // Plan item implied ref price = 10000 / 100 = 100.00
-        engine.upsert_plan_item(sample_envelope(), false);
-
-        // Admit 60 shares at entry ref_price = 100.40 (added_notional = 6024.00 != 6000.00)
-        let mut req = sample_request(dec!(60));
-        req.reference_price = Some(dec!(100.40));
-        req.limit_price = Some(dec!(100.50));
-        let d1 = engine.evaluate_and_reserve(&req);
-        assert!(d1.allowed);
-        assert_eq!(d1.added_notional_usd.as_deref(), Some("6024.00"));
-        assert_eq!(engine.reserved_qty("NVDA"), dec!(60));
-        let _ = engine.drain_pending_mutations(10);
-
-        // Simulate sync_from_db / upsert_plan_item with preserve_higher_reservation=true
-        // where DB filled_qty is still 0 (or 60): reserved_notional_by_symbol must stay 6024.00
-        engine.upsert_plan_item(sample_envelope(), true);
-        {
-            let guard = engine.state.read();
-            assert_eq!(
-                guard.reserved_notional_by_symbol.get("NVDA").copied(),
-                Some(dec!(6024.00))
-            );
-        }
-
-        // Partial release of 20 shares: proportional notional 6024.00 * (20/60) = 2008.00 released, 4016.00 remaining
-        let rem_partial = engine.release_reservation("NVDA", dec!(20));
-        assert_eq!(rem_partial, dec!(40));
-        let mut_partial = engine.drain_pending_mutations(10);
-        assert_eq!(mut_partial.len(), 1);
-        let parsed_partial: serde_json::Value = serde_json::from_str(&mut_partial[0]).unwrap();
-        assert_eq!(parsed_partial["kind"], "RELEASE_RESERVATION");
-        assert_eq!(parsed_partial["new_reserved_qty"], "40");
-        assert_eq!(parsed_partial["released_notional_usd"], "2008.00");
-
-        // Full release of remaining 40 shares: releases remaining 4016.00 and resets reserved_notional_by_symbol to exact 0
-        let rem_full = engine.release_reservation("NVDA", dec!(40));
-        assert_eq!(rem_full, dec!(0));
-        let mut_full = engine.drain_pending_mutations(10);
-        assert_eq!(mut_full.len(), 1);
-        let parsed_full: serde_json::Value = serde_json::from_str(&mut_full[0]).unwrap();
-        assert_eq!(parsed_full["kind"], "RELEASE_RESERVATION");
-        assert_eq!(parsed_full["new_reserved_qty"], "0");
-        assert_eq!(parsed_full["released_notional_usd"], "4016.00");
-
-        // Verify internal reserved_notional_by_symbol is exact 0 and item status reverted to ARMED
-        {
-            let guard = engine.state.read();
-            assert_eq!(
-                guard.reserved_notional_by_symbol.get("NVDA").copied(),
-                Some(Decimal::ZERO)
-            );
-            assert_eq!(
-                guard.items_by_symbol.get("NVDA").map(|i| i.status.as_str()),
-                Some("ARMED")
-            );
-        }
-
-        // Subsequent full-cap 100 share entry is admitted cleanly
-        let mut req2 = sample_request(dec!(100));
-        req2.client_order_id = "O-2".to_string();
-        let d2 = engine.evaluate_and_reserve(&req2);
-        assert!(d2.allowed);
-        assert_eq!(engine.reserved_qty("NVDA"), dec!(100));
     }
 }

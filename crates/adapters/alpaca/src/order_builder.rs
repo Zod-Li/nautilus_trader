@@ -97,7 +97,7 @@ pub(crate) fn validate_naked_reduce_only_exit(
             "REDUCE_ONLY_POSITION_CLOSED: position already closed before reduce_only exit submission",
         );
     }
-    Ok(())
+    Err("REDUCE_ONLY_NO_POSITION: no open position exists for reduce_only exit submission")
 }
 
 fn resolve_trailing_offsets(order: &OrderAny) -> AlpacaResult<(Option<Decimal>, Option<Decimal>)> {

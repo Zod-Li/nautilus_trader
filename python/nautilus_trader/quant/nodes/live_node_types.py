@@ -431,6 +431,7 @@ class AssembledLiveNodeBundle:
     instrument_statuses: Mapping[str, str] = field(default_factory=dict)
     intraday_catalyst_defense: IntradayCatalystDefenseConsumer | None = None
     guard_coordinator: LiveGuardCoordinator | None = None
+    safety_spine: object | None = None
 
     @property
     def instruments(self) -> tuple[str, ...]:

@@ -16,6 +16,10 @@ from typing import Mapping
 from typing import Sequence
 from typing import Tuple
 
+from quant_kernel.contracts import Environment
+from quant_kernel.contracts import ExitAndStopKind
+from quant_kernel.contracts import ModeDecision
+
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientOrderId
@@ -38,6 +42,17 @@ from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import (
+    StrategySafetySpineBindings,
+)
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import (
+    bind_default_local_entry_protection,
+)
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import bind_strategy_safety_spine
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import (
+    evaluate_strategy_entry_protection,
+)
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import extract_valid_bar_ohlc
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeedPhase
 from nautilus_trader.quant.strategies.bar_feature_window import BarIngestionOutcome
@@ -183,18 +198,13 @@ class BaseArchetypeStrategy(Strategy):
         self._post_warmup_bar_seq: int = 0
         self._instrument_halted: bool = False
         self._halted_by_inst: Dict[str, bool] = {}
-        self._governance: StrategyGovernancePort = UnboundGovernanceAdapter(
-            cache_flag_writer=self._write_safe_exit_cache_flag
-        )
-        self._safe_exit_machine: TwoPhaseSafeExitMachine = TwoPhaseSafeExitMachine(
-            host=self, governance=self._governance
-        )
+        self._exit_kind: ExitAndStopKind = ExitAndStopKind.HORIZON_TIME_PLUS_CHANDELIER_STOP
+        self._safety_spine_env: Environment = Environment.PAPER
+        self._sleeve_coordinator_bound: bool = False
+        self._governance: StrategyGovernancePort = UnboundGovernanceAdapter(cache_flag_writer=self._write_safe_exit_cache_flag)
+        self._safe_exit_machine: TwoPhaseSafeExitMachine = TwoPhaseSafeExitMachine(host=self, governance=self._governance)
         self._stop_manager: ProtectiveStopLifecycleManager = ProtectiveStopLifecycleManager(host=self, governance=self._governance, safe_exit=self._safe_exit_machine)
-        self._entry_dispatcher: PlanGatedEntryDispatcher = PlanGatedEntryDispatcher(
-            host=self,
-            governance=self._governance,
-            feature_window=self._feature_window,
-        )
+        self._entry_dispatcher: PlanGatedEntryDispatcher = PlanGatedEntryDispatcher(host=self, governance=self._governance, feature_window=self._feature_window)
         self._transport = StrategyOrderTransport(self, OrderTransportCallbacks(
             on_cancel_failure_freeze=self._on_cancel_failure_freeze, on_order_canceled=self.on_order_canceled,
             is_tracked_stop=self._stop_manager.is_tracked_stop, lookup_tracked_stop_order=self._stop_manager.registry.stop_order_for,
@@ -213,6 +223,7 @@ class BaseArchetypeStrategy(Strategy):
         ), self._governance)
         if self._risk_envelope is not None and self._risk_envelope.initial_stop_price > Decimal(0):
             self._stop_manager.registry.confirmed_stop_price = float(self._risk_envelope.initial_stop_price)
+        bind_default_local_entry_protection(self, self._stop_manager, self._entry_dispatcher, self._governance)
         self._reentry_lifecycle_policy: ReentryLifecyclePolicy = config.stop_ratchet.reentry_policy
 
     @property
@@ -854,8 +865,8 @@ class BaseArchetypeStrategy(Strategy):
         return self._event_router.has_same_or_pre_entry_open_position(target_inst, bar_ts_ns, step_ns)
 
     def is_safe_exit_active_for(self, instrument_id: InstrumentId) -> bool:
-        """`ChandelierRatchetHostPort`: return True while Safe-Exit state machine is active."""
-        return self._safe_exit_machine.is_active_for(instrument_id)
+        """`ChandelierRatchetHostPort`: return True while Safe-Exit or ExitRouter is active."""
+        return self._stop_manager.is_any_exit_active(instrument_id)
 
     def resolve_daily_atr_14(self) -> float:
         """`ChandelierRatchetHostPort`: resolve causal daily ATR-14 anchor."""
@@ -913,24 +924,15 @@ class BaseArchetypeStrategy(Strategy):
 
     def _armed_ts_ns_for_tca(self) -> int | None:
         armed_obj = self._entry_dispatcher.armed_entry_signal
-        if armed_obj is not None and armed_obj.armed_ts_ns > 0:
-            return int(armed_obj.armed_ts_ns)
-        return None
+        return int(armed_obj.armed_ts_ns) if (armed_obj is not None and armed_obj.armed_ts_ns > 0) else None
 
     def _record_entry_tca(self, cid: str, order_spec: LimitEntryBuildSpec, limit_px_obj: Price) -> None:
-        tca_reg = self._resolve_tca_registry()
-        if tca_reg is None:
+        if (tca_reg := self._resolve_tca_registry()) is None:
             return
-        record_entry_tca(
-            tca_reg,
-            self._owner_cache(),
-            EntryTcaRecordInput(
-                cid=cid, order_spec=order_spec, limit_px_obj=limit_px_obj,
-                armed_ts_ns=self._armed_ts_ns_for_tca(),
-                archetype_id=self._archetype_config.ARCHETYPE_ID.value,
-                exec_spec=self._resolve_execution_spec(), now_ns=self._capture_clock_ns(),
-            ),
-        )
+        record_entry_tca(tca_reg, self._owner_cache(), EntryTcaRecordInput(
+            cid=cid, order_spec=order_spec, limit_px_obj=limit_px_obj, armed_ts_ns=self._armed_ts_ns_for_tca(),
+            archetype_id=self._archetype_config.ARCHETYPE_ID.value, exec_spec=self._resolve_execution_spec(), now_ns=self._capture_clock_ns(),
+        ))
 
     def _build_entry_submit_outcome(self, cid: str, order: Any, order_spec: LimitEntryBuildSpec, init_pos: Decimal) -> EntrySubmitOutcome:
         live_order = self._transport.lookup_order_in_cache(cid) or order
@@ -938,15 +940,15 @@ class BaseArchetypeStrategy(Strategy):
         is_denied_rej = self._is_order_denied_or_rejected(cid)
         if is_denied_rej and not self._event_router.has_processed_terminal_event(cid, ("DENIED", "REJECTED")):
             self.on_order_denied(live_order)
-        if is_denied_rej or status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
-            self._stop_manager.clear_pending_entry_stop(cid)
-            return EntrySubmitOutcome(status=EntrySubmissionStatus.REJECTED_OR_FAILED, client_order_id=cid, failure_reason=status_str or "DENIED_OR_REJECTED")
         filled = _to_decimal(getattr(live_order, "filled_qty", 0), "0")
         pos_delta = Decimal(0) if filled > Decimal(0) else max(Decimal(0), abs(self._open_position_signed_qty(order_spec.instrument_id)) - init_pos)
         eff_fill = extract_filled_qty_for_submission(live_order, order_spec.quantity, pos_delta, status_str)
         if status_str == "FILLED" or eff_fill > Decimal(0):
             sync_px, ts_last = resolve_post_submit_px_ts(live_order)
             return EntrySubmitOutcome(status=EntrySubmissionStatus.IMMEDIATE_PARTIAL_OR_FULL, client_order_id=cid, filled_qty=eff_fill, avg_fill_px=sync_px, fill_ts_ns=ts_last)
+        if is_denied_rej or status_str in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
+            self._stop_manager.clear_pending_entry_stop(cid)
+            return EntrySubmitOutcome(status=EntrySubmissionStatus.REJECTED_OR_FAILED, client_order_id=cid, failure_reason=status_str or "DENIED_OR_REJECTED")
         return EntrySubmitOutcome(status=EntrySubmissionStatus.SUBMITTED_OPEN, client_order_id=cid)
 
     def _prepare_backtest_entry_reanchor(
@@ -1178,29 +1180,11 @@ class BaseArchetypeStrategy(Strategy):
             return bar.bar_type.instrument_id
         return self._archetype_config.instrument_id
 
-    def _extract_valid_bar_ohlc(self, bar: Bar, target_inst: InstrumentId) -> tuple[float, float, float, float] | None:
-        bar_open_val = float(bar.open.as_double()) if hasattr(bar, "open") else float(bar.close.as_double())
-        bar_high_val, bar_low_val, close_px = float(bar.high.as_double()), float(bar.low.as_double()), float(bar.close.as_double())
-        if not all(math.isfinite(p) and p > 0.0 for p in (bar_open_val, bar_high_val, bar_low_val, close_px)) or bar_high_val < bar_low_val:
-            logger.warning(
-                "Skipping malformed bar in stop/take-profit check for %s: OHLC=(%s, %s, %s, %s)",
-                target_inst, bar_open_val, bar_high_val, bar_low_val, close_px,
-            )
-            return None
-        return bar_open_val, bar_high_val, bar_low_val, close_px
-
-    def _check_and_execute_take_profit_or_corrected_stop(
-        self,
-        bar: Bar,
-        *,
-        include_stop_check: bool = False,
-        stop_reason_tag: str | None = None,
-    ) -> bool:
+    def _check_and_execute_take_profit_or_corrected_stop(self, bar: Bar, *, include_stop_check: bool = False, stop_reason_tag: str | None = None) -> bool:
         if self._in_warmup:
             return False
         target_inst = self._bar_instrument_id(bar)
-        ohlc = self._extract_valid_bar_ohlc(bar, target_inst)
-        if ohlc is None:
+        if extract_valid_bar_ohlc(bar, target_inst) is None:
             return False
         is_primary_bar = not hasattr(bar, "bar_type") or bar.bar_type == self._archetype_config.bar_type
         stream_kind = BarStreamKind.PRIMARY if is_primary_bar else BarStreamKind.EXECUTION
@@ -1208,30 +1192,43 @@ class BaseArchetypeStrategy(Strategy):
         step_ns = resolve_bar_protection_step_ns(bar, self._archetype_config.entry_policy, stream_kind)
         scope = StopProtectionScope.STOP_AND_TAKE_PROFIT if include_stop_check else StopProtectionScope.TAKE_PROFIT_ONLY
         req = BarProtectionCheckInput(
-            instrument_id=target_inst,
-            bar_ts_ns=self._extract_bar_ts_ns(bar),
-            close_px=ohlc[3],
-            raw_high_px=raw_high_px,
-            raw_low_px=raw_low_px,
-            stop_reason_tag=stop_reason_tag,
-            protection_scope=scope,
-            step_ns=step_ns,
+            instrument_id=target_inst, bar_ts_ns=self._extract_bar_ts_ns(bar), close_px=float(bar.close.as_double()),
+            raw_high_px=raw_high_px, raw_low_px=raw_low_px, stop_reason_tag=stop_reason_tag,
+            protection_scope=scope, step_ns=step_ns,
         )
         return self._ratchet.evaluate_bar_protection(req) is not BarProtectionAction.NONE
 
+    def bind_mode_decision(self, decision: ModeDecision | None) -> None:
+        self._entry_dispatcher.bind_mode_decision(decision)
+
+    def bind_exit_and_stop_kind(self, exit_kind: ExitAndStopKind) -> None:
+        self._exit_kind = exit_kind
+
+    def bind_sleeve_coordinator(self, bound: bool = True) -> None:
+        self._sleeve_coordinator_bound = bound
+
+    def bind_safety_spine(self, bindings: StrategySafetySpineBindings) -> None:
+        """Bind LRC-A `ExitRouter`, `HealthFactStore`, and entry protection hooks."""
+        bind_strategy_safety_spine(self, self._stop_manager, self._entry_dispatcher, bindings)
+
+    def evaluate_entry_protection_at(self, now_ns: int | None = None) -> None:
+        """Evaluate `T_naked <= 60s` partial-fill protection for tracked active entries."""
+        eff_ns = now_ns if (now_ns is not None and now_ns > 0) else self.current_clock_ns()
+        evaluate_strategy_entry_protection(self._entry_dispatcher, self._safety_spine_env, eff_ns)
+
     def _update_daily_atr_chandelier_ratchet(self, bar: Bar) -> None:
         """Ratchets protective stop strictly monotonically using `daily_atr_14` and throttled by `c_collar_atr * daily_atr_14`."""
-        if not self._in_warmup:
+        if not self._in_warmup and self._exit_kind is ExitAndStopKind.HORIZON_TIME_PLUS_CHANDELIER_STOP:
             self._ratchet.update_ratchet(bar)
 
     def dispatch_entry_signal(self, request: EntrySignalRequest) -> str:
-        """Dispatches an entry signal immediately or arms an execution-bar trigger."""
-        return self._entry_dispatcher.dispatch_signal(request)
+        """Dispatches an entry signal immediately or arms an execution-bar trigger (blocked when sleeve-owned)."""
+        return "" if self._sleeve_coordinator_bound else self._entry_dispatcher.dispatch_signal(request)
 
     def has_pending_exit_for(self, instrument_id: InstrumentId | None = None) -> bool:
-        """Return True if Safe-Exit or a delayed exit is pending for `instrument_id`."""
+        """Return True if Safe-Exit, ExitRouter, or a delayed exit is pending for `instrument_id`."""
         target_inst = instrument_id or self._archetype_config.instrument_id
-        return self._safe_exit_machine.is_active_for(target_inst) or self._entry_dispatcher.has_pending_delayed_exit(target_inst)
+        return self.is_safe_exit_active_for(target_inst) or self._entry_dispatcher.has_pending_delayed_exit(target_inst)
 
     def evaluate_primary_bar(self, bar: Bar) -> None:
         """Evaluates primary `15m` bars (implemented by concrete strategy archetypes)."""
@@ -1291,6 +1288,7 @@ class BaseArchetypeStrategy(Strategy):
         if self._is_owner_thread():
             self._transport.flush_cross_thread_orders()
         bar_ts = self._extract_bar_ts_ns(bar)
+        self.evaluate_entry_protection_at(bar_ts)
         self._expire_stale_unfilled_entry_orders(now_ts_ns=bar_ts)
         if self._run_bar_protection_and_ratchet(bar) or self._is_halted_and_flat(self._bar_instrument_id(bar)):
             return
@@ -1322,6 +1320,7 @@ class BaseArchetypeStrategy(Strategy):
         outcome = self._feature_window.ingest_primary_bar(bar, feed_phase=phase)
         if outcome is BarIngestionOutcome.APPENDED and not self._in_warmup:
             self._post_warmup_bar_seq += 1
+            self.evaluate_entry_protection_at(self._extract_bar_ts_ns(bar))
             self._expire_stale_unfilled_entry_orders()
             self._flush_delayed_orders(bar)
         return outcome
@@ -1357,41 +1356,51 @@ class BaseArchetypeStrategy(Strategy):
             alert_event_type="CANCEL_ORDER_FAILURE",
         )
 
+    def _eval_protection_from_event(self, event: Any) -> None:
+        self.evaluate_entry_protection_at(int(getattr(event, "ts_event", 0) or 0) or None)
+
     def on_order_accepted(self, event: Any) -> None:
         self._event_router.on_order_accepted(event)
+        self._eval_protection_from_event(event)
 
     def on_order_updated(self, event: Any) -> None:
         self._event_router.on_order_updated(event)
+        self._eval_protection_from_event(event)
 
     def on_order_modify_rejected(self, event: Any) -> None:
         self._event_router.on_order_modify_rejected(event)
+        self._eval_protection_from_event(event)
 
     def on_order_filled(self, event: Any, *, _is_partial_call: bool = False) -> None:
-        if _is_partial_call:
-            self._event_router.on_order_partially_filled(event)
-        else:
-            self._event_router.on_order_filled(event)
+        (self._event_router.on_order_partially_filled if _is_partial_call else self._event_router.on_order_filled)(event)
+        self._eval_protection_from_event(event)
 
     def on_order_partially_filled(self, event: Any) -> None:
         self._event_router.on_order_partially_filled(event)
+        self._eval_protection_from_event(event)
 
     def _is_order_denied_or_rejected(self, cid: str) -> bool:
         return self._transport.is_order_denied_or_rejected(cid)
 
     def on_order_denied(self, event: Any) -> None:
         self._event_router.on_order_denied(event)
+        self._eval_protection_from_event(event)
 
     def on_order_rejected(self, event: Any) -> None:
         self._event_router.on_order_rejected(event)
+        self._eval_protection_from_event(event)
 
     def on_order_canceled(self, event: Any) -> None:
         self._event_router.on_order_canceled(event)
+        self._eval_protection_from_event(event)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
         self._event_router.on_order_cancel_rejected(event)
+        self._eval_protection_from_event(event)
 
     def on_order_expired(self, event: Any) -> None:
         self._event_router.on_order_expired(event)
+        self._eval_protection_from_event(event)
 
     def on_position_opened(self, event: Any) -> None:
         self._event_router.on_position_opened(event)
@@ -1494,6 +1503,8 @@ class BaseArchetypeStrategy(Strategy):
             self._feature_window.update_policies(cfg.entry_policy, cfg.stop_ratchet)
         if self._get_open_protective_stop_orders(cfg.instrument_id):
             self._replace_protective_stop_price(stop_f, cfg.instrument_id)
+        if callable(ratchet_fn := getattr(self, "_ratchet_lot_stop_fn", None)):
+            ratchet_fn(cfg.instrument_id, target_stop)
 
     def _apply_plan_sync_delta_on_owner_thread(self, delta: PlanItemSyncDelta) -> None:
         status_norm = str(delta.status or "").strip().upper()
@@ -1537,37 +1548,19 @@ class BaseArchetypeStrategy(Strategy):
                 return float(self._risk_envelope.target_notional_usd / self._risk_envelope.target_qty)
         return 0.0
 
-    def trigger_thesis_invalidated_exit(
-        self,
-        reference_price: float | None = None,
-        *,
-        execute_immediately: bool = True,
-        reason_tag: str = "THESIS_INVALIDATED_EXIT",
-    ) -> str | None:
-        """
-        Transitions the strategy into `THESIS_INVALIDATED_EXIT` mode and triggers
-        Two-Phase Safe Exit (`begin_safe_exit` -> cancel old stop leg -> submit `reduce_only=True` exit).
-        """
+    def trigger_thesis_invalidated_exit(self, reference_price: float | None = None, *, execute_immediately: bool = True, reason_tag: str = "THESIS_INVALIDATED_EXIT") -> str | None:
+        """Transitions the strategy into `THESIS_INVALIDATED_EXIT` mode and triggers Two-Phase Safe Exit."""
         self._exit_only_mode = self._thesis_invalidated = self._pending_thesis_exit = True
         self._pending_thesis_exit_reason = str(reason_tag or "THESIS_INVALIDATED_EXIT")
         target_inst = self._archetype_config.instrument_id
         sym = self._symbol_from_instrument_id(target_inst)
         if not self._is_owner_thread():
-            self._forward_thesis_exit_async(
-                sym,
-                lambda: self.trigger_thesis_invalidated_exit(
-                    reference_price=reference_price,
-                    execute_immediately=execute_immediately,
-                    reason_tag=reason_tag,
-                ),
-            )
+            self._forward_thesis_exit_async(sym, lambda: self.trigger_thesis_invalidated_exit(reference_price=reference_price, execute_immediately=execute_immediately, reason_tag=reason_tag))
             return None
         if not execute_immediately:
             self._schedule_rth_open_thesis_exit_timer()
             return None
-        signed_pos = self._open_position_signed_qty(target_inst)
-        open_stops = self._get_open_protective_stop_orders(target_inst)
-        if signed_pos == Decimal(0) and not open_stops:
+        if self._open_position_signed_qty(target_inst) == Decimal(0) and not self._get_open_protective_stop_orders(target_inst):
             return None
         self._governance.begin_safe_exit(sym)
         exit_cid = self._dispatch_thesis_invalidated_exit(target_inst, self._resolve_thesis_exit_reference_price(reference_price))
@@ -1580,17 +1573,7 @@ class BaseArchetypeStrategy(Strategy):
         if not exit_qty.is_finite() or exit_qty <= Decimal(0):
             return ""
         clean_reason = str(self._pending_thesis_exit_reason or "").strip() or "THESIS_INVALIDATED_EXIT"
-        return self._dispatch_plan_gated_exit(
-            SafeExitInitiationRequest(
-                instrument_id=target_inst,
-                exit_side=exit_side,
-                quantity=exit_qty,
-                reference_price=reference_price,
-                reason_tag=clean_reason,
-                signal_tags=("THESIS_INVALIDATED_EXIT",),
-                open_stop_cids=(),
-            )
-        )
+        return self._dispatch_plan_gated_exit(SafeExitInitiationRequest(target_inst, exit_side, exit_qty, reference_price, clean_reason, ("THESIS_INVALIDATED_EXIT",), ()))
 
     def _check_and_execute_pending_thesis_exit_at_price(
         self, reference_price: float = 0.0
@@ -1602,7 +1585,7 @@ class BaseArchetypeStrategy(Strategy):
         target_inst = self._archetype_config.instrument_id
         if (
             self._pending_thesis_exit
-            and not self._safe_exit_machine.is_active_for(target_inst)
+            and not self.is_safe_exit_active_for(target_inst)
         ):
             signed_pos = self._open_position_signed_qty(target_inst)
             open_stops = self._get_open_protective_stop_orders(target_inst)
@@ -1659,10 +1642,10 @@ class BaseArchetypeStrategy(Strategy):
         )
 
     def _dispatch_plan_gated_exit(self, exit_req: SafeExitInitiationRequest) -> str | None:
-        if self._in_warmup and not self._is_emergency_exit_reason(exit_req.reason_tag):
+        if self._stop_manager.is_exit_router_active() or (self._in_warmup and not self._is_emergency_exit_reason(exit_req.reason_tag)):
             return ""
         ref_px = float(self._closes[-1]) if (exit_req.reference_price <= 0.0 and self._closes) else exit_req.reference_price
-        eff_req = exit_req if ref_px == exit_req.reference_price else replace(exit_req, reference_price=float(ref_px))
+        eff_req = exit_req if math.isclose(ref_px, exit_req.reference_price, rel_tol=1e-9, abs_tol=1e-9) else replace(exit_req, reference_price=float(ref_px))
         if self._should_defer_exit(eff_req.reason_tag):
             return self._entry_dispatcher.enqueue_delayed_exit(eff_req)
         stop_cids = self._open_stop_cids_for(eff_req.instrument_id)

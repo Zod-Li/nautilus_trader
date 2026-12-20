@@ -26,6 +26,12 @@ from nautilus_trader.quant.strategies.base import EntryPolicyConfig
 from nautilus_trader.quant.strategies.base import StopRatchetConfig
 from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
 from nautilus_trader.quant.strategies.base import TelemetryStrategyConfig
+from nautilus_trader.quant.strategies.composable_sleeve_executor import (
+    ComposableSleeveArchetypeConfig,
+)
+from nautilus_trader.quant.strategies.composable_sleeve_executor import (
+    ComposableSleeveArchetypeStrategy,
+)
 from nautilus_trader.quant.strategies.mean_reversion import MeanReversionConfig
 from nautilus_trader.quant.strategies.mean_reversion import MeanReversionStrategy
 from nautilus_trader.quant.strategies.trend_momentum import TrendMomentumConfig
@@ -196,6 +202,17 @@ STRATEGY_ARCHETYPE_REGISTRY: Dict[StrategyArchetypeId, ArchetypeDescriptor] = {
         ),
         config_cls=AlphaSwingExecutionConfig,
         strategy_cls=AlphaSwingExecutionStrategy,
+        parameter_bounds=_alpha_swing_parameter_bounds(),
+    ),
+    StrategyArchetypeId.COMPOSABLE_SLEEVE: ArchetypeDescriptor(
+        archetype_id=StrategyArchetypeId.COMPOSABLE_SLEEVE,
+        name="Composable Sleeve Strategy",
+        description=(
+            "LRC-C composable sleeve singleton executing Phase-A exits/trims and "
+            "09:45 ET Phase-B buying-power waterfilling with wide disaster stops."
+        ),
+        config_cls=ComposableSleeveArchetypeConfig,
+        strategy_cls=ComposableSleeveArchetypeStrategy,
         parameter_bounds=_alpha_swing_parameter_bounds(),
     ),
 }

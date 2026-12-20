@@ -14,6 +14,8 @@ from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePoli
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryCancelRejectEvent
+from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryFillUpdate
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
 from nautilus_trader.quant.strategies.cache_price_and_tca import event_get
 from nautilus_trader.quant.strategies.cache_price_and_tca import extract_event_price_and_ts
@@ -234,12 +236,24 @@ class StrategyOrderEventRouter:
 
     def on_order_accepted(self, event: Any) -> None:
         self._stop_mgr.on_order_accepted(event)
+        cid = str(event_get(event, "client_order_id", "") or "")
+        if cid and self._stop_mgr.is_tracked_stop(cid):
+            ev_ts = int(event_get(event, "ts_event", 0) or event_get(event, "ts_init", 0) or 0)
+            self._entry.on_stop_accepted(cid, event_ts_ns=ev_ts)
 
     def on_order_updated(self, event: Any) -> None:
         self._stop_mgr.on_order_updated(event)
+        cid = str(event_get(event, "client_order_id", "") or "")
+        if cid and self._stop_mgr.is_tracked_stop(cid):
+            ev_ts = int(event_get(event, "ts_event", 0) or event_get(event, "ts_init", 0) or 0)
+            self._entry.on_stop_accepted(cid, event_ts_ns=ev_ts)
 
     def on_order_modify_rejected(self, event: Any) -> None:
         self._stop_mgr.on_order_modify_rejected(event)
+        cid = str(event_get(event, "client_order_id", "") or "")
+        if cid and self._stop_mgr.is_tracked_stop(cid):
+            ev_ts = int(event_get(event, "ts_event", 0) or event_get(event, "ts_init", 0) or 0)
+            self._entry.evaluate_entry_protection_now(ev_ts)
 
     def _deduplicate_fill_event(self, cid: str, event: Any) -> bool:
         ev_id = event_get(event, "event_id", None) or event_get(event, "id", None)
@@ -342,18 +356,49 @@ class StrategyOrderEventRouter:
             self._handle_active_exit_fill(cid, event, leaves_dec)
         return False
 
-    def _route_fill_to_entry_sync(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, event: Any) -> None:
-        self._entry.on_entry_fill_progress(cid, fill_qty, completeness)
+    def _should_defer_partial_stop_for_wash_trade(self, cid: str, completeness: FillCompleteness) -> bool:
+        policy = str(getattr(self._entry, "wash_trade_policy", "REJECT_OPPOSITE_OPEN")).upper()
+        if not policy.endswith("REJECT_OPPOSITE_OPEN"):
+            return False
+        if completeness is FillCompleteness.PARTIAL:
+            return True
+        base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
+        return cid != base_cid and self._transport.is_parent_open_for_child_terminal(cid, base_cid, "FILLED")
+
+    @staticmethod
+    def _resolve_effective_fill_qty(spec: Any, fill_qty: Decimal, completeness: FillCompleteness) -> Decimal:
+        uncovered = max(Decimal(0), spec.target_qty_dec - spec.covered_qty_dec)
+        eff_fill = fill_qty if fill_qty > Decimal(0) else max(uncovered, spec.target_qty_dec)
+        if completeness is FillCompleteness.FULL and spec.target_qty_dec > Decimal(0):
+            return max(eff_fill, uncovered)
+        return eff_fill
+
+    def _sync_pending_entry_stop_fill(
+        self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, fill_ctx: tuple[float | None, int], *, tracked: bool,
+    ) -> None:
         found = self._stop_mgr.registry.lookup_pending_entry_stop(cid)
         if found is None or not self._hooks.should_submit_protective_stop():
             return
         spec = found[1]
-        eff_fill = fill_qty if fill_qty > Decimal(0) else max(spec.target_qty_dec - spec.covered_qty_dec, spec.target_qty_dec)
-        new_cov = min(spec.target_qty_dec, spec.covered_qty_dec + max(Decimal(0), eff_fill)) if spec.target_qty_dec > Decimal(0) else spec.covered_qty_dec + max(Decimal(0), eff_fill)
+        eff_fill = self._resolve_effective_fill_qty(spec, fill_qty, completeness)
+        raw_cov = spec.covered_qty_dec + max(Decimal(0), eff_fill)
+        new_cov = min(spec.target_qty_dec, raw_cov) if spec.target_qty_dec > Decimal(0) else raw_cov
         if new_cov > spec.covered_qty_dec or spec.target_qty_dec <= Decimal(0):
             self.record_entry_filled_qty(float(new_cov if new_cov > Decimal(0) else spec.target_qty_dec))
+        if not tracked and not self._should_defer_partial_stop_for_wash_trade(cid, completeness):
+            self._stop_mgr.on_entry_fill(EntryFillStopSyncRequest(fill_cid=cid, fill_qty=eff_fill, fill_price=fill_ctx[0], fill_ts_ns=fill_ctx[1], completeness=completeness))
+
+    def _route_fill_to_entry_sync(self, cid: str, fill_qty: Decimal, completeness: FillCompleteness, event: Any) -> None:
         ev_fill_px, ev_ts = extract_event_price_and_ts(event)
-        self._stop_mgr.on_entry_fill(EntryFillStopSyncRequest(fill_cid=cid, fill_qty=eff_fill, fill_price=ev_fill_px, fill_ts_ns=ev_ts, completeness=completeness))
+        self._entry.record_entry_fill_from_event(event, cid)
+        found = self._stop_mgr.registry.lookup_pending_entry_stop(cid)
+        stop_hint = Decimal(str(found[1].stop_loss_price)) if (found is not None and found[1].stop_loss_price > 0) else None
+        tracked = self._entry.record_entry_fill_update(
+            EntryFillUpdate(cid=cid, fill_qty=fill_qty, is_full=(completeness is FillCompleteness.FULL), event_ts_ns=ev_ts, fill_price=ev_fill_px, stop_price_hint=stop_hint)
+        )
+        self._sync_pending_entry_stop_fill(cid, fill_qty, completeness, (ev_fill_px, ev_ts), tracked=tracked)
+        if tracked:
+            self._entry.evaluate_entry_protection_now(ev_ts)
 
     def _handle_order_fill(self, event: Any, *, is_partial_call: bool) -> None:
         cid = str(event_get(event, "client_order_id", "") or "")
@@ -393,7 +438,34 @@ class StrategyOrderEventRouter:
         base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
         return cid, base_cid, str(status_str or "").strip().upper()
 
-    def _on_order_terminal(self, event: Any, status_str: str, *, was_stop: bool | None = None) -> None:
+    def _retire_terminal_entry_tracking(
+        self, cid: str, norm_status: str, parent_open: bool, was_stop_flag: bool,
+    ) -> tuple[str, ...]:
+        if parent_open or was_stop_flag:
+            return ()
+        base_cid = cid.rsplit("-E", 1)[0] if "-E" in cid else cid
+        _, cid_filled = self._transport.lookup_order_status(cid)
+        _, base_filled = self._transport.lookup_order_status(base_cid) if base_cid != cid else ("", Decimal(0))
+        cached_filled = max(cid_filled, base_filled)
+        removed = self._entry.on_entry_terminal(
+            cid,
+            preserve_partial_fill=(norm_status in _TERMINAL_FAILURE_STATUSES),
+            cached_filled_qty=cached_filled,
+        )
+        if not self._entry.has_partial_fill_for_cid(cid):
+            self._stop_mgr.clear_pending_entry_stop(cid)
+        return removed
+
+    def _notify_terminal_protection(self, cid: str, event: Any, *, was_stop_flag: bool, was_safe_exit_stop: bool) -> None:
+        ev_ts = int(event_get(event, "ts_event", 0) or event_get(event, "ts_init", 0) or 0)
+        if was_stop_flag and not was_safe_exit_stop:
+            self._entry.on_stop_rejected(cid, event_ts_ns=ev_ts)
+        elif not was_stop_flag and self._entry.has_partial_fill_for_cid(cid):
+            self._entry.evaluate_entry_protection_now(ev_ts)
+
+    def _on_order_terminal(
+        self, event: Any, status_str: str, *, was_stop: bool | None = None, suppress_stop_reject: bool = False
+    ) -> None:
         cid, base_cid, norm_status = self._resolve_terminal_meta(event, status_str)
         if not cid:
             return
@@ -403,12 +475,12 @@ class StrategyOrderEventRouter:
             return
         self._processed_terminal_events.add(dedup_key)
         was_stop_flag = self._stop_mgr.is_tracked_stop(cid) if was_stop is None else was_stop
-        removed_keys = () if parent_open else self._entry.on_entry_terminal(cid)
-        if not parent_open:
-            self._stop_mgr.clear_pending_entry_stop(cid)
+        removed_keys = self._retire_terminal_entry_tracking(cid, norm_status, parent_open, was_stop_flag)
         self._stop_mgr.registry.remove_tracked_stop(cid, None, self._deps.stop_host)
+        was_safe_exit_stop = self._safe_exit.is_pending_stop_cid(cid) or suppress_stop_reject
         self._safe_exit.on_stop_event(cid, StopEventDisposition.STOP_CANCELED_OR_GONE)
         self._safe_exit.on_exit_order_terminal_failure(cid, status_str)
+        self._notify_terminal_protection(cid, event, was_stop_flag=was_stop_flag, was_safe_exit_stop=was_safe_exit_stop)
         if not parent_open and not was_stop_flag:
             self._clear_ratchet_if_flat_after_terminal(cid, base_cid, norm_status, removed_keys)
 
@@ -426,24 +498,41 @@ class StrategyOrderEventRouter:
     def on_order_rejected(self, event: Any) -> None:
         self._handle_terminal_order_event(event, "REJECTED")
 
+    def _maybe_rebind_replaced_stop(self, old_cid: str, outcome: object, event: Any) -> None:
+        if not isinstance(outcome, str) or outcome in ("DEFERRED_HANDLED", "DEFERRED_EXIT", "EXPECTED_CANCEL") or outcome.startswith("EXIT_ROUTER:"):
+            return
+        ev_ts = int(event_get(event, "ts_event", 0) or event_get(event, "ts_init", 0) or 0)
+        inst_key, _ = self._resolve_fill_meta(old_cid, event)
+        self._entry.rebind_armed_stop_cid(old_cid, outcome, event_ts_ns=ev_ts, inst_key=inst_key)
+
     def on_order_canceled(self, event: Any) -> None:
         cid = str(event_get(event, "client_order_id", "") or "")
         self._transport.mark_terminal_canceled(cid)
         was_stop = self._stop_mgr.is_tracked_stop(cid)
-        self._stop_mgr.on_order_canceled(event)
-        self._on_order_terminal(event, "CANCELED", was_stop=was_stop)
+        outcome = self._stop_mgr.on_order_canceled(event)
+        if was_stop:
+            self._maybe_rebind_replaced_stop(cid, outcome, event)
+        self._on_order_terminal(event, "CANCELED", was_stop=was_stop, suppress_stop_reject=(outcome is not None))
 
     def on_order_cancel_rejected(self, event: Any) -> None:
         cid = str(event_get(event, "client_order_id", "") or "")
         if not cid:
             return
+        reason_str = str(event_get(event, "reason", "") or "")
+        cached_status, filled_qty = self._transport.lookup_order_status(cid)
+        eff_status = "FILLED" if self._transport.is_order_filled(cid) else cached_status
         if self._safe_exit.is_pending_stop_cid(cid):
-            reason_str = str(event_get(event, "reason", "") or "")
-            cached_status, filled_qty = self._transport.lookup_order_status(cid)
-            eff_status = "FILLED" if self._transport.is_order_filled(cid) else cached_status
             self._safe_exit.on_stop_cancel_rejected(cid, reason_str, eff_status, filled_qty)
             return
-        self._stop_mgr.on_order_cancel_rejected(event)
+        was_stop = self._stop_mgr.is_tracked_stop(cid)
+        outcome = self._stop_mgr.on_order_cancel_rejected(event)
+        if was_stop:
+            self._maybe_rebind_replaced_stop(cid, outcome, event)
+            return
+        ev_ts = int(event_get(event, "ts_event", 0) or event_get(event, "ts_init", 0) or 0)
+        self._entry.on_entry_cancel_rejected(
+            EntryCancelRejectEvent(cid=cid, reason=reason_str, order_status=eff_status, filled_qty=filled_qty, event_ts_ns=ev_ts)
+        )
 
     def on_order_expired(self, event: Any) -> None:
         cid = str(event_get(event, "client_order_id", "") or "")

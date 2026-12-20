@@ -577,6 +577,22 @@ impl RustPlanGateEngine {
         );
     }
 
+    #[pyo3(name = "bind_symbol_owner_strategy")]
+    #[pyo3(signature = (symbol, owner_strategy_id = None))]
+    fn py_bind_symbol_owner_strategy(&self, symbol: &str, owner_strategy_id: Option<&str>) {
+        self.bind_symbol_owner_strategy(symbol, owner_strategy_id);
+    }
+
+    #[pyo3(name = "symbol_owner_strategy")]
+    fn py_symbol_owner_strategy(&self, symbol: &str) -> Option<String> {
+        self.symbol_owner_strategy(symbol)
+    }
+
+    #[pyo3(name = "clear_symbol_owner_strategies")]
+    fn py_clear_symbol_owner_strategies(&self) {
+        self.clear_symbol_owner_strategies();
+    }
+
     #[pyo3(name = "set_pdt_account_state")]
     fn py_set_pdt_account_state(&self, day_trade_count: u32, equity_above_pdt_floor: bool) {
         self.set_pdt_account_state(PdtAccountGuardState { day_trade_count, equity_above_pdt_floor });

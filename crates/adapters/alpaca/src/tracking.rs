@@ -83,6 +83,8 @@ where
     }
 }
 
+type EmittedUpdateSnapshot = (Quantity, Option<Price>, Option<Price>);
+
 /// Thread-safe shared tracking state across `AlpacaExecutionClient`, WS dispatch, and reconcilers.
 #[derive(Debug, Clone)]
 pub struct SharedExecutionTracking {
@@ -93,7 +95,7 @@ pub struct SharedExecutionTracking {
     canonical_client_order_ids: Arc<Mutex<IndexMap<ClientOrderId, ClientOrderId>>>,
     submitted_orders: Arc<Mutex<FifoCache<ClientOrderId, DEDUP_CACHE_CAPACITY>>>,
     pending_modifies: Arc<Mutex<IndexMap<ClientOrderId, PendingModifySpec>>>,
-    emitted_updates: Arc<Mutex<IndexMap<VenueOrderId, (Quantity, Option<Price>, Option<Price>)>>>,
+    emitted_updates: Arc<Mutex<IndexMap<VenueOrderId, EmittedUpdateSnapshot>>>,
     fill_dedup: Arc<Mutex<OrderFillDedupState>>,
     pub(crate) terminal_events:
         Arc<Mutex<FifoCache<(VenueOrderId, AlpacaTradeEventKind), DEDUP_CACHE_CAPACITY>>>,

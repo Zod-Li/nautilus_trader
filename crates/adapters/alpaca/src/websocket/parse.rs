@@ -115,10 +115,12 @@ struct WsFillBuildContext {
     ts_init: UnixNanos,
 }
 
+type WsFillFields = (Option<Quantity>, Option<Price>, Option<TradeId>, Option<FillReport>);
+
 fn build_ws_fill_fields(
     payload: &AlpacaTradeUpdatePayload,
     ctx: &WsFillBuildContext,
-) -> AlpacaResult<(Option<Quantity>, Option<Price>, Option<TradeId>, Option<FillReport>)> {
+) -> AlpacaResult<WsFillFields> {
     let raw_qty = payload
         .qty
         .filter(|q| *q > Decimal::ZERO)
@@ -234,7 +236,7 @@ fn extract_non_fill_qty_px(
     payload: &AlpacaTradeUpdatePayload,
     size_precision: u8,
     price_precision: u8,
-) -> AlpacaResult<(Option<Quantity>, Option<Price>, Option<TradeId>, Option<FillReport>)> {
+) -> AlpacaResult<WsFillFields> {
     let opt_qty = payload.qty.filter(|q| *q > Decimal::ZERO).map(|q| decimal_to_quantity(q, size_precision)).transpose()?;
     let opt_px = payload.price.filter(|p| *p > Decimal::ZERO).map(|p| decimal_to_price(p, price_precision)).transpose()?;
     Ok((opt_qty, opt_px, None, None))
