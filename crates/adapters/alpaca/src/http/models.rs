@@ -103,9 +103,8 @@ pub struct AlpacaAccountResponse {
     /// Trading and account block flags.
     #[serde(flatten)]
     pub restrictions: AlpacaAccountRestrictions,
-    /// Whether short selling is enabled on the account.
-    #[serde(default)]
-    pub shorting_enabled: bool,
+    /// Whether short selling is enabled on the account (fail-closed: must be explicitly `Some(false)`).
+    pub shorting_enabled: Option<bool>,
     /// RFC3339 creation timestamp.
     #[serde(default)]
     pub created_at: Option<String>,
@@ -120,12 +119,10 @@ pub struct AlpacaAccountConfigurationsResponse {
     /// Trade confirmation email setting (`"all"`, `"none"`).
     #[serde(default)]
     pub trade_confirm_email: String,
-    /// Whether trading is suspended on the account.
-    #[serde(default)]
-    pub suspend_trade: bool,
-    /// Whether short selling is disabled on the account.
-    #[serde(default)]
-    pub no_shorting: bool,
+    /// Whether trading is suspended on the account (fail-closed: must be explicitly `Some(false)`).
+    pub suspend_trade: Option<bool>,
+    /// Whether short selling is disabled on the account (fail-closed: must be explicitly `Some(true)`).
+    pub no_shorting: Option<bool>,
     /// Maximum margin multiplier string if configured.
     #[serde(default)]
     pub max_margin_multiplier: Option<String>,

@@ -108,6 +108,16 @@ class ExitRouter:
         with self._guard_lock:
             return any(t.position_key == position_key and t.status not in _TERMINAL_STATUSES for t in self._tickets.values())
 
+    def has_active_execution_ticket(self, position_key: PositionKey) -> bool:
+        """Return True only when an exit order is actively executing (excludes `SCHEDULED_NEXT_OPEN`)."""
+        active_exec = (
+            ExitStatus.CANCELING_OPEN_ORDERS,
+            ExitStatus.SUBMITTED_MOO,
+            ExitStatus.SUBMITTED_MARKET,
+        )
+        with self._guard_lock:
+            return any(t.position_key == position_key and t.status in active_exec for t in self._tickets.values())
+
     def is_cancel_owned_by_router(self, position_key: PositionKey, client_order_id: str) -> bool:
         """Return True if `ExitRouter` owns the cancel of `client_order_id` or active exit phase on `position_key`."""
         with self._guard_lock:

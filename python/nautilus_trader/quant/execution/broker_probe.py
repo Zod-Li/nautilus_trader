@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
+import threading
 import time
+from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Protocol
-from urllib.error import HTTPError
-from urllib.error import URLError
 from urllib.parse import quote as url_quote
 from urllib.parse import urlparse
-from urllib.request import Request
-from urllib.request import urlopen
 
 from quant_kernel.contracts import BrokerId
 from quant_kernel.contracts import Environment
@@ -146,6 +147,98 @@ class AlpacaProbeConfig:
 
 _log = logging.getLogger(__name__)
 _OPEN_ORDERS_PAGE_LIMIT = 500
+_TRADING_PROBE_MAX_WORKERS = 16
+_QUOTE_PROBE_MAX_WORKERS = 16
+_TRADING_PROBE_POOL = ThreadPoolExecutor(
+    max_workers=_TRADING_PROBE_MAX_WORKERS, thread_name_prefix="alpaca-trading-probe"
+)
+_QUOTE_PROBE_POOL = ThreadPoolExecutor(
+    max_workers=_QUOTE_PROBE_MAX_WORKERS, thread_name_prefix="alpaca-quote-probe"
+)
+_TRADING_BULKHEAD = threading.BoundedSemaphore(_TRADING_PROBE_MAX_WORKERS)
+_QUOTE_BULKHEAD = threading.BoundedSemaphore(_QUOTE_PROBE_MAX_WORKERS)
+_MIN_SOCKET_TIMEOUT_SECS = 0.05
+_MIN_TRADE_FALLBACK_BUDGET_SECS = 0.20
+
+
+def _submit_bulkhead(
+    pool: ThreadPoolExecutor,
+    sem: threading.BoundedSemaphore,
+    fn: object,
+    *args: object,
+    label: str,
+) -> Future[object]:
+    if not sem.acquire(blocking=False):
+        raise ProbeUnavailable(f"Alpaca {label} probe bulkhead saturated")
+
+    def _run() -> object:
+        try:
+            return fn(*args)  # type: ignore[operator]
+        finally:
+            sem.release()
+
+    try:
+        return pool.submit(_run)
+    except Exception:
+        sem.release()
+        raise
+
+
+def _remaining_secs(deadline: float, label: str) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= _MIN_SOCKET_TIMEOUT_SECS:
+        raise ProbeUnavailable(f"Alpaca probe wall-clock deadline exceeded ({label})")
+    return rem
+
+
+def _read_http_response_bytes(
+    conn: http.client.HTTPConnection,
+    url: str,
+    deadline: float,
+    allow_404: bool,
+) -> bytes | None:
+    if conn.sock is not None:
+        conn.sock.settimeout(_remaining_secs(deadline, "response"))
+    resp = conn.getresponse()
+    if resp.status == 404 and allow_404:
+        return None
+    if resp.status >= 400:
+        raise ProbeUnavailable(f"Alpaca HTTP error code={resp.status} for {url}")
+    if conn.sock is not None:
+        conn.sock.settimeout(_remaining_secs(deadline, "read"))
+    return resp.read()
+
+
+def _http_get_with_deadline(
+    url: str,
+    headers: dict[str, str],
+    deadline: float,
+    *,
+    allow_404: bool,
+) -> object | None:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    rem = _remaining_secs(deadline, "connect")
+    conn_cls = (
+        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    )
+    conn = conn_cls(host, parsed.port, timeout=rem)
+    try:
+        conn.request("GET", path, headers=headers)
+        raw_bytes = _read_http_response_bytes(conn, url, deadline, allow_404)
+    except ProbeUnavailable:
+        raise
+    except (http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise ProbeUnavailable(f"Alpaca request failed for {url}: {exc}") from exc
+    finally:
+        conn.close()
+    if raw_bytes is None:
+        return None
+    try:
+        return json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ProbeUnavailable(f"invalid JSON from {url}: {exc}") from exc
 
 
 def _to_decimal(value: object, field_name: str) -> Decimal:
@@ -296,6 +389,8 @@ def _flatten_open_orders(payload: object) -> tuple[BrokerOpenOrderView, ...]:
 class AlpacaRestPositionProbe(BrokerPositionProbe):
     """Independent Alpaca REST probe bypassing Go projector and Nautilus cache."""
 
+    supports_concurrent_prefetch: bool = True
+
     def __init__(
         self,
         config: AlpacaProbeConfig,
@@ -305,13 +400,17 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
         self._calendar = calendar
 
     def probe(self, key: PositionKey) -> BrokerProbeResult:
-        """Query live Alpaca position, open nested orders, and latest quote."""
+        """Query live Alpaca position, open nested orders, and quote via isolated bounded bulkheads."""
         if key.broker != BrokerId.ALPACA:
             raise ProbeUnavailable(f"Alpaca probe cannot query broker={key.broker.value}")
         sym = key.symbol.upper()
-        broker_qty, pos_price = self._fetch_position(sym)
-        open_orders = self._fetch_open_orders(sym)
-        quote_price = self._fetch_latest_quote_price(sym)
+        deadline_secs = max(0.5, float(self._config.timeout_secs))
+        deadline = time.monotonic() + deadline_secs
+        pos_fut = _submit_bulkhead(_TRADING_PROBE_POOL, _TRADING_BULKHEAD, self._fetch_position, sym, deadline, label="trading")
+        ord_fut = _submit_bulkhead(_TRADING_PROBE_POOL, _TRADING_BULKHEAD, self._fetch_open_orders, sym, deadline, label="trading")
+        qt_fut = self._try_submit_quote(sym, deadline)
+        broker_qty, pos_price, open_orders = self._await_trading_futures(sym, pos_fut, ord_fut, deadline)
+        quote_price = self._await_quote_future(sym, qt_fut, deadline)
         last_or_bid = quote_price if quote_price is not None else pos_price
         halt_state = (
             self._calendar.halt_state(sym)
@@ -327,9 +426,46 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
             observed_at_ns=time.time_ns(),
         )
 
-    def _fetch_position(self, symbol: str) -> tuple[Decimal, Decimal | None]:
+    def _try_submit_quote(self, sym: str, deadline: float) -> Future[object] | None:
+        try:
+            return _submit_bulkhead(_QUOTE_PROBE_POOL, _QUOTE_BULKHEAD, self._fetch_latest_quote_price, sym, deadline, label="quote")
+        except ProbeUnavailable as exc:
+            _log.warning("Alpaca quote bulkhead saturated for %s (trading probe preserved): %s", sym, exc)
+            return None
+
+    @staticmethod
+    def _await_trading_futures(
+        sym: str,
+        pos_fut: Future[object],
+        ord_fut: Future[object],
+        deadline: float,
+    ) -> tuple[Decimal, Decimal | None, tuple[BrokerOpenOrderView, ...]]:
+        try:
+            rem1 = max(_MIN_SOCKET_TIMEOUT_SECS, deadline - time.monotonic())
+            broker_qty, pos_price = pos_fut.result(timeout=rem1)  # type: ignore[misc]
+            rem2 = max(_MIN_SOCKET_TIMEOUT_SECS, deadline - time.monotonic())
+            open_orders = ord_fut.result(timeout=rem2)
+        except FuturesTimeoutError as exc:
+            raise ProbeUnavailable(f"Alpaca trading probe exceeded deadline for {sym}") from exc
+        return broker_qty, pos_price, open_orders  # type: ignore[return-value]
+
+    @staticmethod
+    def _await_quote_future(sym: str, qt_fut: Future[object] | None, deadline: float) -> Decimal | None:
+        if qt_fut is None:
+            return None
+        rem = deadline - time.monotonic()
+        if rem <= _MIN_SOCKET_TIMEOUT_SECS:
+            return None
+        try:
+            return qt_fut.result(timeout=rem)  # type: ignore[return-value]
+        except Exception as exc:
+            _log.warning("Alpaca quote probe degraded for %s (trading probe preserved): %s", sym, exc)
+            return None
+
+    def _fetch_position(self, symbol: str, deadline: float | None = None) -> tuple[Decimal, Decimal | None]:
+        eff_dl = deadline if deadline is not None else (time.monotonic() + max(0.5, float(self._config.timeout_secs)))
         url = f"{self._config.trading_base_url}/v2/positions/{url_quote(symbol, safe='')}"
-        payload = self._get_json(url, allow_404=True)
+        payload = self._get_json(url, allow_404=True, deadline=eff_dl)
         if payload is None:
             return Decimal(0), None
         if not isinstance(payload, dict):
@@ -340,13 +476,14 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
         cur_price = _optional_positive_price(payload.get("current_price"))
         return qty, cur_price
 
-    def _fetch_open_orders(self, symbol: str) -> tuple[BrokerOpenOrderView, ...]:
+    def _fetch_open_orders(self, symbol: str, deadline: float | None = None) -> tuple[BrokerOpenOrderView, ...]:
+        eff_dl = deadline if deadline is not None else (time.monotonic() + max(0.5, float(self._config.timeout_secs)))
         encoded_sym = url_quote(symbol, safe="")
         url = (
             f"{self._config.trading_base_url}/v2/orders"
             f"?status=open&symbols={encoded_sym}&nested=true&limit={_OPEN_ORDERS_PAGE_LIMIT}"
         )
-        payload = self._get_json(url, allow_404=False)
+        payload = self._get_json(url, allow_404=False, deadline=eff_dl)
         return _flatten_open_orders(payload)
 
     def _quote_is_fresh(self, quote_obj: dict[str, object]) -> bool:
@@ -370,12 +507,31 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
         age_ns = now_ns - q_ns
         return -_FUTURE_QUOTE_SKEW_TOLERANCE_NS <= age_ns <= max_age_ns
 
-    def _fetch_latest_quote_price(self, symbol: str) -> Decimal | None:
+    def _fetch_latest_trade_price(self, symbol: str, deadline: float | None = None) -> Decimal | None:
+        eff_dl = deadline if deadline is not None else (time.monotonic() + max(0.5, float(self._config.timeout_secs)))
+        if (eff_dl - time.monotonic()) < _MIN_TRADE_FALLBACK_BUDGET_SECS:
+            return None
+        encoded_sym = url_quote(symbol, safe="")
+        suffix = f"?feed={url_quote(self._config.data_feed, safe='')}" if self._config.data_feed else ""
+        url = f"{self._config.data_base_url}/v2/stocks/{encoded_sym}/trades/latest{suffix}"
+        try:
+            payload = self._get_json(url, allow_404=True, deadline=eff_dl)
+        except ProbeUnavailable:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        trade_obj = payload.get("trade")
+        if not isinstance(trade_obj, dict) or not self._quote_is_fresh(trade_obj):
+            return None
+        return _optional_positive_price(trade_obj.get("p"))
+
+    def _fetch_latest_quote_price(self, symbol: str, deadline: float | None = None) -> Decimal | None:
+        eff_dl = deadline if deadline is not None else (time.monotonic() + max(0.5, float(self._config.timeout_secs)))
         encoded_sym = url_quote(symbol, safe="")
         suffix = f"?feed={url_quote(self._config.data_feed, safe='')}" if self._config.data_feed else ""
         url = f"{self._config.data_base_url}/v2/stocks/{encoded_sym}/quotes/latest{suffix}"
         try:
-            payload = self._get_json(url, allow_404=True)
+            payload = self._get_json(url, allow_404=True, deadline=eff_dl)
         except ProbeUnavailable as exc:
             _log.warning("Alpaca quote probe degraded for %s (trading probe preserved): %s", symbol, exc)
             return None
@@ -384,30 +540,22 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
         quote_obj = payload.get("quote")
         if not isinstance(quote_obj, dict) or not self._quote_is_fresh(quote_obj):
             return None
-        return _optional_positive_price(quote_obj.get("bp"))
+        bid = _optional_positive_price(quote_obj.get("bp"))
+        if bid is not None:
+            return bid
+        ask = _optional_positive_price(quote_obj.get("ap"))
+        if ask is not None:
+            return ask
+        return self._fetch_latest_trade_price(symbol, deadline=eff_dl)
 
-    def _get_json(self, url: str, *, allow_404: bool) -> object | None:
+    def _get_json(self, url: str, *, allow_404: bool, deadline: float | None = None) -> object | None:
+        eff_dl = deadline if deadline is not None else (time.monotonic() + max(0.5, float(self._config.timeout_secs)))
         headers = {
             "APCA-API-KEY-ID": self._config.api_key,
             "APCA-API-SECRET-KEY": self._config.api_secret,
             "Accept": "application/json",
         }
-        req = Request(url, headers=headers, method="GET")
-        try:
-            with urlopen(req, timeout=self._config.timeout_secs) as resp:
-                if resp.status >= 500:
-                    raise ProbeUnavailable(f"Alpaca 5xx status={resp.status} for {url}")
-                raw_bytes = resp.read()
-        except HTTPError as exc:
-            if allow_404 and exc.code == 404:
-                return None
-            raise ProbeUnavailable(f"Alpaca HTTP error code={exc.code} for {url}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise ProbeUnavailable(f"Alpaca request failed for {url}: {exc}") from exc
-        try:
-            return json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ProbeUnavailable(f"invalid JSON from {url}: {exc}") from exc
+        return _http_get_with_deadline(url, headers, eff_dl, allow_404=allow_404)
 
 
 class BacktestCachePort(Protocol):

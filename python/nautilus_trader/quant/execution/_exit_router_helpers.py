@@ -367,7 +367,7 @@ def raise_unexpected_short_fact(
         HealthFactWrite(
             kind=HealthFactKind.UNEXPECTED_SHORT,
             scope=HealthScope(kind=ScopeKind.SYMBOL, symbol=key.symbol),
-            owner=FactOwner.GO_PROJECTOR,
+            owner=FactOwner.NAUTILUS_EXIT,
             detail=HealthDetailCode.NEGATIVE_BROKER_POSITION,
             clear_policy=ClearPolicyKind.HUMAN_ACK,
             observed_session=session_date,
@@ -382,12 +382,12 @@ def raise_reconciliation_mismatch_fact(
     session_date: date,
     now_ns: int,
 ) -> None:
-    """Publish `RECONCILIATION_MISMATCH` (`HUMAN_ACK`) when broker qty diverges from open lots."""
+    """Publish symbol-scoped `EXIT_EXECUTION_FAILED` under `NAUTILUS_EXIT` (never overwrite `GO_PROJECTOR`)."""
     deps.facts.raise_fact(
         HealthFactWrite(
-            kind=HealthFactKind.RECONCILIATION_MISMATCH,
-            scope=HealthScope(kind=ScopeKind.GLOBAL, symbol=""),
-            owner=FactOwner.GO_PROJECTOR,
+            kind=HealthFactKind.EXIT_EXECUTION_FAILED,
+            scope=HealthScope(kind=ScopeKind.SYMBOL, symbol=key.symbol),
+            owner=FactOwner.NAUTILUS_EXIT,
             detail=HealthDetailCode.SNAPSHOT_DIFF_PERSISTENT,
             clear_policy=ClearPolicyKind.HUMAN_ACK,
             observed_session=session_date,
@@ -467,22 +467,21 @@ def execute_orphan_flatten(
     return submit_fn(key, target_qty, cid).status == OrderSubmitStatus.ACCEPTED
 
 
-def _order_needs_cancel(order: object, own_cids: set[str], pending_cids: set[str]) -> bool:
-    status_l = str(getattr(order, "status", "") or "").strip().lower()
+def _order_needs_cancel(order: BrokerOpenOrderView, own_cids: set[str], pending_cids: set[str]) -> bool:
+    status_l = str(order.status).strip().lower()
     if status_l in TERMINAL_BROKER_ORDER_STATUSES:
         return False
-    rem = getattr(order, "remaining_qty", None)
-    rem_dec = rem if isinstance(rem, Decimal) else Decimal(str(rem if rem is not None else 0))
+    rem_dec = order.remaining_qty if isinstance(order.remaining_qty, Decimal) else Decimal(str(order.remaining_qty))
     if rem_dec <= Decimal(0):
         return False
-    cid = str(getattr(order, "client_order_id", "") or "")
+    cid = str(order.client_order_id)
     return (not cid) or (cid in pending_cids) or (cid not in own_cids)
 
 
 def has_open_orders_to_cancel(
     ticket: ExitTicket,
     pending_cancel_cids: tuple[str, ...],
-    open_orders: tuple[object, ...],
+    open_orders: tuple[BrokerOpenOrderView, ...],
 ) -> bool:
     """Return True if any open non-exit or pending-cancel order still has remaining qty."""
     own_cids = set(ticket.broker_client_order_ids)

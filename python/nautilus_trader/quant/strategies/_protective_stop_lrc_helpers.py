@@ -622,9 +622,12 @@ def is_cancel_owned_by_exit_router(
 
 
 def is_exit_router_active(bindings: ProtectiveCoverageSpineBindings | None) -> bool:
-    """Return True when `ExitRouter` holds any non-terminal exit ticket on `bindings.position_key`."""
+    """Return True when `ExitRouter` holds an actively executing exit ticket (excludes `SCHEDULED_NEXT_OPEN`)."""
     if bindings is None:
         return False
+    exec_check = getattr(bindings.exit_router, "has_active_execution_ticket", None)
+    if callable(exec_check):
+        return bool(exec_check(bindings.position_key))
     check = getattr(bindings.exit_router, "has_active_ticket", None)
     if callable(check):
         return bool(check(bindings.position_key))

@@ -928,7 +928,7 @@ async fn test_http_list_orders_paginated_and_list_open_orders_cursor_pagination(
         let (mut s1, _) = listener.accept().await.unwrap();
         let req1 = read_http_request(&mut s1).await;
         assert!(
-            req1.starts_with("GET /v2/orders?status=all&limit=3&nested=true HTTP/1.1"),
+            req1.starts_with("GET /v2/orders?status=all&limit=3&direction=desc&nested=true HTTP/1.1"),
             "unexpected page 1 request: {req1}"
         );
         write_http_response(
@@ -946,7 +946,7 @@ async fn test_http_list_orders_paginated_and_list_open_orders_cursor_pagination(
         let (mut s2, _) = listener.accept().await.unwrap();
         let req2 = read_http_request(&mut s2).await;
         assert!(
-            req2.starts_with("GET /v2/orders?status=all&limit=3&until="),
+            req2.starts_with("GET /v2/orders?status=all&limit=3&direction=desc&until="),
             "expected until cursor on page 2: {req2}"
         );
         write_http_response(
@@ -964,7 +964,7 @@ async fn test_http_list_orders_paginated_and_list_open_orders_cursor_pagination(
         let (mut s3, _) = listener.accept().await.unwrap();
         let req3 = read_http_request(&mut s3).await;
         assert!(
-            req3.starts_with("GET /v2/orders?status=all&limit=3&until="),
+            req3.starts_with("GET /v2/orders?status=all&limit=3&direction=desc&until="),
             "expected until cursor on page 3: {req3}"
         );
         write_http_response(
@@ -982,7 +982,7 @@ async fn test_http_list_orders_paginated_and_list_open_orders_cursor_pagination(
         let (mut s4, _) = listener.accept().await.unwrap();
         let req4 = read_http_request(&mut s4).await;
         assert!(
-            req4.starts_with("GET /v2/orders?status=open&limit=500&nested=true HTTP/1.1"),
+            req4.starts_with("GET /v2/orders?status=open&limit=500&direction=desc&nested=true HTTP/1.1"),
             "unexpected initial list_open_orders request: {req4}"
         );
         let mut first_500 = Vec::with_capacity(500);
@@ -1010,7 +1010,7 @@ async fn test_http_list_orders_paginated_and_list_open_orders_cursor_pagination(
         let (mut s5, _) = listener.accept().await.unwrap();
         let req5 = read_http_request(&mut s5).await;
         assert!(
-            req5.starts_with("GET /v2/orders?status=open&limit=500&until="),
+            req5.starts_with("GET /v2/orders?status=open&limit=500&direction=desc&until="),
             "expected paginated follow-up with limit=500 and until cursor: {req5}"
         );
         let mut second_page = Vec::with_capacity(13);

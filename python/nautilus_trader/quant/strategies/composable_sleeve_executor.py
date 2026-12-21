@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time as monotonic_time
 from collections.abc import Callable
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import time
@@ -20,12 +24,10 @@ from quant_kernel.contracts import LotId
 from quant_kernel.contracts import ModeDecision
 from quant_kernel.contracts import OrderClass
 from quant_kernel.contracts import PositionKey
-from quant_kernel.contracts import join_mode_decisions
 from quant_kernel.contracts import permits
 
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.model import Bar
-from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
 from nautilus_trader.quant.contracts.directive import CarryOverDecision
 from nautilus_trader.quant.contracts.directive import ComposableSleeveConfig
@@ -38,13 +40,13 @@ from nautilus_trader.quant.contracts.directive import LockedEntryItem
 from nautilus_trader.quant.contracts.directive import SleeveRebalanceDirective
 from nautilus_trader.quant.contracts.directive import TightenStopCarryOver
 from nautilus_trader.quant.contracts.directive import TrimRebalanceCarryOver
-from nautilus_trader.quant.contracts.models import StrategyArchetypeId as ModelStrategyArchetypeId
 from nautilus_trader.quant.contracts.ports import BrokerPositionProbe
 from nautilus_trader.quant.contracts.ports import ExitStatus
 from nautilus_trader.quant.contracts.ports import ExitTicket
 from nautilus_trader.quant.contracts.ports import LotLedgerPort
 from nautilus_trader.quant.contracts.ports import ProbeUnavailable
 from nautilus_trader.quant.contracts.ports import SessionInstant
+from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.position_book import BookPosition
 from nautilus_trader.quant.contracts.position_book import LivePositionBookPort
 from nautilus_trader.quant.contracts.position_book import LotView
@@ -53,21 +55,29 @@ from nautilus_trader.quant.strategies._composable_sleeve_helpers import PhaseBDi
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import PortfolioBuyingPowerLedger
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import clamp_wide_disaster_stop
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import evaluate_adverse_drop
-from nautilus_trader.quant.strategies._composable_sleeve_helpers import execute_phase_b_on_strategy
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import normalize_dispatch_outcome
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import phase_b_bp_reservation_usd
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
     session_instant_from_bar as _session_instant_from_bar,
 )
-from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
-from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
-from nautilus_trader.quant.strategies.entry_models import EntrySignalRequest
+from nautilus_trader.quant.strategies.composable_sleeve_archetype import (
+    ComposableSleeveArchetypeConfig as ComposableSleeveArchetypeConfig,
+)
+from nautilus_trader.quant.strategies.composable_sleeve_archetype import (
+    ComposableSleeveArchetypeStrategy as ComposableSleeveArchetypeStrategy,
+)
 from nautilus_trader.trading import Strategy
 
 
 _log = logging.getLogger(__name__)
 _PHASE_B_RELEASE_ET = time(9, 45, 0)
 _CLOCK_DISPATCH_INTERVAL_NS = 5_000_000_000
+_HALT_PROBE_TTL_SECS = 15.0
+_OUTER_PREFETCH_WORKERS = 8
+_OUTER_PREFETCH_POOL = ThreadPoolExecutor(
+    max_workers=_OUTER_PREFETCH_WORKERS, thread_name_prefix="phase-b-prefetch"
+)
+_OUTER_PREFETCH_SEM = threading.BoundedSemaphore(_OUTER_PREFETCH_WORKERS)
 _TERMINAL_EXIT_STATUSES: frozenset[ExitStatus] = frozenset(
     {
         ExitStatus.FILLED,
@@ -76,6 +86,57 @@ _TERMINAL_EXIT_STATUSES: frozenset[ExitStatus] = frozenset(
         ExitStatus.FAILED_TERMINAL,
     }
 )
+
+
+def _submit_prefetch_task(
+    probe_fn: Callable[[PositionKey], object],
+    key: PositionKey,
+) -> object:
+    if not _OUTER_PREFETCH_SEM.acquire(blocking=False):
+        return ProbeUnavailable("phase-b prefetch bulkhead saturated")
+
+    def _run() -> object:
+        try:
+            return probe_fn(key)
+        finally:
+            _OUTER_PREFETCH_SEM.release()
+
+    try:
+        return _OUTER_PREFETCH_POOL.submit(_run)
+    except Exception:
+        _OUTER_PREFETCH_SEM.release()
+        raise
+
+
+def _prefetch_probes_concurrent(
+    probe_fn: Callable[[PositionKey], object],
+    keys: list[tuple[str, PositionKey]],
+    max_budget_secs: float = 2.5,
+) -> dict[str, object]:
+    """Prefetch network probes via isolated outer bulkhead; timed-out symbols defer directly."""
+    if len(keys) <= 1:
+        return {}
+    results: dict[str, object] = {}
+    futs: dict[object, str] = {}
+    for sym, key in keys:
+        submitted = _submit_prefetch_task(probe_fn, key)
+        if isinstance(submitted, ProbeUnavailable):
+            results[sym] = submitted
+        else:
+            futs[submitted] = sym
+    try:
+        for fut in as_completed(futs, timeout=max_budget_secs):  # type: ignore[arg-type]
+            sym = futs[fut]
+            try:
+                results[sym] = fut.result()  # type: ignore[attr-defined]
+            except ProbeUnavailable as exc:
+                results[sym] = exc
+    except TimeoutError:
+        timed_out = [sym for fut, sym in futs.items() if sym not in results]
+        _log.warning("Phase-B probe prefetch timed out after %.2fs for symbols=%s; deferring directly", max_budget_secs, timed_out)
+        for sym in timed_out:
+            results[sym] = ProbeUnavailable(f"prefetch timeout for {sym}")
+    return results
 
 
 class SleeveExitRouterPort(Protocol):
@@ -158,6 +219,7 @@ class ComposableSleeveStrategy(Strategy):
         ] = {}
         self._last_clock_dispatch_ns: int = 0
         self._deferred_phase_a_trims: list[tuple[PositionKey, LotView, Decimal]] = []
+        self._halt_probe_cache: dict[str, tuple[float, bool]] = {}
 
     def bind_mode_decision(self, decision: ModeDecision | None) -> None:
         """Bind active `ModeDecision` controlling Phase-B entry admission."""
@@ -216,7 +278,7 @@ class ComposableSleeveStrategy(Strategy):
             return None
         if self._deferred_phase_a_trims:
             self._retry_deferred_phase_a_trims(now)
-        if self._pending_phase_a_tickets or self._deferred_phase_a_trims:
+        if self._has_blocking_phase_a_pending():
             return None
         if now.now_et.time() < _PHASE_B_RELEASE_ET or not now.is_rth_open:
             return None
@@ -239,7 +301,7 @@ class ComposableSleeveStrategy(Strategy):
         self._pending_phase_a_tickets = {t.ticket_id: t for t in tickets if t.status not in _TERMINAL_EXIT_STATUSES}
         self._released_buying_power = max(Decimal(0), released_buying_power_usd)
         self._active_directive = directive
-        if not self._pending_phase_a_tickets and not self._deferred_phase_a_trims:
+        if not self._has_blocking_phase_a_pending():
             self._execute_phase_b_if_ready(now)
         return tickets
 
@@ -277,6 +339,33 @@ class ComposableSleeveStrategy(Strategy):
             aliases.update((tid, self._pos_key_str(ticket.position_key)))
         return bool(matched)
 
+    def _is_phase_a_ticket_halted(self, ticket: ExitTicket) -> bool:
+        now_m = monotonic_time.monotonic()
+        cached = self._halt_probe_cache.get(ticket.ticket_id)
+        if cached is not None and (now_m - cached[0]) < _HALT_PROBE_TTL_SECS:
+            return cached[1]
+        try:
+            probe_res = self._deps.probe.probe(ticket.position_key)
+        except ProbeUnavailable:
+            return False
+        halted = probe_res.halt_state is TradingHaltState.HALTED_OR_PAUSED
+        self._halt_probe_cache[ticket.ticket_id] = (now_m, halted)
+        return halted
+
+    def _has_blocking_phase_a_pending(self) -> bool:
+        """
+        Return True only when actionable (non-halted) Phase-A tickets or trims are still open.
+
+        Per LRC-C §3.4 (`I-C7` / `D10`), a `HALTED_OR_PAUSED` Phase-A ticket receives ZERO credit
+        for uncollected proceeds, but MUST NOT deadlock Phase-B waterfilling against already-available cash.
+        """
+        if self._deferred_phase_a_trims:
+            return True
+        return any(
+            not self._is_phase_a_ticket_halted(t)
+            for t in self._pending_phase_a_tickets.values()
+        )
+
     def on_phase_a_exit_settled(
         self, key_or_ticket_id: PositionKey | str, released_proceeds_usd: Decimal = Decimal(0), now: SessionInstant | None = None,
     ) -> PhaseBWaterfillResult | None:
@@ -286,17 +375,21 @@ class ComposableSleeveStrategy(Strategy):
         if self._pop_settled_tickets(key_or_ticket_id, aliases) or not (aliases & self._settled_phase_a_keys):
             self._settled_phase_a_keys.update(aliases)
             self._credit_settled_proceeds(released_proceeds_usd)
-        ready = not self._pending_phase_a_tickets and not self._deferred_phase_a_trims
+        ready = not self._has_blocking_phase_a_pending()
         return self._execute_phase_b_if_ready(now) if (ready and now is not None) else None
 
     def on_bar(self, bar: Bar) -> None:
         """Drive deferred Phase-A retries and Phase-B entry release at `09:45 ET`."""
-        if self._active_directive is None:
+        directive = self._active_directive
+        if directive is None:
+            return
+        has_pending = any(it.plan_item_id not in self._dispatched_entry_ids for it in directive.phase_b_entries)
+        if not has_pending and not self._deferred_phase_a_trims:
             return
         now = _session_instant_from_bar(bar)
         if self._deferred_phase_a_trims:
             self._retry_deferred_phase_a_trims(now)
-        if self._pending_phase_a_tickets or self._deferred_phase_a_trims:
+        if self._has_blocking_phase_a_pending():
             return
         self._execute_phase_b_if_ready(now)
 
@@ -325,7 +418,7 @@ class ComposableSleeveStrategy(Strategy):
 
     def _execute_phase_b_if_ready(self, now: SessionInstant) -> PhaseBWaterfillResult | None:
         directive = self._active_directive
-        if directive is None or self._pending_phase_a_tickets or self._deferred_phase_a_trims:
+        if directive is None or self._has_blocking_phase_a_pending():
             return None
         pending_items = tuple(it for it in directive.phase_b_entries if it.plan_item_id not in self._dispatched_entry_ids)
         if not pending_items:
@@ -426,6 +519,30 @@ class ComposableSleeveStrategy(Strategy):
         ranked = sorted(directive.phase_b_entries, key=lambda it: (it.phase_b_release_rank if it.phase_b_release_rank is not None else 10**9, it.plan_item_id))
         return self._waterfill_ranked_entries(ranked, released_buying_power_usd, mode_decision)
 
+    def _resolve_entry_probe(self, symbol: str, prefetched: Mapping[str, object]) -> object | None:
+        if symbol in prefetched:
+            cached = prefetched[symbol]
+            return None if isinstance(cached, ProbeUnavailable) else cached
+        key = PositionKey(broker=self._config.broker, environment=self._config.environment, symbol=symbol)
+        try:
+            return self._deps.probe.probe(key)
+        except ProbeUnavailable:
+            return None
+
+    def _prefetch_phase_b_candidates(
+        self,
+        ranked: list[LockedEntryItem],
+        remaining_bp: Decimal,
+        mode_decision: ModeDecision | None,
+    ) -> dict[str, object]:
+        if not getattr(self._deps.probe, "supports_concurrent_prefetch", False):
+            return {}
+        cands = [it for it in ranked if self._entry_mode_and_size_ok(it, remaining_bp, mode_decision)]
+        if len(cands) <= 1:
+            return {}
+        keys = [(it.symbol, PositionKey(self._config.broker, self._config.environment, it.symbol)) for it in cands]
+        return _prefetch_probes_concurrent(self._deps.probe.probe, keys)
+
     def _waterfill_ranked_entries(
         self, ranked: list[LockedEntryItem], released_buying_power_usd: Decimal, mode_decision: ModeDecision | None,
     ) -> PhaseBWaterfillResult:
@@ -433,40 +550,26 @@ class ComposableSleeveStrategy(Strategy):
         dispatches: list[PhaseBDispatchOrder] = []
         adverse_aborts: list[str] = []
         deferred: list[str] = []
+        prefetched = self._prefetch_phase_b_candidates(ranked, remaining_bp, mode_decision)
         for item in ranked:
             if not self._entry_mode_and_size_ok(item, remaining_bp, mode_decision):
                 deferred.append(item.symbol)
                 continue
-            key = PositionKey(broker=self._config.broker, environment=self._config.environment, symbol=item.symbol)
-            try:
-                probe = self._deps.probe.probe(key)
-            except ProbeUnavailable:
+            probe = self._resolve_entry_probe(item.symbol, prefetched)
+            if probe is None:
                 deferred.append(item.symbol)
                 continue
-            drop_status = evaluate_adverse_drop(probe.last_or_bid_price, item.adverse_drop_floor_price)
+            drop_status = evaluate_adverse_drop(probe.last_or_bid_price, item.adverse_drop_floor_price)  # type: ignore[attr-defined]
             if drop_status is AdverseDropStatus.DATA_UNAVAILABLE:
                 deferred.append(item.symbol)
                 continue
             if drop_status is AdverseDropStatus.BREACHED:
                 adverse_aborts.append(item.symbol)
                 continue
-            notional = phase_b_bp_reservation_usd(item)
-            remaining_bp -= notional
+            remaining_bp -= phase_b_bp_reservation_usd(item)
             eff_stop = clamp_wide_disaster_stop(item.worst_limit_price, item.stop_price)
-            dispatches.append(
-                PhaseBDispatchOrder(
-                    item=item,
-                    effective_stop_price=eff_stop,
-                    chandelier_enabled=self._chandelier_enabled,
-                    adverse_drop_floor_price=item.adverse_drop_floor_price,
-                )
-            )
-        return PhaseBWaterfillResult(
-            dispatches=tuple(dispatches),
-            aborted_adverse_drop_symbols=tuple(adverse_aborts),
-            deferred_symbols=tuple(deferred),
-            remaining_buying_power_usd=remaining_bp,
-        )
+            dispatches.append(PhaseBDispatchOrder(item, eff_stop, self._chandelier_enabled, item.adverse_drop_floor_price))
+        return PhaseBWaterfillResult(tuple(dispatches), tuple(adverse_aborts), tuple(deferred), remaining_bp)
 
     @staticmethod
     def _entry_mode_and_size_ok(
@@ -552,100 +655,3 @@ class ComposableSleeveStrategy(Strategy):
         if isinstance(decision, ExitThesisSevereCarryOver):
             return ExitReason.THESIS_INVALIDATED_SEVERE
         return None
-
-
-class ComposableSleeveArchetypeConfig(BaseArchetypeStrategyConfig):
-    """Nautilus `StrategyConfig` wrapper for `StrategyArchetypeId.COMPOSABLE_SLEEVE`."""
-
-    ARCHETYPE_ID = ModelStrategyArchetypeId.COMPOSABLE_SLEEVE
-
-
-class ComposableSleeveArchetypeStrategy(BaseArchetypeStrategy):
-    """Nautilus `BaseArchetypeStrategy` adapter registered for `COMPOSABLE_SLEEVE`."""
-
-    def __init__(self, config: ComposableSleeveArchetypeConfig) -> None:
-        super().__init__(config)
-        self.bind_exit_and_stop_kind(ExitAndStopKind.ALPHA_RANK_DECAY_PLUS_DISASTER_STOP)
-        self._sleeve_strategy: ComposableSleeveStrategy | None = None
-        self._active_directive: SleeveRebalanceDirective | None = None
-        self._dispatched_item_ids: set[str] = set()
-        self._standalone_mode_decision: ModeDecision | None = None
-        self._standalone_bp_usd: Decimal | None = None
-
-    def bind_mode_decision(self, decision: ModeDecision | None) -> None:
-        """Bind `ModeDecision` on base entry dispatcher and standalone/bound sleeve strategy."""
-        super().bind_mode_decision(decision)
-        self._standalone_mode_decision = decision
-        if self._sleeve_strategy is not None:
-            self._sleeve_strategy.bind_mode_decision(decision)
-
-    def bind_sleeve_strategy(self, sleeve: ComposableSleeveStrategy) -> None:
-        """Bind underlying `ComposableSleeveStrategy` singleton with monotonic mode lattice join."""
-        self._sleeve_strategy = sleeve
-        if (merged := join_mode_decisions(self._standalone_mode_decision, getattr(sleeve, "_mode_decision", None))) is not None:
-            self.bind_mode_decision(merged)
-        if sym := self._symbol_from_instrument_id(self._archetype_config.instrument_id):
-            sleeve.register_symbol_executor(sym, self.submit_phase_b_dispatch)
-
-    def submit_phase_b_dispatch(
-        self, dispatch: PhaseBDispatchOrder, _now: SessionInstant
-    ) -> PhaseBDispatchOutcome:
-        """Execute a Phase-B dispatch approved by the singleton `ComposableSleeveStrategy`."""
-        return execute_phase_b_on_strategy(self, dispatch, _now)
-
-    def apply_sleeve_directive(
-        self, directive: SleeveRebalanceDirective, now: SessionInstant, released_buying_power_usd: Decimal = Decimal(0),
-    ) -> tuple[ExitTicket, ...]:
-        """Apply sleeve directive, enforce `exit_kind` Chandelier gating, and run Phase-A."""
-        self._active_directive = directive
-        self.bind_exit_and_stop_kind(directive.exit_kind)
-        if self._sleeve_strategy is not None:
-            return self._sleeve_strategy.apply_sleeve_directive(directive, now, released_buying_power_usd=released_buying_power_usd)
-        self._standalone_bp_usd = max(Decimal(0), released_buying_power_usd)
-        return ()
-
-    def on_phase_a_exit_settled(
-        self, key_or_ticket_id: PositionKey | str, released_proceeds_usd: Decimal = Decimal(0), now: SessionInstant | None = None,
-    ) -> PhaseBWaterfillResult | None:
-        """Forward Phase-A exit settlement to bound `ComposableSleeveStrategy`."""
-        return self._sleeve_strategy.on_phase_a_exit_settled(key_or_ticket_id, released_proceeds_usd, now=now) if self._sleeve_strategy is not None else None
-
-    def _dispatch_primary_bar_entry(self, bar: Bar, item: LockedEntryItem) -> bool:
-        close_dec = Decimal(str(bar.close.as_double()))
-        drop_status = evaluate_adverse_drop(close_dec, item.adverse_drop_floor_price)
-        if drop_status is AdverseDropStatus.DATA_UNAVAILABLE:
-            return False
-        self._dispatched_item_ids.add(item.plan_item_id)
-        if drop_status is AdverseDropStatus.BREACHED:
-            self._entry_dispatcher.clear_armed_signal()
-            return False
-        eff_stop = clamp_wide_disaster_stop(item.worst_limit_price, item.stop_price)
-        req = EntrySignalRequest(order_side=OrderSide.BUY, bar=bar, reference_price=float(close_dec), stop_loss_price=float(eff_stop), tags=("COMPOSABLE_SLEEVE",))
-        return bool(self.dispatch_entry_signal(req))
-
-    def _select_standalone_entry(self, directive: SleeveRebalanceDirective) -> tuple[LockedEntryItem, Decimal] | None:
-        sym = self._symbol_from_instrument_id(self._archetype_config.instrument_id)
-        if self._standalone_mode_decision is not None and not permits(self._standalone_mode_decision, sym, OrderClass.NEW_ENTRY):
-            return None
-        item = next((it for it in directive.phase_b_entries if it.symbol == sym), None)
-        if item is None or item.plan_item_id in self._dispatched_item_ids or not item.sizing.approved:
-            return None
-        req_bp = phase_b_bp_reservation_usd(item)
-        return None if (self._standalone_bp_usd is not None and req_bp > self._standalone_bp_usd) else (item, req_bp)
-
-    def evaluate_primary_bar(self, bar: Bar) -> None:
-        """Execute bound sleeve Phase-B waterfill and single-instrument disaster-stop entry signal."""
-        if self._sleeve_strategy is not None:
-            self._sleeve_strategy.on_bar(bar)
-            return
-        directive = self._active_directive
-        if directive is None or self._in_warmup:
-            return
-        instant = _session_instant_from_bar(bar)
-        if instant.now_et.time() < _PHASE_B_RELEASE_ET or not instant.is_rth_open:
-            return
-        if (selected := self._select_standalone_entry(directive)) is None:
-            return
-        item, req_bp = selected
-        if self._dispatch_primary_bar_entry(bar, item) and self._standalone_bp_usd is not None:
-            self._standalone_bp_usd = max(Decimal(0), self._standalone_bp_usd - req_bp)

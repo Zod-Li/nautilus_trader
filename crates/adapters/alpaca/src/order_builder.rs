@@ -16,9 +16,12 @@
 //! Pure request construction, multi-leg `OrderList` mapping (`Simple`/`OCO`/`OTO`/`Bracket`),
 //! and fail-closed `reduce_only` exit position validation for `AlpacaExecutionClient`.
 
+use std::collections::{HashMap, HashSet};
+
 use nautilus_common::{cache::Cache, messages::execution::ModifyOrder};
 use nautilus_model::{
-    enums::{OrderSide, OrderType, PositionSide, TrailingOffsetType},
+    enums::{ContingencyType, OrderSide, OrderType, PositionSide, TrailingOffsetType},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId},
     orders::{Order, OrderAny},
 };
 use rust_decimal::Decimal;
@@ -32,8 +35,12 @@ use crate::{
     },
 };
 
-fn net_signed_open_position(cache: &Cache, instrument_id: &nautilus_model::identifiers::InstrumentId) -> Option<Decimal> {
-    let open_positions = cache.positions_open(None, Some(instrument_id), None, None, None);
+fn net_signed_open_position(
+    cache: &Cache,
+    instrument_id: &InstrumentId,
+    account_id: AccountId,
+) -> Option<Decimal> {
+    let open_positions = cache.positions_open(None, Some(instrument_id), None, Some(&account_id), None);
     if open_positions.is_empty() {
         return None;
     }
@@ -48,56 +55,221 @@ fn net_signed_open_position(cache: &Cache, instrument_id: &nautilus_model::ident
     Some(net_signed)
 }
 
-fn requires_naked_reduce_only_guard(order: &OrderAny) -> bool {
-    let is_unparented_stop = order.parent_order_id().is_none()
+fn requires_reduce_only_guard(order: &OrderAny) -> bool {
+    order.is_reduce_only()
         && matches!(
             order.order_type(),
-            OrderType::StopMarket
+            OrderType::Market
+                | OrderType::Limit
+                | OrderType::MarketToLimit
+                | OrderType::StopMarket
                 | OrderType::StopLimit
                 | OrderType::TrailingStopMarket
                 | OrderType::TrailingStopLimit
-        );
-    order.is_reduce_only()
-        && (matches!(order.order_type(), OrderType::Market | OrderType::Limit | OrderType::MarketToLimit)
-            || is_unparented_stop)
+        )
 }
 
-/// Validates unparented `reduce_only` exit orders against open/closed positions in `cache`.
+fn is_shared_contingency(order: &OrderAny) -> bool {
+    matches!(
+        order.contingency_type(),
+        Some(ContingencyType::Oco | ContingencyType::Ouo)
+    )
+}
+
+struct ReservedOrderFilter {
+    side: OrderSide,
+    account_id: AccountId,
+    exclude_cid: ClientOrderId,
+    exclude_order_list_id: Option<OrderListId>,
+}
+
+fn should_skip_reserved_order(open: &OrderAny, filter: &ReservedOrderFilter) -> bool {
+    if open.client_order_id() == filter.exclude_cid || open.order_side() != filter.side {
+        return true;
+    }
+    if let Some(ord_acc) = open.account_id()
+        && ord_acc != filter.account_id
+    {
+        return true;
+    }
+    filter.exclude_order_list_id.is_some() && filter.exclude_order_list_id == open.order_list_id()
+}
+
+fn accumulate_reserved_order(
+    open: &OrderAny,
+    filter: &ReservedOrderFilter,
+    seen: &mut HashSet<ClientOrderId>,
+    standalone: &mut Decimal,
+    grouped: &mut HashMap<OrderListId, Decimal>,
+) {
+    if should_skip_reserved_order(open, filter) || !seen.insert(open.client_order_id()) {
+        return;
+    }
+    let leaves = open.leaves_qty().as_decimal();
+    if leaves <= Decimal::ZERO {
+        return;
+    }
+    if is_shared_contingency(open)
+        && let Some(lid) = open.order_list_id()
+    {
+        let entry = grouped.entry(lid).or_insert(Decimal::ZERO);
+        *entry = (*entry).max(leaves);
+    } else {
+        *standalone += leaves;
+    }
+}
+
+fn working_same_side_reserved_qty(
+    cache: &Cache,
+    instrument_id: &InstrumentId,
+    filter: &ReservedOrderFilter,
+) -> Decimal {
+    let mut seen: HashSet<ClientOrderId> = HashSet::new();
+    let mut standalone = Decimal::ZERO;
+    let mut grouped: HashMap<OrderListId, Decimal> = HashMap::new();
+    for open in cache.orders_open(None, Some(instrument_id), None, None, None) {
+        accumulate_reserved_order(&open, filter, &mut seen, &mut standalone, &mut grouped);
+    }
+    for inflight in cache.orders_inflight(None, Some(instrument_id), None, None, None) {
+        accumulate_reserved_order(&inflight, filter, &mut seen, &mut standalone, &mut grouped);
+    }
+    standalone + grouped.values().copied().sum::<Decimal>()
+}
+
+fn available_exit_capacity(net_signed: Decimal, side: OrderSide, reserved: Decimal) -> Decimal {
+    match side {
+        OrderSide::Sell if net_signed > Decimal::ZERO => (net_signed - reserved).max(Decimal::ZERO),
+        OrderSide::Buy if net_signed < Decimal::ZERO => (net_signed.abs() - reserved).max(Decimal::ZERO),
+        _ => Decimal::ZERO,
+    }
+}
+
+/// Validates every single `reduce_only` exit order against open/closed positions in `cache`
+/// (with zero `parent_order_id` exemption), deducting deduplicated open + inflight same-side
+/// working orders (`Oco | Ouo` grouped by `max`) to prevent oversell / short flips (`LRC-A R-2`).
 ///
 /// # Errors
 ///
-/// Returns a deterministic denial reason if the `reduce_only` exit exceeds or opposes the open
-/// position or targets an already-closed position.
+/// Returns a deterministic denial reason if the `reduce_only` exit exceeds available open position
+/// capacity, opposes the open position, or targets an already-closed position.
 pub(crate) fn validate_naked_reduce_only_exit(
     cache: &Cache,
     order: &OrderAny,
+    client_account_id: AccountId,
 ) -> Result<(), &'static str> {
-    if !requires_naked_reduce_only_guard(order) {
+    if !requires_reduce_only_guard(order) {
         return Ok(());
     }
-
     let instrument_id = order.instrument_id();
-    if let Some(net_signed) = net_signed_open_position(cache, &instrument_id) {
-        let order_qty = order.quantity().as_decimal();
-        let valid_reduce = match order.order_side() {
-            OrderSide::Sell => net_signed > Decimal::ZERO && order_qty <= net_signed,
-            OrderSide::Buy => net_signed < Decimal::ZERO && order_qty <= net_signed.abs(),
-        };
-        return if valid_reduce {
-            Ok(())
+    let account_id = order.account_id().unwrap_or(client_account_id);
+    let Some(net_signed) = net_signed_open_position(cache, &instrument_id, account_id) else {
+        let closed = cache.positions_closed(None, Some(&instrument_id), None, Some(&account_id), None);
+        return Err(if closed.is_empty() {
+            "REDUCE_ONLY_NO_POSITION: no open position exists for reduce_only exit submission"
         } else {
-            Err("REDUCE_ONLY_POSITION_MISMATCH: reduce_only exit order exceeds or opposes open position")
+            "REDUCE_ONLY_POSITION_CLOSED: position already closed before reduce_only exit submission"
+        });
+    };
+    let filter = ReservedOrderFilter {
+        side: order.order_side(),
+        account_id,
+        exclude_cid: order.client_order_id(),
+        exclude_order_list_id: order.order_list_id(),
+    };
+    let reserved = working_same_side_reserved_qty(cache, &instrument_id, &filter);
+    let available = available_exit_capacity(net_signed, order.order_side(), reserved);
+    if order.quantity().as_decimal() <= available {
+        return Ok(());
+    }
+    Err(if reserved > Decimal::ZERO {
+        "REDUCE_ONLY_OPEN_ORDER_OVERCOMMIT: reduce_only exit plus working same-side orders exceeds open position"
+    } else {
+        "REDUCE_ONLY_POSITION_MISMATCH: reduce_only exit order exceeds or opposes open position"
+    })
+}
+
+fn is_exempt_oto_bracket_child(orders: &[OrderAny], child: &OrderAny) -> bool {
+    if !matches!(orders.len(), 2 | 3) {
+        return false;
+    }
+    let parent = &orders[0];
+    !parent.is_reduce_only()
+        && child.parent_order_id() == Some(parent.client_order_id())
+        && child.order_side() != parent.order_side()
+        && child.instrument_id() == parent.instrument_id()
+        && child.quantity() == parent.quantity()
+}
+
+fn validate_two_leg_oco_shape(orders: &[OrderAny]) -> Result<(), &'static str> {
+    if orders.len() != 2 {
+        return Ok(());
+    }
+    let both_oco = orders[0].contingency_type() == Some(ContingencyType::Oco)
+        && orders[1].contingency_type() == Some(ContingencyType::Oco);
+    if !both_oco {
+        return Ok(());
+    }
+    let valid_pair = orders[0].instrument_id() == orders[1].instrument_id()
+        && orders[0].order_side() == orders[1].order_side()
+        && orders[0].quantity() == orders[1].quantity();
+    if valid_pair {
+        Ok(())
+    } else {
+        Err("REDUCE_ONLY_OCO_MISMATCH: 2-leg OCO orders must share instrument, side, and equal quantity")
+    }
+}
+
+fn validate_batch_capacity(
+    cache: &Cache,
+    orders: &[OrderAny],
+    non_shared_by_key: HashMap<(InstrumentId, OrderSide, AccountId), Decimal>,
+) -> Result<(), &'static str> {
+    let Some(first) = orders.first() else {
+        return Ok(());
+    };
+    let list_id = first.order_list_id();
+    let first_cid = first.client_order_id();
+    for ((instrument_id, side, account_id), batch_qty) in non_shared_by_key {
+        let Some(net_signed) = net_signed_open_position(cache, &instrument_id, account_id) else {
+            return Err("REDUCE_ONLY_NO_POSITION: no open position exists for reduce_only exit submission");
         };
+        let filter = ReservedOrderFilter {
+            side,
+            account_id,
+            exclude_cid: first_cid,
+            exclude_order_list_id: list_id,
+        };
+        let reserved = working_same_side_reserved_qty(cache, &instrument_id, &filter);
+        if batch_qty > available_exit_capacity(net_signed, side, reserved) {
+            return Err("REDUCE_ONLY_OPEN_ORDER_OVERCOMMIT: batch reduce_only exits exceed available open position");
+        }
     }
-    if !cache
-        .positions_closed(None, Some(&instrument_id), None, None, None)
-        .is_empty()
-    {
-        return Err(
-            "REDUCE_ONLY_POSITION_CLOSED: position already closed before reduce_only exit submission",
-        );
+    Ok(())
+}
+
+/// Validates every `reduce_only` exit order within a submitted `OrderList`.
+/// OTO/Bracket children are exempted ONLY when all 4 parent-match invariants hold;
+/// 2-leg OCO pairs are never exempt and must share instrument, side, and quantity.
+pub(crate) fn validate_order_list_reduce_only_exits(
+    cache: &Cache,
+    orders: &[OrderAny],
+    client_account_id: AccountId,
+) -> Result<(), &'static str> {
+    validate_two_leg_oco_shape(orders)?;
+    let mut non_shared_by_key: HashMap<(InstrumentId, OrderSide, AccountId), Decimal> = HashMap::new();
+    for order in orders {
+        if is_exempt_oto_bracket_child(orders, order) {
+            continue;
+        }
+        validate_naked_reduce_only_exit(cache, order, client_account_id)?;
+        if !requires_reduce_only_guard(order) || is_shared_contingency(order) {
+            continue;
+        }
+        let eff_acc = order.account_id().unwrap_or(client_account_id);
+        let key = (order.instrument_id(), order.order_side(), eff_acc);
+        *non_shared_by_key.entry(key).or_insert(Decimal::ZERO) += order.quantity().as_decimal();
     }
-    Err("REDUCE_ONLY_NO_POSITION: no open position exists for reduce_only exit submission")
+    validate_batch_capacity(cache, orders, non_shared_by_key)
 }
 
 fn resolve_trailing_offsets(order: &OrderAny) -> AlpacaResult<(Option<Decimal>, Option<Decimal>)> {
@@ -189,6 +361,20 @@ fn split_tp_sl_legs<'a>(
 }
 
 fn build_oco_order_request(first: &OrderAny, second: &OrderAny) -> AlpacaResult<AlpacaOrderRequest> {
+    if first.instrument_id() != second.instrument_id()
+        || first.order_side() != second.order_side()
+        || first.quantity() != second.quantity()
+    {
+        return Err(AlpacaError::Parse(format!(
+            "OCO OrderList legs must share instrument_id, order_side, and quantity: ({}, {:?}, {}) vs ({}, {:?}, {})",
+            first.instrument_id(),
+            first.order_side(),
+            first.quantity(),
+            second.instrument_id(),
+            second.order_side(),
+            second.quantity(),
+        )));
+    }
     let (tp_leg, sl_leg) = split_tp_sl_legs(first, second, "OCO OrderList")?;
     let take_profit = extract_take_profit_spec(tp_leg)?;
     let stop_loss = extract_stop_loss_spec(sl_leg)?;

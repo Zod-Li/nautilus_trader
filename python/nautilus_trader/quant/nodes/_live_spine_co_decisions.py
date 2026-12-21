@@ -274,22 +274,26 @@ def load_locked_carry_over_decisions_for_session(
     return _parse_carry_over_json_cell(row[0] if row else None)
 
 
-def _parse_severe_class(raw: object) -> SevereCatalystClass:
-    if raw:
-        try:
-            return SevereCatalystClass(str(raw).strip().upper())
-        except ValueError:
-            pass
-    return SevereCatalystClass.TRADING_HALT_PENDING_NEWS
+def _parse_severe_class_strict(raw: object) -> SevereCatalystClass | None:
+    if not raw:
+        return None
+    text = str(raw).strip().upper()
+    try:
+        return SevereCatalystClass(text)
+    except ValueError:
+        _log.error("Invalid severe_class=%r in carry-over decision; failing closed to HOLD", raw)
+        return None
 
 
-def _parse_evidence_source(raw: object) -> EvidenceSource:
-    if raw:
-        try:
-            return EvidenceSource(str(raw).strip().upper())
-        except ValueError:
-            pass
-    return EvidenceSource.HALT_FEED
+def _parse_evidence_source_strict(raw: object) -> EvidenceSource | None:
+    if not raw:
+        return None
+    text = str(raw).strip().upper()
+    try:
+        return EvidenceSource(text)
+    except ValueError:
+        _log.error("Invalid evidence_source=%r in carry-over decision; failing closed to HOLD", raw)
+        return None
 
 
 def _severe_co_decision(
@@ -297,15 +301,22 @@ def _severe_co_decision(
     lot_id: LotId,
     meta: Mapping[str, object],
     now_instant: SessionInstant,
-) -> ExitThesisSevereCarryOver:
-    source_id = str(
-        meta.get("evidence_source_id") or meta.get("source_id") or f"plan_co:{lot_id.value}"
-    )
+) -> CarryOverDecision:
+    severe_cls = _parse_severe_class_strict(meta.get("severe_class"))
+    ev_src = _parse_evidence_source_strict(meta.get("evidence_source"))
+    source_id = str(meta.get("evidence_source_id") or meta.get("source_id") or "").strip()
+    if severe_cls is None or ev_src is None or not source_id:
+        _log.error(
+            "Missing verified severe evidence for %s (lot=%s); refusing fabricated HALT_FEED and failing closed to HOLD",
+            sym,
+            lot_id.value,
+        )
+        return HoldCarryOver(lot=lot_id)
     ev = VerifiedSevereEvent(
         symbol=sym,
-        cls=_parse_severe_class(meta.get("severe_class")),
+        cls=severe_cls,
         evidence=EvidenceRef(
-            source=_parse_evidence_source(meta.get("evidence_source")),
+            source=ev_src,
             source_id=source_id,
             published_at=now_instant.now_et.astimezone(UTC),
         ),

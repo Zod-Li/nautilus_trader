@@ -77,7 +77,7 @@ use crate::{
     },
     order_builder::{
         build_order_list_request, build_replace_order_request, build_single_order_request,
-        validate_naked_reduce_only_exit,
+        validate_naked_reduce_only_exit, validate_order_list_reduce_only_exits,
     },
     reconciler::{AlpacaOrderReconciler, CancelOrderTarget, ModifyTaskSpec},
     tracking::{SharedExecutionTracking, spawn_alpaca_order_task},
@@ -259,6 +259,22 @@ impl AlpacaExecutionClient {
         self.tracking.resolve_order_response_lineage(&self.core, &mut resp);
         Ok(parse_order_status_report(&resp, self.core.account_id, &self.config.venue, ts_init)?)
     }
+
+    fn deny_order_list(&self, orders: &[nautilus_model::orders::OrderAny], reason: &str) {
+        for order in orders {
+            self.emitter.emit_order_denied(order, reason);
+        }
+    }
+
+    fn mark_list_submitted(&self, orders: &[nautilus_model::orders::OrderAny]) -> anyhow::Result<()> {
+        for order in orders {
+            let cid = order.client_order_id();
+            if !self.tracking.mark_submitted(cid) {
+                anyhow::bail!("Duplicate client_order_id {cid} in order list");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait(?Send)]
@@ -311,14 +327,14 @@ impl ExecutionClient for AlpacaExecutionClient {
         if self.core.is_connected() { return Ok(()); }
         let acct_resp = self.http_client.get_account().await?;
         let acct_cfg = self.http_client.get_account_configurations().await?;
-        if acct_resp.shorting_enabled {
-            anyhow::bail!("INV-G1 fail-closed: Alpaca account has shorting_enabled=true");
+        if acct_resp.shorting_enabled != Some(false) {
+            anyhow::bail!("INV-G1 fail-closed: Alpaca account shorting_enabled={:?} (expected Some(false))", acct_resp.shorting_enabled);
         }
-        if !acct_cfg.no_shorting {
-            anyhow::bail!("INV-G1 fail-closed: Alpaca account configuration has no_shorting=false");
+        if acct_cfg.no_shorting != Some(true) {
+            anyhow::bail!("INV-G1 fail-closed: Alpaca account configuration no_shorting={:?} (expected Some(true))", acct_cfg.no_shorting);
         }
-        if acct_cfg.suspend_trade {
-            anyhow::bail!("INV-G1 fail-closed: Alpaca account configuration has suspend_trade=true");
+        if acct_cfg.suspend_trade != Some(false) {
+            anyhow::bail!("INV-G1 fail-closed: Alpaca account configuration suspend_trade={:?} (expected Some(false))", acct_cfg.suspend_trade);
         }
         log::info!(
             "Alpaca INV-G1 verified: no_shorting=true shorting_enabled=false suspend_trade=false dtbp_check={}",
@@ -356,7 +372,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         let order = self.core.get_order(&cmd.client_order_id)?;
         let (cid, instrument_id) = (order.client_order_id(), order.instrument_id());
         self.tracking.track_order(&order);
-        if let Err(reason) = validate_naked_reduce_only_exit(&self.core.cache(), &order) {
+        if let Err(reason) = validate_naked_reduce_only_exit(&self.core.cache(), &order, self.core.account_id) {
             self.emitter.emit_order_denied(&order, reason);
             return Ok(());
         }
@@ -380,16 +396,16 @@ impl ExecutionClient for AlpacaExecutionClient {
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
         if orders.is_empty() { return Ok(()); }
         let instrument_id = orders[0].instrument_id();
-        for order in &orders {
-            let cid = order.client_order_id();
-            self.tracking.track_order(order);
-            if !self.tracking.mark_submitted(cid) { anyhow::bail!("Duplicate client_order_id {cid} in order list"); }
+        for order in &orders { self.tracking.track_order(order); }
+        if let Err(reason) = validate_order_list_reduce_only_exits(&self.core.cache(), &orders, self.core.account_id) {
+            self.deny_order_list(&orders, reason);
+            return Ok(());
         }
+        self.mark_list_submitted(&orders)?;
         let req = match build_order_list_request(&orders) {
             Ok(r) => r,
             Err(e) => {
-                let reason = e.to_string();
-                for order in &orders { self.emitter.emit_order_denied(order, &reason); }
+                self.deny_order_list(&orders, &e.to_string());
                 return Ok(());
             }
         };

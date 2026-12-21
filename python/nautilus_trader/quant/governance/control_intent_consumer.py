@@ -268,7 +268,7 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
             return
         if pos.managed_qty > Decimal(0):
             self._submit_position_flatten_intents(pos, now)
-        orphan_residual = pos.broker_qty - pos.managed_qty
+        orphan_residual = max(Decimal(0), pos.broker_qty - pos.managed_qty - pos.external_declared_qty)
         if pos.management == ManagementClass.ORPHAN and orphan_residual > Decimal(0):
             self.assert_order_dispatch_allowed()
             self._deps.exit_router.flatten_orphan_position(pos.key, orphan_residual, now)

@@ -35,20 +35,25 @@ use nautilus_common::{
     clients::ExecutionClient,
     messages::{
         ExecutionEvent,
-        execution::{GenerateOrderStatusReportsBuilder, SubmitOrder},
+        execution::{GenerateOrderStatusReportsBuilder, SubmitOrder, SubmitOrderList},
     },
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, TimeInForce, TriggerType},
-    events::OrderEventAny,
+    enums::{
+        ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
+        TriggerType,
+    },
+    events::{OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+        Symbol, TradeId, TraderId, VenueOrderId,
     },
     instruments::{Equity, InstrumentAny},
-    orders::{MarketOrder, OrderAny, StopMarketOrder},
+    orders::{LimitOrder, MarketOrder, Order, OrderAny, OrderList, StopMarketOrder},
+    position::Position,
     reports::OrderStatusReport,
-    types::{Currency, Price, Quantity},
+    types::{Currency, Money, Price, Quantity},
 };
 use parking_lot::Mutex;
 use tokio::{
@@ -346,10 +351,14 @@ async fn test_generate_order_status_reports_errors_on_max_pagination_pages() {
                     if path.starts_with("/v2/orders") {
                         page_idx += 1;
                         let mut items = Vec::with_capacity(500);
+                        // Strictly descending timestamps across pages so pagination genuinely
+                        // advances until hitting MAX_ORDER_PAGINATION_PAGES (not a stall guard).
+                        let base_secs = 23 * 3600 + 59 * 60 + 59 - (page_idx * 500);
                         for j in 0..500 {
-                            let sec = 59 - (j % 60);
-                            let min = 59 - ((j / 60) % 60);
-                            let hour = 10 + (page_idx % 10);
+                            let total = base_secs.saturating_sub(j);
+                            let hour = (total / 3600) % 24;
+                            let min = (total / 60) % 60;
+                            let sec = total % 60;
                             items.push(format!(
                                 r#"{{"id":"VEN-P{page_idx}-{j}","client_order_id":"CID-P{page_idx}-{j}","created_at":"2026-03-31T{hour:02}:{min:02}:{sec:02}Z","submitted_at":"2026-03-31T{hour:02}:{min:02}:{sec:02}Z","symbol":"AAPL","qty":"1","filled_qty":"0","order_class":"simple","type":"limit","side":"buy","time_in_force":"day","limit_price":"100.00","status":"canceled"}}"#
                             ));
@@ -564,6 +573,558 @@ async fn test_submit_bare_reduce_only_without_position_history_denied_r3() {
         "expected OrderDenied for bare reduce-only market order without position history, got {ev2:?}"
     );
     assert_eq!(*post_hits.lock(), 0, "R-3 must deny bare reduce-only orders locally without calling HTTP");
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+}
+
+fn seed_long_equity_position(cache: &Rc<RefCell<Cache>>, symbol: &str, qty: &str, price: &str) {
+    let mut c = cache.borrow_mut();
+    let inst_id = InstrumentId::from(format!("{symbol}.ALPACA").as_str());
+    let inst = InstrumentAny::Equity(
+        Equity::builder()
+            .instrument_id(inst_id)
+            .raw_symbol(Symbol::from(symbol))
+            .currency(Currency::USD())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .lot_size(Quantity::from("1"))
+            .min_quantity(Quantity::from("1"))
+            .ts_event(UnixNanos::from(1_700_000_000_000_000_000u64))
+            .ts_init(UnixNanos::from(1_700_000_000_000_000_000u64))
+            .build()
+            .unwrap(),
+    );
+    if c.instrument(&inst_id).is_none() {
+        c.add_instrument(inst.clone()).unwrap();
+    }
+    let fill = OrderFilled::new(
+        TraderId::from("TRADER-001"),
+        StrategyId::from("STRAT-001"),
+        inst_id,
+        ClientOrderId::from(format!("CID-OPEN-{symbol}").as_str()),
+        VenueOrderId::from(format!("VEN-OPEN-{symbol}").as_str()),
+        AccountId::from("ALPACA-001"),
+        TradeId::from(format!("TRD-OPEN-{symbol}").as_str()),
+        OrderSide::Buy,
+        OrderType::Market,
+        Quantity::from(qty),
+        Price::from(price),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+        false,
+        Some(PositionId::new(format!("POS-{symbol}").as_str())),
+        Some(Money::from("0.00 USD")),
+        None,
+    );
+    let pos = Position::new(&inst, fill);
+    c.add_position_without_order(&pos, OmsType::Netting).unwrap();
+}
+
+fn seed_accepted_open_order(cache: &mut Cache, order: OrderAny, vid: &str) {
+    let sub_ev = OrderEventAny::Submitted(OrderSubmitted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        AccountId::from("ALPACA-001"),
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_001u64),
+        UnixNanos::from(1_700_000_000_000_000_001u64),
+    ));
+    let acc_ev = OrderEventAny::Accepted(OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        VenueOrderId::from(vid),
+        AccountId::from("ALPACA-001"),
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_002u64),
+        UnixNanos::from(1_700_000_000_000_000_002u64),
+        false,
+    ));
+    cache
+        .add_order(order, None, Some(ClientId::from(ALPACA_VENUE)), false)
+        .unwrap();
+    cache.update_order(&sub_ev).unwrap();
+    cache.update_order(&acc_ev).unwrap();
+}
+
+fn make_reduce_only_stop(
+    symbol: &str,
+    cid: &str,
+    qty: &str,
+    stop_px: &str,
+    contingency: Option<ContingencyType>,
+    order_list_id: Option<OrderListId>,
+    linked: Option<Vec<ClientOrderId>>,
+) -> OrderAny {
+    OrderAny::StopMarket(
+        StopMarketOrder::new_checked(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("STRAT-001"),
+            InstrumentId::from(format!("{symbol}.ALPACA").as_str()),
+            ClientOrderId::from(cid),
+            OrderSide::Sell,
+            Quantity::from(qty),
+            Price::from(stop_px),
+            TriggerType::Default,
+            TimeInForce::Gtc,
+            None,
+            true,
+            false,
+            None,
+            None,
+            None,
+            contingency,
+            order_list_id,
+            linked,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000u64),
+        )
+        .unwrap(),
+    )
+}
+
+fn make_reduce_only_limit(
+    symbol: &str,
+    cid: &str,
+    qty: &str,
+    limit_px: &str,
+    contingency: Option<ContingencyType>,
+    order_list_id: Option<OrderListId>,
+    linked: Option<Vec<ClientOrderId>>,
+) -> OrderAny {
+    OrderAny::Limit(
+        LimitOrder::new_checked(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("STRAT-001"),
+            InstrumentId::from(format!("{symbol}.ALPACA").as_str()),
+            ClientOrderId::from(cid),
+            OrderSide::Sell,
+            Quantity::from(qty),
+            Price::from(limit_px),
+            TimeInForce::Gtc,
+            None,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            contingency,
+            order_list_id,
+            linked,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000u64),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_r2_reduce_only_exit_deducts_open_standalone_and_oco_max_prevents_short_flip() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_base_url = format!("http://{}", http_listener.local_addr().unwrap());
+
+    let post_cids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let post_cids_srv = Arc::clone(&post_cids);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut seq = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = http_listener.accept() => {
+                    let Ok((mut s, _)) = res else { break; };
+                    let (_m, _p, body) = read_http_request(&mut s).await;
+                    seq += 1;
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let cid = v["client_order_id"].as_str().unwrap_or("").to_string();
+                    let qty = v["qty"].as_str().unwrap_or("1").to_string();
+                    post_cids_srv.lock().push(cid.clone());
+                    let resp = format!(
+                        r#"{{"id":"VEN-R2-{seq}","client_order_id":"{cid}","created_at":"2026-03-31T15:00:00Z","submitted_at":"2026-03-31T15:00:00Z","symbol":"AAPL","qty":"{qty}","filled_qty":"0","order_class":"simple","type":"stop","side":"sell","time_in_force":"gtc","stop_price":"190.00","status":"accepted"}}"#
+                    );
+                    write_http_response(&mut s, "200 OK", &resp).await;
+                }
+            }
+        }
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    // Long 100 AAPL
+    seed_long_equity_position(&cache, "AAPL", "100", "200.00");
+
+    // Seed an active OCO pair sharing OrderListId("OL-OCO-1"): SL 60 + TP 40 -> mutually exclusive max = 60
+    let oco_id = OrderListId::from("OL-OCO-1");
+    let open_oco_sl = make_reduce_only_stop(
+        "AAPL",
+        "CID-OPEN-OCO-SL",
+        "60",
+        "185.00",
+        Some(ContingencyType::Oco),
+        Some(oco_id),
+        Some(vec![ClientOrderId::from("CID-OPEN-OCO-TP")]),
+    );
+    let open_oco_tp = make_reduce_only_limit(
+        "AAPL",
+        "CID-OPEN-OCO-TP",
+        "40",
+        "230.00",
+        Some(ContingencyType::Oco),
+        Some(oco_id),
+        Some(vec![ClientOrderId::from("CID-OPEN-OCO-SL")]),
+    );
+
+    // Seed an independent open standalone reduce-only SELL of 30 -> total committed = max(60,40) + 30 = 90
+    let open_standalone =
+        make_reduce_only_stop("AAPL", "CID-OPEN-STANDALONE", "30", "188.00", None, None, None);
+
+    {
+        let mut c = cache.borrow_mut();
+        seed_accepted_open_order(&mut c, open_oco_sl, "VEN-OPEN-OCO-SL");
+        seed_accepted_open_order(&mut c, open_oco_tp, "VEN-OPEN-OCO-TP");
+        seed_accepted_open_order(&mut c, open_standalone, "VEN-OPEN-STANDALONE");
+        let open_cnt = c
+            .orders_open(None, Some(&InstrumentId::from("AAPL.ALPACA")), None, None, None)
+            .len();
+        let pos_cnt = c
+            .positions_open(None, Some(&InstrumentId::from("AAPL.ALPACA")), None, None, None)
+            .len();
+        assert_eq!(open_cnt, 3, "seeded 3 open orders in cache");
+        assert_eq!(pos_cnt, 1, "seeded 1 open position in cache");
+    }
+
+    let mut client = AlpacaExecutionClient::new(
+        TraderId::from("TRADER-001"),
+        ClientId::from(ALPACA_VENUE),
+        AccountId::from("ALPACA-001"),
+        make_exec_config(&http_base_url, "ws://127.0.0.1:9/stream"),
+        cache.clone(),
+    )
+    .unwrap()
+    .with_ws_enabled(false);
+    client.set_sender(tx);
+
+    // 1. Remaining capacity is 100 - (max(60, 40) + 30) = 10.
+    //    Submitting 11 MUST be denied locally before HTTP (would flip short to -1!).
+    let excess = make_reduce_only_stop("AAPL", "CID-EXCESS-11", "11", "190.00", None, None, None);
+    cache
+        .borrow_mut()
+        .add_order(excess.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+        .unwrap();
+    client
+        .submit_order(SubmitOrder::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from(ALPACA_VENUE)),
+            StrategyId::from("STRAT-001"),
+            InstrumentId::from("AAPL.ALPACA"),
+            ClientOrderId::from("CID-EXCESS-11"),
+            excess.init_event().clone(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_003u64),
+            None,
+        ))
+        .unwrap();
+
+    let ev_excess = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ev_excess, ExecutionEvent::Order(OrderEventAny::Denied(ref d)) if d.client_order_id == ClientOrderId::from("CID-EXCESS-11")),
+        "expected OrderDenied for excess qty=11 (committed=90 on pos=100), got {ev_excess:?}"
+    );
+    assert!(
+        post_cids.lock().is_empty(),
+        "denied oversell must NEVER hit HTTP POST /v2/orders"
+    );
+
+    // 2. Submitting exact remaining capacity 10 MUST succeed (proves OCO legs used max(60,40)=60, not sum=100!).
+    let exact = make_reduce_only_stop("AAPL", "CID-EXACT-10", "10", "190.00", None, None, None);
+    cache
+        .borrow_mut()
+        .add_order(exact.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+        .unwrap();
+    client
+        .submit_order(SubmitOrder::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from(ALPACA_VENUE)),
+            StrategyId::from("STRAT-001"),
+            InstrumentId::from("AAPL.ALPACA"),
+            ClientOrderId::from("CID-EXACT-10"),
+            exact.init_event().clone(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_004u64),
+            None,
+        ))
+        .unwrap();
+
+    let mut saw_accepted = false;
+    for _ in 0..3 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(ev, ExecutionEvent::Order(OrderEventAny::Accepted(ref a)) if a.client_order_id == ClientOrderId::from("CID-EXACT-10"))
+        {
+            saw_accepted = true;
+            break;
+        }
+        assert!(
+            !matches!(ev, ExecutionEvent::Order(OrderEventAny::Denied(_))),
+            "exact remaining qty=10 must not be denied: {ev:?}"
+        );
+    }
+    assert!(saw_accepted, "expected OrderAccepted for exact remaining qty=10");
+    assert_eq!(*post_cids.lock(), vec!["CID-EXACT-10".to_string()]);
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_r2_submit_order_list_reduce_only_exits_deducts_committed_and_oco_max() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_base_url = format!("http://{}", http_listener.local_addr().unwrap());
+
+    let post_hits = Arc::new(Mutex::new(0usize));
+    let post_hits_srv = Arc::clone(&post_hits);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = http_listener.accept() => {
+                    let Ok((mut s, _)) = res else { break; };
+                    let (_m, _p, _body) = read_http_request(&mut s).await;
+                    *post_hits_srv.lock() += 1;
+                    write_http_response(
+                        &mut s,
+                        "200 OK",
+                        r#"{
+                            "id":"VEN-LIST-TP",
+                            "client_order_id":"CID-OK-TP",
+                            "created_at":"2026-03-31T15:00:00Z",
+                            "submitted_at":"2026-03-31T15:00:00Z",
+                            "symbol":"MSFT",
+                            "qty":"60",
+                            "filled_qty":"0",
+                            "order_class":"oco",
+                            "type":"limit",
+                            "side":"sell",
+                            "time_in_force":"gtc",
+                            "limit_price":"450.00",
+                            "status":"accepted",
+                            "legs":[{
+                                "id":"VEN-LIST-SL",
+                                "client_order_id":"CID-OK-SL",
+                                "created_at":"2026-03-31T15:00:00Z",
+                                "submitted_at":"2026-03-31T15:00:00Z",
+                                "symbol":"MSFT",
+                                "qty":"60",
+                                "filled_qty":"0",
+                                "order_class":"oco",
+                                "type":"stop",
+                                "side":"sell",
+                                "time_in_force":"gtc",
+                                "stop_price":"390.00",
+                                "status":"held"
+                            }]
+                        }"#,
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    // Long 100 MSFT, plus an existing open standalone reduce-only SELL of 40 -> remaining capacity = 60.
+    seed_long_equity_position(&cache, "MSFT", "100", "420.00");
+    let open_sell =
+        make_reduce_only_stop("MSFT", "CID-MSFT-EXISTING-40", "40", "385.00", None, None, None);
+    {
+        let mut c = cache.borrow_mut();
+        seed_accepted_open_order(&mut c, open_sell, "VEN-MSFT-EXISTING-40");
+    }
+
+    let mut client = AlpacaExecutionClient::new(
+        TraderId::from("TRADER-001"),
+        ClientId::from(ALPACA_VENUE),
+        AccountId::from("ALPACA-001"),
+        make_exec_config(&http_base_url, "ws://127.0.0.1:9/stream"),
+        cache.clone(),
+    )
+    .unwrap()
+    .with_ws_enabled(false);
+    client.set_sender(tx);
+
+    // 1. Reduce-only OCO order list of 61 (TP 61 + SL 61): 40 + max(61,61) = 101 > 100 -> MUST deny both legs locally with 0 HTTP hits!
+    let bad_ol_id = OrderListId::from("OL-MSFT-EXCESS");
+    let bad_tp = make_reduce_only_limit(
+        "MSFT",
+        "CID-BAD-TP",
+        "61",
+        "450.00",
+        Some(ContingencyType::Oco),
+        Some(bad_ol_id),
+        Some(vec![ClientOrderId::from("CID-BAD-SL")]),
+    );
+    let bad_sl = make_reduce_only_stop(
+        "MSFT",
+        "CID-BAD-SL",
+        "61",
+        "390.00",
+        Some(ContingencyType::Oco),
+        Some(bad_ol_id),
+        Some(vec![ClientOrderId::from("CID-BAD-TP")]),
+    );
+    let bad_list = OrderList::new(
+        bad_ol_id,
+        InstrumentId::from("MSFT.ALPACA"),
+        StrategyId::from("STRAT-001"),
+        vec![bad_tp.client_order_id(), bad_sl.client_order_id()],
+        UnixNanos::from(1_700_000_000_000_000_005u64),
+    );
+    {
+        let mut c = cache.borrow_mut();
+        c.add_order(bad_tp.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+            .unwrap();
+        c.add_order(bad_sl.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+            .unwrap();
+        c.add_order_list(bad_list.clone()).unwrap();
+    }
+    client
+        .submit_order_list(SubmitOrderList::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from(ALPACA_VENUE)),
+            StrategyId::from("STRAT-001"),
+            bad_list,
+            vec![bad_tp.init_event().clone(), bad_sl.init_event().clone()],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_005u64),
+            None,
+        ))
+        .unwrap();
+
+    let mut denied_ids = Vec::new();
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ExecutionEvent::Order(OrderEventAny::Denied(d)) = ev {
+            denied_ids.push(d.client_order_id.as_str().to_string());
+        } else {
+            panic!("expected OrderDenied for excess reduce-only OCO order list, got {ev:?}");
+        }
+    }
+    denied_ids.sort();
+    assert_eq!(denied_ids, vec!["CID-BAD-SL", "CID-BAD-TP"]);
+    assert_eq!(
+        *post_hits.lock(),
+        0,
+        "denied reduce-only OCO order list must NOT hit HTTP POST /v2/orders"
+    );
+
+    // 2. Reduce-only OCO order list of 60 (TP 60 + SL 60): 40 + max(60,60) = 100 <= 100 -> MUST succeed!
+    let ok_ol_id = OrderListId::from("OL-MSFT-OK");
+    let ok_tp = make_reduce_only_limit(
+        "MSFT",
+        "CID-OK-TP",
+        "60",
+        "450.00",
+        Some(ContingencyType::Oco),
+        Some(ok_ol_id),
+        Some(vec![ClientOrderId::from("CID-OK-SL")]),
+    );
+    let ok_sl = make_reduce_only_stop(
+        "MSFT",
+        "CID-OK-SL",
+        "60",
+        "390.00",
+        Some(ContingencyType::Oco),
+        Some(ok_ol_id),
+        Some(vec![ClientOrderId::from("CID-OK-TP")]),
+    );
+    let ok_list = OrderList::new(
+        ok_ol_id,
+        InstrumentId::from("MSFT.ALPACA"),
+        StrategyId::from("STRAT-001"),
+        vec![ok_tp.client_order_id(), ok_sl.client_order_id()],
+        UnixNanos::from(1_700_000_000_000_000_006u64),
+    );
+    {
+        let mut c = cache.borrow_mut();
+        c.add_order(ok_tp.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+            .unwrap();
+        c.add_order(ok_sl.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+            .unwrap();
+        c.add_order_list(ok_list.clone()).unwrap();
+    }
+    client
+        .submit_order_list(SubmitOrderList::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from(ALPACA_VENUE)),
+            StrategyId::from("STRAT-001"),
+            ok_list,
+            vec![ok_tp.init_event().clone(), ok_sl.init_event().clone()],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_006u64),
+            None,
+        ))
+        .unwrap();
+
+    let mut accepted_ids = Vec::new();
+    for _ in 0..4 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            ExecutionEvent::Order(OrderEventAny::Accepted(a)) => {
+                accepted_ids.push(a.client_order_id.as_str().to_string());
+                if accepted_ids.len() == 2 {
+                    break;
+                }
+            }
+            ExecutionEvent::Order(OrderEventAny::Submitted(_)) => {}
+            other => panic!("unexpected event for valid reduce-only OCO order list: {other:?}"),
+        }
+    }
+    accepted_ids.sort();
+    assert_eq!(accepted_ids, vec!["CID-OK-SL", "CID-OK-TP"]);
+    assert_eq!(*post_hits.lock(), 1);
 
     let _ = stop_tx.send(());
     let _ = srv.await;

@@ -216,6 +216,7 @@ def _upsert_exit_failed_fact(cur: Any, symbol: str) -> None:
     if not pg_table_exists(cur, "health_facts"):
         return
     from datetime import datetime
+    from zoneinfo import ZoneInfo
 
     from quant_kernel.contracts import ClearPolicyKind
     from quant_kernel.contracts import FactOwner
@@ -223,18 +224,20 @@ def _upsert_exit_failed_fact(cur: Any, symbol: str) -> None:
     from quant_kernel.contracts import HealthFactKind
     from quant_kernel.contracts import HealthFactWrite
     from quant_kernel.contracts import HealthScope
+    from quant_kernel.contracts import ScopeKind
     from quant_kernel.contracts import raise_health_fact_in_tx
 
     now_dt = datetime.now(tz=UTC)
+    ny_session = now_dt.astimezone(ZoneInfo("America/New_York")).date()
     raise_health_fact_in_tx(
         cur,
         HealthFactWrite(
             kind=HealthFactKind.EXIT_EXECUTION_FAILED,
-            scope=HealthScope.symbol_scope(symbol.strip().upper()),
+            scope=HealthScope(kind=ScopeKind.SYMBOL, symbol=symbol.strip().upper()),
             owner=FactOwner.NAUTILUS_EXIT,
             detail=HealthDetailCode.STOP_QTY_OR_PRICE_DEFICIT,
             clear_policy=ClearPolicyKind.HUMAN_ACK,
-            observed_session=now_dt.date(),
+            observed_session=ny_session,
             observed_at_ns=int(now_dt.timestamp() * 1_000_000_000),
         ),
     )

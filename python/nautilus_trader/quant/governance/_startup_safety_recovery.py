@@ -142,7 +142,7 @@ class StartupSafetyRecoveryCoordinator:
                     HealthFactWrite(
                         kind=HealthFactKind.UNEXPECTED_SHORT,
                         scope=HealthScope(kind=ScopeKind.SYMBOL, symbol=pos.key.symbol),
-                        owner=FactOwner.GO_PROJECTOR,
+                        owner=FactOwner.NAUTILUS_EXIT,
                         detail=HealthDetailCode.NEGATIVE_BROKER_POSITION,
                         clear_policy=ClearPolicyKind.HUMAN_ACK,
                         observed_session=session_date,

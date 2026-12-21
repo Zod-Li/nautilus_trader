@@ -15,6 +15,7 @@ import psycopg2
 from quant_kernel.contracts import ModeDecision
 from quant_kernel.contracts import OrderClass
 from quant_kernel.contracts import SystemMode
+from quant_kernel.contracts import is_go_broker_truth_writer
 from quant_kernel.contracts import permits
 from quant_kernel.contracts import require_runtime_environment
 
@@ -139,13 +140,55 @@ def _query_decimal_scalar(cur: object, sql: str, params: tuple[object, ...]) -> 
 logger = logging.getLogger(__name__)
 
 
+def _pg_table_exists(cur: object, table_name: str) -> bool:
+    execute_fn = getattr(cur, "execute", None)
+    fetchone_fn = getattr(cur, "fetchone", None)
+    if not callable(execute_fn) or not callable(fetchone_fn):
+        return False
+    execute_fn(f"SELECT to_regclass('public.{table_name}') IS NOT NULL")
+    row = fetchone_fn()
+    return bool(isinstance(row, tuple) and row and row[0])
+
+
+def _query_open_sell_qty(
+    cur: object,
+    env_clause: str,
+    base_params: tuple[object, ...],
+) -> Decimal:
+    if is_go_broker_truth_writer(cur) and _pg_table_exists(cur, "broker_open_orders"):
+        return _query_decimal_scalar(
+            cur,
+            "SELECT COALESCE(SUM(GREATEST(COALESCE(qty, 0) - COALESCE(filled_qty, 0), 0)), 0) "
+            f"FROM broker_open_orders WHERE {env_clause}UPPER(symbol) = %s AND LOWER(side) = 'sell' "
+            "AND LOWER(status) NOT IN ('filled', 'canceled', 'cancelled', 'expired', 'rejected', 'done_for_day', 'replaced')",
+            base_params,
+        )
+    orders_sell = _query_decimal_scalar(
+        cur,
+        "SELECT COALESCE(SUM(GREATEST(COALESCE(qty, 0) - COALESCE(filled_qty, 0), 0)), 0) "
+        f"FROM orders WHERE {env_clause}UPPER(symbol) = %s AND UPPER(action) = 'SELL' "
+        "AND LOWER(status) IN ('new', 'submitted', 'open', 'pending', 'working', 'accepted', 'pending_new', 'partially_filled', 'held', 'pending_replace')",
+        base_params,
+    )
+    if not _pg_table_exists(cur, "protective_orders"):
+        return orders_sell
+    prot_sell = _query_decimal_scalar(
+        cur,
+        "SELECT COALESCE(SUM(GREATEST(COALESCE(qty, 0), 0)), 0) "
+        "FROM protective_orders WHERE UPPER(symbol) = %s "
+        "AND UPPER(COALESCE(status, '')) IN ('ACTIVE', 'WORKING', 'OPEN', 'SUBMITTED', 'NEW', 'ACCEPTED')",
+        (base_params[1],),
+    )
+    return max(orders_sell, prot_sell)
+
+
 def query_pg_available_sell_qty(
     dsn: str,
     symbol: str,
     environment: str = "",
     connect_timeout_secs: int = 3,
 ) -> Decimal | None:
-    """Query net available long sell qty from `position_lots` / `trading_positions` minus open sells."""
+    """Query net available MANAGED long sell qty minus writer-aware working sells."""
     norm_sym = symbol.strip().upper()
     if not dsn or not norm_sym:
         return None
@@ -159,24 +202,27 @@ def query_pg_available_sell_qty(
                 long_qty = _query_decimal_scalar(
                     cur,
                     f"SELECT COALESCE(SUM(open_qty), 0) FROM position_lots "
-                    f"WHERE {env_clause}UPPER(symbol) = %s AND closed_at IS NULL AND open_qty > 0",
+                    f"WHERE {env_clause}UPPER(symbol) = %s AND management = 'MANAGED' "
+                    "AND closed_at IS NULL AND open_qty > 0",
                     base_params,
                 )
                 if long_qty <= Decimal(0):
-                    long_qty = _query_decimal_scalar(
+                    broker_qty = _query_decimal_scalar(
                         cur,
                         "SELECT COALESCE(SUM("
                         "CASE WHEN LOWER(COALESCE(side, 'long')) = 'short' THEN -ABS(qty) ELSE ABS(qty) END"
                         f"), 0) FROM trading_positions WHERE {env_clause}UPPER(symbol) = %s AND qty > 0",
                         base_params,
                     )
-                open_sell = _query_decimal_scalar(
-                    cur,
-                    "SELECT COALESCE(SUM(GREATEST(COALESCE(qty, 0) - COALESCE(filled_qty, 0), 0)), 0) "
-                    f"FROM orders WHERE {env_clause}UPPER(symbol) = %s AND UPPER(action) = 'SELL' "
-                    "AND LOWER(status) IN ('new', 'submitted', 'open', 'pending', 'working', 'accepted', 'pending_new', 'partially_filled', 'held', 'pending_replace')",
-                    base_params,
-                )
+                    ext_qty = _query_decimal_scalar(
+                        cur,
+                        f"SELECT COALESCE(SUM(open_qty), 0) FROM position_lots "
+                        f"WHERE {env_clause}UPPER(symbol) = %s AND management = 'EXTERNAL_DECLARED' "
+                        "AND closed_at IS NULL AND open_qty > 0",
+                        base_params,
+                    )
+                    long_qty = max(Decimal(0), broker_qty - ext_qty)
+                open_sell = _query_open_sell_qty(cur, env_clause, base_params)
                 return max(Decimal(0), long_qty - open_sell)
         finally:
             conn.close()
@@ -315,7 +361,7 @@ def _classify_plan_gate_health_fact(
         )
     return (
         "RECONCILIATION_MISMATCH",
-        "GO_PROJECTOR",
+        "NAUTILUS_EXIT",
         "SNAPSHOT_DIFF_PERSISTENT",
         "HUMAN_ACK",
     )
@@ -339,6 +385,7 @@ def upsert_entry_freeze_health_fact(
     if not has_table:
         return
     from datetime import datetime
+    from zoneinfo import ZoneInfo
 
     from quant_kernel.contracts import ClearPolicyKind
     from quant_kernel.contracts import FactOwner
@@ -346,19 +393,21 @@ def upsert_entry_freeze_health_fact(
     from quant_kernel.contracts import HealthFactKind
     from quant_kernel.contracts import HealthFactWrite
     from quant_kernel.contracts import HealthScope
+    from quant_kernel.contracts import ScopeKind
     from quant_kernel.contracts import raise_health_fact_in_tx
 
     kind_s, owner_s, detail_s, clear_s = _classify_plan_gate_health_fact(reason, updated_by, alert_event_type)
     now_dt = datetime.now(tz=UTC)
+    ny_session = now_dt.astimezone(ZoneInfo("America/New_York")).date()
     raise_health_fact_in_tx(
         cur,  # type: ignore[arg-type]
         HealthFactWrite(
             kind=HealthFactKind(kind_s),
-            scope=HealthScope.global_scope(),
+            scope=HealthScope(kind=ScopeKind.GLOBAL),
             owner=FactOwner(owner_s),
             detail=HealthDetailCode(detail_s),
             clear_policy=ClearPolicyKind(clear_s),
-            observed_session=now_dt.date(),
+            observed_session=ny_session,
             observed_at_ns=int(now_dt.timestamp() * 1_000_000_000),
         ),
     )

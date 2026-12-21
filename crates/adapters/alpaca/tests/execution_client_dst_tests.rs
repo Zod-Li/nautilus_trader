@@ -1305,12 +1305,12 @@ async fn test_modify_cancel_cancel_all_and_batch_cancel_orders_dst() {
         )
         .await;
 
-        // 4. CancelAllOrders: GET /v2/orders?status=open&limit=500&nested=true followed by DELETE /v2/orders/VEN-ALL-1 + GET /v2/orders/VEN-ALL-1?nested=true
+        // 4. CancelAllOrders: GET /v2/orders?status=open&limit=500&direction=desc&nested=true followed by DELETE /v2/orders/VEN-ALL-1 + GET /v2/orders/VEN-ALL-1?nested=true
         let (mut s4, _) = http_listener.accept().await.unwrap();
         let (m4, p4, _) = read_http_request(&mut s4).await;
         assert_eq!(
             (m4.as_str(), p4.as_str()),
-            ("GET", "/v2/orders?status=open&limit=500&nested=true")
+            ("GET", "/v2/orders?status=open&limit=500&direction=desc&nested=true")
         );
         write_http_response(
             &mut s4,

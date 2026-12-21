@@ -47,6 +47,7 @@ class BookPosition:
     broker_qty: Decimal
     managed_qty: Decimal
     lots: tuple[LotView, ...]
+    external_declared_qty: Decimal = Decimal(0)
 
 
 @runtime_checkable
@@ -87,15 +88,16 @@ def _decode_factors(raw: object) -> tuple[FactorLinkageShare, ...]:
 def _classify_management(
     broker_qty: Decimal,
     managed_qty: Decimal,
+    external_qty: Decimal,
     has_managed_lots: bool,
     has_external_decl: bool,
 ) -> ManagementClass:
     if broker_qty < Decimal(0):
         return ManagementClass.ORPHAN
-    if has_external_decl:
-        return ManagementClass.EXTERNAL_DECLARED
-    if broker_qty > managed_qty + _QTY_TOLERANCE:
+    if broker_qty > managed_qty + external_qty + _QTY_TOLERANCE:
         return ManagementClass.ORPHAN
+    if not has_managed_lots and has_external_decl and external_qty >= broker_qty - _QTY_TOLERANCE:
+        return ManagementClass.EXTERNAL_DECLARED
     if broker_qty > Decimal(0) and not has_managed_lots:
         return ManagementClass.ORPHAN
     return ManagementClass.MANAGED
@@ -142,7 +144,7 @@ def _fetch_broker_positions(
 def _fetch_lot_rows(
     dsn: str,
     environment: Environment | None,
-) -> dict[tuple[str, str, str], list[tuple[str, str, LotView | None]]]:
+) -> dict[tuple[str, str, str], list[tuple[str, str, Decimal, LotView | None]]]:
     conn = psycopg2.connect(dsn, connect_timeout=3)
     try:
         conn.set_session(readonly=True, autocommit=True)
@@ -191,14 +193,14 @@ def _parse_optional_sleeve_id(raw: object) -> StrategySleeveId | None:
 
 def _group_lot_rows(
     raw_rows: list[tuple[object, ...]],
-) -> dict[tuple[str, str, str], list[tuple[str, str, LotView | None]]]:
-    grouped: dict[tuple[str, str, str], list[tuple[str, str, LotView | None]]] = {}
+) -> dict[tuple[str, str, str], list[tuple[str, str, Decimal, LotView | None]]]:
+    grouped: dict[tuple[str, str, str], list[tuple[str, str, Decimal, LotView | None]]] = {}
     for row in raw_rows:
         key_t = (str(row[0]).lower(), str(row[1]).upper(), str(row[2]).upper())
         mgmt = str(row[4])
         open_qty = _as_decimal(row[8])
         lot_view: LotView | None = None
-        if open_qty > Decimal(0):
+        if mgmt == "MANAGED" and open_qty > Decimal(0):
             opened = row[6] if isinstance(row[6], date) else date.fromisoformat(str(row[6]))
             raw_sleeve = row[12] if len(row) > 12 else None
             lot_view = LotView(
@@ -212,8 +214,45 @@ def _group_lot_rows(
                 factor_linkage=_decode_factors(row[11]),
                 sleeve_id=_parse_optional_sleeve_id(raw_sleeve),
             )
-        grouped.setdefault(key_t, []).append((mgmt, str(row[3]), lot_view))
+        grouped.setdefault(key_t, []).append((mgmt, str(row[3]), open_qty, lot_view))
     return grouped
+
+
+def _summarize_raw_lots(
+    raw_lots: list[tuple[str, str, Decimal, LotView | None]],
+) -> tuple[tuple[LotView, ...], Decimal, Decimal, bool]:
+    managed_views: list[LotView] = []
+    managed_qty = Decimal(0)
+    external_qty = Decimal(0)
+    has_external = False
+    for mgmt, _, qty, view in raw_lots:
+        if mgmt == "MANAGED" and view is not None:
+            managed_views.append(view)
+            managed_qty += view.open_qty
+        elif mgmt == "EXTERNAL_DECLARED":
+            has_external = True
+            if qty > Decimal(0):
+                external_qty += qty
+    return tuple(managed_views), managed_qty, external_qty, has_external
+
+
+def _build_book_position(
+    key: PositionKey,
+    broker_qty: Decimal,
+    raw_lots: list[tuple[str, str, Decimal, LotView | None]],
+) -> BookPosition | None:
+    managed_views, managed_qty, external_qty, has_external = _summarize_raw_lots(raw_lots)
+    if broker_qty == Decimal(0) and managed_qty == Decimal(0) and not has_external:
+        return None
+    mgmt_class = _classify_management(broker_qty, managed_qty, external_qty, bool(managed_views), has_external)
+    return BookPosition(
+        key=key,
+        management=mgmt_class,
+        broker_qty=broker_qty,
+        managed_qty=managed_qty,
+        lots=managed_views,
+        external_declared_qty=external_qty,
+    )
 
 
 class LivePositionBook(LivePositionBookPort):
@@ -234,38 +273,12 @@ class LivePositionBook(LivePositionBookPort):
         """Query current open positions read-only across `trading_positions` and `position_lots`."""
         broker_map = _fetch_broker_positions(self._dsn, self._environment)
         lot_map = _fetch_lot_rows(self._dsn, self._environment)
-        all_keys = sorted(set(broker_map.keys()) | set(lot_map.keys()))
         positions: list[BookPosition] = []
-        for broker_s, env_s, sym_s in all_keys:
-            key = PositionKey(
-                broker=BrokerId(broker_s),
-                environment=Environment(env_s),
-                symbol=sym_s,
-            )
-            broker_qty = broker_map.get((broker_s, env_s, sym_s), Decimal(0))
-            raw_lots = lot_map.get((broker_s, env_s, sym_s), [])
-            managed_views = tuple(
-                view for mgmt, _, view in raw_lots if mgmt == "MANAGED" and view is not None
-            )
-            has_external = any(mgmt == "EXTERNAL_DECLARED" for mgmt, _, _ in raw_lots)
-            managed_qty = sum((lv.open_qty for lv in managed_views), Decimal(0))
-            if broker_qty == Decimal(0) and managed_qty == Decimal(0) and not has_external:
-                continue
-            mgmt_class = _classify_management(
-                broker_qty,
-                managed_qty,
-                bool(managed_views),
-                has_external,
-            )
-            positions.append(
-                BookPosition(
-                    key=key,
-                    management=mgmt_class,
-                    broker_qty=broker_qty,
-                    managed_qty=managed_qty,
-                    lots=managed_views,
-                )
-            )
+        for broker_s, env_s, sym_s in sorted(set(broker_map) | set(lot_map)):
+            key = PositionKey(broker=BrokerId(broker_s), environment=Environment(env_s), symbol=sym_s)
+            pos = _build_book_position(key, broker_map.get((broker_s, env_s, sym_s), Decimal(0)), lot_map.get((broker_s, env_s, sym_s), []))
+            if pos is not None:
+                positions.append(pos)
         return tuple(positions)
 
 
