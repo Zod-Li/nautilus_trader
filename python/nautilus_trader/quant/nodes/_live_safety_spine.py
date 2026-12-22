@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC
 from datetime import date
-from datetime import datetime
 from decimal import Decimal
 
 from quant_kernel.contracts import MODE_RULES_V1
@@ -28,11 +28,10 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.quant.contracts.control_intent import ControlIntentConsumerPort
 from nautilus_trader.quant.contracts.control_intent import ControlIntentKind
 from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
+from nautilus_trader.quant.contracts.control_intent import FenceEpochMismatchError
 from nautilus_trader.quant.contracts.models import PlanItemContract
-from nautilus_trader.quant.contracts.ports import BrokerOrderStatus
 from nautilus_trader.quant.contracts.ports import CorporateActionAdjustment
 from nautilus_trader.quant.contracts.ports import ExitRouterDeps
-from nautilus_trader.quant.contracts.ports import OrderEventView
 from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.position_book import BookPosition
@@ -53,6 +52,19 @@ from nautilus_trader.quant.governance.startup_reconciler import StartupReservati
 from nautilus_trader.quant.nodes._alpaca_exit_adapter import AlpacaRestExitBrokerAdapter
 from nautilus_trader.quant.nodes._alpaca_exit_adapter import NyseSessionCalendarView
 from nautilus_trader.quant.nodes._alpaca_exit_adapter import StrategyControlIntentBroker
+from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_HEARTBEAT_STALE_SECS
+from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_POOL_MAXCONN
+from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_POOL_MINCONN
+from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_WORKER_INTERVAL_SECS
+from nautilus_trader.quant.nodes._live_safety_spine_worker import PgConnectionPool
+from nautilus_trader.quant.nodes._live_safety_spine_worker import SafetySpineBackgroundWorker
+from nautilus_trader.quant.nodes._live_safety_spine_worker import (
+    cache_available_sell_qty as _cache_available_sell_qty,
+)
+from nautilus_trader.quant.nodes._live_safety_spine_worker import resolve_node_add_strategy
+from nautilus_trader.quant.nodes._live_safety_spine_worker import (
+    translate_order_event as _translate_order_event,
+)
 from nautilus_trader.quant.nodes._live_spine_co_decisions import (
     load_account_buying_power_and_settlement,
 )
@@ -79,14 +91,6 @@ from nautilus_trader.quant.strategies.composable_sleeve_executor import Composab
 
 
 logger = logging.getLogger(__name__)
-_EVENT_NAME_STATUS_PAIRS: tuple[tuple[str, BrokerOrderStatus], ...] = (
-    ("PARTIALLYFILLED", "partially_filled"),
-    ("FILLED", "filled"),
-    ("CANCELED", "canceled"),
-    ("EXPIRED", "expired"),
-    ("REJECTED", "rejected"),
-    ("DENIED", "rejected"),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +109,7 @@ class LiveSafetySpineRuntimeDeps:
     calendar: NyseSessionCalendarView
     pg_backend: PlanGateSafetyTarget
     strategies_by_symbol: dict[str, BaseArchetypeStrategy]
+    pg_pool: PgConnectionPool | None = None
 
 
 class LiveSafetySpineRuntime:
@@ -112,10 +117,18 @@ class LiveSafetySpineRuntime:
 
     def __init__(self, deps: LiveSafetySpineRuntimeDeps, mode_evaluator: Callable[[date, int], ModeDecision] | None = None) -> None:
         self._deps, self._strategies_by_symbol = deps, deps.strategies_by_symbol
+        self._pinned_fence_epoch: int = deps.lease_guard.current_fence_epoch()
+        self._pending_settled_tickets: queue.Queue[tuple[tuple[object, ...], SessionInstant]] = queue.Queue()
+        self._pending_control_intent = threading.Event()
         self._sleeves_by_id: dict[StrategySleeveId, ComposableSleeveStrategy] = {}
         self._mounted_sleeves: dict[StrategySleeveId, ComposableSleeveStrategy] = {}
         self._mode_evaluator, self._cache, self._recovered = mode_evaluator, None, False
         self._fill_accumulator, self._lot_tracker = OrderFillAccumulator(), LiveEntryLotTracker()
+        self._worker = SafetySpineBackgroundWorker(
+            self._run_background_io_cycle,
+            interval_secs=DEFAULT_WORKER_INTERVAL_SECS,
+            stale_timeout_secs=DEFAULT_HEARTBEAT_STALE_SECS,
+        )
 
     @property
     def environment(self) -> Environment:
@@ -173,6 +186,14 @@ class LiveSafetySpineRuntime:
     def mode_evaluator(self) -> Callable[[date, int], ModeDecision] | None:
         return self._mode_evaluator
 
+    @property
+    def pg_pool(self) -> PgConnectionPool | None:
+        return self._deps.pg_pool
+
+    @property
+    def background_worker(self) -> SafetySpineBackgroundWorker:
+        return self._worker
+
     def _eval_mode_at(self, session: date, now_ns: int) -> ModeDecision | None:
         if self._mode_evaluator is None:
             return None
@@ -213,6 +234,7 @@ class LiveSafetySpineRuntime:
         self._mode_evaluator = mode_evaluator
         now = self._deps.calendar.now_instant()
         mode_dec = self._eval_mode_at(now.trading_session, now.now_ns)
+        self._worker.seed_mode_decision(mode_dec)
         for strat in self._strategies_by_symbol.values():
             strat.bind_mode_decision(mode_dec)
         for sleeve in self._sleeves_by_id.values():
@@ -297,16 +319,14 @@ class LiveSafetySpineRuntime:
             err_l = str(exc).lower()
             if "already" in err_l or "duplicate" in err_l:
                 self._mounted_sleeves[sid] = sleeve
-            else:
-                logger.warning("Failed mounting ComposableSleeveStrategy %s onto node: %s", sleeve.sleeve_id, exc)
+                return
+            logger.critical("Failed mounting ComposableSleeveStrategy %s onto node: %s", sleeve.sleeve_id, exc, exc_info=True)
+            raise
 
     def _mount_sleeves_on_node(self, node: object | None, sleeves: Mapping[StrategySleeveId, ComposableSleeveStrategy]) -> None:
         if node is None or not sleeves:
             return
-        target = getattr(node, "trader", None) or node
-        add_fn = getattr(target, "add_strategy", None)
-        if not callable(add_fn):
-            return
+        add_fn = resolve_node_add_strategy(node)
         for sid, sleeve in sleeves.items():
             if sid not in self._mounted_sleeves:
                 self._mount_one_sleeve(add_fn, sid, sleeve)
@@ -320,13 +340,15 @@ class LiveSafetySpineRuntime:
         carry_over_decisions: Sequence[Mapping[str, object]] = (),
     ) -> None:
         """Bind `ExitRouter`, real `LotLedger` lifecycle, and mounted `ComposableSleeveStrategy` singletons."""
+        if self._deps.control_consumer.is_isolated():
+            raise FenceEpochMismatchError("node self-isolated; refusing strategy rebind after fence advance")
+        self._deps.lease_guard.assert_fence_epoch_current(self._pinned_fence_epoch)
         self._lot_tracker.register_plan_items(plan_items)
         for strat in strategies:
             sym = str(strat.instrument_id).split(".", 1)[0].strip().upper()
             self._strategies_by_symbol[sym] = strat
             if hasattr(self._deps.pg_backend, "bind_symbol_owner_strategy") and (sid_str := resolve_strategy_owner_id(strat)):
                 self._deps.pg_backend.bind_symbol_owner_strategy(sym, sid_str)
-            pinned_epoch = self._deps.lease_guard.current_fence_epoch()
             strat.bind_safety_spine(
                 StrategySafetySpineBindings(
                     fact_store=self._deps.facts, exit_router=self._deps.exit_router,
@@ -335,7 +357,7 @@ class LiveSafetySpineRuntime:
                     broker=BrokerId.ALPACA, resolve_lot_fn=self.resolve_open_lot_id,
                     record_entry_fill_fn=self.record_entry_fill_from_event,
                     ratchet_lot_stop_fn=self._ratchet_open_lot_stop,
-                    lease_guard=self._deps.lease_guard, pinned_fence_epoch=pinned_epoch,
+                    lease_guard=self._deps.lease_guard, pinned_fence_epoch=self._pinned_fence_epoch,
                 )
             )
         if hasattr(self._deps.pg_backend, "register_system_flags_sync_callback"):
@@ -365,8 +387,12 @@ class LiveSafetySpineRuntime:
                 logger.warning("LotLedger.ratchet_stop failed on plan_gate_sync (%s): %s", instrument_id, exc)
 
     def _sync_mode_on_flags_notify(self) -> None:
+        if self._worker.is_alive:
+            self._worker.wake()
+            return
         now = self._deps.calendar.now_instant()
         if (mode_dec := self._eval_mode_at(now.trading_session, now.now_ns)) is not None:
+            self._worker.seed_mode_decision(mode_dec)
             self._broadcast_mode_decision(mode_dec)
 
     def recover_on_startup(self, cache: object | None) -> None:
@@ -421,49 +447,89 @@ class LiveSafetySpineRuntime:
             getattr(ev, "kind", None) == ControlIntentKind.FENCE_EPOCH_ADVANCED for ev in ctrl_events
         )
 
-    def _tick_mode_and_exits(self, eff_instant: SessionInstant, eff_ns: int) -> None:
+    def _run_background_io_cycle(self) -> tuple[ModeDecision | None, bool]:
+        """Pure PG/HTTP background cycle — NEVER mutates single-threaded Nautilus strategies."""
+        eff = self._deps.calendar.now_instant()
+        if self._deps.control_consumer.is_isolated():
+            return ModeDecision(global_mode=SystemMode.EXIT_ONLY, symbol_modes=(), rules_version=MODE_RULES_V1.rules_version), True
+        lease_ok = True
         try:
-            mode_dec = self._eval_mode_at(eff_instant.trading_session, eff_ns)
-            if mode_dec is not None:
-                self._broadcast_mode_decision(mode_dec)
+            self._deps.lease_guard.renew_lease(eff, expected_epoch=self._pinned_fence_epoch)
+        except FenceEpochMismatchError:
+            self._pending_control_intent.set()
+            return ModeDecision(global_mode=SystemMode.EXIT_ONLY, symbol_modes=(), rules_version=MODE_RULES_V1.rules_version), True
         except Exception:
-            logger.exception("SafetySpineRuntime mode evaluation/broadcast failed; continuing safety tick")
-        try:
-            tickets = self._deps.exit_router.on_clock(eff_instant)
-            notify_sleeves_on_exit_tickets(self._sleeves_by_id, tickets, eff_instant)
-        except Exception:
-            logger.exception("SafetySpineRuntime exit_router.on_clock failed; continuing T_naked checks")
-
-    def on_clock_tick(self, now_ns: int | None = None) -> None:
-        """Periodic safety tick: lease renewal, control intents, mode sync, ExitRouter, T_naked."""
-        now = self._deps.calendar.now_instant()
-        eff_ns = now_ns if (now_ns is not None and now_ns > 0) else now.now_ns
-        eff_instant = SessionInstant(
-            trading_session=now.trading_session,
-            now_et=now.now_et,
-            now_ns=eff_ns,
-            is_rth_open=now.is_rth_open,
-        )
-        try:
-            ctrl_events = self._deps.control_consumer.poll_and_apply(eff_instant)
-        except Exception:
-            logger.exception("SafetySpineRuntime control_consumer.poll_and_apply failed; continuing safety tick")
-            ctrl_events = ()
-        if self._is_lease_isolated(ctrl_events):
-            self._broadcast_mode_decision(
-                ModeDecision(
-                    global_mode=SystemMode.EXIT_ONLY,
-                    symbol_modes=(),
-                    rules_version=MODE_RULES_V1.rules_version,
-                )
+            lease_ok = False
+            logger.exception("SafetySpineRuntime lease renewal failed; failing closed")
+        self._probe_pending_control_intents()
+        mode_dec = self._eval_mode_fail_closed(eff)
+        if not lease_ok and (mode_dec is None or mode_dec.global_mode is SystemMode.NORMAL):
+            syms = mode_dec.symbol_modes if mode_dec is not None else ()
+            rver = mode_dec.rules_version if mode_dec is not None else MODE_RULES_V1.rules_version
+            mode_dec = ModeDecision(
+                global_mode=SystemMode.NO_NEW_ENTRIES, symbol_modes=syms, rules_version=rver,
             )
+        self._poll_exit_router_background(eff)
+        return mode_dec, False
+
+    def _probe_pending_control_intents(self) -> None:
+        probe_fn = getattr(self._deps.control_consumer, "has_pending_intents", None)
+        if not callable(probe_fn):
+            self._pending_control_intent.set()
             return
-        self._tick_mode_and_exits(eff_instant, eff_ns)
-        for sleeve in self._sleeves_by_id.values():
+        try:
+            if probe_fn():
+                self._pending_control_intent.set()
+        except Exception:
+            logger.exception("SafetySpineRuntime has_pending_intents probe failed")
+
+    def _poll_exit_router_background(self, eff: SessionInstant) -> None:
+        try:
+            tickets = tuple(self._deps.exit_router.on_clock(eff))
+            if tickets:
+                self._pending_settled_tickets.put((tickets, eff))
+        except Exception:
+            logger.exception("SafetySpineRuntime exit_router.on_clock failed; continuing worker cycle")
+
+    def _eval_mode_fail_closed(self, eff: SessionInstant) -> ModeDecision | None:
+        try:
+            return self._eval_mode_at(eff.trading_session, eff.now_ns)
+        except Exception:
+            logger.exception("SafetySpineRuntime mode evaluation failed; failing closed to NO_NEW_ENTRIES")
+            return ModeDecision(global_mode=SystemMode.NO_NEW_ENTRIES, symbol_modes=(), rules_version=MODE_RULES_V1.rules_version)
+
+    def _drain_main_thread_actions(self, eff: SessionInstant) -> bool:
+        if self._pending_control_intent.is_set():
+            self._pending_control_intent.clear()
             try:
-                sleeve.on_clock_tick(eff_instant)
+                if self._is_lease_isolated(self._deps.control_consumer.poll_and_apply(eff)):
+                    return True
+            except Exception:
+                logger.exception("SafetySpineRuntime main-thread control_consumer.poll_and_apply failed")
+        while True:
+            try:
+                tickets, tick_eff = self._pending_settled_tickets.get_nowait()
+            except queue.Empty:
+                break
+            notify_sleeves_on_exit_tickets(self._sleeves_by_id, tickets, tick_eff)
+        for sleeve in tuple(self._sleeves_by_id.values()):
+            try:
+                sleeve.on_clock_tick(eff)
             except Exception:
                 logger.exception("SafetySpineRuntime sleeve.on_clock_tick failed for %s", sleeve.sleeve_id)
+        return False
+
+    def on_clock_tick(self, now_ns: int | None = None) -> None:
+        """Main-loop tick: O(1) mode broadcast + main-thread sleeve/control/T_naked execution."""
+        now_inst = self._deps.calendar.now_instant()
+        eff_ns = now_ns if (now_ns is not None and now_ns > 0) else now_inst.now_ns
+        mode_dec, isolated, stale = self._worker.snapshot()
+        if stale:
+            logger.warning("SafetySpineRuntime worker heartbeat stale (>%.1fs); enforcing NO_NEW_ENTRIES", DEFAULT_HEARTBEAT_STALE_SECS)
+        if mode_dec is not None:
+            self._broadcast_mode_decision(mode_dec)
+        if isolated or self._drain_main_thread_actions(now_inst):
+            return
         for strat in self._strategies_by_symbol.values():
             try:
                 strat.evaluate_entry_protection_at(eff_ns)
@@ -473,107 +539,19 @@ class LiveSafetySpineRuntime:
     def on_nautilus_order_event(self, event: object) -> None:
         """Record real entry lots, resolve cumulative `filled_qty`, and update `ExitRouter`."""
         self.record_entry_fill_from_event(event)
-        ev = _translate_order_event(
-            event, self._deps.environment, self._fill_accumulator, self._cache
-        )
-        if ev is not None:
-            tickets = self._deps.exit_router.on_order_event(ev)
-            notify_sleeves_on_exit_tickets(
-                self._sleeves_by_id, tickets, self._deps.calendar.now_instant()
-            )
+        if (ev := _translate_order_event(event, self._deps.environment, self._fill_accumulator, self._cache)) is not None:
+            notify_sleeves_on_exit_tickets(self._sleeves_by_id, self._deps.exit_router.on_order_event(ev), self._deps.calendar.now_instant())
 
     def start_timer(self, clock: object | None) -> None:
-        """Register the 1-second `safety_spine_tick` timer on `clock`."""
+        """Start background I/O worker and register the 1-second `safety_spine_tick` timer on `clock`."""
+        self._worker.start()
         start_safety_spine_timer(clock, self)
 
-
-def _obj_sym(obj: object) -> str:
-    raw = obj.instrument_id if hasattr(obj, "instrument_id") else ""
-    return str(raw).split(".", 1)[0].strip().upper()
-
-
-def _sum_open_long_qty(cache: object, norm: str) -> Decimal | None:
-    if not hasattr(cache, "positions_open") or not callable(cache.positions_open):
-        return None
-    long_qty = Decimal(0)
-    for pos in cache.positions_open() or ():
-        if _obj_sym(pos) != norm:
-            continue
-        raw_qty = pos.signed_qty if hasattr(pos, "signed_qty") else 0
-        qty = Decimal(str(raw_qty or 0))
-        if qty > Decimal(0):
-            long_qty += qty
-    return long_qty
-
-
-def _extract_leaves_decimal(ord_obj: object) -> Decimal:
-    if not hasattr(ord_obj, "leaves_qty") or ord_obj.leaves_qty is None:
-        return Decimal(0)
-    leaves = ord_obj.leaves_qty
-    val = leaves.as_decimal() if hasattr(leaves, "as_decimal") and callable(leaves.as_decimal) else leaves
-    return Decimal(str(val))
-
-
-def _sum_open_sell_qty(cache: object, norm: str) -> Decimal:
-    if not hasattr(cache, "orders_open") or not callable(cache.orders_open):
-        return Decimal(0)
-    open_sells = Decimal(0)
-    for ord_obj in cache.orders_open() or ():
-        side_str = str(ord_obj.side).upper() if hasattr(ord_obj, "side") else ""
-        if _obj_sym(ord_obj) == norm and "SELL" in side_str:
-            open_sells += _extract_leaves_decimal(ord_obj)
-    return open_sells
-
-
-def _cache_available_sell_qty(cache: object | None, symbol: str) -> Decimal | None:
-    if cache is None:
-        return None
-    norm = symbol.strip().upper()
-    long_qty = _sum_open_long_qty(cache, norm)
-    if long_qty is None:
-        return None
-    return max(Decimal(0), long_qty - _sum_open_sell_qty(cache, norm))
-
-
-def _map_event_status(ev_name: str) -> BrokerOrderStatus | None:
-    for token, status in _EVENT_NAME_STATUS_PAIRS:
-        if token in ev_name:
-            return status
-    return None
-
-
-def _extract_order_event_ids(event: object) -> tuple[str, str]:
-    cid = str(event.client_order_id).strip() if hasattr(event, "client_order_id") and event.client_order_id else ""
-    inst_str = str(event.instrument_id).strip() if hasattr(event, "instrument_id") and event.instrument_id else ""
-    return cid, inst_str
-
-
-def _extract_fill_avg_price(event: object) -> Decimal | None:
-    raw_px = getattr(event, "last_px", None) or getattr(event, "avg_px", None)
-    if raw_px is None:
-        return None
-    try:
-        as_dec = getattr(raw_px, "as_decimal", None)
-        px_dec = as_dec() if callable(as_dec) else Decimal(str(raw_px))
-        return px_dec if px_dec > Decimal(0) else None
-    except Exception:
-        return None
-
-
-def _translate_order_event(
-    event: object, env: Environment, accumulator: OrderFillAccumulator | None = None, cache: object | None = None,
-) -> OrderEventView | None:
-    cid, inst_str = _extract_order_event_ids(event)
-    if not cid or not inst_str or (status := _map_event_status(ev_name := type(event).__name__.upper())) is None:
-        return None
-    sym = inst_str.split(".", 1)[0].strip().upper()
-    ts_ns = int(getattr(event, "ts_event", 0) or 0) or int(datetime.now(UTC).timestamp() * 1_000_000_000)
-    filled_qty = (accumulator or OrderFillAccumulator()).cumulative_filled_qty(event, cache, cid, ev_name)
-    return OrderEventView(
-        position_key=PositionKey(broker=BrokerId.ALPACA, environment=env, symbol=sym),
-        client_order_id=cid, status=status, filled_qty=filled_qty, observed_at_ns=ts_ns,
-        venue_order_id=str(getattr(event, "venue_order_id", "") or ""), filled_avg_price=_extract_fill_avg_price(event),
-    )
+    def close(self) -> None:
+        """Stop background worker thread and release bounded PG connection pool."""
+        self._worker.stop()
+        if self._deps.pg_pool is not None:
+            self._deps.pg_pool.close()
 
 
 def build_live_safety_spine(
@@ -590,20 +568,21 @@ def build_live_safety_spine(
 
     calendar, probe_cfg = NyseSessionCalendarView(halt_lookup=_halt_lookup), AlpacaProbeConfig.from_env(environment)
     probe, broker = AlpacaRestPositionProbe(probe_cfg, calendar=calendar), AlpacaRestExitBrokerAdapter(probe_cfg)
-    lots, book, facts = LotLedger(dsn), LivePositionBook(dsn, environment=environment), HealthFactStore(dsn)
-    lease_guard = ExecutionLeaseGuard(dsn)
+    pg_pool = PgConnectionPool(dsn, minconn=DEFAULT_POOL_MINCONN, maxconn=DEFAULT_POOL_MAXCONN)
+    lots, book, facts = LotLedger(dsn), LivePositionBook(dsn, environment=environment, pg_pool=pg_pool), HealthFactStore(dsn)
+    lease_guard = ExecutionLeaseGuard(dsn, pg_pool=pg_pool)
     exit_router = ExitRouter(
-        ExitRouterDeps(probe=probe, journal=ExitTicketJournal(dsn), lots=lots, calendar=calendar, profile=resolve_execution_profile(BrokerProfile.ALPACA_REG_ONLY), facts=facts),
+        ExitRouterDeps(probe=probe, journal=ExitTicketJournal(dsn, pg_pool=pg_pool), lots=lots, calendar=calendar, profile=resolve_execution_profile(BrokerProfile.ALPACA_REG_ONLY), facts=facts),
         broker, lease_guard=lease_guard, book=book,
     )
     control_consumer = ControlIntentConsumer(
-        ControlIntentConsumerDeps(environment=environment, book=book, exit_router=exit_router, broker=BrokerId.ALPACA, dsn=dsn, cancel_adapter=StrategyControlIntentBroker(strategies_by_symbol, cancel_callback), lease_guard=lease_guard)
+        ControlIntentConsumerDeps(environment=environment, book=book, exit_router=exit_router, broker=BrokerId.ALPACA, dsn=dsn, cancel_adapter=StrategyControlIntentBroker(strategies_by_symbol, cancel_callback), lease_guard=lease_guard, pg_pool=pg_pool)
     )
     return LiveSafetySpineRuntime(
         LiveSafetySpineRuntimeDeps(
             environment=environment, dsn=dsn, lots=lots, book=book, probe=probe, facts=facts,
             lease_guard=lease_guard, exit_router=exit_router, control_consumer=control_consumer,
-            calendar=calendar, pg_backend=pg_backend, strategies_by_symbol=strategies_by_symbol,
+            calendar=calendar, pg_backend=pg_backend, strategies_by_symbol=strategies_by_symbol, pg_pool=pg_pool,
         )
     )
 
@@ -647,6 +626,11 @@ def attach_live_safety_spine(req: SafetySpineAttachRequest) -> LiveSafetySpineRu
     )
     if hasattr(req.telemetry_actor, "bind_safety_spine_runtime") and callable(req.telemetry_actor.bind_safety_spine_runtime):
         req.telemetry_actor.bind_safety_spine_runtime(spine)
+    eval_owner = getattr(req.mode_evaluator, "__self__", None)
+    if eval_owner is not None and callable(getattr(eval_owner, "bind_pg_pool", None)):
+        eval_owner.bind_pg_pool(spine.pg_pool)
+    if callable(getattr(req.pg_backend, "register_close_callback", None)):
+        req.pg_backend.register_close_callback(spine.close)  # type: ignore[attr-defined]
     spine.bind_plan_gate_controls(req.cache, req.mode_evaluator)
     spine.bind_strategies(req.plan_items, req.strategies, node=req.node, carry_over_decisions=req.carry_over_decisions)
     return spine
@@ -657,7 +641,9 @@ __all__ = [
     "LiveSafetySpineRuntime",
     "LiveSafetySpineRuntimeDeps",
     "NyseSessionCalendarView",
+    "PgConnectionPool",
     "SafetySpineAttachRequest",
+    "SafetySpineBackgroundWorker",
     "StrategyControlIntentBroker",
     "attach_live_safety_spine",
     "build_live_safety_spine",

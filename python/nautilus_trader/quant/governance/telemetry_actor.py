@@ -687,30 +687,31 @@ class PostgresTelemetryActor(DataActor):
         return datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
 
     def reconcile_startup_reservations(self) -> None:
-        """
-        Reconciles per-symbol entry reservations on startup against cache, PG orders, and broker positions.
-
-        Formula: `max(cache_fills_today, pg_orders_filled_today, max(0, |pos_broker| - |carry_over|)) + open_leaves`.
-        Fails closed (`ENTRY_FREEZE`) on PostgreSQL query failure when `persist_to_db=True`.
-        """
-        if self._plan_gate_backend is None:
-            return
-        mode = PersistenceMode.PERSIST if self._persist_to_db else PersistenceMode.MEMORY_ONLY
-        reconciler = StartupReservationReconciler(
-            StartupReconcileConfig(
-                broker=self._broker, environment=self._environment, market=self._market,
-                dsn=self._dsn, persistence=mode, connect_timeout_secs=self._connect_timeout_secs,
+        """Reconciles startup entry reservations; fails closed on DB error and always runs safety recovery."""
+        try:
+            if self._plan_gate_backend is None:
+                return
+            mode = PersistenceMode.PERSIST if self._persist_to_db else PersistenceMode.MEMORY_ONLY
+            reconciler = StartupReservationReconciler(
+                StartupReconcileConfig(
+                    broker=self._broker, environment=self._environment, market=self._market,
+                    dsn=self._dsn, persistence=mode, connect_timeout_secs=self._connect_timeout_secs,
+                )
             )
-        )
-        outcome = reconciler.reconcile(
-            plan_gate=self._plan_gate_backend, cache=self._safe_cache(), session_date=self._resolve_session_date(),
-        )
-        if outcome.db_error_reason is not None:
-            self._latch_backend_freeze(reason=outcome.db_error_reason, updated_by="nautilus:telemetry_actor:startup_reconcile")
-            return
-        self._startup_entry_reservations.update(outcome.unadmitted_entry_orders)
-        if self._safety_spine_runtime is not None:
-            self._safety_spine_runtime.recover_on_startup(self._safe_cache())
+            outcome = reconciler.reconcile(
+                plan_gate=self._plan_gate_backend, cache=self._safe_cache(), session_date=self._resolve_session_date(),
+            )
+            if outcome.db_error_reason is not None:
+                logger.critical("Startup reservation reconciliation DB error: %s", outcome.db_error_reason)
+                self._latch_backend_freeze(reason=outcome.db_error_reason, updated_by="nautilus:telemetry_actor:startup_reconcile", log_error_context="startup_reconcile_db_error")
+                return
+            self._startup_entry_reservations.update(outcome.unadmitted_entry_orders)
+        except Exception as exc:
+            logger.critical("Startup reservation reconciliation failed: %s", exc, exc_info=True)
+            self._latch_backend_freeze(reason=f"STARTUP_RECONCILE_DB_ERROR: {exc}", updated_by="nautilus:telemetry_actor:startup_reconcile", log_error_context="startup_reconcile_exception")
+        finally:
+            if self._safety_spine_runtime is not None:
+                self._safety_spine_runtime.recover_on_startup(self._safe_cache())
 
     def sync_plan_expiry_timers(self) -> None:
         """Schedules `valid_until` expiry alerts for active plan items via `self.clock.set_time_alert_ns`."""

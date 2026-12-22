@@ -20,7 +20,7 @@ pub mod config;
 
 use std::{cell::RefCell, fmt::Debug, rc::Rc, sync::Arc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use config::RiskEngineConfig;
 use indexmap::IndexMap;
 use nautilus_common::{
@@ -61,6 +61,8 @@ use nautilus_model::{
 use nautilus_portfolio::Portfolio;
 use rust_decimal::Decimal;
 use ustr::Ustr;
+
+use balance_checks::{PositionReservation, is_mutually_shared_contingency};
 
 use crate::gate::PreTradeRiskGate;
 
@@ -1475,6 +1477,8 @@ impl RiskEngine {
             instrument,
             account,
             check,
+            batch_orders: orders,
+            reserved_batch: Vec::new(),
             full_position_exit,
             max_notional,
             allow_borrowing,
@@ -1536,6 +1540,7 @@ impl RiskEngine {
             .iter()
             .map(|position| position.quantity.raw())
             .sum();
+        let mut seen_order_ids: AHashSet<ClientOrderId> = AHashSet::new();
         let pending_quantity: QuantityRaw = cache
             .orders_open(
                 None,
@@ -1544,10 +1549,32 @@ impl RiskEngine {
                 Some(&account_id),
                 Some(order_side),
             )
-            .iter()
-            .filter(|order| check.original(order).is_none())
+            .into_iter()
+            .chain(cache.orders_inflight(
+                None,
+                Some(&instrument_id),
+                None,
+                Some(&account_id),
+                Some(order_side),
+            ))
+            .filter(|order| {
+                if !seen_order_ids.insert(order.client_order_id()) {
+                    return false;
+                }
+                if check.original(order).is_some() {
+                    return false;
+                }
+                if let RiskCheck::Modify(originals) = check
+                    && originals
+                        .iter()
+                        .any(|orig| is_mutually_shared_contingency(order, orig))
+                {
+                    return false;
+                }
+                true
+            })
             .map(|order| order.leaves_qty().raw())
-            .sum();
+            .fold(0, QuantityRaw::saturating_add);
         let available = position_quantity.saturating_sub(pending_quantity);
 
         if self.config.debug && position_quantity > 0 {
@@ -2211,6 +2238,8 @@ struct AccountRisk<'a> {
     instrument: &'a InstrumentAny,
     account: AccountAny,
     check: RiskCheck<'a>,
+    batch_orders: &'a [&'a OrderAny],
+    reserved_batch: Vec<(usize, QuantityRaw)>,
     full_position_exit: bool,
     max_notional: Option<Money>,
     allow_borrowing: bool,
@@ -2377,12 +2406,12 @@ impl AccountRisk<'_> {
             original_price,
         )?;
         let is_reducing = !matches!(self.account, AccountAny::Wallet(_))
-            && ((original.is_reduce_only()
-                && (matches!(self.account, AccountAny::Margin(_)) || original.is_sell()))
-                || (original.is_sell()
-                    && self.cum_original_sell_qty_raw + quantity.raw()
-                        <= self.available_long_qty_raw)
+            && ((original.is_sell()
+                && self.available_long_qty_raw > 0
+                && self.cum_original_sell_qty_raw + quantity.raw()
+                    <= self.available_long_qty_raw)
                 || (original.is_buy()
+                    && self.available_short_qty_raw > 0
                     && self.cum_original_buy_qty_raw + quantity.raw()
                         <= self.available_short_qty_raw));
 
@@ -2686,13 +2715,17 @@ impl AccountRisk<'_> {
         reserved_quantity: QuantityRaw,
     ) -> bool {
         let Some(price) = price else {
-            if self.can_bypass_no_market_price(order)
-                && self.reserve_position(order, quantity, reserved_quantity)
-            {
-                if self.engine.config.debug {
-                    log::debug!("Position-reducing order skips margin check");
+            if self.can_bypass_no_market_price(order) {
+                match self.reserve_position(order, quantity, reserved_quantity) {
+                    PositionReservation::Reducing => {
+                        if self.engine.config.debug {
+                            log::debug!("Position-reducing order skips margin check");
+                        }
+                        return true;
+                    }
+                    PositionReservation::Rejected => return false,
+                    PositionReservation::NotReducing => {}
                 }
-                return true;
             }
             self.engine
                 .deny_no_market_price(self.instrument.id(), order, self.check);
@@ -2707,12 +2740,16 @@ impl AccountRisk<'_> {
             log::debug!("Initial margin required: {required}");
         }
 
-        if self.reserve_position(order, quantity, reserved_quantity) {
-            if self.engine.config.debug {
-                log::debug!("Position-reducing order skips margin check");
-            }
+        match self.reserve_position(order, quantity, reserved_quantity) {
+            PositionReservation::Reducing => {
+                if self.engine.config.debug {
+                    log::debug!("Position-reducing order skips margin check");
+                }
 
-            return true;
+                return true;
+            }
+            PositionReservation::Rejected => return false,
+            PositionReservation::NotReducing => {}
         }
 
         let Ok(required) = self.margin_increase(order, required, original) else {

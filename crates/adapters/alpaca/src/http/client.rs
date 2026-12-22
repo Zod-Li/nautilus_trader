@@ -36,7 +36,7 @@ use crate::{
             AlpacaOrderRequest, AlpacaOrderResponse, AlpacaPositionResponse,
             AlpacaReplaceOrderRequest,
         },
-        pagination::{OrdersPageCursor, append_unique_orders, order_cursor_timestamp},
+        pagination::{OrdersPageCursor, PageCursorStep, append_unique_orders, order_cursor_timestamp},
         response::{
             SubmitRetryState, classify_response, handle_probe_miss_error,
             is_replace_conflict, should_probe_post_error,
@@ -180,6 +180,9 @@ impl AlpacaHttpClient {
         let mut all_orders = Vec::new();
         let mut seen_ids = AHashSet::new();
         let mut cursor = OrdersPageCursor::new(after, until);
+        if cursor.is_exhausted() {
+            return Ok(all_orders);
+        }
         for _ in 0..MAX_ORDER_PAGINATION_PAGES {
             let page = self.fetch_orders_page(status, &cursor, effective_limit).await?;
             let raw_len = page.len();
@@ -189,10 +192,19 @@ impl AlpacaHttpClient {
             if raw_len < effective_limit {
                 return Ok(all_orders);
             }
-            if added == 0 || !cursor.advance(first_ts.as_deref(), last_ts.as_deref()) {
+            if added == 0 {
                 return Err(AlpacaError::Transport(format!(
                     "Alpaca list_orders_paginated stalled on full page (limit={effective_limit}, added={added}); reconciliation incomplete"
                 )));
+            }
+            match cursor.advance(first_ts.as_deref(), last_ts.as_deref()) {
+                PageCursorStep::Advanced => {}
+                PageCursorStep::Exhausted => return Ok(all_orders),
+                PageCursorStep::Stalled => {
+                    return Err(AlpacaError::Transport(format!(
+                        "Alpaca list_orders_paginated stalled on full page (limit={effective_limit}, added={added}); reconciliation incomplete"
+                    )));
+                }
             }
         }
         Err(AlpacaError::Transport(format!(

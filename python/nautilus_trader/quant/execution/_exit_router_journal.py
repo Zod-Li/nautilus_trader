@@ -75,21 +75,31 @@ def _coalesce_lot_ids_and_qty(
 class ExitTicketJournal(ExitTicketJournalPort):
     """Fail-Closed PostgreSQL append-only journal for `ExitTicket` transitions."""
 
-    def __init__(self, dsn: str | None = None) -> None:
+    def __init__(self, dsn: str | None = None, *, pg_pool: object | None = None) -> None:
         self._dsn = resolve_database_dsn(dsn, mode=DsnResolutionMode.REQUIRED)
+        self._pg_pool = pg_pool
 
     @contextmanager
     def _transaction(self) -> Iterator[tuple[PgConnection, PgCursor]]:
-        conn = psycopg2.connect(self._dsn, connect_timeout=3)
+        conn = (
+            self._pg_pool.getconn()  # type: ignore[attr-defined]
+            if self._pg_pool is not None
+            else psycopg2.connect(self._dsn, connect_timeout=3)
+        )
+        broken = False
         try:
             with conn.cursor() as cur:
                 yield conn, cur
             conn.commit()
         except Exception:
+            broken = True
             conn.rollback()
             raise
         finally:
-            conn.close()
+            if self._pg_pool is not None:
+                self._pg_pool.putconn(conn, close=broken)  # type: ignore[attr-defined]
+            else:
+                conn.close()
 
     def open_or_coalesce(self, intent: ExitIntent) -> ExitTicket:
         """Open a new serialized ticket or coalesce `intent` into the active symbol ticket."""
@@ -109,8 +119,7 @@ class ExitTicketJournal(ExitTicketJournalPort):
                    AND symbol = %s
                    AND is_latest = TRUE
                    AND status NOT IN (
-                       'FILLED', 'NOOP_ALREADY_FLAT',
-                       'NOOP_BROKER_STOP_WORKING', 'FAILED_TERMINAL'
+                       'FILLED', 'NOOP_ALREADY_FLAT', 'FAILED_TERMINAL'
                    )
                    FOR UPDATE
                 """,
@@ -178,8 +187,7 @@ class ExitTicketJournal(ExitTicketJournalPort):
                  WHERE environment = %s
                    AND is_latest = TRUE
                    AND status NOT IN (
-                       'FILLED', 'NOOP_ALREADY_FLAT',
-                       'NOOP_BROKER_STOP_WORKING', 'FAILED_TERMINAL'
+                       'FILLED', 'NOOP_ALREADY_FLAT', 'FAILED_TERMINAL'
                    )
                  ORDER BY event_seq ASC
                 """,

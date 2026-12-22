@@ -391,7 +391,7 @@ class LotLedger(LotLedgerPort):
         env = adj.position_key.environment.value
         symbol = adj.position_key.symbol.upper()
         with self._transaction() as (_, cur):
-            ex_date = self._verify_corporate_action_symbol(cur, adj.corporate_action_id, symbol)
+            ex_date = self._verify_corporate_action_symbol(cur, adj.corporate_action_id, symbol, expected_ratio=adj.split_ratio)
             cur.execute(
                 """
                 SELECT lot_id::text, open_qty, avg_entry_price, initial_stop,
@@ -600,22 +600,34 @@ class LotLedger(LotLedgerPort):
         return left
 
     @staticmethod
+    def _normalize_ca_ratio(action_type: str, raw_ratio: object) -> Decimal:
+        db_ratio = _as_decimal(raw_ratio)
+        if action_type == "DIVIDEND_STOCK" and Decimal(0) < db_ratio < Decimal(1):
+            return Decimal(1) + db_ratio
+        return db_ratio
+
+    @staticmethod
     def _verify_corporate_action_symbol(
         cur: PgCursor,
         corporate_action_id: int,
         symbol: str,
+        *,
+        expected_ratio: Decimal | None = None,
     ) -> date | None:
         cur.execute(
-            "SELECT symbol, ex_date FROM corporate_actions WHERE action_id = %s",
+            "SELECT symbol, ex_date, UPPER(action_type), ratio FROM corporate_actions WHERE action_id = %s",
             (corporate_action_id,),
         )
         row = cur.fetchone()
         if row is None:
-            raise ValueError(
-                f"corporate_action_id={corporate_action_id} not found for {symbol}"
-            )
+            raise ValueError(f"corporate_action_id={corporate_action_id} not found for {symbol}")
         if str(row[0]).upper() != symbol:
-            raise ValueError(
-                f"corporate_action_id={corporate_action_id} belongs to {row[0]}, not {symbol}"
-            )
-        return row[1] if (len(row) > 1 and isinstance(row[1], date)) else None
+            raise ValueError(f"corporate_action_id={corporate_action_id} belongs to {row[0]}, not {symbol}")
+        action_type = str(row[2] or "").upper()
+        if action_type and action_type not in ("SPLIT", "DIVIDEND_STOCK"):
+            raise ValueError(f"corporate_action_id={corporate_action_id} action_type={action_type!r} not supported for ratio adjustment")
+        if expected_ratio is not None and row[3] is not None:
+            eff_db_ratio = LotLedger._normalize_ca_ratio(action_type, row[3])
+            if abs(eff_db_ratio - expected_ratio) > Decimal("0.0001"):
+                raise ValueError(f"corporate_action_id={corporate_action_id} ratio mismatch: expected={expected_ratio}, db_eff={eff_db_ratio}")
+        return row[1] if isinstance(row[1], date) else None

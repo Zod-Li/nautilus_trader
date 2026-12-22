@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import date
 from datetime import datetime
 from datetime import time
@@ -12,6 +14,7 @@ from decimal import Decimal
 from typing import Protocol
 from typing import runtime_checkable
 
+import psycopg2
 from quant_kernel.contracts import ClearPolicyKind
 from quant_kernel.contracts import ExitReason
 from quant_kernel.contracts import FactOwner
@@ -42,6 +45,7 @@ from ._exit_router_types import quantize_rule_612
 from ._exit_router_types import tick_size_rule_612
 
 
+_log = logging.getLogger(__name__)
 _TRIGGERED_STATUSES: frozenset[str] = frozenset({"stopped", "partially_filled"})
 _TIME_0925 = time(9, 25, 0)
 _TIME_0928 = time(9, 28, 0)
@@ -222,6 +226,25 @@ def verify_stop_breach_noop(
     )
 
 
+def is_broker_stop_stuck(
+    probe: BrokerProbeResult,
+    ticket: ExitTicket,
+    open_lots: tuple[LotView, ...],
+) -> bool:
+    """Return True if price is at/below batch stop after grace period and no stop has triggered."""
+    _, max_batch_stop = _batch_open_qty_and_stop(open_lots, ticket)
+    if probe.last_or_bid_price is None or max_batch_stop <= Decimal(0):
+        return False
+    if probe.last_or_bid_price > max_batch_stop:
+        return False
+    return not any(
+        o.side == "sell"
+        and o.remaining_qty > Decimal(0)
+        and str(o.status).strip().lower() in _TRIGGERED_STATUSES
+        for o in probe.open_orders
+    )
+
+
 def compute_emergency_floor_stop(
     current_stop: Decimal,
     last_or_bid: Decimal | None,
@@ -356,16 +379,27 @@ def raise_exit_failed_fact(
     )
 
 
+def _notify_broker_truth_refresh_from_facts(facts: object, reason: str) -> None:
+    raw_dsn = str(getattr(facts, "_dsn", "") or "").strip()
+    if not raw_dsn.lower().startswith(("postgresql://", "postgres://")):
+        return
+    try:
+        with closing(psycopg2.connect(raw_dsn, connect_timeout=2)) as conn, conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_notify('broker_truth_refresh', %s)", (reason,))
+    except Exception as exc:
+        _log.warning("Failed sending NOTIFY broker_truth_refresh (%s): %s", reason, exc)
+
+
 def raise_unexpected_short_fact(
     deps: ExitRouterDeps,
     key: PositionKey,
     session_date: date,
     now_ns: int,
 ) -> None:
-    """Publish `UNEXPECTED_SHORT` (`HUMAN_ACK`, `EXIT_ONLY`) when broker qty < 0."""
+    """Publish `EXIT_EXECUTION_FAILED(NEGATIVE_BROKER_POSITION)` under `NAUTILUS_EXIT` (never overwrite `GO_PROJECTOR`)."""
     deps.facts.raise_fact(
         HealthFactWrite(
-            kind=HealthFactKind.UNEXPECTED_SHORT,
+            kind=HealthFactKind.EXIT_EXECUTION_FAILED,
             scope=HealthScope(kind=ScopeKind.SYMBOL, symbol=key.symbol),
             owner=FactOwner.NAUTILUS_EXIT,
             detail=HealthDetailCode.NEGATIVE_BROKER_POSITION,
@@ -374,6 +408,7 @@ def raise_unexpected_short_fact(
             observed_at_ns=now_ns,
         )
     )
+    _notify_broker_truth_refresh_from_facts(deps.facts, f"exit_unexpected_short:{key.symbol}")
 
 
 def raise_reconciliation_mismatch_fact(
@@ -438,6 +473,51 @@ def _resolve_orphan_flatten_window(now: SessionInstant, halt_state: TradingHaltS
     return None
 
 
+def _matches_orphan_mode(order: object, mode: str) -> bool:
+    otype = str(getattr(order, "order_type", "") or "").strip().lower()
+    tif = str(getattr(order, "time_in_force", "") or "").strip().lower()
+    return (otype == "moo" or tif == "opg") if mode == "MOO" else (otype == "market" and tif != "opg")
+
+
+def _is_own_inflight_orphan_sell(order: object, own_prefix: str, mode: str) -> bool:
+    cid = str(getattr(order, "client_order_id", "") or "")
+    side = str(getattr(order, "side", "") or "").strip().lower()
+    status_l = str(getattr(order, "status", "") or "").strip().lower()
+    if not cid.startswith(own_prefix) or side != "sell":
+        return False
+    if status_l in TERMINAL_BROKER_ORDER_STATUSES or status_l == "pending_cancel":
+        return False
+    return _matches_orphan_mode(order, mode)
+
+
+def _active_orphan_orders(open_orders: Sequence[object]) -> list[object]:
+    return [
+        o for o in open_orders
+        if getattr(o, "remaining_qty", Decimal(0)) > Decimal(0)
+        and str(getattr(o, "status", "") or "").strip().lower() not in TERMINAL_BROKER_ORDER_STATUSES
+    ]
+
+
+def _resolve_existing_orphan_orders(
+    broker: ExitBrokerAdapter,
+    key: PositionKey,
+    active_orders: Sequence[object],
+    own_prefix: str,
+    mode: str,
+) -> bool | None:
+    if not active_orders:
+        return None
+    own_inflight = [o for o in active_orders if _is_own_inflight_orphan_sell(o, own_prefix, mode)]
+    if own_inflight:
+        other_orders = [o for o in active_orders if o not in own_inflight]
+        if not other_orders:
+            return True
+        _cancel_open_orders_for_key(broker, key, other_orders)
+        return False
+    _cancel_open_orders_for_key(broker, key, active_orders)
+    return False
+
+
 def execute_orphan_flatten(
     broker: ExitBrokerAdapter,
     deps: ExitRouterDeps,
@@ -445,7 +525,7 @@ def execute_orphan_flatten(
     orphan_qty: Decimal,
     now: SessionInstant,
 ) -> bool:
-    """Two-phase orphan flatten: cancel open orders first, then submit RTH/MOO flatten once clear."""
+    """Two-phase idempotent orphan flatten: preserve matching in-flight `of-*` sell, cancel conflicts, else submit."""
     probe = deps.probe.probe(key)
     if probe.broker_qty < Decimal(0):
         raise_unexpected_short_fact(deps, key, now.trading_session, now.now_ns)
@@ -456,13 +536,15 @@ def execute_orphan_flatten(
     mode = _resolve_orphan_flatten_window(now, probe.halt_state)
     if mode is None:
         return False
-    active_orders = [o for o in probe.open_orders if getattr(o, "remaining_qty", Decimal(0)) > Decimal(0)]
-    if active_orders:
-        _cancel_open_orders_for_key(broker, key, active_orders)
-        return False
     sym_tag = key.symbol.upper()[:10]
+    own_prefix = f"of-{sym_tag}-{now.trading_session.strftime('%y%m%d')}-"
+    existing_verdict = _resolve_existing_orphan_orders(
+        broker, key, _active_orphan_orders(probe.open_orders), own_prefix, mode
+    )
+    if existing_verdict is not None:
+        return existing_verdict
     cid_hash = hashlib.sha256(f"{key.symbol.upper()}:{now.trading_session.isoformat()}:{now.now_ns}".encode()).hexdigest()[:12]
-    cid = f"of-{sym_tag}-{now.trading_session.strftime('%y%m%d')}-{cid_hash}"
+    cid = f"{own_prefix}{cid_hash}"
     submit_fn = broker.submit_market_sell if mode == "RTH" else broker.submit_moo_sell
     return submit_fn(key, target_qty, cid).status == OrderSubmitStatus.ACCEPTED
 
@@ -505,19 +587,54 @@ def retry_pending_cids_and_non_exit(
     rt: object,
     probe: object,
 ) -> None:
-    """Retry cancel on pending `pending_cancel_cids` and any remaining non-exit open orders."""
+    """Retry cancel on pending `pending_cancel_cids` via `cancel_order_tracked` (fence-checked) and non-exit orders."""
+    _ = broker
     if not isinstance(probe, BrokerProbeResult):
         return
     if (batch_open := _batch_open_qty_for_ticket(sm, ticket)) is not None and batch_open <= Decimal(0):
         return
     ctx = getattr(sm, "_ctx", None)
-    cancels = getattr(ctx, "intentional_cancels", None)
+    if ctx is None:
+        return
+    from ._exit_router_rearm import cancel_order_tracked
+
     pending_set = set(rt.pending_cancel_cids)
     for order in probe.open_orders:
         if order.client_order_id in pending_set and order.remaining_qty > Decimal(0):
-            if cancels is not None:
-                cancels.record(order.client_order_id)
-            broker.cancel_order(
-                ticket.position_key, order.venue_order_id, order.client_order_id
-            )
+            cancel_order_tracked(ctx, ticket.position_key, order.venue_order_id, order.client_order_id)
     sm.cancel_non_exit_orders(probe, ticket, rt)
+
+
+def decrement_lot_views(
+    open_lots: tuple[LotView, ...],
+    ticket: ExitTicket,
+    qty: Decimal,
+) -> tuple[LotView, ...]:
+    """Decrement `open_qty` across `ticket.lot_ids` in FIFO order for non-queryable lot ledgers."""
+    from dataclasses import replace
+
+    if qty <= Decimal(0) or not ticket.lot_ids:
+        return open_lots
+    rem = qty
+    out: list[LotView] = []
+    for lv in open_lots:
+        if rem > Decimal(0) and lv.lot in ticket.lot_ids and lv.open_qty > Decimal(0):
+            take = min(rem, lv.open_qty)
+            out.append(replace(lv, open_qty=lv.open_qty - take))
+            rem -= take
+        else:
+            out.append(lv)
+    return tuple(out)
+
+
+def refresh_open_lots_after_fill(
+    lots: LotLedgerPort,
+    book: LivePositionBookPort | None,
+    open_lots: tuple[LotView, ...],
+    ticket: ExitTicket,
+    apply_qty: Decimal,
+) -> tuple[LotView, ...]:
+    """Refresh `open_lots` from queryable ledger or decrement local snapshot after applying fill."""
+    if isinstance(lots, OpenLotsQueryable):
+        return query_open_lots(lots, book, ticket.position_key)
+    return decrement_lot_views(open_lots, ticket, apply_qty)

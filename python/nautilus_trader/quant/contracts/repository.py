@@ -51,6 +51,10 @@ from nautilus_trader.quant.contracts.models import assert_paper_mode_for_manual_
 register_uuid()
 
 
+def _item_remaining_risk_usd(item: PlanItemContract) -> Decimal:
+    return item.risk_envelope.max_risk_budget_usd if item.filled_qty < item.risk_envelope.approved_qty_cap else Decimal(0)
+
+
 def _validate_single_active_strategy_per_symbol(items: Sequence[PlanItemContract]) -> None:
     """Enforce Decision A2: at most one active strategy per `(trading_date, symbol)`."""
     active_by_symbol: Dict[str, str] = {}
@@ -198,7 +202,7 @@ class PlanContractRepository:
                 safety_envelope=self._safety_envelope,
                 total_equity_usd=eq_dec,
             )
-            total_new_risk_usd += item.risk_envelope.max_risk_budget_usd
+            total_new_risk_usd += _item_remaining_risk_usd(item)
 
         max_daily_risk_bounds = self._safety_envelope.require_numeric_bound(
             "risk.max_daily_new_risk_pct"

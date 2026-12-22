@@ -28,6 +28,13 @@ pub(super) fn order_cursor_timestamp(order: &AlpacaOrderResponse) -> &str {
         .unwrap_or_else(|| order.created_at.trim())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageCursorStep {
+    Advanced,
+    Exhausted,
+    Stalled,
+}
+
 pub(super) struct OrdersPageCursor {
     pub(super) after: Option<String>,
     pub(super) until: Option<String>,
@@ -49,11 +56,25 @@ impl OrdersPageCursor {
         if self.ascending { "asc" } else { "desc" }
     }
 
-    fn is_valid_page_order(&self, first_dt: jiff::Timestamp, last_dt: jiff::Timestamp) -> bool {
-        if first_dt == last_dt {
+    pub(super) fn is_exhausted(&self) -> bool {
+        let (Some(after_s), Some(until_s)) = (self.after.as_deref(), self.until.as_deref()) else {
             return false;
-        }
-        if (self.ascending && first_dt > last_dt) || (!self.ascending && first_dt < last_dt) {
+        };
+        let (Ok(after_dt), Ok(until_dt)) = (
+            after_s.trim().parse::<jiff::Timestamp>(),
+            until_s.trim().parse::<jiff::Timestamp>(),
+        ) else {
+            return false;
+        };
+        until_dt <= after_dt
+    }
+
+    fn is_direction_valid(&self, first_dt: jiff::Timestamp, last_dt: jiff::Timestamp) -> bool {
+        !((self.ascending && first_dt > last_dt) || (!self.ascending && first_dt < last_dt))
+    }
+
+    fn is_valid_page_order(&self, first_dt: jiff::Timestamp, last_dt: jiff::Timestamp) -> bool {
+        if first_dt == last_dt || !self.is_direction_valid(first_dt, last_dt) {
             return false;
         }
         match self.last_boundary {
@@ -63,7 +84,7 @@ impl OrdersPageCursor {
         }
     }
 
-    fn shifted_bound(&self, last_dt: jiff::Timestamp) -> Option<String> {
+    fn shifted_bound_dt(&self, last_dt: jiff::Timestamp) -> Option<jiff::Timestamp> {
         // Alpaca `GET /v2/orders` `after`/`until` bounds are strictly exclusive on `submitted_at`.
         // Shift by 1us inward (overlapping) so boundary timestamp ties are never dropped;
         // duplicates are removed by `order.id` in `append_unique_orders`.
@@ -73,32 +94,45 @@ impl OrdersPageCursor {
         } else {
             last_dt.checked_add(step)
         };
-        shifted.ok().map(|dt| dt.to_string())
+        shifted.ok()
     }
 
-    pub(super) fn advance(&mut self, first_ts: Option<&str>, last_ts: Option<&str>) -> bool {
+    pub(super) fn advance(&mut self, first_ts: Option<&str>, last_ts: Option<&str>) -> PageCursorStep {
         let (Some(first), Some(last)) = (first_ts, last_ts) else {
-            return false;
+            return PageCursorStep::Stalled;
         };
         let (Ok(first_dt), Ok(last_dt)) = (
             first.trim().parse::<jiff::Timestamp>(),
             last.trim().parse::<jiff::Timestamp>(),
         ) else {
-            return false;
+            return PageCursorStep::Stalled;
         };
-        if !self.is_valid_page_order(first_dt, last_dt) {
-            return false;
+        if !self.is_direction_valid(first_dt, last_dt) {
+            return PageCursorStep::Stalled;
         }
-        let Some(next) = self.shifted_bound(last_dt) else {
-            return false;
+        let Some(next_dt) = self.shifted_bound_dt(last_dt) else {
+            return PageCursorStep::Stalled;
         };
+        if !self.ascending
+            && let Some(after_dt) = self
+                .after
+                .as_deref()
+                .and_then(|s| s.trim().parse::<jiff::Timestamp>().ok())
+            && next_dt <= after_dt
+        {
+            return PageCursorStep::Exhausted;
+        }
+        if !self.is_valid_page_order(first_dt, last_dt) {
+            return PageCursorStep::Stalled;
+        }
+        let next = next_dt.to_string();
         let slot = if self.ascending { &mut self.after } else { &mut self.until };
         if slot.as_deref() == Some(next.as_str()) {
-            return false;
+            return PageCursorStep::Stalled;
         }
         *slot = Some(next);
         self.last_boundary = Some(last_dt);
-        true
+        PageCursorStep::Advanced
     }
 }
 

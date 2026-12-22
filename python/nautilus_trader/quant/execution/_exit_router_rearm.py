@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from collections.abc import Callable
 from collections.abc import Iterable
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from quant_kernel.contracts import PositionKey
 
+from nautilus_trader.quant.contracts.ports import TERMINAL_BROKER_ORDER_STATUSES
 from nautilus_trader.quant.contracts.ports import BrokerOpenOrderView
 from nautilus_trader.quant.contracts.ports import BrokerProbeResult
 from nautilus_trader.quant.contracts.ports import ExitStatus
 from nautilus_trader.quant.contracts.ports import ExitTicket
 from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.execution._exit_router_helpers import _is_qualifying_working_stop
+from nautilus_trader.quant.execution._exit_router_helpers import evaluate_hard_stop_coverage
 from nautilus_trader.quant.execution._exit_router_helpers import extract_order_stop_price
 from nautilus_trader.quant.execution._exit_router_helpers import moo_window_flags
 from nautilus_trader.quant.execution._exit_router_helpers import qualifying_working_stop_qty
@@ -23,6 +26,7 @@ from nautilus_trader.quant.execution._exit_router_helpers import query_open_lots
 from nautilus_trader.quant.execution._exit_router_types import CancelFollowup
 from nautilus_trader.quant.execution._exit_router_types import OrderCancelAck
 from nautilus_trader.quant.execution._exit_router_types import OrderCancelStatus
+from nautilus_trader.quant.execution._exit_router_types import OrderSubmitResult
 from nautilus_trader.quant.execution._exit_router_types import OrderSubmitStatus
 from nautilus_trader.quant.execution._exit_router_types import TicketRuntimeState
 from nautilus_trader.quant.execution._exit_router_types import quantize_rule_612
@@ -34,6 +38,8 @@ if TYPE_CHECKING:
     from nautilus_trader.quant.execution._exit_router_transitions import RouterEngineContext
 
 _MAX_REARM_ATTEMPTS = 3
+_NAKED_WINDOW_SECS = 15.0
+_MAX_STUCK_SECS = 60.0
 _INTENTIONAL_CANCEL_MAXLEN = 512
 _TERMINAL_EXIT_STATES = frozenset(
     {
@@ -84,15 +90,40 @@ class IntentionalCancelRegistry:
 
 
 class TrackedCancelBrokerProxy:
-    """Broker proxy ensuring orphan-flatten cancels are recorded in `IntentionalCancelRegistry`."""
+    """Broker proxy enforcing `fence_check` on all cancels/submits and recording intentional cancels."""
 
-    def __init__(self, inner: object, registry: IntentionalCancelRegistry) -> None:
+    def __init__(
+        self,
+        inner: object,
+        registry: IntentionalCancelRegistry,
+        fence_check: Callable[[], None] | None = None,
+    ) -> None:
         self._inner = inner
         self._registry = registry
+        self._fence_check = fence_check
+
+    def _assert_fence(self) -> None:
+        if self._fence_check is not None:
+            self._fence_check()
 
     def cancel_order(self, key: PositionKey, venue_order_id: str, client_order_id: str) -> OrderCancelAck:
+        self._assert_fence()
         self._registry.record(client_order_id)
         return self._inner.cancel_order(key, venue_order_id, client_order_id)  # type: ignore[attr-defined]
+
+    def submit_market_sell(self, key: PositionKey, qty: Decimal, client_order_id: str) -> OrderSubmitResult:
+        self._assert_fence()
+        return self._inner.submit_market_sell(key, qty, client_order_id)  # type: ignore[attr-defined]
+
+    def submit_moo_sell(self, key: PositionKey, qty: Decimal, client_order_id: str) -> OrderSubmitResult:
+        self._assert_fence()
+        return self._inner.submit_moo_sell(key, qty, client_order_id)  # type: ignore[attr-defined]
+
+    def submit_gtc_stop_sell(
+        self, key: PositionKey, qty: Decimal, stop_price: Decimal, client_order_id: str
+    ) -> OrderSubmitResult:
+        self._assert_fence()
+        return self._inner.submit_gtc_stop_sell(key, qty, stop_price, client_order_id)  # type: ignore[attr-defined]
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
@@ -104,7 +135,8 @@ def cancel_order_tracked(
     venue_order_id: str,
     client_order_id: str,
 ) -> OrderCancelAck:
-    """Record intentional cancel ownership BEFORE issuing `broker.cancel_order`."""
+    """Verify fence epoch FIRST, record intentional cancel ownership, then issue `broker.cancel_order`."""
+    ctx.fence_check()
     ctx.intentional_cancels.record(client_order_id)
     return ctx.broker.cancel_order(key, venue_order_id, client_order_id)
 
@@ -244,6 +276,25 @@ def effective_coverage_stop_px(
     return min(coverage_stop_px, rt.clamped_emergency_stop_px)
 
 
+def _reprobe_after_defective_cancel(
+    engine: ExitStateMachine,
+    ticket: ExitTicket,
+    rt: TicketRuntimeState,
+    now: SessionInstant,
+) -> tuple[bool, ExitTicket | None, tuple[BrokerProbeResult, Decimal, Decimal] | None]:
+    fresh, early = engine.reprobe_after_terminal_cancel(ticket, rt, now)
+    if fresh is None:
+        return False, early if early is not None else ticket, None
+    resolved = engine._resolve_rearm_qty_and_stop(ticket, fresh)
+    if resolved is None:
+        return False, engine.fail_terminal(ticket, now), None
+    qty, new_cov_px, rearm_stop_px = resolved
+    eff_cov_px = effective_coverage_stop_px(rt, new_cov_px, fresh.last_or_bid_price)
+    if evaluate_hard_stop_coverage(fresh.open_orders, qty, eff_cov_px):
+        return True, None, None
+    return True, None, (fresh, max(Decimal(0), qty - qualifying_working_stop_qty(fresh.open_orders)), rearm_stop_px)
+
+
 def submit_uncovered_or_cancel_defective(
     engine: ExitStateMachine,
     ticket_rt: tuple[ExitTicket, TicketRuntimeState],
@@ -256,11 +307,12 @@ def submit_uncovered_or_cancel_defective(
     qty, coverage_stop_px, rearm_stop_px = target
     defective = find_defective_low_stops(probe.open_orders, coverage_stop_px)
     if defective:
-        waiting = cancel_defective_stops_for_rearm(engine, ticket, rt, defective, now)
-        if waiting:
+        if cancel_defective_stops_for_rearm(engine, ticket, rt, defective, now):
             return False, engine.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns), None
-        surviving = tuple(o for o in probe.open_orders if o not in defective)
-        submit_qty = max(Decimal(0), qty - qualifying_working_stop_qty(surviving))
+        ok_p, early_p, refreshed = _reprobe_after_defective_cancel(engine, ticket, rt, now)
+        if not ok_p or refreshed is None:
+            return ok_p, early_p, None
+        probe, submit_qty, rearm_stop_px = refreshed
     else:
         submit_qty = max(Decimal(0), qty - qualifying_working_stop_qty(probe.open_orders))
     if submit_qty <= Decimal(0):
@@ -273,4 +325,88 @@ def submit_uncovered_or_cancel_defective(
     rt.rearm_attempts += 1
     if rt.rearm_attempts >= _MAX_REARM_ATTEMPTS:
         return False, engine.fail_terminal(latest, now), None
-    return False, latest, None
+    rt.cancel_followup = CancelFollowup.REARM_GTC_STOP
+    if latest.status != ExitStatus.CANCELING_OPEN_ORDERS or rt.phase_started_ns <= 0:
+        rt.phase_started_ns = now.now_ns
+    rt.last_action_ns = now.now_ns
+    return False, engine.persist(latest, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns), None
+
+
+def _find_active_market_sell(
+    open_orders: tuple[BrokerOpenOrderView, ...],
+    active_cid: str,
+) -> BrokerOpenOrderView | None:
+    if not active_cid:
+        return None
+    for order in open_orders:
+        if order.client_order_id != active_cid or order.remaining_qty <= Decimal(0):
+            continue
+        status_l = str(order.status).strip().lower()
+        if status_l not in TERMINAL_BROKER_ORDER_STATUSES and order.order_type == "market":
+            return order
+    return None
+
+
+def _cancel_active_mkt_or_reprobe(
+    engine: ExitStateMachine,
+    ticket: ExitTicket,
+    active_mkt: BrokerOpenOrderView,
+    rt: TicketRuntimeState,
+    now: SessionInstant,
+) -> tuple[BrokerProbeResult | None, ExitTicket | None]:
+    ack = cancel_order_tracked(engine._ctx, ticket.position_key, active_mkt.venue_order_id, active_mkt.client_order_id)
+    if ack.status != OrderCancelStatus.ALREADY_TERMINAL:
+        rt.cancel_followup = CancelFollowup.REARM_GTC_STOP
+        rt.pending_cancel_cids = tuple(dict.fromkeys((*rt.pending_cancel_cids, active_mkt.client_order_id)))
+        if ticket.status != ExitStatus.CANCELING_OPEN_ORDERS or rt.phase_started_ns <= 0:
+            rt.phase_started_ns = now.now_ns
+        rt.last_action_ns = now.now_ns
+        return None, engine.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
+    fresh, early = engine.reprobe_after_terminal_cancel(ticket, rt, now)
+    return (fresh, None) if fresh is not None else (None, early if early is not None else ticket)
+
+
+def enforce_naked_window_breach(
+    engine: ExitStateMachine,
+    ticket: ExitTicket,
+    probe: BrokerProbeResult,
+    rt: TicketRuntimeState,
+    now: SessionInstant,
+) -> ExitTicket:
+    """Enforce `T_naked_window = 15s` breach: cancel active market sell, re-arm GTC stop, or fail terminal."""
+    naked_elapsed = (now.now_ns - (rt.naked_started_ns or now.now_ns)) / 1e9
+    if naked_elapsed > _MAX_STUCK_SECS or rt.rearm_attempts >= _MAX_REARM_ATTEMPTS:
+        return engine.fail_terminal(ticket, now)
+    active_mkt = _find_active_market_sell(probe.open_orders, rt.active_client_order_id)
+    if active_mkt is not None:
+        fresh, early = _cancel_active_mkt_or_reprobe(engine, ticket, active_mkt, rt, now)
+        if fresh is None:
+            return early if early is not None else ticket
+        probe = fresh
+    return commit_rearm_followup(engine, ticket, probe, rt, now)
+
+
+def evaluate_naked_window(
+    engine: ExitStateMachine,
+    ticket: ExitTicket,
+    probe: BrokerProbeResult,
+    rt: TicketRuntimeState,
+    now: SessionInstant,
+) -> ExitTicket | None:
+    """Track `rt.naked_started_ns` and enforce `T_naked_window = 15s` whenever position lacks stop coverage."""
+    if probe.broker_qty <= Decimal(0):
+        rt.naked_started_ns = None
+        return None
+    resolved = engine._resolve_rearm_qty_and_stop(ticket, probe)
+    if resolved is not None:
+        req_qty, cov_px, _ = resolved
+        eff_px = effective_coverage_stop_px(rt, cov_px, probe.last_or_bid_price)
+        if req_qty <= Decimal(0) or evaluate_hard_stop_coverage(probe.open_orders, req_qty, eff_px):
+            rt.naked_started_ns = None
+            return None
+    if rt.naked_started_ns is None:
+        rt.naked_started_ns = now.now_ns
+        return None
+    if (now.now_ns - rt.naked_started_ns) / 1e9 < _NAKED_WINDOW_SECS:
+        return None
+    return enforce_naked_window_breach(engine, ticket, probe, rt, now)

@@ -765,16 +765,15 @@ fn test_r2_no_market_price_modify_and_submit_cash_margin_pbt() {
             && order_side == OrderSide::Sell
             && req_qty + open_same_side <= pos_qty;
 
-        // On Cash Sell without reduce_only, CashAccount checks base asset free balance before
-        // market price when the sell is not covered by an open opposite position
-        // (i.e. `!has_position`, or `req_qty + open_same_side > pos_qty`).
-        // On covered Cash Modify (like upstream `case_2_cash_position`), Cash reduce_only without
-        // position, and all Margin cases without R-2 exemption, it MUST return MarketPriceUnavailable
-        // and never leak into CumulativeNotionalExceedsFreeBalance.
+        // On Cash Sell, CashAccount checks base asset free balance before market price whenever
+        // the sell is NOT covered by an open opposite position (`!has_position`, or
+        // `req_qty + open_same_side > pos_qty`) — including uncovered `reduce_only` sells after
+        // Wave 1 A-P2-1 removed the blind `reduce_only` unpriced-sell exemption.
+        // On covered Cash Modify (like upstream `case_2_cash_position`) and all Margin cases
+        // without R-2 exemption, it returns MarketPriceUnavailable.
         let uncovered_by_position = !has_position || (req_qty + open_same_side > pos_qty);
         let cash_sell_asset_check = !is_margin
             && order_side == OrderSide::Sell
-            && !reduce_only
             && uncovered_by_position
             && free_eth < req_qty;
 

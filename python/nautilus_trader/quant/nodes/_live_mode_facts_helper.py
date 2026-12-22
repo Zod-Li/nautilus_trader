@@ -161,9 +161,14 @@ def _decode_pg_mode_row(row: tuple[object, ...]) -> ModeDecision:
     )
 
 
-def load_pg_mode_decision(dsn: str) -> ModeDecision:
+def load_pg_mode_decision(dsn: str, *, pg_pool: object | None = None) -> ModeDecision:
     """Read latest `SYSTEM_MODE` snapshot published by Go ModeController (fail-closed on missing/expired lease)."""
-    conn = psycopg2.connect(dsn, connect_timeout=3)
+    conn = (
+        pg_pool.getconn()  # type: ignore[attr-defined]
+        if pg_pool is not None
+        else psycopg2.connect(dsn, connect_timeout=3)
+    )
+    broken = False
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -172,8 +177,16 @@ def load_pg_mode_decision(dsn: str) -> ModeDecision:
             )
             row = cur.fetchone()
             return _fail_closed_pg_mode_decision() if row is None else _decode_pg_mode_row(row)
+    except Exception:
+        broken = True
+        raise
     finally:
-        conn.close()
+        if not getattr(conn, "closed", 0):
+            conn.rollback()
+        if pg_pool is not None:
+            pg_pool.putconn(conn, close=broken)  # type: ignore[attr-defined]
+        else:
+            conn.close()
 
 
 def join_mode_decisions(
@@ -208,10 +221,15 @@ def join_mode_decisions(
 class LocalModeJoinEvaluator:
     """Evaluates local `HealthFact`s with `MODE_RULES_V1` and joins `max(PG, local)`."""
 
-    def __init__(self, dsn: str | None = None) -> None:
+    def __init__(self, dsn: str | None = None, *, pg_pool: object | None = None) -> None:
         self._dsn = dsn
+        self._pg_pool = pg_pool
         self._history = ModeEvalHistory()
         self._active_local_facts: dict[tuple[HealthFactKind, ScopeKind, str | None], HealthFact] = {}
+
+    def bind_pg_pool(self, pg_pool: object | None) -> None:
+        """Bind a shared bounded PG connection pool for `SYSTEM_MODE` reads."""
+        self._pg_pool = pg_pool
 
     def record_local_fact(self, fact: HealthFact) -> None:
         """Register or refresh an active local health fact while preserving `first_observed_ns`."""
@@ -256,7 +274,7 @@ class LocalModeJoinEvaluator:
         effective_pg = pg_decision
         if effective_pg is None and self._dsn:
             try:
-                effective_pg = load_pg_mode_decision(self._dsn)
+                effective_pg = load_pg_mode_decision(self._dsn, pg_pool=self._pg_pool)
             except Exception as exc:
                 logger.warning("PG SYSTEM_MODE read failed; using NO_NEW_ENTRIES floor: %s", exc)
                 effective_pg = ModeDecision(

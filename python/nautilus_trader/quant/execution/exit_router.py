@@ -9,10 +9,13 @@ from decimal import Decimal
 
 from quant_kernel.contracts import Environment
 from quant_kernel.contracts import ExitIntent
+from quant_kernel.contracts import ExitReason
 from quant_kernel.contracts import ExitTiming
 from quant_kernel.contracts import PositionKey
 
 from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
+from nautilus_trader.quant.contracts.control_intent import FenceEpochMismatchError
+from nautilus_trader.quant.contracts.ports import TERMINAL_BROKER_ORDER_STATUSES
 from nautilus_trader.quant.contracts.ports import BrokerProbeResult
 from nautilus_trader.quant.contracts.ports import ExitRouterDeps
 from nautilus_trader.quant.contracts.ports import ExitStatus
@@ -21,9 +24,12 @@ from nautilus_trader.quant.contracts.ports import OrderEventView
 from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.position_book import LivePositionBookPort
+from nautilus_trader.quant.contracts.position_book import LotView
 
+from ._exit_router_helpers import compute_sellable_qty
 from ._exit_router_helpers import execute_orphan_flatten
 from ._exit_router_helpers import has_open_orders_to_cancel
+from ._exit_router_helpers import is_broker_stop_stuck
 from ._exit_router_helpers import is_next_trading_session_overdue
 from ._exit_router_helpers import make_client_order_id
 from ._exit_router_helpers import moo_window_flags
@@ -46,7 +52,7 @@ from ._exit_router_types import TicketRuntimeState
 
 
 _log = logging.getLogger(__name__)
-_TERMINAL_STATUSES: frozenset[ExitStatus] = frozenset({ExitStatus.FILLED, ExitStatus.NOOP_ALREADY_FLAT, ExitStatus.NOOP_BROKER_STOP_WORKING, ExitStatus.FAILED_TERMINAL})
+_TERMINAL_STATUSES: frozenset[ExitStatus] = frozenset({ExitStatus.FILLED, ExitStatus.NOOP_ALREADY_FLAT, ExitStatus.FAILED_TERMINAL})
 _TERMINAL_NONFILL_ORDER_STATUSES: frozenset[str] = frozenset({"canceled", "expired", "rejected", "done_for_day"})
 _CANCEL_SLA_SECS = 15.0
 _MAX_STUCK_SECS = 60.0
@@ -73,6 +79,7 @@ class ExitRouter:
         self._pinned_fence_epoch: int | None = (
             lease_guard.current_fence_epoch() if lease_guard is not None else None
         )
+        self._fenced: bool = False
         self._guard_lock = threading.RLock()
         self._key_locks: dict[PositionKey, threading.RLock] = {}
         self._tickets: dict[str, ExitTicket] = {}
@@ -92,8 +99,18 @@ class ExitRouter:
             return lock
 
     def _assert_fence_current(self) -> None:
+        if self._fenced:
+            raise FenceEpochMismatchError("ExitRouter self-isolated after BROKER_FENCE_EPOCH advance")
         if self._lease_guard is not None and self._pinned_fence_epoch is not None:
-            self._lease_guard.assert_fence_epoch_current(self._pinned_fence_epoch)
+            try:
+                self._lease_guard.assert_fence_epoch_current(self._pinned_fence_epoch)
+            except FenceEpochMismatchError:
+                self._fenced = True
+                raise
+
+    def non_terminal_ticket_keys(self, env: Environment) -> tuple[PositionKey, ...]:
+        """Return unique `PositionKey`s for all non-terminal persisted tickets in `env`."""
+        return tuple(dict.fromkeys(t.position_key for t in self._deps.journal.load_non_terminal(env)))
 
     def _ensure_runtime(self, ticket: ExitTicket, now_ns: int) -> TicketRuntimeState:
         with self._guard_lock:
@@ -138,13 +155,7 @@ class ExitRouter:
             return cached
         raise KeyError(f"unknown exit ticket_id={ticket_id}")
 
-    def _finalize_if_flat(
-        self,
-        ticket: ExitTicket,
-        probe: BrokerProbeResult,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> ExitTicket | None:
+    def _finalize_if_flat(self, ticket: ExitTicket, probe: BrokerProbeResult, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket | None:
         if probe.broker_qty < Decimal(0):
             return self._sm.fail_unexpected_short(ticket, now)
         if probe.broker_qty == Decimal(0):
@@ -175,6 +186,19 @@ class ExitRouter:
             return replace(intent, timing=ExitTiming.NEXT_OPEN)
         return intent
 
+    def _try_coalesce_existing(self, prev: ExitTicket | None, ticket: ExitTicket, rt: TicketRuntimeState, intent: ExitIntent, now: SessionInstant) -> ExitTicket | None:
+        if prev is None or prev.ticket_id != ticket.ticket_id:
+            return None
+        if prev.status == ExitStatus.NOOP_BROKER_STOP_WORKING:
+            if intent.reason == ExitReason.STOP_BREACH and ticket.requested_qty <= prev.requested_qty and ticket.lot_ids == prev.lot_ids:
+                rt.noop_recheck_deadline_ns = rt.noop_recheck_deadline_ns or (prev.updated_at_ns + _NOOP_RECHECK_NS)
+                return ticket
+            rt.noop_recheck_deadline_ns = None
+            return None
+        if prev.status in (ExitStatus.SUBMITTED_MARKET, ExitStatus.SUBMITTED_MOO, ExitStatus.CANCELING_OPEN_ORDERS):
+            return self._handle_inflight_coalesce(prev, ticket, rt, intent, now)
+        return None
+
     def submit(self, intent: ExitIntent) -> ExitTicket:
         """Submit or coalesce an `ExitIntent` for its `PositionKey` without parallel double-selling."""
         with self._key_lock(intent.position_key):
@@ -184,8 +208,8 @@ class ExitRouter:
             with self._guard_lock:
                 self._tickets[ticket.ticket_id] = ticket
             rt = self._ensure_runtime(ticket, now.now_ns)
-            if prev is not None and prev.ticket_id == ticket.ticket_id and prev.status in (ExitStatus.SUBMITTED_MARKET, ExitStatus.SUBMITTED_MOO, ExitStatus.CANCELING_OPEN_ORDERS):
-                return self._handle_inflight_coalesce(prev, ticket, rt, intent, now)
+            if (coalesced := self._try_coalesce_existing(prev, ticket, rt, intent, now)) is not None:
+                return coalesced
             if intent.timing == ExitTiming.NEXT_OPEN or not now.is_rth_open:
                 if ticket.status != ExitStatus.SCHEDULED_NEXT_OPEN:
                     ticket = self._sm.persist(ticket, ExitStatus.SCHEDULED_NEXT_OPEN, now.now_ns)
@@ -206,6 +230,11 @@ class ExitRouter:
             self._sm.hydrate_recovered_fills(ticket, probe, rt)
             if (flat_ticket := self._finalize_if_flat(ticket, probe, rt, now)) is not None:
                 return flat_ticket
+            if ticket.status == ExitStatus.NOOP_BROKER_STOP_WORKING:
+                rt.noop_recheck_deadline_ns = rt.noop_recheck_deadline_ns or (ticket.updated_at_ns + _NOOP_RECHECK_NS)
+                self._check_noop_stop_timer(ticket, rt, now)
+                with self._guard_lock:
+                    return self._tickets[ticket.ticket_id]
             if ticket.status == ExitStatus.SCHEDULED_NEXT_OPEN and is_next_trading_session_overdue(self._deps.calendar, ticket.issued_session, now.trading_session):
                 return self._sm.fail_terminal(ticket, now)
             return self._advance_ticket(ticket, rt, now)
@@ -215,18 +244,13 @@ class ExitRouter:
         now = self._deps.calendar.now_instant()
         return tuple(self._recover_single_ticket(t, now) for t in self._deps.journal.load_non_terminal(env))
 
-    def flatten_orphan_position(
-        self,
-        key: PositionKey,
-        orphan_qty: Decimal,
-        now: SessionInstant,
-    ) -> bool:
+    def flatten_orphan_position(self, key: PositionKey, orphan_qty: Decimal, now: SessionInstant) -> bool:
         """Flatten an unowned `ORPHAN` long residual via deterministic CID without forging `position_lots`."""
         if orphan_qty <= Decimal(0):
             return True
         with self._key_lock(key):
             self._assert_fence_current()
-            proxy = TrackedCancelBrokerProxy(self._broker, self._sm._ctx.intentional_cancels)
+            proxy = TrackedCancelBrokerProxy(self._broker, self._sm._ctx.intentional_cancels, fence_check=self._assert_fence_current)
             return execute_orphan_flatten(proxy, self._deps, key, orphan_qty, now)  # type: ignore[arg-type]
 
     def on_order_event(self, ev: OrderEventView) -> tuple[ExitTicket, ...]:
@@ -257,17 +281,10 @@ class ExitRouter:
             return False
         return rt.total_recorded_fill_qty >= ticket.requested_qty
 
-    def _sync_inactive_order_fills(
-        self,
-        ticket: ExitTicket,
-        probe: object,
-        rt: TicketRuntimeState,
-    ) -> None:
+    def _sync_inactive_order_fills(self, ticket: ExitTicket, probe: object, rt: TicketRuntimeState) -> None:
         if not rt.active_client_order_id or not isinstance(probe, BrokerProbeResult):
             return
-        queried = self._broker.query_order_by_client_id(
-            ticket.position_key, rt.active_client_order_id
-        )
+        queried = self._broker.query_order_by_client_id(ticket.position_key, rt.active_client_order_id)
         if queried is not None and queried.filled_qty > Decimal(0):
             self._sm.record_fill_event(ticket, rt, queried, probe.last_or_bid_price)
 
@@ -320,7 +337,9 @@ class ExitRouter:
             return after if (after != current or after.status in _TERMINAL_STATUSES) else None
 
     def on_clock(self, now: SessionInstant) -> tuple[ExitTicket, ...]:
-        """Advance all active exit tickets and 15s stop-working rechecks with per-ticket fault isolation."""
+        """Advance all active exit tickets and 15s stop-working rechecks; abort immediately on fence mismatch."""
+        if self._fenced:
+            return ()
         updated: list[ExitTicket] = []
         with self._guard_lock:
             tickets_snap = tuple(self._tickets.values())
@@ -328,6 +347,10 @@ class ExitRouter:
             try:
                 if (after := self._clock_advance_one(t, now)) is not None:
                     updated.append(after)
+            except FenceEpochMismatchError:
+                self._fenced = True
+                _log.critical("ExitRouter.on_clock aborted on BROKER_FENCE_EPOCH mismatch; self-isolated")
+                break
             except Exception:
                 _log.exception("ExitRouter.on_clock isolated failure for ticket_id=%s (%s)", t.ticket_id, t.position_key.symbol)
         return tuple(updated)
@@ -345,13 +368,7 @@ class ExitRouter:
                 return ticket
         return None
 
-    def _handle_order_filled(
-        self,
-        ticket: ExitTicket,
-        rt: TicketRuntimeState,
-        ev: OrderEventView,
-        now: SessionInstant,
-    ) -> None:
+    def _handle_order_filled(self, ticket: ExitTicket, rt: TicketRuntimeState, ev: OrderEventView, now: SessionInstant) -> None:
         probe = self._sm.probe_safe(ticket, rt, now)
         if probe is None:
             return
@@ -360,20 +377,13 @@ class ExitRouter:
             self._sm.finalize_filled_with_ix3(ticket, probe, rt, now, Decimal(0))
             return
         if ev.status == "partially_filled":
-            if ev.client_order_id == rt.active_client_order_id and not any(
-                o.client_order_id == rt.active_client_order_id for o in probe.open_orders
-            ):
+            if ev.client_order_id == rt.active_client_order_id and not any(o.client_order_id == rt.active_client_order_id for o in probe.open_orders):
                 self._sm.rearm_gtc_stop(ticket, probe, rt, now)
             return
         if ev.client_order_id == rt.active_client_order_id:
             self._sm.rearm_gtc_stop(ticket, probe, rt, now)
 
-    def _advance_ticket(
-        self,
-        ticket: ExitTicket,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> ExitTicket:
+    def _advance_ticket(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if ticket.status == ExitStatus.SCHEDULED_NEXT_OPEN:
             return self._advance_scheduled_next_open(ticket, rt, now)
         if ticket.status == ExitStatus.SUBMITTED_MOO:
@@ -396,7 +406,13 @@ class ExitRouter:
             rt.cancel_followup = CancelFollowup.SUBMIT_MOO
             rt.phase_started_ns = rt.last_action_ns = now.now_ns
             return self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
-        return self._submit_moo(ticket, probe, rt, now)
+        eff_probe = probe
+        if rt.last_cancel_saw_already_terminal:
+            fresh, early = self._sm.reprobe_after_terminal_cancel(ticket, rt, now)
+            if fresh is None:
+                return early if early is not None else ticket
+            eff_probe = fresh
+        return self._submit_moo(ticket, eff_probe, rt, now)
 
     def _advance_scheduled_next_open(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if is_next_trading_session_overdue(self._deps.calendar, ticket.issued_session, now.trading_session):
@@ -410,63 +426,52 @@ class ExitRouter:
         probe = self._sm.probe_safe(ticket, rt, now)
         return ticket if probe is None else self._advance_moo_after_probe(ticket, probe, rt, now)
 
-    def _submit_moo(
-        self,
-        ticket: ExitTicket,
-        probe: object,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> ExitTicket:
+    def _handle_zero_sellable_moo(self, ticket: ExitTicket, probe: BrokerProbeResult, rt: TicketRuntimeState, now: SessionInstant, open_lots: tuple[LotView, ...]) -> ExitTicket:
+        if rt.total_recorded_fill_qty > Decimal(0) and self._is_ticket_fulfilled(ticket, rt, probe.broker_qty):
+            return self._sm.finalize_ticket_terminal(ticket, probe, rt, now)
+        has_blocking = probe.broker_qty > Decimal(0) and any(
+            o.side == "sell" and o.remaining_qty > Decimal(0) and str(o.status).strip().lower() not in TERMINAL_BROKER_ORDER_STATUSES
+            for o in probe.open_orders
+        )
+        if ticket_batch_open_qty(open_lots, ticket) <= Decimal(0) or not has_blocking:
+            return self._sm.finalize_ticket_terminal(ticket, probe, rt, now)
+        self._sm.cancel_non_exit_orders(probe, ticket, rt)
+        rt.cancel_followup = CancelFollowup.SUBMIT_MOO
+        rt.phase_started_ns = rt.last_action_ns = now.now_ns
+        return self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
+
+    def _submit_moo(self, ticket: ExitTicket, probe: object, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if not isinstance(probe, BrokerProbeResult):
             return ticket
         open_lots = query_open_lots(self._deps.lots, self._book, ticket.position_key)
-        batch_qty = sum((lv.open_qty for lv in open_lots if lv.lot in ticket.lot_ids), Decimal(0))
-        eff_batch = batch_qty if ticket.lot_ids else ticket.requested_qty
-        remaining_req = max(Decimal(0), ticket.requested_qty - rt.total_recorded_fill_qty)
-        target_qty = min(remaining_req, eff_batch, probe.broker_qty)
+        target_qty = compute_sellable_qty(ticket, probe, open_lots, recorded_fill_qty=rt.total_recorded_fill_qty)
         if target_qty <= Decimal(0):
-            return self._sm.finalize_ticket_terminal(ticket, probe, rt, now)
+            return self._handle_zero_sellable_moo(ticket, probe, rt, now, open_lots)
         self._assert_fence_current()
         attempt = ticket.attempt + 1
         cid = make_client_order_id(ticket.ticket_id, attempt)
         res = self._broker.submit_moo_sell(ticket.position_key, target_qty, cid)
         if res.status == OrderSubmitStatus.ACCEPTED:
             rt.active_client_order_id = cid
-            rt.phase_started_ns = now.now_ns
-            rt.last_action_ns = now.now_ns
-            return self._sm.persist(
-                ticket, ExitStatus.SUBMITTED_MOO, now.now_ns, attempt=attempt, new_cid=cid
-            )
+            rt.phase_started_ns = rt.last_action_ns = now.now_ns
+            return self._sm.persist(ticket, ExitStatus.SUBMITTED_MOO, now.now_ns, attempt=attempt, new_cid=cid)
         bumped = self._sm.persist(ticket, ticket.status, now.now_ns, attempt=attempt)
+        rt.cancel_followup = CancelFollowup.REARM_GTC_STOP
         return self._sm.rearm_gtc_stop(bumped, probe, rt, now)
 
-    def _advance_submitted_moo(
-        self,
-        ticket: ExitTicket,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> ExitTicket:
-        _, in_post_open, past_0931, past_0935 = moo_window_flags(now.now_et)
+    def _advance_submitted_moo(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
+        _, in_post_open, past_0931, _ = moo_window_flags(now.now_et)
         poll_interval = _RECHECK_INTERVAL_SECS if (rt.too_late_to_cancel or past_0931) else _MOO_POLL_SECS
-        if not (in_post_open or past_0931):
-            return ticket
-        if (now.now_ns - rt.last_action_ns) / 1e9 < poll_interval:
+        if not (in_post_open or past_0931) or (now.now_ns - rt.last_action_ns) / 1e9 < poll_interval:
             return ticket
         rt.last_action_ns = now.now_ns
-        probe = self._sm.probe_safe(ticket, rt, now)
-        if probe is None:
+        if (probe := self._sm.probe_safe(ticket, rt, now)) is None:
             return ticket
         if (flat_ticket := self._finalize_if_flat(ticket, probe, rt, now)) is not None:
             return flat_ticket
         return self._reconcile_open_moo_probe(ticket, probe, rt, now)
 
-    def _handle_missing_moo_order(
-        self,
-        ticket: ExitTicket,
-        probe: object,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> ExitTicket:
+    def _handle_missing_moo_order(self, ticket: ExitTicket, probe: object, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if not isinstance(probe, BrokerProbeResult):
             return ticket
         self._sync_inactive_order_fills(ticket, probe, rt)
@@ -476,13 +481,7 @@ class ExitRouter:
             return self._sm.submit_rth_market(ticket, probe, rt, now)
         return self._sm.rearm_gtc_stop(ticket, probe, rt, now)
 
-    def _reconcile_open_moo_probe(
-        self,
-        ticket: ExitTicket,
-        probe: object,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> ExitTicket:
+    def _reconcile_open_moo_probe(self, ticket: ExitTicket, probe: object, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if not isinstance(probe, BrokerProbeResult):
             return ticket
         _, _, past_0931, past_0935 = moo_window_flags(now.now_et)
@@ -495,13 +494,7 @@ class ExitRouter:
             return self._cancel_stalled_moo(ticket, probe, rt, now)
         return ticket
 
-    def _finalize_terminal_moo_cancel(
-        self,
-        ticket: ExitTicket,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-        probe: object,
-    ) -> ExitTicket:
+    def _finalize_terminal_moo_cancel(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant, probe: object) -> ExitTicket:
         if not isinstance(probe, BrokerProbeResult):
             return ticket
         self._sync_inactive_order_fills(ticket, probe, rt)
@@ -511,36 +504,49 @@ class ExitRouter:
             return self._step_rth(ticket, rt, now)
         return self._sm.rearm_gtc_stop(ticket, probe, rt, now)
 
-    def _apply_moo_cancel_ack(
-        self,
-        ticket: ExitTicket,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-        probe: object,
-    ) -> ExitTicket:
-        if not isinstance(probe, BrokerProbeResult):
-            return ticket
-        moo_order = next(
-            (o for o in probe.open_orders if o.client_order_id == rt.active_client_order_id), None
-        )
-        if moo_order is None:
-            return ticket
-        ack = cancel_order_tracked(self._sm._ctx, ticket.position_key, moo_order.venue_order_id, moo_order.client_order_id)
-        if ack.status == OrderCancelStatus.TOO_LATE_TO_CANCEL:
+    def _reprobe_on_terminal_cancel(self, ticket: ExitTicket, probe: BrokerProbeResult, rt: TicketRuntimeState, now: SessionInstant) -> tuple[BrokerProbeResult | None, ExitTicket | None]:
+        if not rt.last_cancel_saw_already_terminal:
+            return probe, None
+        return self._sm.reprobe_after_terminal_cancel(ticket, rt, now)
+
+    def _finalize_or_reprobe_moo_ack(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant, ack_pair: tuple[BrokerProbeResult, OrderCancelStatus, str]) -> ExitTicket:
+        probe, ack_status, moo_cid = ack_pair
+        if ack_status == OrderCancelStatus.TOO_LATE_TO_CANCEL:
             rt.too_late_to_cancel = True
             return ticket
-        if ack.status == OrderCancelStatus.ACCEPTED:
-            rt.pending_cancel_cids = (moo_order.client_order_id,)
+        if ack_status == OrderCancelStatus.ACCEPTED:
+            rt.pending_cancel_cids = (moo_cid,)
             rth_ok = probe.halt_state == TradingHaltState.TRADING_NORMAL and now.is_rth_open
             rt.cancel_followup = CancelFollowup.SUBMIT_RTH_MARKET if rth_ok else CancelFollowup.REARM_GTC_STOP
             rt.phase_started_ns = rt.last_action_ns = now.now_ns
             return self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
-        if ack.status == OrderCancelStatus.ALREADY_TERMINAL:
-            return self._finalize_terminal_moo_cancel(ticket, rt, now, probe)
+        if ack_status == OrderCancelStatus.ALREADY_TERMINAL:
+            fresh, early = self._sm.reprobe_after_terminal_cancel(ticket, rt, now)
+            return self._finalize_terminal_moo_cancel(ticket, rt, now, fresh) if fresh is not None else (early or ticket)
         return ticket
+
+    def _apply_moo_cancel_ack(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant, probe: object) -> ExitTicket:
+        if not isinstance(probe, BrokerProbeResult):
+            return ticket
+        moo_order = next((o for o in probe.open_orders if o.client_order_id == rt.active_client_order_id), None)
+        if moo_order is None:
+            return ticket
+        ack = cancel_order_tracked(self._sm._ctx, ticket.position_key, moo_order.venue_order_id, moo_order.client_order_id)
+        return self._finalize_or_reprobe_moo_ack(ticket, rt, now, (probe, ack.status, moo_order.client_order_id))
 
     def _cancel_stalled_moo(self, ticket: ExitTicket, probe: object, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         return self._apply_moo_cancel_ack(ticket, rt, now, probe)
+
+    def _submit_rth_if_clear(self, ticket: ExitTicket, probe: BrokerProbeResult, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
+        if self._sm.cancel_non_exit_orders(probe, ticket, rt)[0] == 0:
+            eff_probe, early = self._reprobe_on_terminal_cancel(ticket, probe, rt, now)
+            if eff_probe is None:
+                return early or ticket
+            rt.naked_started_ns = rt.naked_started_ns or now.now_ns
+            return self._sm.submit_rth_market(ticket, eff_probe, rt, now)
+        rt.cancel_followup = CancelFollowup.SUBMIT_RTH_MARKET
+        rt.phase_started_ns = rt.last_action_ns = now.now_ns
+        return self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
 
     def _step_rth(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         probe = self._sm.probe_safe(ticket, rt, now)
@@ -549,16 +555,12 @@ class ExitRouter:
         if (flat_ticket := self._finalize_if_flat(ticket, probe, rt, now)) is not None:
             return flat_ticket
         open_lots = query_open_lots(self._deps.lots, self._book, ticket.position_key)
-        if verify_stop_breach_noop(probe, ticket, open_lots):
-            rt.noop_recheck_deadline_ns = now.now_ns + _NOOP_RECHECK_NS
+        if not rt.noop_force_market and verify_stop_breach_noop(probe, ticket, open_lots):
+            rt.noop_recheck_deadline_ns = rt.noop_recheck_deadline_ns or (now.now_ns + _NOOP_RECHECK_NS)
             return self._sm.persist(ticket, ExitStatus.NOOP_BROKER_STOP_WORKING, now.now_ns)
         if probe.halt_state == TradingHaltState.HALTED_OR_PAUSED:
             return self._sm.rearm_gtc_stop(ticket, probe, rt, now)
-        if self._sm.cancel_non_exit_orders(probe, ticket, rt)[0] == 0:
-            rt.naked_started_ns = rt.naked_started_ns or now.now_ns
-            return self._sm.submit_rth_market(ticket, probe, rt, now)
-        rt.phase_started_ns = rt.last_action_ns = now.now_ns
-        return self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
+        return self._submit_rth_if_clear(ticket, probe, rt, now)
 
     def _complete_canceling_for_moo(self, ticket: ExitTicket, rt: TicketRuntimeState, probe: BrokerProbeResult, now: SessionInstant) -> ExitTicket:
         rt.pending_cancel_cids = ()
@@ -575,43 +577,58 @@ class ExitRouter:
             return self._complete_canceling_for_moo(ticket, rt, probe, now)
         return self._sm.complete_canceling_to_rth(ticket, rt, probe, now, (self._sync_inactive_order_fills, self._is_ticket_fulfilled))
 
+    def _retry_canceling_if_sla(self, ticket: ExitTicket, rt: TicketRuntimeState, probe: BrokerProbeResult, elapsed: float, now: SessionInstant) -> None:
+        if elapsed >= _CANCEL_SLA_SECS and ((now.now_ns - rt.last_action_ns) / 1e9) >= _RECHECK_INTERVAL_SECS:
+            rt.last_action_ns = now.now_ns
+            retry_pending_cids_and_non_exit(self._sm, self._broker, ticket, rt, probe)
+
     def _advance_canceling(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         elapsed = (now.now_ns - rt.phase_started_ns) / 1e9
         if (probe := self._sm.probe_safe(ticket, rt, now)) is None:
             return ticket
         if (flat_ticket := self._finalize_if_flat(ticket, probe, rt, now)) is not None:
             return flat_ticket
+        if elapsed > _MAX_STUCK_SECS:
+            return self._sm.fail_terminal(ticket, now)
         if rt.cancel_followup is CancelFollowup.REARM_GTC_STOP:
             return self._sm.advance_canceling_for_rearm(ticket, rt, probe, now, (self._sync_inactive_order_fills, self._is_ticket_fulfilled))
+        if (naked := self._sm.track_and_enforce_naked_window(ticket, probe, rt, now)) is not None:
+            return naked
         if not now.is_rth_open and not moo_window_flags(now.now_et)[0]:
             return self._sm.handle_non_rth_canceling(ticket, rt, probe, now)
         if not has_open_orders_to_cancel(ticket, rt.pending_cancel_cids, probe.open_orders):
             return self._finish_canceling_when_clear(ticket, rt, probe, now)
-        if elapsed > _MAX_STUCK_SECS:
-            return self._sm.fail_terminal(ticket, now)
-        if elapsed >= _CANCEL_SLA_SECS and ((now.now_ns - rt.last_action_ns) / 1e9) >= _RECHECK_INTERVAL_SECS:
-            rt.last_action_ns = now.now_ns
-            retry_pending_cids_and_non_exit(self._sm, self._broker, ticket, rt, probe)
+        self._retry_canceling_if_sla(ticket, rt, probe, elapsed, now)
         return ticket
+
+    def _cancel_or_reprobe_active_market(self, ticket: ExitTicket, probe: BrokerProbeResult, rt: TicketRuntimeState, now: SessionInstant) -> tuple[BrokerProbeResult | None, ExitTicket | None]:
+        active = next((o for o in probe.open_orders if o.client_order_id == rt.active_client_order_id), None)
+        if active is None:
+            return probe, None
+        ack = cancel_order_tracked(self._sm._ctx, ticket.position_key, active.venue_order_id, active.client_order_id)
+        if ack.status != OrderCancelStatus.ALREADY_TERMINAL:
+            rt.cancel_followup, rt.pending_cancel_cids = CancelFollowup.REARM_GTC_STOP, (active.client_order_id,)
+            rt.phase_started_ns = rt.last_action_ns = now.now_ns
+            return None, self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
+        return self._sm.reprobe_after_terminal_cancel(ticket, rt, now)
 
     def _advance_submitted_market(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if (probe := self._sm.probe_safe(ticket, rt, now)) is None:
             return ticket
         if (flat_ticket := self._finalize_if_flat(ticket, probe, rt, now)) is not None:
             return flat_ticket
+        if (naked := self._sm.track_and_enforce_naked_window(ticket, probe, rt, now)) is not None:
+            return naked
         if (now.now_ns - rt.phase_started_ns) / 1e9 < _DAY_MARKET_LULD_SECS:
             return ticket
-        active = next((o for o in probe.open_orders if o.client_order_id == rt.active_client_order_id), None)
-        if active is not None:
-            ack = cancel_order_tracked(self._sm._ctx, ticket.position_key, active.venue_order_id, active.client_order_id)
-            if ack.status != OrderCancelStatus.ALREADY_TERMINAL:
-                rt.cancel_followup, rt.pending_cancel_cids = CancelFollowup.REARM_GTC_STOP, (active.client_order_id,)
-                rt.phase_started_ns = rt.last_action_ns = now.now_ns
-                return self._sm.persist(ticket, ExitStatus.CANCELING_OPEN_ORDERS, now.now_ns)
-        self._sync_inactive_order_fills(ticket, probe, rt)
-        if self._is_ticket_fulfilled(ticket, rt, probe.broker_qty):
-            return self._sm.finalize_filled_with_ix3(ticket, probe, rt, now, Decimal(0))
-        return self._sm.rearm_gtc_stop(ticket, probe, rt, now)
+        eff_probe, early = self._cancel_or_reprobe_active_market(ticket, probe, rt, now)
+        if eff_probe is None:
+            return early or ticket
+        self._sync_inactive_order_fills(ticket, eff_probe, rt)
+        if self._is_ticket_fulfilled(ticket, rt, eff_probe.broker_qty):
+            return self._sm.finalize_filled_with_ix3(ticket, eff_probe, rt, now, Decimal(0))
+        rt.cancel_followup = CancelFollowup.REARM_GTC_STOP
+        return self._sm.rearm_gtc_stop(ticket, eff_probe, rt, now)
 
     def _advance_rearmed(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
         if not now.is_rth_open:
@@ -622,27 +639,21 @@ class ExitRouter:
             return ticket
         return self._step_rth(ticket, rt, now)
 
-    def _check_noop_stop_timer(
-        self,
-        ticket: ExitTicket,
-        rt: TicketRuntimeState,
-        now: SessionInstant,
-    ) -> None:
+    def _check_noop_stop_timer(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> None:
         if rt.noop_recheck_deadline_ns is None or now.now_ns < rt.noop_recheck_deadline_ns:
             return
-        probe = self._sm.probe_safe(ticket, rt, now)
-        if probe is None:
+        if (probe := self._sm.probe_safe(ticket, rt, now)) is None:
             rt.noop_recheck_deadline_ns = now.now_ns + _NOOP_RECHECK_NS
             return
-        if probe.broker_qty < Decimal(0):
+        if self._finalize_if_flat(ticket, probe, rt, now) is not None:
             rt.noop_recheck_deadline_ns = None
-            self._sm.fail_unexpected_short(ticket, now)
-            return
-        if probe.broker_qty == Decimal(0):
-            rt.noop_recheck_deadline_ns = None
-            self._sm.finalize_ticket_terminal(ticket, probe, rt, now)
             return
         open_lots = query_open_lots(self._deps.lots, self._book, ticket.position_key)
+        if now.is_rth_open and probe.halt_state != TradingHaltState.HALTED_OR_PAUSED and is_broker_stop_stuck(probe, ticket, open_lots):
+            rt.noop_recheck_deadline_ns = None
+            rt.noop_force_market = True
+            self._step_rth(ticket, rt, now)
+            return
         if not verify_stop_breach_noop(probe, ticket, open_lots) and now.is_rth_open:
             rt.noop_recheck_deadline_ns = None
             self._step_rth(ticket, rt, now)

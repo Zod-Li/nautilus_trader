@@ -28,6 +28,7 @@ from nautilus_trader.quant.contracts.control_intent import ControlIntentConsumer
 from nautilus_trader.quant.contracts.control_intent import ControlIntentEvent
 from nautilus_trader.quant.contracts.control_intent import ControlIntentKind
 from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
+from nautilus_trader.quant.contracts.control_intent import FenceEpochMismatchError
 from nautilus_trader.quant.contracts.ports import ExitTicket
 from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.contracts.position_book import BookPosition
@@ -36,10 +37,6 @@ from nautilus_trader.quant.contracts.position_book import LivePositionBookPort
 
 _DEFAULT_LEASE_TTL_SECS = 60.0
 _PG_CONNECT_TIMEOUT_SECS = 3
-
-
-class FenceEpochMismatchError(RuntimeError):
-    """Raised when `BROKER_FENCE_EPOCH` in PostgreSQL exceeds the local pinned epoch."""
 
 
 class ExitSubmissionPort(Protocol):
@@ -83,24 +80,35 @@ class ExecutionLeaseGuard(ExecutionLeaseGuardPort):
         dsn: str | None = None,
         *,
         lease_ttl_secs: float = _DEFAULT_LEASE_TTL_SECS,
+        pg_pool: object | None = None,
     ) -> None:
         if lease_ttl_secs <= 0.0:
             raise ValueError(f"lease_ttl_secs must be positive: {lease_ttl_secs}")
         self._dsn = resolve_database_dsn(dsn, mode=DsnResolutionMode.REQUIRED)
         self._lease_ttl_secs = float(lease_ttl_secs)
+        self._pg_pool = pg_pool
 
     @contextmanager
     def _transaction(self) -> Iterator[tuple[PgConnection, PgCursor]]:
-        conn = psycopg2.connect(self._dsn, connect_timeout=_PG_CONNECT_TIMEOUT_SECS)
+        conn = (
+            self._pg_pool.getconn()  # type: ignore[attr-defined]
+            if self._pg_pool is not None
+            else psycopg2.connect(self._dsn, connect_timeout=_PG_CONNECT_TIMEOUT_SECS)
+        )
+        broken = False
         try:
             with conn.cursor() as cur:
                 yield conn, cur
             conn.commit()
         except Exception:
+            broken = True
             conn.rollback()
             raise
         finally:
-            conn.close()
+            if self._pg_pool is not None:
+                self._pg_pool.putconn(conn, close=broken)  # type: ignore[attr-defined]
+            else:
+                conn.close()
 
     def current_fence_epoch(self) -> int:
         """Read current `BROKER_FENCE_EPOCH` from `system_flags`."""
@@ -125,12 +133,28 @@ class ExecutionLeaseGuard(ExecutionLeaseGuardPort):
                 f"BROKER_FENCE_EPOCH advanced: expected={expected_epoch} actual={actual}"
             )
 
-    def renew_lease(self, now: SessionInstant) -> int:
-        """Renew `NAUTILUS_EXECUTION_LEASE` and return current `BROKER_FENCE_EPOCH`."""
+    def renew_lease(self, now: SessionInstant, *, expected_epoch: int | None = None) -> int:
+        """Atomically verify `BROKER_FENCE_EPOCH` (FOR SHARE) before renewing `NAUTILUS_EXECUTION_LEASE`."""
         lease_until = datetime.fromtimestamp(
             now.now_ns / 1_000_000_000, tz=UTC
         ) + timedelta(seconds=self._lease_ttl_secs)
         with self._transaction() as (_, cur):
+            cur.execute(
+                """
+                SELECT mode_payload, reason
+                  FROM system_flags
+                 WHERE flag = 'BROKER_FENCE_EPOCH'
+                   FOR SHARE
+                """
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError("BROKER_FENCE_EPOCH row missing in system_flags")
+            actual = _extract_epoch(row[0], row[1])
+            if expected_epoch is not None and actual != expected_epoch:
+                raise FenceEpochMismatchError(
+                    f"BROKER_FENCE_EPOCH advanced before lease renewal: expected={expected_epoch} actual={actual}"
+                )
             cur.execute(
                 """
                 INSERT INTO system_flags (
@@ -148,17 +172,7 @@ class ExecutionLeaseGuard(ExecutionLeaseGuardPort):
                 """,
                 (lease_until,),
             )
-            cur.execute(
-                """
-                SELECT mode_payload, reason
-                  FROM system_flags
-                 WHERE flag = 'BROKER_FENCE_EPOCH'
-                """
-            )
-            row = cur.fetchone()
-            if row is None:
-                raise RuntimeError("BROKER_FENCE_EPOCH row missing in system_flags")
-            return _extract_epoch(row[0], row[1])
+            return actual
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +186,7 @@ class ControlIntentConsumerDeps:
     dsn: str | None = None
     cancel_adapter: ControlIntentBrokerPort | None = None
     lease_guard: ExecutionLeaseGuardPort | None = None
+    pg_pool: object | None = None
 
 
 class ControlIntentConsumer(ControlIntentConsumerPort):
@@ -200,8 +215,30 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
             self._isolated = True
             raise
 
+    def has_pending_intents(self) -> bool:
+        """Pure PG read checking whether `KILL_SWITCH` or `CANCEL_REQUESTED` requires main-thread dispatch."""
+        if self._isolated:
+            return False
+        if self._read_active_kill_switch() is not None:
+            return True
+        conn = self._acquire_conn()
+        broken = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM trading_plan_items WHERE status = 'CANCEL_REQUESTED' LIMIT 1",
+                )
+                found = cur.fetchone() is not None
+            conn.rollback()
+            return found
+        except Exception:
+            broken = True
+            raise
+        finally:
+            self._release_conn(conn, broken=broken)
+
     def poll_and_apply(self, now: SessionInstant) -> tuple[ControlIntentEvent, ...]:
-        """Verify fence epoch BEFORE renewing lease (never renew after isolation), then apply intents."""
+        """Atomically verify fence epoch inside lease-renewal transaction, then apply intents."""
         if self._isolated:
             return (
                 ControlIntentEvent(
@@ -212,9 +249,11 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
                     observed_at_ns=now.now_ns,
                 ),
             )
-        cur_epoch = self._lease_guard.current_fence_epoch()
-        if cur_epoch != self._pinned_epoch:
+        try:
+            epoch = self._lease_guard.renew_lease(now, expected_epoch=self._pinned_epoch)
+        except FenceEpochMismatchError:
             self._isolated = True
+            cur_epoch = self._lease_guard.current_fence_epoch()
             return (
                 ControlIntentEvent(
                     kind=ControlIntentKind.FENCE_EPOCH_ADVANCED,
@@ -224,7 +263,6 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
                     observed_at_ns=now.now_ns,
                 ),
             )
-        epoch = self._lease_guard.renew_lease(now)
         if epoch != self._pinned_epoch:
             self._isolated = True
             return (
@@ -243,8 +281,20 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
         events.extend(self._handle_cancel_requests(epoch, now))
         return tuple(events)
 
+    def _acquire_conn(self) -> PgConnection:
+        if self._deps.pg_pool is not None:
+            return self._deps.pg_pool.getconn()  # type: ignore[attr-defined]
+        return psycopg2.connect(self._dsn, connect_timeout=_PG_CONNECT_TIMEOUT_SECS)
+
+    def _release_conn(self, conn: PgConnection, *, broken: bool = False) -> None:
+        if self._deps.pg_pool is not None:
+            self._deps.pg_pool.putconn(conn, close=broken)  # type: ignore[attr-defined]
+            return
+        conn.close()
+
     def _read_active_kill_switch(self) -> str | None:
-        conn = psycopg2.connect(self._dsn, connect_timeout=_PG_CONNECT_TIMEOUT_SECS)
+        conn = self._acquire_conn()
+        broken = False
         try:
             with conn.cursor() as cur:
                 cur.execute(
@@ -255,14 +305,19 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
                     """
                 )
                 row = cur.fetchone()
+                conn.rollback()
                 if row is not None and bool(row[0]):
                     return str(row[1])
                 return None
+        except Exception:
+            broken = True
+            raise
         finally:
-            conn.close()
+            self._release_conn(conn, broken=broken)
 
     def _flatten_single_book_position(self, pos: BookPosition, now: SessionInstant) -> None:
         if self._deps.cancel_adapter is not None:
+            self.assert_order_dispatch_allowed()
             self._deps.cancel_adapter.cancel_plan_item_orders("", pos.key.symbol)
         if pos.broker_qty < Decimal(0):
             return
@@ -353,7 +408,8 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
         epoch: int,
         now: SessionInstant,
     ) -> tuple[ControlIntentEvent, ...]:
-        conn = psycopg2.connect(self._dsn, connect_timeout=_PG_CONNECT_TIMEOUT_SECS)
+        conn = self._acquire_conn()
+        broken = False
         emitted: list[ControlIntentEvent] = []
         env_val = self._deps.environment.value.upper()
         try:
@@ -382,7 +438,8 @@ class ControlIntentConsumer(ControlIntentConsumerPort):
             conn.commit()
             return tuple(emitted)
         except Exception:
+            broken = True
             conn.rollback()
             raise
         finally:
-            conn.close()
+            self._release_conn(conn, broken=broken)

@@ -18,6 +18,8 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+use ahash::{AHashMap, AHashSet};
+
 use nautilus_common::messages::execution::GenerateFillReports;
 use nautilus_core::{UnixNanos, time::AtomicTime};
 use nautilus_execution::client::core::ExecutionClientCore;
@@ -83,18 +85,65 @@ impl AlpacaOrderReconciler {
         Self { emitter, tracking, clock }
     }
 
-    /// Flattens nested `legs` inside [`AlpacaOrderResponse`] items into a single sequential list.
+    /// Flattens nested `legs` inside [`AlpacaOrderResponse`] items iteratively across all
+    /// nesting depths, deduplicating by trimmed `order.id`.
     #[must_use]
     pub fn flatten_order_responses(orders: Vec<AlpacaOrderResponse>) -> Vec<AlpacaOrderResponse> {
         let mut flat = Vec::with_capacity(orders.len());
-        for order in orders {
-            let legs = order.legs.clone();
-            flat.push(order);
-            if let Some(child_legs) = legs {
-                flat.extend(child_legs);
+        let mut seen_ids = AHashSet::with_capacity(orders.len());
+        let mut stack: Vec<AlpacaOrderResponse> = orders.into_iter().rev().collect();
+        while let Some(order) = stack.pop() {
+            let child_legs = order.legs.clone();
+            let id_key = order.id.trim();
+            if id_key.is_empty() || seen_ids.insert(id_key.to_string()) {
+                flat.push(order);
+            }
+            if let Some(legs) = child_legs {
+                for leg in legs.into_iter().rev() {
+                    stack.push(leg);
+                }
             }
         }
         flat
+    }
+
+    /// Flattens `status=all` and `status=open` order responses across all nesting depths,
+    /// deduplicating by trimmed `order.id` and preferring the `open` entry (latest live state)
+    /// on ID collision.
+    #[must_use]
+    pub fn merge_all_and_open_order_responses(
+        all_orders: Vec<AlpacaOrderResponse>,
+        open_orders: Vec<AlpacaOrderResponse>,
+    ) -> Vec<AlpacaOrderResponse> {
+        let flat_all = Self::flatten_order_responses(all_orders);
+        let flat_open = Self::flatten_order_responses(open_orders);
+        let mut merged = Vec::with_capacity(flat_all.len() + flat_open.len());
+        let mut idx_by_id: AHashMap<String, usize> =
+            AHashMap::with_capacity(flat_all.len() + flat_open.len());
+
+        for order in flat_all {
+            let id_key = order.id.trim();
+            if !id_key.is_empty() {
+                idx_by_id.insert(id_key.to_string(), merged.len());
+            }
+            merged.push(order);
+        }
+
+        for open_order in flat_open {
+            let id_key = open_order.id.trim();
+            if !id_key.is_empty()
+                && let Some(&existing_idx) = idx_by_id.get(id_key)
+            {
+                merged[existing_idx] = open_order;
+                continue;
+            }
+            if !id_key.is_empty() {
+                idx_by_id.insert(id_key.to_string(), merged.len());
+            }
+            merged.push(open_order);
+        }
+
+        merged
     }
 
     fn resolve_ws_update_lineage(&self, update: &mut AlpacaExecutionUpdate) {

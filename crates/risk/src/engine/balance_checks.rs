@@ -17,7 +17,7 @@
 
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    enums::{OrderSide, PriceType},
+    enums::{ContingencyType, OrderSide, PriceType},
     events::OrderDeniedReason,
     instruments::Instrument,
     orders::{Order, OrderAny},
@@ -26,6 +26,40 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::{AccountRisk, RiskCheck};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PositionReservation {
+    Reducing,
+    NotReducing,
+    Rejected,
+}
+
+pub(super) fn is_mutually_shared_contingency(a: &OrderAny, b: &OrderAny) -> bool {
+    if a.client_order_id() == b.client_order_id() {
+        return false;
+    }
+    let both_shared = matches!(
+        (a.contingency_type(), b.contingency_type()),
+        (Some(ContingencyType::Oco), Some(ContingencyType::Oco))
+            | (Some(ContingencyType::Ouo), Some(ContingencyType::Ouo))
+    );
+    both_shared
+        && a.linked_order_ids()
+            .is_some_and(|ids| ids.contains(&b.client_order_id()))
+        && b.linked_order_ids()
+            .is_some_and(|ids| ids.contains(&a.client_order_id()))
+}
+
+fn is_valid_opposite_oto_parent(child: &OrderAny, parent: &OrderAny) -> bool {
+    child.parent_order_id() == Some(parent.client_order_id())
+        && parent.contingency_type() == Some(ContingencyType::Oto)
+        && parent
+            .linked_order_ids()
+            .is_some_and(|ids| ids.contains(&child.client_order_id()))
+        && !parent.is_reduce_only()
+        && parent.instrument_id() == child.instrument_id()
+        && parent.order_side() != child.order_side()
+}
 
 impl AccountRisk<'_> {
     pub(super) fn can_bypass_no_market_price(&self, order: &OrderAny) -> bool {
@@ -40,16 +74,56 @@ impl AccountRisk<'_> {
         } else {
             order.quantity().raw()
         };
-        match order.order_side() {
-            OrderSide::Sell => {
-                self.available_long_qty_raw > 0
-                    && self.cum_sell_qty_raw + qty_raw <= self.available_long_qty_raw
-            }
-            OrderSide::Buy => {
-                self.available_short_qty_raw > 0
-                    && self.cum_buy_qty_raw + qty_raw <= self.available_short_qty_raw
-            }
+        let (cumulative, available) = match order.order_side() {
+            OrderSide::Sell => (self.cum_sell_qty_raw, self.available_long_qty_raw),
+            OrderSide::Buy => (self.cum_buy_qty_raw, self.available_short_qty_raw),
+        };
+        let effective_available = available.saturating_add(self.linked_oto_entry_capacity_raw(order));
+        let effective_cum = cumulative.saturating_sub(self.shared_batch_overlap_raw(order));
+        effective_available > 0
+            && effective_cum
+                .checked_add(qty_raw)
+                .is_some_and(|total| total <= effective_available)
+    }
+
+    fn linked_oto_entry_capacity_raw(&self, order: &OrderAny) -> QuantityRaw {
+        let Some(parent_cid) = order.parent_order_id() else {
+            return 0;
+        };
+        if let Some(&parent) = self
+            .batch_orders
+            .iter()
+            .find(|o| o.client_order_id() == parent_cid)
+        {
+            return if is_valid_opposite_oto_parent(order, parent) {
+                parent.quantity().raw()
+            } else {
+                0
+            };
         }
+        let cache = self.engine.cache.borrow();
+        let Some(parent) = cache.order(&parent_cid) else {
+            return 0;
+        };
+        if (parent.is_open() || parent.is_inflight()) && is_valid_opposite_oto_parent(order, &parent)
+        {
+            parent.leaves_qty().raw()
+        } else {
+            0
+        }
+    }
+
+    fn shared_batch_overlap_raw(&self, order: &OrderAny) -> QuantityRaw {
+        self.reserved_batch
+            .iter()
+            .filter_map(|&(idx, reserved)| {
+                let prev = self.batch_orders.get(idx)?;
+                (prev.order_side() == order.order_side()
+                    && is_mutually_shared_contingency(order, prev))
+                .then_some(reserved)
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     pub(super) fn maybe_check_unpriced_spot_sell(&mut self, order: &OrderAny) -> Result<(), ()> {
@@ -76,10 +150,11 @@ impl AccountRisk<'_> {
 
     fn is_unpriced_sell_reducing(&self, order: &OrderAny) -> bool {
         !matches!(self.account, AccountAny::Wallet(_))
-            && (order.is_reduce_only()
-                || (self.available_long_qty_raw > 0
-                    && self.cum_sell_qty_raw + order.quantity().raw()
-                        <= self.available_long_qty_raw))
+            && self.available_long_qty_raw > 0
+            && self
+                .cum_sell_qty_raw
+                .checked_add(order.quantity().raw())
+                .is_some_and(|total| total <= self.available_long_qty_raw)
     }
 
     pub(super) fn check_balance(
@@ -102,11 +177,15 @@ impl AccountRisk<'_> {
             log::debug!("Balance impact: {impact}");
         }
 
-        if self.reserve_position(order, quantity, reserved_quantity) {
-            if self.engine.config.debug {
-                log::debug!("Position-reducing order skips balance check");
+        match self.reserve_position(order, quantity, reserved_quantity) {
+            PositionReservation::Reducing => {
+                if self.engine.config.debug {
+                    log::debug!("Position-reducing order skips balance check");
+                }
+                return true;
             }
-            return true;
+            PositionReservation::Rejected => return false,
+            PositionReservation::NotReducing => {}
         }
 
         self.check_funded_balance(order, quantity, notional, impact, original)
@@ -118,13 +197,17 @@ impl AccountRisk<'_> {
         quantity: Quantity,
         reserved_quantity: QuantityRaw,
     ) -> bool {
-        if self.can_bypass_no_market_price(order)
-            && self.reserve_position(order, quantity, reserved_quantity)
-        {
-            if self.engine.config.debug {
-                log::debug!("Position-reducing order skips balance check");
+        if self.can_bypass_no_market_price(order) {
+            match self.reserve_position(order, quantity, reserved_quantity) {
+                PositionReservation::Reducing => {
+                    if self.engine.config.debug {
+                        log::debug!("Position-reducing order skips balance check");
+                    }
+                    return true;
+                }
+                PositionReservation::Rejected => return false,
+                PositionReservation::NotReducing => {}
             }
-            return true;
         }
         self.engine
             .deny_no_market_price(self.instrument.id(), order, self.check);
@@ -217,18 +300,56 @@ impl AccountRisk<'_> {
         order: &OrderAny,
         quantity: Quantity,
         reserved: QuantityRaw,
-    ) -> bool {
+    ) -> PositionReservation {
+        let oto_capacity = self.linked_oto_entry_capacity_raw(order);
+        let shared_overlap = self.shared_batch_overlap_raw(order);
         let (cumulative, available) = match order.order_side() {
             OrderSide::Buy => (&mut self.cum_buy_qty_raw, self.available_short_qty_raw),
             OrderSide::Sell => (&mut self.cum_sell_qty_raw, self.available_long_qty_raw),
         };
 
-        let reducing = self.full_position_exit
-            || (order.is_reduce_only()
-                && (matches!(self.account, AccountAny::Margin(_)) || order.is_sell()))
-            || *cumulative + quantity.raw() <= available;
-        *cumulative += reserved;
-        reducing && !matches!(self.account, AccountAny::Wallet(_))
+        let effective_available = available.saturating_add(oto_capacity);
+        let effective_cum = cumulative.saturating_sub(shared_overlap);
+        let fits_available = effective_available > 0
+            && effective_cum
+                .checked_add(quantity.raw())
+                .is_some_and(|total| total <= effective_available);
+
+        if order.is_reduce_only()
+            && !matches!(self.account, AccountAny::Wallet(_))
+            && !self.full_position_exit
+            && !fits_available
+        {
+            let precision = self.instrument.size_precision();
+            self.check.reject(
+                self.engine,
+                order,
+                &format!(
+                    "REDUCE_ONLY_EXCEEDS_AVAILABLE_POSITION: side={}, quantity={}, cumulative={}, available={}",
+                    order.order_side(),
+                    quantity,
+                    Quantity::from_raw(effective_cum, precision),
+                    Quantity::from_raw(effective_available, precision),
+                ),
+            );
+            return PositionReservation::Rejected;
+        }
+
+        let reducing = self.full_position_exit || fits_available;
+        *cumulative = cumulative.saturating_add(reserved.saturating_sub(shared_overlap));
+        if let Some(batch_idx) = self
+            .batch_orders
+            .iter()
+            .position(|candidate| candidate.client_order_id() == order.client_order_id())
+        {
+            self.reserved_batch.push((batch_idx, reserved));
+        }
+
+        if reducing && !matches!(self.account, AccountAny::Wallet(_)) {
+            PositionReservation::Reducing
+        } else {
+            PositionReservation::NotReducing
+        }
     }
 
     fn calculate_notional(

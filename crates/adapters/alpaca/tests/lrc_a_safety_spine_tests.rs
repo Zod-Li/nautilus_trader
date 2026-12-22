@@ -351,11 +351,16 @@ async fn test_generate_order_status_reports_errors_on_max_pagination_pages() {
                     if path.starts_with("/v2/orders") {
                         page_idx += 1;
                         let mut items = Vec::with_capacity(500);
-                        // Strictly descending timestamps across pages so pagination genuinely
-                        // advances until hitting MAX_ORDER_PAGINATION_PAGES (not a stall guard).
-                        let base_secs = 23 * 3600 + 59 * 60 + 59 - (page_idx * 500);
+                        // Strictly monotonic timestamps matching the requested direction across pages
+                        // so pagination genuinely advances until hitting MAX_ORDER_PAGINATION_PAGES
+                        // (not a stall guard).
+                        let ascending = path.contains("direction=asc");
                         for j in 0..500 {
-                            let total = base_secs.saturating_sub(j);
+                            let total = if ascending {
+                                (page_idx - 1) * 500 + j
+                            } else {
+                                (23 * 3600 + 59 * 60 + 59 - (page_idx * 500)).saturating_sub(j)
+                            };
                             let hour = (total / 3600) % 24;
                             let min = (total / 60) % 60;
                             let sec = total % 60;

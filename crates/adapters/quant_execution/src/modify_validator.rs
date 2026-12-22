@@ -23,11 +23,11 @@ use crate::{
     engine::RustPlanGateEngine,
     exit_intent::{
         BatchSiblingScope, active_opposite_linked_entry_leaves_qty, check_active_oto_child_cap,
-        expected_plan_entry_side, format_order_side, has_active_opposite_linked_entry,
+        expected_plan_entry_side, format_order_side,
         has_exit_intent, has_open_unlinked_exit, has_post_batch_unlinked_exit,
         is_active_exit_order, is_effective_take_profit, is_prefill_oto_child, is_safe_exit_active,
         is_stop_order_type, is_verified_exit_for_modify, normalize_symbol, open_opposite_pos_qty,
-        open_unlinked_exit_qty_with_oto_spillover,
+        open_unlinked_exit_qty_with_oto_spillover, resolve_order_account_id,
     },
     gate_request_builder::{
         compute_cache_entry_qty, resolve_atr, resolve_eval_timestamp, resolve_reference_price,
@@ -67,35 +67,6 @@ pub(crate) struct EntryModifyInput<'a> {
     pub current_qty: Decimal,
     pub ts_now: UnixNanos,
     pub plan_item: Option<&'a RustPlanItemEnvelope>,
-}
-
-fn check_closed_reduce_only_position(
-    modify: &ModifyOrder,
-    order: &OrderAny,
-    cache: &Cache,
-    new_qty: Decimal,
-) -> Result<(), String> {
-    if new_qty > order.quantity().as_decimal() {
-        return Err(format!(
-            "REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: new_qty ({new_qty}) > order_qty ({})",
-            order.quantity()
-        ));
-    }
-    if modify.quantity.is_some() {
-        let inst_id = order.instrument_id();
-        let order_closed = order
-            .position_id()
-            .as_ref()
-            .or_else(|| cache.position_id(&order.client_order_id()))
-            .is_some_and(|pos_id| cache.is_position_closed(pos_id));
-        if order_closed
-            || (!has_active_opposite_linked_entry(order, cache)
-                && !cache.positions_closed_refs(None, Some(&inst_id), None, None, None).is_empty())
-        {
-            return Err("REDUCE_ONLY_MODIFY_EXCEEDS_POSITION: position already closed".to_string());
-        }
-    }
-    Ok(())
 }
 
 fn check_open_pos_or_linked_modify_cap(
@@ -142,10 +113,8 @@ fn check_reduce_only_modify_qty(
             order.quantity()
         ));
     }
-    let open_pos_qty = open_opposite_pos_qty(cache, &order.instrument_id(), order.order_side());
-    if order.is_reduce_only() && open_pos_qty <= Decimal::ZERO {
-        return check_closed_reduce_only_position(modify, order, cache, new_qty);
-    }
+    let account_id = resolve_order_account_id(cache, order);
+    let open_pos_qty = open_opposite_pos_qty(cache, &order.instrument_id(), order.order_side(), account_id.as_ref());
     let new_leaves = (new_qty - order.filled_qty().as_decimal()).max(Decimal::ZERO);
     check_open_pos_or_linked_modify_cap(order, cache, open_pos_qty, prefill_oto, new_leaves)
 }
@@ -279,7 +248,8 @@ fn check_exit_unlinked_capacity(
 ) -> Result<(), String> {
     let inst_id = order.instrument_id();
     let is_non_upward = new_leaves <= order.leaves_qty().as_decimal();
-    let open_pos_qty = open_opposite_pos_qty(cache, &inst_id, order.order_side());
+    let account_id = resolve_order_account_id(cache, order);
+    let open_pos_qty = open_opposite_pos_qty(cache, &inst_id, order.order_side(), account_id.as_ref());
     if open_pos_qty > Decimal::ZERO && is_non_upward && new_leaves <= open_pos_qty {
         return Ok(());
     }

@@ -12,6 +12,7 @@ from typing import Callable
 from typing import Protocol
 
 import psycopg2
+from quant_kernel.contracts import MODE_RULES_V1
 from quant_kernel.contracts import ModeDecision
 from quant_kernel.contracts import OrderClass
 from quant_kernel.contracts import SystemMode
@@ -45,7 +46,7 @@ class LrcSafetyControls:
     mode_decision: ModeDecision = ModeDecision(
         global_mode=SystemMode.NORMAL,
         symbol_modes=(),
-        rules_version=1,
+        rules_version=MODE_RULES_V1.rules_version,
     )
     available_sell_qty_fn: Callable[[str], Decimal | None] = _no_sell_qty_limit
     owner_strategy_by_symbol: dict[str, str] = field(default_factory=dict)
@@ -360,9 +361,9 @@ def _classify_plan_gate_health_fact(
             "AUTO_NEXT_SESSION",
         )
     return (
-        "RECONCILIATION_MISMATCH",
+        "EXECUTION_GUARD_LATCH",
         "NAUTILUS_EXIT",
-        "SNAPSHOT_DIFF_PERSISTENT",
+        "TICKET_TERMINAL_OR_CANCEL_STUCK",
         "HUMAN_ACK",
     )
 

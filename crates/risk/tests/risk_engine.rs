@@ -5349,10 +5349,7 @@ fn test_submit_order_reduce_only_buy_over_free_balance_then_denies(
     );
     assert_eq!(
         saved_process_messages.first().unwrap().message().unwrap(),
-        Ustr::from(
-            "NOTIONAL_EXCEEDS_FREE_BALANCE: free=1000000.00 USD, \
-             notional=10100000.00 USD"
-        )
+        Ustr::from("REDUCE_ONLY_EXCEEDS_AVAILABLE_POSITION: side=BUY, quantity=100000, cumulative=0, available=0")
     );
 }
 
@@ -5414,11 +5411,19 @@ fn test_submit_order_reduce_only_buy_within_free_balance_then_sends_to_execution
 
     let saved_process_messages =
         get_process_order_event_handler_messages(&process_order_event_handler);
-    assert_eq!(saved_process_messages.len(), 0);
+    assert_eq!(saved_process_messages.len(), 1);
+    assert_eq!(
+        saved_process_messages.first().unwrap().event_type(),
+        OrderEventType::Denied
+    );
+    assert_eq!(
+        saved_process_messages.first().unwrap().message().unwrap(),
+        Ustr::from("REDUCE_ONLY_EXCEEDS_AVAILABLE_POSITION: side=BUY, quantity=1000, cumulative=0, available=0")
+    );
 
     let saved_execute_messages =
         get_execute_order_event_handler_messages(&execute_order_event_handler);
-    assert_eq!(saved_execute_messages.len(), 1);
+    assert_eq!(saved_execute_messages.len(), 0);
 }
 
 #[rstest]
@@ -9829,7 +9834,7 @@ fn test_modify_market_order_missing_price_keeps_asset_checks(
         None,
     )));
 
-    let reason = if account_type == AccountType::Wallet {
+    let reason = if account_type == AccountType::Wallet || !has_position {
         OrderDeniedReason::CumulativeNotionalExceedsFreeBalance {
             free_balance: Money::from("0 ETH"),
             cumulative_notional: Money::from("2 ETH"),
@@ -10212,6 +10217,18 @@ fn test_modify_reduce_only_order_preserves_funding_exemption(
     };
 
     cache.add_account(account).unwrap();
+    let pos_side = match side {
+        OrderSide::Buy => PositionSide::Short,
+        OrderSide::Sell => PositionSide::Long,
+    };
+    add_position_for_account(
+        &mut cache,
+        &instrument_eth_usdt,
+        AccountId::from("BINANCE-001"),
+        Quantity::from("2.000"),
+        PositionId::from("P-FUND-EXEMPT"),
+        pos_side,
+    );
     let order = accept_order(
         OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument_eth_usdt.id())
@@ -12789,6 +12806,15 @@ fn test_submit_order_cash_account_sell_checks_asset_balance(
             );
             assert_eq!(execute_messages.len(), 0);
         }
+        (None, None) if reduce_only => {
+            assert_eq!(process_messages.len(), 1);
+            assert_eq!(process_messages[0].event_type(), OrderEventType::Denied);
+            assert_eq!(
+                process_messages[0].message().unwrap(),
+                Ustr::from("REDUCE_ONLY_EXCEEDS_AVAILABLE_POSITION: side=SELL, quantity=1.000, cumulative=0.000, available=0.000")
+            );
+            assert_eq!(execute_messages.len(), 0);
+        }
         (None, None) => {
             assert_eq!(process_messages.len(), 0);
             assert_eq!(execute_messages.len(), 1);
@@ -15292,7 +15318,7 @@ fn test_modify_order_ignores_positions_of_other_accounts(
 #[case::position_account_client("ALPHA", None)]
 #[case::other_account_client(
     "BRAVO",
-    Some("TRADING_STATE_REDUCING: side=SELL, instrument_id=AUD/USD.SIM")
+    Some("REDUCE_ONLY_EXCEEDS_AVAILABLE_POSITION: side=SELL, quantity=1000, cumulative=0, available=0")
 )]
 fn test_submit_reducing_order_requires_position_on_routed_account(
     #[case] client_id: &str,

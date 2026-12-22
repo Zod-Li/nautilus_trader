@@ -127,11 +127,13 @@ class TicketRuntimeState:
     clamped_emergency_stop_px: Decimal | None = None
     rearm_attempts: int = 0
     noop_recheck_deadline_ns: int | None = None
+    noop_force_market: bool = False
     recorded_fills_by_cid: dict[str, Decimal] = field(default_factory=dict)
     total_recorded_fill_qty: Decimal = Decimal(0)
     total_recorded_fill_notional_usd: Decimal = Decimal(0)
     last_reject_open_cids: frozenset[str] = field(default_factory=frozenset)
     reject_cancel_retries: int = 0
+    last_cancel_saw_already_terminal: bool = False
 
 
 def tick_size_rule_612(price: Decimal) -> Decimal:

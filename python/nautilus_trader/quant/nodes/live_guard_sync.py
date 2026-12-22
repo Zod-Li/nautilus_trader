@@ -52,6 +52,7 @@ _ALPACA_FAULT_SOURCES: dict[str, LifecycleFaultSource] = {
     "ALPACA_WS_DISCONNECTED": LifecycleFaultSource.ALPACA_WS_DISCONNECTED,
     "ALPACA_WS_RECONNECTING": LifecycleFaultSource.ALPACA_WS_RECONNECTING,
 }
+_ALPACA_WS_FAULT_SOURCES: frozenset[LifecycleFaultSource] = frozenset(_ALPACA_FAULT_SOURCES.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,13 +221,17 @@ class LiveGuardCoordinator:
         """Applies a validated PDT snapshot immediately to the `EntryGuardSink`."""
         self._guard_sink.apply_pdt_account_state(update)
 
+    def bind_pg_pool(self, pg_pool: object | None) -> None:
+        """Attach a shared bounded PG connection pool for `SYSTEM_MODE` reads."""
+        self._mode_evaluator.bind_pg_pool(pg_pool)
+
     def sync_pdt_from_account_event(self, event: object) -> bool:
-        """Parses an `AccountState` / mapping event and updates PDT guards when PDT fields exist."""
+        """Parses an `AccountState` / mapping event and updates PDT guards; clears ONLY Alpaca WS faults."""
         update = _parse_pdt_update_from_event(event)
         if update is None:
             return False
         self.sync_pdt_snapshot(update)
-        self.clear_feed_disconnect()
+        self.clear_feed_disconnect(sources=_ALPACA_WS_FAULT_SOURCES)
         return True
 
     def handle_lifecycle_fault(self, fault: LifecycleFaultEvent) -> None:
@@ -277,11 +282,24 @@ class LiveGuardCoordinator:
             ),
         )
 
-    def clear_feed_disconnect(self) -> None:
-        """Clear `LOCAL_FEED_DISCONNECT` local state, latched fault dedup keys, and HealthFactStore row."""
+    def clear_feed_disconnect(
+        self,
+        *,
+        sources: frozenset[LifecycleFaultSource] | None = None,
+    ) -> None:
+        """Clear latched feed fault keys (scoped to `sources` if given) and clear `LOCAL_FEED_DISCONNECT` only when empty."""
         with self._lock:
             had_faults = bool(self._latched_fault_keys)
-            self._latched_fault_keys.clear()
+            if sources is None:
+                self._latched_fault_keys.clear()
+            else:
+                allowed = {src.value for src in sources}
+                self._latched_fault_keys = {
+                    pair for pair in self._latched_fault_keys if pair[0] not in allowed
+                }
+            remaining = bool(self._latched_fault_keys)
+        if remaining:
+            return
         self._mode_evaluator.clear_local_fact(
             HealthFactKind.LOCAL_FEED_DISCONNECT,
             HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
@@ -291,6 +309,10 @@ class LiveGuardCoordinator:
                 clear_feed_disconnect_fact(self._dsn)
             except Exception as exc:
                 logger.warning("Failed clearing LOCAL_FEED_DISCONNECT fact: %s", exc)
+
+    def clear_datainfra_stream_disconnect(self) -> None:
+        """Clear `DATAINFRA_KAFKA_STREAM` fault and release `LOCAL_FEED_DISCONNECT` if no Alpaca faults remain."""
+        self.clear_feed_disconnect(sources=frozenset({LifecycleFaultSource.DATAINFRA_KAFKA_STREAM}))
 
     def evaluate_joined_mode(
         self,

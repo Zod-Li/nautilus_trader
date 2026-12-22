@@ -103,82 +103,105 @@ def _classify_management(
     return ManagementClass.MANAGED
 
 
-def _fetch_broker_positions(
-    dsn: str,
+def _query_broker_positions_in_tx(
+    cur: object,
     environment: Environment | None,
 ) -> dict[tuple[str, str, str], Decimal]:
-    conn = psycopg2.connect(dsn, connect_timeout=3)
-    try:
-        conn.set_session(readonly=True, autocommit=True)
-        with conn.cursor() as cur:
-            if environment is not None:
-                cur.execute(
-                    """
-                    SELECT lower(broker), upper(environment), upper(symbol),
-                           CASE WHEN lower(side) = 'short' OR qty < 0 THEN -ABS(qty) ELSE ABS(qty) END
-                      FROM trading_positions
-                     WHERE upper(environment) = %s
-                       AND ABS(qty) > 0
-                    """,
-                    (environment.value,),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT lower(broker), upper(environment), upper(symbol),
-                           CASE WHEN lower(side) = 'short' OR qty < 0 THEN -ABS(qty) ELSE ABS(qty) END
-                      FROM trading_positions
-                     WHERE upper(environment) IN ('PAPER', 'LIVE')
-                       AND ABS(qty) > 0
-                    """
-                )
-            rows: dict[tuple[str, str, str], Decimal] = {}
-            for broker_s, env_s, sym_s, qty_v in cur.fetchall():
-                key_t = (str(broker_s), str(env_s), str(sym_s))
-                rows[key_t] = rows.get(key_t, Decimal(0)) + _as_decimal(qty_v)
-            return rows
-    finally:
-        conn.close()
+    if environment is not None:
+        cur.execute(  # type: ignore[attr-defined]
+            """
+            SELECT lower(broker), upper(environment), upper(symbol),
+                   CASE WHEN lower(side) = 'short' OR qty < 0 THEN -ABS(qty) ELSE ABS(qty) END
+              FROM trading_positions
+             WHERE upper(environment) = %s
+               AND ABS(qty) > 0
+            """,
+            (environment.value,),
+        )
+    else:
+        cur.execute(  # type: ignore[attr-defined]
+            """
+            SELECT lower(broker), upper(environment), upper(symbol),
+                   CASE WHEN lower(side) = 'short' OR qty < 0 THEN -ABS(qty) ELSE ABS(qty) END
+              FROM trading_positions
+             WHERE upper(environment) IN ('PAPER', 'LIVE')
+               AND ABS(qty) > 0
+            """
+        )
+    rows: dict[tuple[str, str, str], Decimal] = {}
+    for broker_s, env_s, sym_s, qty_v in cur.fetchall():  # type: ignore[attr-defined]
+        key_t = (str(broker_s), str(env_s), str(sym_s))
+        rows[key_t] = rows.get(key_t, Decimal(0)) + _as_decimal(qty_v)
+    return rows
 
 
-def _fetch_lot_rows(
-    dsn: str,
+def _query_lot_rows_in_tx(
+    cur: object,
     environment: Environment | None,
 ) -> dict[tuple[str, str, str], list[tuple[str, str, Decimal, LotView | None]]]:
-    conn = psycopg2.connect(dsn, connect_timeout=3)
+    if environment is not None:
+        cur.execute(  # type: ignore[attr-defined]
+            """
+            SELECT broker, environment, symbol, lot_id::text, management,
+                   archetype, opened_session, horizon_sessions, open_qty,
+                   avg_entry_price, current_stop, factor_linkage, sleeve_id
+              FROM position_lots
+             WHERE closed_at IS NULL
+               AND (open_qty > 0 OR management = 'EXTERNAL_DECLARED')
+               AND environment = %s
+             ORDER BY opened_session ASC, created_at ASC, lot_id ASC
+            """,
+            (environment.value,),
+        )
+    else:
+        cur.execute(  # type: ignore[attr-defined]
+            """
+            SELECT broker, environment, symbol, lot_id::text, management,
+                   archetype, opened_session, horizon_sessions, open_qty,
+                   avg_entry_price, current_stop, factor_linkage, sleeve_id
+              FROM position_lots
+             WHERE closed_at IS NULL
+               AND (open_qty > 0 OR management = 'EXTERNAL_DECLARED')
+               AND environment IN ('PAPER', 'LIVE')
+             ORDER BY opened_session ASC, created_at ASC, lot_id ASC
+            """
+        )
+    return _group_lot_rows(cur.fetchall())  # type: ignore[attr-defined]
+
+
+def _fetch_book_snapshot(
+    dsn: str,
+    environment: Environment | None,
+    pg_pool: object | None = None,
+) -> tuple[
+    dict[tuple[str, str, str], Decimal],
+    dict[tuple[str, str, str], list[tuple[str, str, Decimal, LotView | None]]],
+]:
+    """Fetch `trading_positions` and `position_lots` in a single `REPEATABLE READ READ ONLY` transaction."""
+    conn = (
+        pg_pool.getconn()  # type: ignore[attr-defined]
+        if pg_pool is not None
+        else psycopg2.connect(dsn, connect_timeout=3)
+    )
+    broken = False
     try:
-        conn.set_session(readonly=True, autocommit=True)
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
-            if environment is not None:
-                cur.execute(
-                    """
-                    SELECT broker, environment, symbol, lot_id::text, management,
-                           archetype, opened_session, horizon_sessions, open_qty,
-                           avg_entry_price, current_stop, factor_linkage, sleeve_id
-                      FROM position_lots
-                     WHERE closed_at IS NULL
-                       AND (open_qty > 0 OR management = 'EXTERNAL_DECLARED')
-                       AND environment = %s
-                     ORDER BY opened_session ASC, created_at ASC, lot_id ASC
-                    """,
-                    (environment.value,),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT broker, environment, symbol, lot_id::text, management,
-                           archetype, opened_session, horizon_sessions, open_qty,
-                           avg_entry_price, current_stop, factor_linkage, sleeve_id
-                      FROM position_lots
-                     WHERE closed_at IS NULL
-                       AND (open_qty > 0 OR management = 'EXTERNAL_DECLARED')
-                       AND environment IN ('PAPER', 'LIVE')
-                     ORDER BY opened_session ASC, created_at ASC, lot_id ASC
-                    """
-                )
-            return _group_lot_rows(cur.fetchall())
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            broker_map = _query_broker_positions_in_tx(cur, environment)
+            lot_map = _query_lot_rows_in_tx(cur, environment)
+        return broker_map, lot_map
+    except Exception:
+        broken = True
+        raise
     finally:
-        conn.close()
+        if not getattr(conn, "closed", 0):
+            conn.rollback()
+        if pg_pool is not None:
+            pg_pool.putconn(conn, close=broken)  # type: ignore[attr-defined]
+        else:
+            conn.close()
 
 
 def _parse_optional_sleeve_id(raw: object) -> StrategySleeveId | None:
@@ -263,16 +286,17 @@ class LivePositionBook(LivePositionBookPort):
         dsn: str | None = None,
         *,
         environment: Environment | None = None,
+        pg_pool: object | None = None,
     ) -> None:
         from quant_kernel.contracts import require_runtime_environment
 
         self._dsn = resolve_database_dsn(dsn, mode=DsnResolutionMode.REQUIRED)
         self._environment = require_runtime_environment(environment)
+        self._pg_pool = pg_pool
 
     def open_positions_now(self) -> tuple[BookPosition, ...]:
-        """Query current open positions read-only across `trading_positions` and `position_lots`."""
-        broker_map = _fetch_broker_positions(self._dsn, self._environment)
-        lot_map = _fetch_lot_rows(self._dsn, self._environment)
+        """Query current open positions in a single `REPEATABLE READ READ ONLY` transaction."""
+        broker_map, lot_map = _fetch_book_snapshot(self._dsn, self._environment, self._pg_pool)
         positions: list[BookPosition] = []
         for broker_s, env_s, sym_s in sorted(set(broker_map) | set(lot_map)):
             key = PositionKey(broker=BrokerId(broker_s), environment=Environment(env_s), symbol=sym_s)

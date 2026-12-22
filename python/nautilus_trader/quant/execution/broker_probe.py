@@ -147,7 +147,8 @@ class AlpacaProbeConfig:
 
 _log = logging.getLogger(__name__)
 _OPEN_ORDERS_PAGE_LIMIT = 500
-_TRADING_PROBE_MAX_WORKERS = 16
+_TRADING_PROBE_MAX_CONCURRENT = 24
+_TRADING_PROBE_MAX_WORKERS = _TRADING_PROBE_MAX_CONCURRENT * 2
 _QUOTE_PROBE_MAX_WORKERS = 16
 _TRADING_PROBE_POOL = ThreadPoolExecutor(
     max_workers=_TRADING_PROBE_MAX_WORKERS, thread_name_prefix="alpaca-trading-probe"
@@ -155,10 +156,52 @@ _TRADING_PROBE_POOL = ThreadPoolExecutor(
 _QUOTE_PROBE_POOL = ThreadPoolExecutor(
     max_workers=_QUOTE_PROBE_MAX_WORKERS, thread_name_prefix="alpaca-quote-probe"
 )
-_TRADING_BULKHEAD = threading.BoundedSemaphore(_TRADING_PROBE_MAX_WORKERS)
+_TRADING_PROBE_BULKHEAD = threading.BoundedSemaphore(_TRADING_PROBE_MAX_CONCURRENT)
 _QUOTE_BULKHEAD = threading.BoundedSemaphore(_QUOTE_PROBE_MAX_WORKERS)
+_TRADING_BULKHEAD_MAX_WAIT_SECS = 0.50
+_TRADING_BULKHEAD_RESERVE_SECS = 0.30
 _MIN_SOCKET_TIMEOUT_SECS = 0.05
 _MIN_TRADE_FALLBACK_BUDGET_SECS = 0.20
+
+
+def _submit_trading_pair(
+    deadline: float,
+    pos_call: tuple[object, tuple[object, ...]],
+    ord_call: tuple[object, tuple[object, ...]],
+) -> tuple[Future[object], Future[object]]:
+    """Acquire one atomic trading permit per probe and release it once both futures complete."""
+    wait_secs = min(
+        _TRADING_BULKHEAD_MAX_WAIT_SECS,
+        max(0.0, deadline - time.monotonic() - _TRADING_BULKHEAD_RESERVE_SECS),
+    )
+    if not _TRADING_PROBE_BULKHEAD.acquire(timeout=wait_secs):
+        raise ProbeUnavailable("Alpaca trading probe bulkhead saturated")
+
+    lock = threading.Lock()
+    remaining = [2]
+
+    def _release_one(_fut: object = None) -> None:
+        with lock:
+            remaining[0] -= 1
+            done = remaining[0] == 0
+        if done:
+            _TRADING_PROBE_BULKHEAD.release()
+
+    submitted = 0
+    try:
+        pos_fn, pos_args = pos_call
+        ord_fn, ord_args = ord_call
+        pos_fut: Future[object] = _TRADING_PROBE_POOL.submit(pos_fn, *pos_args)  # type: ignore[arg-type]
+        submitted += 1
+        pos_fut.add_done_callback(_release_one)
+        ord_fut: Future[object] = _TRADING_PROBE_POOL.submit(ord_fn, *ord_args)  # type: ignore[arg-type]
+        submitted += 1
+        ord_fut.add_done_callback(_release_one)
+        return pos_fut, ord_fut
+    except Exception:
+        for _ in range(2 - submitted):
+            _release_one()
+        raise
 
 
 def _submit_bulkhead(
@@ -406,8 +449,11 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
         sym = key.symbol.upper()
         deadline_secs = max(0.5, float(self._config.timeout_secs))
         deadline = time.monotonic() + deadline_secs
-        pos_fut = _submit_bulkhead(_TRADING_PROBE_POOL, _TRADING_BULKHEAD, self._fetch_position, sym, deadline, label="trading")
-        ord_fut = _submit_bulkhead(_TRADING_PROBE_POOL, _TRADING_BULKHEAD, self._fetch_open_orders, sym, deadline, label="trading")
+        pos_fut, ord_fut = _submit_trading_pair(
+            deadline,
+            (self._fetch_position, (sym, deadline)),
+            (self._fetch_open_orders, (sym, deadline)),
+        )
         qt_fut = self._try_submit_quote(sym, deadline)
         broker_qty, pos_price, open_orders = self._await_trading_futures(sym, pos_fut, ord_fut, deadline)
         quote_price = self._await_quote_future(sym, qt_fut, deadline)

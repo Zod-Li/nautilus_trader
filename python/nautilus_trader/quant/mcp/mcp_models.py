@@ -18,10 +18,12 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from quant_kernel.contracts import ConfigCenterPort
+from quant_kernel.contracts import ExitAndStopKind
 from quant_kernel.contracts import PaidExperimentBudget
 from quant_kernel.contracts import PortfolioConstructRequest
 from quant_kernel.contracts import PortfolioState
 from quant_kernel.contracts import RampTier
+from quant_kernel.contracts import StrategySleeveId
 from quant_kernel.contracts import SystemConfig
 from quant_kernel.contracts import TargetPortfolioPlan
 
@@ -35,6 +37,7 @@ from nautilus_trader.quant.contracts.models import MarketableLimitCollar
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.ports import FactorLinkageShare
 from nautilus_trader.quant.mcp._target_book_codec import CandidateRiskBudgetInputs
 from nautilus_trader.quant.mcp._target_book_codec import parse_candidate_risk_inputs
 from nautilus_trader.quant.mcp._target_book_codec import parse_paid_experiment_budget
@@ -109,6 +112,53 @@ def _opt_dict(raw: Mapping[str, object], key: str) -> dict[str, object] | None:
 def _opt_dec(raw: Mapping[str, object], key: str) -> Decimal | None:
     val = raw.get(key)
     return Decimal(str(val)) if val is not None and str(val).strip() else None
+
+
+def _opt_pos_dec(raw: Mapping[str, object], key: str) -> Decimal | None:
+    val = raw.get(key)
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    if isinstance(val, bool) or not (dec := Decimal(str(val))).is_finite() or dec <= Decimal(0):
+        raise ValueError(f"{key} must be a finite positive decimal, got {val!r}")
+    return dec
+
+
+def _opt_pos_int(raw: Mapping[str, object], key: str) -> int | None:
+    parsed = _opt_int(raw, key)
+    if parsed is not None and parsed < 1:
+        raise ValueError(f"{key} must be >= 1, got {parsed}")
+    return parsed
+
+
+def _parse_one_factor_linkage(elem: object) -> FactorLinkageShare:
+    if isinstance(elem, FactorLinkageShare):
+        if not elem.factor_id.strip() or not (0.0 < float(elem.share) <= 1.0):
+            raise ValueError(f"Invalid FactorLinkageShare: {elem!r}")
+        return elem
+    if not isinstance(elem, Mapping):
+        raise ValueError(f"factor_linkage element must be a mapping, got {type(elem).__name__}")
+    fid, raw_share = str(elem.get("factor_id") or "").strip(), elem.get("share")
+    if not fid or isinstance(raw_share, bool) or raw_share is None:
+        raise ValueError(f"Invalid factor_linkage entry: {elem!r}")
+    share_f = float(str(raw_share))
+    if not (0.0 < share_f <= 1.0):
+        raise ValueError(f"factor_linkage share must be in (0, 1], got {share_f}")
+    return FactorLinkageShare(factor_id=fid, share=share_f)
+
+
+def _parse_factor_linkage_input(raw: object) -> tuple[FactorLinkageShare, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError(f"factor_linkage must be a sequence, got {type(raw).__name__}")
+    return tuple(_parse_one_factor_linkage(elem) for elem in raw)
+
+
+def _opt_enum(raw: Mapping[str, object], key: str, enum_cls: type[StrategySleeveId | ExitAndStopKind]) -> object | None:
+    val = raw.get(key)
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    return val if isinstance(val, enum_cls) else enum_cls(str(val).strip().upper())
 
 
 def _clean_str(raw: Mapping[str, object], key: str) -> str:
@@ -449,6 +499,13 @@ class ValidatedCandidateInput:
     alpha_diversification_scale: float | None = None
     scaled_by_m_regime: bool = False
     risk_inputs: CandidateRiskBudgetInputs | None = None
+    sleeve_id: StrategySleeveId | None = None
+    exit_kind: ExitAndStopKind | None = None
+    holding_horizon_sessions: int | None = None
+    adverse_drop_floor_price: Decimal | None = None
+    phase_b_release_rank: int | None = None
+    worst_limit_price: Decimal | None = None
+    factor_linkage: tuple[FactorLinkageShare, ...] = ()
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> ValidatedCandidateInput:
@@ -463,12 +520,15 @@ class ValidatedCandidateInput:
             red_team_rationale=_clean_str(raw, "red_team_rationale"), macro_regime=_clean_str(raw, "macro_regime"),
             m_regime=_opt_float(raw, "m_regime"), circuit_multiplier=_opt_float(raw, "circuit_multiplier"),
             alpha_diversification_scale=_opt_float(raw, "alpha_diversification_scale"),
-            scaled_by_m_regime=parse_strict_bool(
-                raw.get("_env_already_scaled_by_m_regime", raw.get("scaled_by_m_regime")),
-                field_name="scaled_by_m_regime",
-                default=False,
-            ),
+            scaled_by_m_regime=parse_strict_bool(raw.get("_env_already_scaled_by_m_regime", raw.get("scaled_by_m_regime")), field_name="scaled_by_m_regime", default=False),
             risk_inputs=parse_candidate_risk_inputs(raw, risk_env),
+            sleeve_id=_opt_enum(raw, "sleeve_id", StrategySleeveId),  # type: ignore[arg-type]
+            exit_kind=_opt_enum(raw, "exit_kind", ExitAndStopKind),  # type: ignore[arg-type]
+            holding_horizon_sessions=_opt_pos_int(raw, "holding_horizon_sessions"),
+            adverse_drop_floor_price=_opt_pos_dec(raw, "adverse_drop_floor_price"),
+            phase_b_release_rank=_opt_pos_int(raw, "phase_b_release_rank"),
+            worst_limit_price=_opt_pos_dec(raw, "worst_limit_price"),
+            factor_linkage=_parse_factor_linkage_input(raw.get("factor_linkage")),
         )
 
 

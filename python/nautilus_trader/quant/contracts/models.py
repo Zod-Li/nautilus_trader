@@ -213,6 +213,7 @@ BREAKOUT_ARCHETYPE_IDS = frozenset(
 ALPHA_SWING_ARCHETYPE_IDS = frozenset(
     {
         StrategyArchetypeId.ALPHA_SWING_EXECUTION,
+        StrategyArchetypeId.COMPOSABLE_SLEEVE,
     }
 )
 BREAKOUT_LIMIT_COLLAR_ATR = Decimal("0.25")

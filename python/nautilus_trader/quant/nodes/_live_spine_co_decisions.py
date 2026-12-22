@@ -188,7 +188,7 @@ def _query_pending_split_rows(
         )
         cur.execute(
             f"""
-            SELECT ca.action_id, UPPER(ca.symbol), ca.ratio
+            SELECT ca.action_id, UPPER(ca.symbol), ca.ratio, UPPER(ca.action_type)
             FROM corporate_actions ca
             WHERE UPPER(ca.symbol) = ANY(%s)
               AND ca.action_type IN ('SPLIT', 'DIVIDEND_STOCK')
@@ -208,14 +208,16 @@ def _build_ca_adjustment(
     environment: Environment,
     probe: BrokerPositionProbe,
 ) -> CorporateActionAdjustment | None:
-    aid, sym_r, ratio_r = row
+    aid, sym_r, ratio_r, action_type_r = row[0], row[1], row[2], (str(row[3]).upper() if len(row) > 3 else "SPLIT")
+    raw_ratio = Decimal(str(ratio_r))
+    eff_ratio = (Decimal(1) + raw_ratio) if (action_type_r == "DIVIDEND_STOCK" and Decimal(0) < raw_ratio < Decimal(1)) else raw_ratio
     key = PositionKey(broker=BrokerId.ALPACA, environment=environment, symbol=str(sym_r).upper())
     try:
         broker_qty = probe.probe(key).broker_qty
     except Exception as exc:
         _log.warning("Skipping corporate_action_id=%s for %s: probe failed: %s", aid, sym_r, exc)
         return None
-    return CorporateActionAdjustment(key, int(aid), Decimal(str(ratio_r)), broker_qty) if broker_qty > Decimal(0) else None
+    return CorporateActionAdjustment(key, int(aid), eff_ratio, broker_qty) if broker_qty > Decimal(0) else None
 
 
 def load_pending_corporate_actions_for_session(

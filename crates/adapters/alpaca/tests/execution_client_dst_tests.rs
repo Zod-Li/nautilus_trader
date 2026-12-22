@@ -1705,13 +1705,13 @@ async fn test_reconciliation_order_fill_position_reports_and_mass_status_dst() {
     ]"#;
 
     let http_server = tokio::spawn(async move {
-        // Serve 12 requests:
-        // 1. generate_order_status_reports -> GET /v2/orders?status=all + GET /v2/orders?status=open
-        // 2. generate_fill_reports -> GET /v2/orders?status=all
-        // 3. generate_position_status_reports -> GET /v2/positions
-        // 4..=7. generate_mass_status (same client -> 0 duplicate fills; includes status=open union)
-        // 8..=11. generate_mass_status (fresh client -> 1 fill report; includes status=open union)
-        for _ in 0..12 {
+        // Serve 15 requests (A-P0-3: both order and fill sweeps union bounded status=all + unbounded status=open):
+        // 1..=2. generate_order_status_reports -> GET /v2/orders?status=all + status=open
+        // 3..=4. generate_fill_reports -> GET /v2/orders?status=all + status=open
+        // 5. generate_position_status_reports -> GET /v2/positions
+        // 6..=10. generate_mass_status (same client -> 0 duplicate fills; all+open + all+open + positions)
+        // 11..=15. generate_mass_status (fresh client -> 1 fill report; all+open + all+open + positions)
+        for _ in 0..15 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (_method, path, _) = read_http_request(&mut sock).await;
             if path.starts_with("/v2/orders") {
@@ -1893,9 +1893,9 @@ async fn test_generate_fill_reports_and_mass_status_with_uuid_order_id_and_empty
     let positions_payload = r#"[]"#;
 
     let http_server = tokio::spawn(async move {
-        // 1. generate_fill_reports -> GET /v2/orders?status=all
-        // 2..=5. generate_mass_status -> GET /v2/orders?status=all + status=open + status=all + GET /v2/positions
-        for _ in 0..5 {
+        // 1..=2. generate_fill_reports -> GET /v2/orders?status=all + status=open
+        // 3..=7. generate_mass_status -> (status=all + status=open) * 2 + GET /v2/positions
+        for _ in 0..7 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (_method, path, _) = read_http_request(&mut sock).await;
             if path.starts_with("/v2/orders") {
@@ -2557,6 +2557,12 @@ async fn test_cross_path_ws_and_rest_fill_reconciliation_dedup_and_delta_notiona
             ]"#,
         )
         .await;
+        // Sweep 1 open-orders union request (`status=open`, unbounded)
+        let (mut s1_open, _) = http_listener.accept().await.unwrap();
+        let (m1_open, p1_open, _) = read_http_request(&mut s1_open).await;
+        assert_eq!(m1_open, "GET");
+        assert!(p1_open.starts_with("/v2/orders?status=open&limit=500"));
+        write_http_response(&mut s1_open, "200 OK", "[]").await;
 
         // Sweep 2..=4 (Periodic REST `generate_fill_reports` + `generate_mass_status` for Cases A, B, and C):
         // - `VEN-CROSS-A`: WS already reported 40 @ 100.00; REST now sees 100 @ 103.00 -> must emit delta 60 @ 105.00!
@@ -2614,7 +2620,7 @@ async fn test_cross_path_ws_and_rest_fill_reconciliation_dedup_and_delta_notiona
                     "status":"filled"
                 }
             ]"#;
-        for _ in 0..5 {
+        for _ in 0..7 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (m, p, _) = read_http_request(&mut sock).await;
             assert_eq!(m, "GET");

@@ -12,6 +12,10 @@ from quant_kernel.contracts import Environment
 from nautilus_trader.quant.contracts.ports import SessionInstant
 
 
+class FenceEpochMismatchError(RuntimeError):
+    """Raised when `BROKER_FENCE_EPOCH` in PostgreSQL exceeds the local pinned epoch."""
+
+
 class ControlIntentKind(StrEnum):
     """Control-plane intents consumed by Nautilus via PG NOTIFY / polling."""
 
@@ -46,8 +50,8 @@ class ControlIntentConsumerPort(Protocol):
 class ExecutionLeaseGuardPort(Protocol):
     """Port renewing `NAUTILUS_EXECUTION_LEASE` and verifying `BROKER_FENCE_EPOCH`."""
 
-    def renew_lease(self, now: SessionInstant) -> int:
-        """Renew execution lease and return current `BROKER_FENCE_EPOCH`."""
+    def renew_lease(self, now: SessionInstant, *, expected_epoch: int | None = None) -> int:
+        """Atomically verify optional `expected_epoch` then renew `NAUTILUS_EXECUTION_LEASE`."""
         ...
 
     def current_fence_epoch(self) -> int:
@@ -64,4 +68,5 @@ __all__ = [
     "ControlIntentEvent",
     "ControlIntentKind",
     "ExecutionLeaseGuardPort",
+    "FenceEpochMismatchError",
 ]

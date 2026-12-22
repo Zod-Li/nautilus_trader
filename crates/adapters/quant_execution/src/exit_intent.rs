@@ -12,7 +12,7 @@ use ahash::AHashMap;
 use nautilus_common::cache::Cache;
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide},
-    identifiers::{ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::{Order, OrderAny},
 };
 use rust_decimal::Decimal;
@@ -80,13 +80,18 @@ pub(crate) fn expected_plan_entry_side(plan_item: &RustPlanItemEnvelope) -> Opti
     }
 }
 
+pub(crate) fn resolve_order_account_id(cache: &Cache, order: &OrderAny) -> Option<AccountId> {
+    order.account_id().or_else(|| cache.account_for_venue(&order.instrument_id().venue).map(|a| a.id()))
+}
+
 pub(crate) fn open_opposite_pos_qty(
     cache: &Cache,
     instrument_id: &InstrumentId,
     order_side: OrderSide,
+    account_id: Option<&AccountId>,
 ) -> Decimal {
     cache
-        .positions_open(None, Some(instrument_id), None, None, None)
+        .positions_open(None, Some(instrument_id), None, account_id, None)
         .into_iter()
         .filter(|pos| {
             matches!(
@@ -569,7 +574,8 @@ pub(crate) fn is_verified_exit_for_submit(
     let scope = BatchSiblingScope::default();
     let order_qty = order.quantity().as_decimal();
     check_active_oto_child_cap(order, order_qty, cache, &scope, false)?;
-    let total_opp = open_opposite_pos_qty(cache, &order.instrument_id(), order.order_side())
+    let account_id = resolve_order_account_id(cache, order);
+    let total_opp = open_opposite_pos_qty(cache, &order.instrument_id(), order.order_side(), account_id.as_ref())
         + active_opposite_linked_entry_leaves_qty(order, cache, &[]);
     if !order.is_reduce_only() && (total_opp <= Decimal::ZERO || order_qty > total_opp) {
         return Ok(false);
@@ -599,7 +605,8 @@ pub(crate) fn is_verified_exit_for_batch(
     } else {
         batch_linked_entry_qty(order, batch.orders)
     };
-    let total_opp = open_opposite_pos_qty(cache, &inst_id, side)
+    let account_id = resolve_order_account_id(cache, order);
+    let total_opp = open_opposite_pos_qty(cache, &inst_id, side, account_id.as_ref())
         + batch_cap
         + active_opposite_linked_entry_leaves_qty(order, cache, batch.batch_cids);
     if !order.is_reduce_only() && (total_opp <= Decimal::ZERO || order_qty > total_opp) {
@@ -619,6 +626,7 @@ pub(crate) fn is_verified_exit_for_modify(
     if !has_exit_intent(order) || !is_opposite_to_plan_side(plan_item, order.order_side()) {
         return false;
     }
-    open_opposite_pos_qty(cache, &order.instrument_id(), order.order_side()) > Decimal::ZERO
+    let account_id = resolve_order_account_id(cache, order);
+    open_opposite_pos_qty(cache, &order.instrument_id(), order.order_side(), account_id.as_ref()) > Decimal::ZERO
         || has_active_opposite_linked_entry(order, cache)
 }

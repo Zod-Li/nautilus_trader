@@ -27,7 +27,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use ahash::AHashSet;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use nautilus_common::{
@@ -68,7 +67,7 @@ use crate::{
     config::{AlpacaConfig, AlpacaWsFaultCallback},
     error::{AlpacaError, AlpacaResult},
     http::{
-        client::AlpacaHttpClient,
+        client::{ALPACA_ORDERS_PAGE_LIMIT, AlpacaHttpClient},
         models::AlpacaOrderResponse,
         parse::{
             DEFAULT_EQUITY_PRICE_PRECISION, DEFAULT_EQUITY_SIZE_PRECISION, parse_account_state,
@@ -87,6 +86,17 @@ use crate::{
     },
 };
 pub(crate) use crate::tracking::block_on_alpaca_future;
+
+/// Default lookback window (30 days) for bounded `status=all` order/fill reconciliation
+/// when `cmd.start` is unspecified.
+pub const DEFAULT_RECON_LOOKBACK_SECS: u64 = 30 * 86_400;
+
+/// Safety buffer (14 days) subtracted from `cmd.start` when querying Alpaca `status=all`
+/// so multi-week GTC stops filled within `[cmd.start, cmd.end]` are not excluded by
+/// Alpaca's submission-timestamp `after` filter.
+pub const GTC_SUBMIT_SAFETY_BUFFER_SECS: u64 = 14 * 86_400;
+
+const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// WebSocket lifecycle observer triggering non-blocking fault callbacks and reconnect reconciliation.
 #[derive(Debug)]
@@ -274,6 +284,49 @@ impl AlpacaExecutionClient {
             }
         }
         Ok(())
+    }
+
+    fn bounded_recon_window(
+        &self,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+    ) -> (String, Option<String>) {
+        let after_ns = match start {
+            Some(s) => s
+                .as_u64()
+                .saturating_sub(GTC_SUBMIT_SAFETY_BUFFER_SECS.saturating_mul(NANOS_PER_SEC)),
+            None => self
+                .clock
+                .get_time_ns()
+                .as_u64()
+                .saturating_sub(DEFAULT_RECON_LOOKBACK_SECS.saturating_mul(NANOS_PER_SEC)),
+        };
+        let after_rfc3339 = UnixNanos::from(after_ns).to_rfc3339();
+        let until_rfc3339 =
+            end.map(|e| UnixNanos::from(e.as_u64().saturating_add(NANOS_PER_SEC)).to_rfc3339());
+        (after_rfc3339, until_rfc3339)
+    }
+
+    async fn list_bounded_all_union_open(
+        &self,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+    ) -> AlpacaResult<Vec<AlpacaOrderResponse>> {
+        let (after_rfc3339, until_rfc3339) = self.bounded_recon_window(start, end);
+        let all_orders = self
+            .http_client
+            .list_orders_paginated(
+                Some("all"),
+                Some(&after_rfc3339),
+                until_rfc3339.as_deref(),
+                ALPACA_ORDERS_PAGE_LIMIT,
+            )
+            .await?;
+        let open_orders = self.http_client.list_orders(Some("open")).await?;
+        Ok(AlpacaOrderReconciler::merge_all_and_open_order_responses(
+            all_orders,
+            open_orders,
+        ))
     }
 }
 
@@ -537,20 +590,12 @@ impl ExecutionClient for AlpacaExecutionClient {
     }
 
     async fn generate_order_status_reports(&self, cmd: &GenerateOrderStatusReports) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let raw_orders = if cmd.open_only {
-            self.http_client.list_orders(Some("open")).await?
+        let flat_orders = if cmd.open_only {
+            let raw_orders = self.http_client.list_orders(Some("open")).await?;
+            AlpacaOrderReconciler::flatten_order_responses(raw_orders)
         } else {
-            let mut combined = self.http_client.list_orders(Some("all")).await?;
-            let open_orders = self.http_client.list_orders(Some("open")).await?;
-            let mut seen_ids: AHashSet<String> = combined.iter().map(|o| o.id.trim().to_string()).collect();
-            for open_ord in open_orders {
-                if seen_ids.insert(open_ord.id.trim().to_string()) {
-                    combined.push(open_ord);
-                }
-            }
-            combined
+            self.list_bounded_all_union_open(cmd.start, cmd.end).await?
         };
-        let flat_orders = AlpacaOrderReconciler::flatten_order_responses(raw_orders);
         self.tracking.seed_order_responses_lineage(&self.core, &flat_orders);
         let ts_init = self.clock.get_time_ns();
         let mut reports = Vec::with_capacity(flat_orders.len());
@@ -561,16 +606,16 @@ impl ExecutionClient for AlpacaExecutionClient {
     }
 
     async fn generate_fill_reports(&self, cmd: GenerateFillReports) -> anyhow::Result<Vec<FillReport>> {
-        let raw_orders = if let Some(vid) = cmd.venue_order_id {
-            match self.http_client.get_order(vid.as_str()).await {
+        let flat_orders = if let Some(vid) = cmd.venue_order_id {
+            let raw_orders = match self.http_client.get_order(vid.as_str()).await {
                 Ok(order) => vec![order],
                 Err(AlpacaError::DeterministicReject { status: 404, .. }) => Vec::new(),
                 Err(e) => return Err(e.into()),
-            }
+            };
+            AlpacaOrderReconciler::flatten_order_responses(raw_orders)
         } else {
-            self.http_client.list_orders(Some("all")).await?
+            self.list_bounded_all_union_open(cmd.start, cmd.end).await?
         };
-        let flat_orders = AlpacaOrderReconciler::flatten_order_responses(raw_orders);
         self.tracking.seed_order_responses_lineage(&self.core, &flat_orders);
         let ts_init = self.clock.get_time_ns();
         let mut fills = Vec::new();
