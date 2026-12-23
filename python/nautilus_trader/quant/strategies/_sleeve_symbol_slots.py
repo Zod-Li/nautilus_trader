@@ -39,6 +39,8 @@ from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import AdverseDropStatus
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import PhaseBDispatchOutcome
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import evaluate_adverse_drop
+from nautilus_trader.quant.strategies._sleeve_slot_lifecycle import SlotStopAckTracker
+from nautilus_trader.quant.strategies._sleeve_slot_lifecycle import route_slot_order_event
 from nautilus_trader.quant.strategies._sleeve_slot_protection import SlotProtectiveStopAdapter
 from nautilus_trader.quant.strategies._sleeve_slot_protection import bar_type_for_config
 from nautilus_trader.quant.strategies._sleeve_slot_protection import evaluate_slot_t_naked
@@ -163,6 +165,7 @@ class SleeveSymbolSlot:
         self._tightest_stop_price: Decimal | None = item.risk_envelope.initial_stop_price
         self._confirmed_stop_price: float | None = None
         self._first_unprotected_fill_ns: int | None = None
+        self._stop_ack_tracker = SlotStopAckTracker()
         self._stop_manager = SlotProtectiveStopAdapter(self)
 
     @classmethod
@@ -222,6 +225,12 @@ class SleeveSymbolSlot:
     def _record_confirmed_stop(self, stop_price: Decimal) -> None:
         self._tightest_stop_price = stop_price
         self._confirmed_stop_price = float(stop_price)
+
+    def _sync_confirmed_stop_from_tracker(self) -> None:
+        self._confirmed_stop_price = self._stop_ack_tracker.confirmed_stop_price
+
+    def on_order_lifecycle_event(self, event_kind: str, event: Any) -> None:
+        route_slot_order_event(self, event_kind, event)
 
     def attach_parent_sleeve(self, sleeve: ComposableSleeveStrategy) -> None:
         self._parent_sleeve = sleeve
@@ -432,6 +441,8 @@ class SleeveSymbolSlot:
         self._tracked_signed_qty = Decimal(0)
         self._first_unprotected_fill_ns = None
         self._chandelier_hwm = None
+        self._stop_ack_tracker.reset()
+        self._confirmed_stop_price = None
 
     def on_bar(self, bar: Bar) -> None:
         self._warmup_bars.append(bar)
@@ -572,6 +583,10 @@ class SleeveSymbolSlotManager:
     def on_parent_order_filled(self, event: Any) -> None:
         if (slot := self._slots.get(_symbol_from_event(event))) is not None:
             slot.on_order_filled(event)
+
+    def on_parent_order_event(self, event_kind: str, event: Any) -> None:
+        if (slot := self._slots.get(_symbol_from_event(event))) is not None:
+            slot.on_order_lifecycle_event(event_kind, event)
 
     def on_parent_position_opened(self, event: Any) -> None:
         if (slot := self._slots.get(_symbol_from_event(event))) is not None:

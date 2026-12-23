@@ -16,6 +16,7 @@ from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TriggerType
+from nautilus_trader.quant.strategies._sleeve_slot_lifecycle import is_stop_order_confirmed_in_cache
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
 from nautilus_trader.quant.strategies.cache_price_and_tca import format_price_from_cache
 
@@ -84,12 +85,22 @@ class SlotProtectiveStopAdapter:
         """Return total remaining open quantity covered by broker-native protective stop orders."""
         return sum((_order_remaining_qty(o) for o in self.get_open_protective_stop_orders(instrument_id)), Decimal(0))
 
+    def _dispatch_stop_submit(self, parent: Any, order: Any, stop_price: Decimal) -> object:
+        cid = str(getattr(order, "client_order_id", "") or "").strip()
+        if cid:
+            self._slot._stop_ack_tracker.record_submitted_stop(cid, stop_price)
+        try:
+            parent.submit_order(order)
+        except Exception:
+            if cid:
+                self._slot._stop_ack_tracker.on_order_terminal(cid)
+            raise
+        return order
+
     def _submit_stop_order(self, instrument_id: InstrumentId, qty: Decimal, stop_price: Decimal) -> object | None:
         parent = self._slot._parent_sleeve
-        if parent is None or qty <= Decimal(0) or stop_price <= Decimal(0):
-            return None
-        factory = getattr(parent, "order_factory", None)
-        if factory is None or not callable(getattr(factory, "stop_market", None)):
+        factory = getattr(parent, "order_factory", None) if parent is not None else None
+        if qty <= Decimal(0) or stop_price <= Decimal(0) or factory is None or not callable(getattr(factory, "stop_market", None)):
             return None
         qty_int = int(qty)
         if qty_int <= 0:
@@ -103,8 +114,7 @@ class SlotProtectiveStopAdapter:
             time_in_force=TimeInForce.GTC,
             reduce_only=True,
         )
-        parent.submit_order(order)
-        return order
+        return self._dispatch_stop_submit(parent, order, stop_price)
 
     def _expand_existing_stop_coverage(
         self, instrument_id: InstrumentId, open_stops: tuple[Any, ...], qty: Decimal, stop_price: Decimal,
@@ -113,34 +123,43 @@ class SlotProtectiveStopAdapter:
         delta_qty = qty - covered
         parent = self._slot._parent_sleeve
         if parent is not None and callable(getattr(parent, "modify_order", None)):
+            cid = str(getattr(open_stops[0], "client_order_id", "") or "").strip()
+            if cid:
+                self._slot._stop_ack_tracker.record_pending_modify(cid, stop_price)
             try:
                 expanded_first = _order_remaining_qty(open_stops[0]) + delta_qty
                 parent.modify_order(open_stops[0], quantity=Quantity.from_str(str(int(expanded_first))))
-                self._slot._record_confirmed_stop(stop_price)
                 return open_stops[0]
             except Exception as exc:
+                if cid:
+                    self._slot._stop_ack_tracker.on_modify_rejected(cid)
                 _log.warning("modify_order qty expansion failed for %s qty=%s: %s", instrument_id, qty, exc)
-        submitted = self._submit_stop_order(instrument_id, delta_qty, stop_price)
-        if submitted is not None:
-            self._slot._record_confirmed_stop(stop_price)
-        return submitted
+        return self._submit_stop_order(instrument_id, delta_qty, stop_price)
+
+    def _confirmed_open_stop_min_px(self, open_stops: tuple[Any, ...]) -> Decimal | None:
+        confirmed_pxs: list[Decimal] = []
+        for order in open_stops:
+            if not is_stop_order_confirmed_in_cache(self._slot, order):
+                return None
+            raw_px = getattr(order, "trigger_price", None) or getattr(order, "stop_price", None)
+            if raw_px is not None:
+                confirmed_pxs.append(Decimal(str(raw_px.as_double() if hasattr(raw_px, "as_double") else raw_px)))
+        return min(confirmed_pxs) if confirmed_pxs else None
 
     def arm_initial_stop_on_fill(
         self, instrument_id: InstrumentId, qty: Decimal, stop_price: Decimal,
     ) -> object | None:
-        """Arm or expand broker-native GTC `STOP_MARKET` coverage so `covered_qty >= qty`."""
+        """Arm or expand broker-native GTC `STOP_MARKET` coverage so `covered_qty >= qty` (Broker-ACK gated)."""
         if qty <= Decimal(0) or stop_price <= Decimal(0):
             return None
         open_stops = self.get_open_protective_stop_orders(instrument_id)
         if open_stops:
             if sum((_order_remaining_qty(o) for o in open_stops), Decimal(0)) >= qty:
-                self._slot._record_confirmed_stop(stop_price)
+                if (min_px := self._confirmed_open_stop_min_px(open_stops)) is not None:
+                    self._slot._record_confirmed_stop(min_px)
                 return open_stops[0]
             return self._expand_existing_stop_coverage(instrument_id, open_stops, qty, stop_price)
-        submitted = self._submit_stop_order(instrument_id, qty, stop_price)
-        if submitted is not None:
-            self._slot._record_confirmed_stop(stop_price)
-        return submitted
+        return self._submit_stop_order(instrument_id, qty, stop_price)
 
     def ensure_coverage_on_start(self, instrument_id: InstrumentId) -> None:
         pos_qty = abs(self._slot.open_position_signed_qty())
@@ -149,6 +168,24 @@ class SlotProtectiveStopAdapter:
         stop_px = self._slot.current_tightest_stop_price()
         if stop_px is not None and stop_px > Decimal(0):
             self.arm_initial_stop_on_fill(instrument_id, pos_qty, stop_px)
+
+    def _record_pending_modify(self, order: Any, target: Decimal) -> None:
+        if (cid := str(getattr(order, "client_order_id", "") or "").strip()):
+            self._slot._stop_ack_tracker.record_pending_modify(cid, target)
+
+    def _dispatch_stop_price_modify(
+        self, parent: Any, order: Any, target: Decimal, instrument_id: InstrumentId,
+    ) -> tuple[str, object | None]:
+        cid = str(getattr(order, "client_order_id", "") or "").strip()
+        self._record_pending_modify(order, target)
+        try:
+            parent.modify_order(order, trigger_price=format_price_from_cache(self._parent_cache(), target, instrument_id))
+        except Exception as exc:
+            if cid:
+                self._slot._stop_ack_tracker.on_modify_rejected(cid)
+            _log.warning("modify_order failed for %s stop=%s: %s", instrument_id, target, exc)
+            return "FAILED", None
+        return "DISPATCHED", order
 
     def replace_stop_price_detailed(self, new_stop_price: float, instrument_id: InstrumentId) -> tuple[str, object | None]:
         pos_qty = abs(self._slot.open_position_signed_qty())
@@ -161,19 +198,9 @@ class SlotProtectiveStopAdapter:
         parent = self._slot._parent_sleeve
         open_stops = self.get_open_protective_stop_orders(instrument_id)
         if parent is not None and open_stops and callable(getattr(parent, "modify_order", None)):
-            try:
-                trig_px = format_price_from_cache(self._parent_cache(), target, instrument_id)
-                parent.modify_order(open_stops[0], trigger_price=trig_px)
-            except Exception as exc:
-                _log.warning("modify_order failed for %s stop=%s: %s", instrument_id, target, exc)
-                return "FAILED", None
-            self._slot._record_confirmed_stop(target)
-            return "DISPATCHED", open_stops[0]
+            return self._dispatch_stop_price_modify(parent, open_stops[0], target, instrument_id)
         submitted = self._submit_stop_order(instrument_id, pos_qty, target)
-        if submitted is None:
-            return "FAILED", None
-        self._slot._record_confirmed_stop(target)
-        return "DISPATCHED", submitted
+        return ("FAILED", None) if submitted is None else ("DISPATCHED", submitted)
 
     def replace_stop_price(self, new_stop_price: float, instrument_id: InstrumentId) -> object | None:
         status, res = self.replace_stop_price_detailed(new_stop_price, instrument_id)
@@ -188,10 +215,7 @@ class SlotProtectiveStopAdapter:
         for existing in self.get_open_protective_stop_orders(instrument_id):
             if callable(getattr(parent, "cancel_order", None)):
                 parent.cancel_order(existing)
-        submitted = self._submit_stop_order(instrument_id, qty, stop_price)
-        if submitted is not None:
-            self._slot._record_confirmed_stop(stop_price)
-        return submitted
+        return self._submit_stop_order(instrument_id, qty, stop_price)
 
     def _trigger_fail_closed_exit(self, instrument_id: InstrumentId, reason: str, qty: Decimal, _ref_px: float) -> None:
         _log.critical("Slot fail-closed exit triggered for %s (%s, qty=%s)", instrument_id, reason, qty)

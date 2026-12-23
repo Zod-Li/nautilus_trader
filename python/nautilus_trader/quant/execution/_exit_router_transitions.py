@@ -53,6 +53,7 @@ from ._exit_router_types import OrderCancelStatus
 from ._exit_router_types import OrderSubmitResult
 from ._exit_router_types import OrderSubmitStatus
 from ._exit_router_types import TicketRuntimeState
+from ._exit_router_types import snapshot_ticket_runtime
 
 
 _MAX_STUCK_SECS = 60.0
@@ -102,12 +103,11 @@ class ExitStateMachine:
             if new_cid is not None
             else ticket.broker_client_order_ids
         )
+        rt = self._ctx.runtime.get(ticket.ticket_id)
         updated = replace(
-            ticket,
-            status=new_status,
-            attempt=attempt if attempt is not None else ticket.attempt,
-            broker_client_order_ids=cids,
-            updated_at_ns=now_ns,
+            ticket, status=new_status, attempt=attempt if attempt is not None else ticket.attempt,
+            broker_client_order_ids=cids, updated_at_ns=now_ns,
+            **snapshot_ticket_runtime(rt, ticket),  # type: ignore[arg-type]
         )
         saved = self._ctx.deps.journal.append_transition(updated)
         with self._ctx.guard_lock:

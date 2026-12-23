@@ -101,25 +101,32 @@ _WORKING_STOP_STATUSES: frozenset[str] = frozenset(
 )
 
 
+def _is_gtc_order(order: BrokerOpenOrderView) -> bool:
+    return str(getattr(order, "time_in_force", "") or "").strip().lower() == "gtc"
+
+
+def _is_hard_stop_type(order_type: str, status_l: str) -> bool:
+    return order_type == "stop" or (order_type == "stop_limit" and status_l in _TRIGGERED_STATUSES)
+
+
 def _is_qualifying_working_stop(
     order: BrokerOpenOrderView,
     open_buy_parent_ids: frozenset[str] = frozenset(),
 ) -> bool:
     """Single-source hard protective stop predicate (matches `0045` `v_position_protection`)."""
-    if order.side != "sell" or order.remaining_qty <= Decimal(0):
-        return False
     status_l = str(order.status).strip().lower()
-    if status_l not in _WORKING_STOP_STATUSES:
+    if (
+        order.side != "sell"
+        or order.remaining_qty <= Decimal(0)
+        or not _is_gtc_order(order)
+        or status_l not in _WORKING_STOP_STATUSES
+    ):
         return False
     parent_id = getattr(order, "parent_venue_order_id", None)
     if parent_id and str(parent_id) in open_buy_parent_ids:
         return False
     stop_px = extract_order_stop_price(order)
-    if stop_px is None or stop_px <= Decimal(0):
-        return False
-    if order.order_type == "stop":
-        return True
-    return order.order_type == "stop_limit" and status_l in _TRIGGERED_STATUSES
+    return stop_px is not None and stop_px > Decimal(0) and _is_hard_stop_type(order.order_type, status_l)
 
 
 def _batch_open_qty_and_stop(
@@ -160,17 +167,15 @@ def _is_non_rth_blocking_sell(
     o: BrokerOpenOrderView,
     active_cid: str | None,
     pending_set: set[str],
-    defective_stop_set: set[str],
+    defective_set: set[str],
 ) -> bool:
-    if o.side != "sell" or o.remaining_qty <= Decimal(0):
-        return False
     status_l = str(o.status).strip().lower()
-    if status_l in TERMINAL_BROKER_ORDER_STATUSES:
+    if o.side != "sell" or o.remaining_qty <= Decimal(0) or status_l in TERMINAL_BROKER_ORDER_STATUSES:
         return False
     cid = o.client_order_id
-    if status_l == "pending_cancel" or (cid and cid in defective_stop_set):
+    if status_l == "pending_cancel" or cid in defective_set:
         return True
-    if o.order_type in _NON_RTH_PRESERVED_STOP_TYPES:
+    if o.order_type in _NON_RTH_PRESERVED_STOP_TYPES and _is_gtc_order(o):
         return False
     return cid in pending_set or o.order_type in ("market", "moo") or cid == active_cid
 

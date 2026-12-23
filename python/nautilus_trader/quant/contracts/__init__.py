@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     from nautilus_trader.quant.contracts.ports import BrokerOrderType as BrokerOrderType
     from nautilus_trader.quant.contracts.ports import BrokerPositionProbe as BrokerPositionProbe
     from nautilus_trader.quant.contracts.ports import BrokerProbeResult as BrokerProbeResult
+    from nautilus_trader.quant.contracts.ports import CancelFollowup as CancelFollowup
     from nautilus_trader.quant.contracts.ports import (
         CancelRemainingEntryAction as CancelRemainingEntryAction,
     )
@@ -227,7 +228,7 @@ _LAZY_MODS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("nautilus_trader.quant.strategies.base", ("BaseArchetypeStrategyConfig",)),
     ("nautilus_trader.quant.contracts.ports", (
         "ArmStopAction", "BrokerOpenOrderView", "BrokerOrderSide", "BrokerOrderStatus", "BrokerOrderType",
-        "BrokerPositionProbe", "BrokerProbeResult", "CancelRemainingEntryAction", "CorporateActionAdjustment",
+        "BrokerPositionProbe", "BrokerProbeResult", "CancelFollowup", "CancelRemainingEntryAction", "CorporateActionAdjustment",
         "EntryFillView", "EntryWindow", "EntryWindowAnchor", "ExitFillView", "ExitRouterDeps", "ExitStatus",
         "ExitTicket", "ExitTicketJournalPort", "FactorLinkageShare", "LimitOrderPrice", "LotLedgerPort",
         "NoOrderPrice", "NoProtectionAction", "OrderEventView", "OrderPriceSpec", "ProbeUnavailable",

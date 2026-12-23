@@ -16,6 +16,9 @@
 
 use std::str::FromStr;
 
+mod reduce_only;
+use reduce_only::{parse_dec, parse_opt_dec};
+
 use nautilus_core::python::to_pyvalue_err;
 use pyo3::prelude::*;
 use rust_decimal::Decimal;
@@ -25,22 +28,10 @@ use crate::{
     guards::{PdtAccountGuardState, SecurityBorrowEligibility},
     models::{
         CANONICAL_EXIT_INTENTS, CANONICAL_EXIT_TAGS, DEFAULT_QUOTE_STALE_SECS,
-        RustOrderIntentMode, RustPlanGateDecision, RustPlanGateOrderRequest, RustPlanItemEnvelope,
-        RustStopFloorPolicy,
+        ReduceOnlyVerificationContext, RustOrderIntentMode, RustPlanGateDecision,
+        RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
     },
 };
-
-fn parse_dec(raw: &str, field_name: &str) -> PyResult<Decimal> {
-    Decimal::from_str(raw.trim())
-        .map_err(|e| to_pyvalue_err(format!("Invalid decimal for '{field_name}' ('{raw}'): {e}")))
-}
-
-fn parse_opt_dec(raw: Option<&str>, field_name: &str) -> PyResult<Option<Decimal>> {
-    match raw {
-        Some(s) if !s.trim().is_empty() => Ok(Some(parse_dec(s, field_name)?)),
-        _ => Ok(None),
-    }
-}
 
 /// Identity fields for a locked `PlanItemContract`.
 #[pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)]
@@ -474,6 +465,7 @@ impl RustPlanGateOrderRequest {
             cache_filled_entry_qty: cache_state.cache_filled_entry_qty,
             stop_loss_price: prices.stop_loss_price,
             stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
+            reduce_only_ctx: None,
         }
     }
 
@@ -485,6 +477,11 @@ impl RustPlanGateOrderRequest {
     #[pyo3(name = "with_stop_floor_policy")]
     fn py_with_stop_floor_policy(&self, policy: RustStopFloorPolicy) -> Self {
         self.clone().with_stop_floor_policy(policy)
+    }
+
+    #[pyo3(name = "with_reduce_only_ctx")]
+    fn py_with_reduce_only_ctx(&self, ctx: ReduceOnlyVerificationContext) -> Self {
+        self.clone().with_reduce_only_ctx(ctx)
     }
 }
 
@@ -700,6 +697,7 @@ pub fn quant_execution(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustOrderPrices>()?;
     m.add_class::<RustOrderEvalContext>()?;
     m.add_class::<RustOrderCacheState>()?;
+    m.add_class::<ReduceOnlyVerificationContext>()?;
     m.add_class::<RustPlanGateOrderRequest>()?;
     m.add_class::<RustPlanGateDecision>()?;
     m.add_class::<RustPlanGateEngine>()?;

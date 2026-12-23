@@ -15,10 +15,12 @@
 
 //! Balance-checking and unpriced reduce-only helpers for [`AccountRisk`].
 
+use ahash::AHashMap;
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{ContingencyType, OrderSide, PriceType},
     events::OrderDeniedReason,
+    identifiers::ClientOrderId,
     instruments::Instrument,
     orders::{Order, OrderAny},
     types::{Currency, Money, Price, Quantity, quantity::QuantityRaw},
@@ -50,7 +52,64 @@ pub(super) fn is_mutually_shared_contingency(a: &OrderAny, b: &OrderAny) -> bool
             .is_some_and(|ids| ids.contains(&a.client_order_id()))
 }
 
-fn is_valid_opposite_oto_parent(child: &OrderAny, parent: &OrderAny) -> bool {
+fn clique_exposure_raw<T>(items: &[(&OrderAny, QuantityRaw, T)]) -> QuantityRaw {
+    let mut cliques: Vec<(Vec<&OrderAny>, QuantityRaw)> = Vec::new();
+    for &(order, qty, _) in items {
+        if let Some((members, max_qty)) = cliques
+            .iter_mut()
+            .find(|(members, _)| members.iter().all(|m| is_mutually_shared_contingency(order, m)))
+        {
+            members.push(order);
+            *max_qty = (*max_qty).max(qty);
+        } else {
+            cliques.push((vec![order], qty));
+        }
+    }
+    cliques
+        .into_iter()
+        .fold(0, |acc, (_, max_q)| acc.saturating_add(max_q))
+}
+
+pub(super) fn pending_clique_exposure_with_parents_raw(
+    orders: &[(&OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)],
+) -> QuantityRaw {
+    let mut cliques: Vec<(Vec<&OrderAny>, QuantityRaw, AHashMap<ClientOrderId, QuantityRaw>)> =
+        Vec::new();
+    for &(order, qty, parent_opt) in orders {
+        if let Some((members, max_qty, parent_caps)) = cliques
+            .iter_mut()
+            .find(|(members, _, _)| members.iter().all(|m| is_mutually_shared_contingency(order, m)))
+        {
+            members.push(order);
+            *max_qty = (*max_qty).max(qty);
+            if let Some((pid, cap)) = parent_opt {
+                parent_caps
+                    .entry(pid)
+                    .and_modify(|c| *c = (*c).max(cap))
+                    .or_insert(cap);
+            }
+        } else {
+            let mut parent_caps = AHashMap::new();
+            if let Some((pid, cap)) = parent_opt {
+                parent_caps.insert(pid, cap);
+            }
+            cliques.push((vec![order], qty, parent_caps));
+        }
+    }
+    let mut parent_remaining: AHashMap<ClientOrderId, QuantityRaw> = AHashMap::new();
+    cliques.into_iter().fold(0, |acc, (_, max_qty, parent_caps)| {
+        let mut eff = max_qty;
+        for (pid, cap) in parent_caps {
+            let rem = parent_remaining.entry(pid).or_insert(cap);
+            let used = eff.min(*rem);
+            *rem = rem.saturating_sub(used);
+            eff = eff.saturating_sub(used);
+        }
+        acc.saturating_add(eff)
+    })
+}
+
+pub(super) fn is_valid_opposite_oto_parent(child: &OrderAny, parent: &OrderAny) -> bool {
     child.parent_order_id() == Some(parent.client_order_id())
         && parent.contingency_type() == Some(ContingencyType::Oto)
         && parent
@@ -62,11 +121,8 @@ fn is_valid_opposite_oto_parent(child: &OrderAny, parent: &OrderAny) -> bool {
 }
 
 impl AccountRisk<'_> {
-    pub(super) fn can_bypass_no_market_price(&self, order: &OrderAny) -> bool {
-        if !order.is_reduce_only()
-            || order.is_quote_quantity()
-            || matches!(self.account, AccountAny::Wallet(_))
-        {
+    pub(super) fn fits_available_reduce_only(&self, order: &OrderAny) -> bool {
+        if !order.is_reduce_only() || matches!(self.account, AccountAny::Wallet(_)) {
             return false;
         }
         let qty_raw = if matches!(self.check, RiskCheck::Modify(_)) {
@@ -79,11 +135,19 @@ impl AccountRisk<'_> {
             OrderSide::Buy => (self.cum_buy_qty_raw, self.available_short_qty_raw),
         };
         let effective_available = available.saturating_add(self.linked_oto_entry_capacity_raw(order));
-        let effective_cum = cumulative.saturating_sub(self.shared_batch_overlap_raw(order));
+        let effective_cum = cumulative.saturating_sub(self.shared_batch_overlap_raw(order, qty_raw));
         effective_available > 0
             && effective_cum
                 .checked_add(qty_raw)
                 .is_some_and(|total| total <= effective_available)
+    }
+
+    pub(super) fn can_bypass_no_market_price(&self, order: &OrderAny) -> bool {
+        !order.is_quote_quantity() && self.fits_available_reduce_only(order)
+    }
+
+    pub(super) fn is_verified_reducing_order(&self, order: &OrderAny) -> bool {
+        self.fits_available_reduce_only(order)
     }
 
     fn linked_oto_entry_capacity_raw(&self, order: &OrderAny) -> QuantityRaw {
@@ -113,17 +177,23 @@ impl AccountRisk<'_> {
         }
     }
 
-    fn shared_batch_overlap_raw(&self, order: &OrderAny) -> QuantityRaw {
-        self.reserved_batch
+    fn shared_batch_overlap_raw(&self, order: &OrderAny, candidate_qty: QuantityRaw) -> QuantityRaw {
+        let mut prior: Vec<(&OrderAny, QuantityRaw, ())> = self
+            .reserved_batch
             .iter()
             .filter_map(|&(idx, reserved)| {
-                let prev = self.batch_orders.get(idx)?;
-                (prev.order_side() == order.order_side()
-                    && is_mutually_shared_contingency(order, prev))
-                .then_some(reserved)
+                let prev = *self.batch_orders.get(idx)?;
+                (prev.order_side() == order.order_side()).then_some((prev, reserved, ()))
             })
-            .max()
-            .unwrap_or(0)
+            .collect();
+        if prior.is_empty() {
+            return 0;
+        }
+        let before = clique_exposure_raw(&prior);
+        prior.push((order, candidate_qty, ()));
+        let after = clique_exposure_raw(&prior);
+        let delta = after.saturating_sub(before);
+        candidate_qty.saturating_sub(delta)
     }
 
     pub(super) fn maybe_check_unpriced_spot_sell(&mut self, order: &OrderAny) -> Result<(), ()> {
@@ -302,7 +372,7 @@ impl AccountRisk<'_> {
         reserved: QuantityRaw,
     ) -> PositionReservation {
         let oto_capacity = self.linked_oto_entry_capacity_raw(order);
-        let shared_overlap = self.shared_batch_overlap_raw(order);
+        let shared_overlap = self.shared_batch_overlap_raw(order, quantity.raw());
         let (cumulative, available) = match order.order_side() {
             OrderSide::Buy => (&mut self.cum_buy_qty_raw, self.available_short_qty_raw),
             OrderSide::Sell => (&mut self.cum_sell_qty_raw, self.available_long_qty_raw),
@@ -345,7 +415,9 @@ impl AccountRisk<'_> {
             self.reserved_batch.push((batch_idx, reserved));
         }
 
-        if reducing && !matches!(self.account, AccountAny::Wallet(_)) {
+        let cash_buy_unmarked =
+            matches!(self.account, AccountAny::Cash(_)) && order.is_buy() && !order.is_reduce_only();
+        if reducing && !matches!(self.account, AccountAny::Wallet(_)) && !cash_buy_unmarked {
             PositionReservation::Reducing
         } else {
             PositionReservation::NotReducing

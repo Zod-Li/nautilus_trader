@@ -132,12 +132,13 @@ fn make_test_config(http_base_url: &str) -> AlpacaExecClientConfig {
     .expect("valid test config")
 }
 
-fn build_limit_order(
+fn build_limit_order_with_tif(
     cid: &str,
     symbol: &str,
     side: OrderSide,
     qty: &str,
     price: &str,
+    tif: TimeInForce,
     contingency: Option<ContingencyType>,
     order_list_id: Option<OrderListId>,
     linked: Option<Vec<ClientOrderId>>,
@@ -151,7 +152,7 @@ fn build_limit_order(
             side,
             Quantity::from(qty),
             Price::from(price),
-            TimeInForce::Day,
+            tif,
             None,
             false,
             false,
@@ -171,6 +172,29 @@ fn build_limit_order(
             UnixNanos::from(1_700_000_000_000_000_000u64),
         )
         .expect("valid LimitOrder"),
+    )
+}
+
+fn build_limit_order(
+    cid: &str,
+    symbol: &str,
+    side: OrderSide,
+    qty: &str,
+    price: &str,
+    contingency: Option<ContingencyType>,
+    order_list_id: Option<OrderListId>,
+    linked: Option<Vec<ClientOrderId>>,
+) -> OrderAny {
+    build_limit_order_with_tif(
+        cid,
+        symbol,
+        side,
+        qty,
+        price,
+        TimeInForce::Day,
+        contingency,
+        order_list_id,
+        linked,
     )
 }
 
@@ -967,12 +991,13 @@ async fn test_round4_d5_p1_8_nested_query_and_submit_order_list_single_probe_no_
 
     // Bracket 1 (recovered on single probe)
     let olid1 = OrderListId::from("OL-B1");
-    let b1_entry = build_limit_order(
+    let b1_entry = build_limit_order_with_tif(
         "CID-B1-ENTRY",
         "NVDA",
         OrderSide::Buy,
         "10",
         "140.00",
+        TimeInForce::Gtc,
         Some(ContingencyType::Oto),
         Some(olid1),
         Some(vec![ClientOrderId::from("CID-B1-TP"), ClientOrderId::from("CID-B1-SL")]),
@@ -1055,12 +1080,13 @@ async fn test_round4_d5_p1_8_nested_query_and_submit_order_list_single_probe_no_
 
     // Bracket 2 (SL leg still missing after single probe -> stays Submitted without fabricated VenueOrderId)
     let olid2 = OrderListId::from("OL-B2");
-    let b2_entry = build_limit_order(
+    let b2_entry = build_limit_order_with_tif(
         "CID-B2-ENTRY",
         "MSFT",
         OrderSide::Buy,
         "10",
         "400.00",
+        TimeInForce::Gtc,
         Some(ContingencyType::Oto),
         Some(olid2),
         Some(vec![ClientOrderId::from("CID-B2-TP"), ClientOrderId::from("CID-B2-SL")]),

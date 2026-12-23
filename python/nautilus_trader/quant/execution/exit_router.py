@@ -49,6 +49,7 @@ from ._exit_router_types import ExitBrokerAdapter
 from ._exit_router_types import OrderCancelStatus
 from ._exit_router_types import OrderSubmitStatus
 from ._exit_router_types import TicketRuntimeState
+from ._exit_router_types import hydrate_ticket_runtime
 
 
 _log = logging.getLogger(__name__)
@@ -115,8 +116,7 @@ class ExitRouter:
     def _ensure_runtime(self, ticket: ExitTicket, now_ns: int) -> TicketRuntimeState:
         with self._guard_lock:
             if (rt := self._runtime.get(ticket.ticket_id)) is None:
-                cid = ticket.broker_client_order_ids[-1] if ticket.broker_client_order_ids else ""
-                rt = TicketRuntimeState(phase_started_ns=now_ns, last_action_ns=now_ns, active_client_order_id=cid)
+                rt = hydrate_ticket_runtime(ticket, now_ns)
                 self._runtime[ticket.ticket_id] = rt
             return rt
 
@@ -293,9 +293,22 @@ class ExitRouter:
 
         commit_rearm_followup(self._sm, ticket, probe, rt, now)
 
-    def _handle_terminal_nonfill(
-        self, ticket: ExitTicket, rt: TicketRuntimeState, ev: OrderEventView, now: SessionInstant,
-    ) -> None:
+    def _dispatch_terminal_nonfill_followup(self, ticket: ExitTicket, rt: TicketRuntimeState, probe: BrokerProbeResult, now: SessionInstant) -> None:
+        if rt.cancel_followup is CancelFollowup.REARM_GTC_STOP:
+            if blocking := non_rth_blocking_sells(probe.open_orders, rt.active_client_order_id, rt.pending_cancel_cids, rt.defective_stop_cancel_cids):
+                rt.pending_cancel_cids = tuple(dict.fromkeys(o.client_order_id for o in blocking))
+                self._sm.persist(ticket, ticket.status, now.now_ns)
+                return
+            self._rearm_and_schedule_if_non_rth(ticket, probe, rt, now)
+        elif not has_open_orders_to_cancel(ticket, rt.pending_cancel_cids, probe.open_orders):
+            if rt.cancel_followup is CancelFollowup.SUBMIT_MOO:
+                self._complete_canceling_for_moo(ticket, rt, probe, now)
+            elif now.is_rth_open and probe.halt_state == TradingHaltState.TRADING_NORMAL:
+                self._sm.submit_rth_market(ticket, probe, rt, now)
+            else:
+                self._rearm_and_schedule_if_non_rth(ticket, probe, rt, now)
+
+    def _handle_terminal_nonfill(self, ticket: ExitTicket, rt: TicketRuntimeState, ev: OrderEventView, now: SessionInstant) -> None:
         if (probe := self._sm.probe_safe(ticket, rt, now)) is None:
             return
         if ev.filled_qty > Decimal(0):
@@ -305,19 +318,7 @@ class ExitRouter:
         if self._is_ticket_fulfilled(ticket, rt, probe.broker_qty):
             self._sm.finalize_ticket_terminal(ticket, probe, rt, now)
             return
-        if rt.cancel_followup is CancelFollowup.REARM_GTC_STOP:
-            blocking = non_rth_blocking_sells(
-                probe.open_orders, rt.active_client_order_id, rt.pending_cancel_cids, rt.defective_stop_cancel_cids
-            )
-            if blocking:
-                rt.pending_cancel_cids = tuple(dict.fromkeys(o.client_order_id for o in blocking))
-                return
-            self._rearm_and_schedule_if_non_rth(ticket, probe, rt, now)
-            return
-        if now.is_rth_open and probe.halt_state == TradingHaltState.TRADING_NORMAL:
-            self._sm.submit_rth_market(ticket, probe, rt, now)
-        else:
-            self._rearm_and_schedule_if_non_rth(ticket, probe, rt, now)
+        self._dispatch_terminal_nonfill_followup(ticket, rt, probe, now)
 
     def _clock_advance_one(self, t: ExitTicket, now: SessionInstant) -> ExitTicket | None:
         with self._key_lock(t.position_key):

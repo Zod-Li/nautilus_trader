@@ -657,7 +657,7 @@ pub fn retain_order_status_reports(
             let matches_instrument = cmd.instrument_id.is_none_or(|i| report.instrument_id == i);
             let matches_open_only = !cmd.open_only || is_working;
             let matches_start = is_working || cmd.start.is_none_or(|s| report.ts_last >= s);
-            let matches_end = cmd.end.is_none_or(|e| report.ts_last <= e);
+            let matches_end = is_working || cmd.end.is_none_or(|e| report.ts_last <= e);
             matches_instrument && matches_open_only && matches_start && matches_end
         })
         .collect()

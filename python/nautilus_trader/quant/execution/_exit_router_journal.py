@@ -20,6 +20,7 @@ from quant_kernel.contracts import LotId
 from quant_kernel.contracts import PositionKey
 from quant_kernel.contracts import resolve_database_dsn
 
+from nautilus_trader.quant.contracts.ports import CancelFollowup
 from nautilus_trader.quant.contracts.ports import ExitStatus
 from nautilus_trader.quant.contracts.ports import ExitTicket
 from nautilus_trader.quant.contracts.ports import ExitTicketJournalPort
@@ -29,6 +30,36 @@ from ._exit_router_types import exit_reason_priority
 
 def _as_decimal(val: object) -> Decimal:
     return val if isinstance(val, Decimal) else Decimal(str(val))
+
+
+def _opt_int(val: object) -> int | None:
+    return None if val is None else int(str(val))
+
+
+def _opt_dec(val: object) -> Decimal | None:
+    return None if val is None else _as_decimal(val)
+
+
+def _opt_followup(val: object) -> CancelFollowup | None:
+    raw = str(val or "").strip()
+    return CancelFollowup(raw) if raw else None
+
+
+def _opt_ticket_runtime_kwargs(row: tuple[object, ...]) -> dict[str, object]:
+    ext = row[13:21]
+    def _at(i: int) -> object:
+        return ext[i] if i < len(ext) else None
+    raw_pending, raw_defective, raw_noop = _at(6), _at(7), _at(5)
+    return {
+        "cancel_followup": _opt_followup(_at(0)),
+        "phase_started_ns": _opt_int(_at(1)),
+        "naked_started_ns": _opt_int(_at(2)),
+        "clamped_emergency_stop_px": _opt_dec(_at(3)),
+        "rearm_attempts": _opt_int(_at(4)),
+        "noop_force_market": None if raw_noop is None else bool(raw_noop),
+        "pending_cancel_cids": tuple(str(cid) for cid in raw_pending) if isinstance(raw_pending, (list, tuple)) else (),
+        "defective_stop_cancel_cids": tuple(str(cid) for cid in raw_defective) if isinstance(raw_defective, (list, tuple)) else (),
+    }
 
 
 def _row_to_ticket(row: tuple[object, ...]) -> ExitTicket:
@@ -51,6 +82,7 @@ def _row_to_ticket(row: tuple[object, ...]) -> ExitTicket:
         attempt=int(str(row[11])),
         broker_client_order_ids=tuple(str(cid) for cid in raw_cids),
         updated_at_ns=int(str(row[12])),
+        **_opt_ticket_runtime_kwargs(row),  # type: ignore[arg-type]
     )
 
 
@@ -112,7 +144,9 @@ class ExitTicketJournal(ExitTicketJournalPort):
                 SELECT ticket_id, dedup_key, broker, environment, symbol,
                        lot_ids::text[], requested_qty, reason, issued_session,
                        status, broker_client_order_ids, attempt, updated_at_ns,
-                       event_seq
+                       cancel_followup, phase_started_ns, naked_started_ns,
+                       clamped_emergency_stop_px, rearm_attempts, noop_force_market,
+                       pending_cancel_cids, defective_stop_cancel_cids, event_seq
                   FROM exit_tickets
                  WHERE broker = %s
                    AND environment = %s
@@ -142,37 +176,7 @@ class ExitTicketJournal(ExitTicketJournalPort):
                 """,
                 (ticket.ticket_id,),
             )
-            cur.execute(
-                """
-                INSERT INTO exit_tickets (
-                    ticket_id, dedup_key, broker, environment, symbol,
-                    lot_ids, requested_qty, reason, issued_session,
-                    status, attempt, broker_client_order_ids,
-                    is_latest, updated_at_ns
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s,
-                    %s::uuid[], %s, %s, %s,
-                    %s, %s, %s::text[],
-                    TRUE, %s
-                )
-                """,
-                (
-                    ticket.ticket_id,
-                    ticket.dedup_key,
-                    ticket.position_key.broker.value.lower(),
-                    ticket.position_key.environment.value,
-                    ticket.position_key.symbol.upper(),
-                    [lot.value for lot in ticket.lot_ids],
-                    ticket.requested_qty,
-                    ticket.reason.value,
-                    ticket.issued_session,
-                    ticket.status.value,
-                    ticket.attempt,
-                    list(ticket.broker_client_order_ids),
-                    ticket.updated_at_ns,
-                ),
-            )
+            self._insert_ticket_row(cur, ticket)
         return ticket
 
     def load_non_terminal(self, env: Environment) -> tuple[ExitTicket, ...]:
@@ -182,7 +186,10 @@ class ExitTicketJournal(ExitTicketJournalPort):
                 """
                 SELECT ticket_id, dedup_key, broker, environment, symbol,
                        lot_ids::text[], requested_qty, reason, issued_session,
-                       status, broker_client_order_ids, attempt, updated_at_ns
+                       status, broker_client_order_ids, attempt, updated_at_ns,
+                       cancel_followup, phase_started_ns, naked_started_ns,
+                       clamped_emergency_stop_px, rearm_attempts, noop_force_market,
+                       pending_cancel_cids, defective_stop_cancel_cids
                   FROM exit_tickets
                  WHERE environment = %s
                    AND is_latest = TRUE
@@ -201,8 +208,8 @@ class ExitTicketJournal(ExitTicketJournalPort):
         active_row: tuple[object, ...],
         intent: ExitIntent,
     ) -> ExitTicket:
-        existing = _row_to_ticket(active_row[:13])
-        prev_seq = int(str(active_row[13]))
+        existing = _row_to_ticket(active_row[:21])
+        prev_seq = int(str(active_row[21]))
         lot_ids, requested_qty, reason = _coalesce_lot_ids_and_qty(existing, intent)
         updated = ExitTicket(
             ticket_id=existing.ticket_id,
@@ -216,6 +223,14 @@ class ExitTicketJournal(ExitTicketJournalPort):
             attempt=existing.attempt,
             broker_client_order_ids=existing.broker_client_order_ids,
             updated_at_ns=max(existing.updated_at_ns, intent.issued_at_ns),
+            cancel_followup=existing.cancel_followup,
+            phase_started_ns=existing.phase_started_ns,
+            naked_started_ns=existing.naked_started_ns,
+            clamped_emergency_stop_px=existing.clamped_emergency_stop_px,
+            rearm_attempts=existing.rearm_attempts,
+            noop_force_market=existing.noop_force_market,
+            pending_cancel_cids=existing.pending_cancel_cids,
+            defective_stop_cancel_cids=existing.defective_stop_cancel_cids,
         )
         cur.execute("UPDATE exit_tickets SET is_latest = FALSE WHERE event_seq = %s", (prev_seq,))
         self._insert_ticket_row(cur, updated)
@@ -254,54 +269,25 @@ class ExitTicketJournal(ExitTicketJournalPort):
         *,
         explicit_seq: int | None = None,
     ) -> None:
-        base_params = (
-            ticket.ticket_id,
-            ticket.dedup_key,
-            ticket.position_key.broker.value.lower(),
-            ticket.position_key.environment.value,
-            ticket.position_key.symbol.upper(),
-            [lot.value for lot in ticket.lot_ids],
-            ticket.requested_qty,
-            ticket.reason.value,
-            ticket.issued_session,
-            ticket.status.value,
-            ticket.attempt,
-            list(ticket.broker_client_order_ids),
-            ticket.updated_at_ns,
+        cols = (
+            "ticket_id, dedup_key, broker, environment, symbol, lot_ids, requested_qty, reason, "
+            "issued_session, status, attempt, broker_client_order_ids, is_latest, updated_at_ns, "
+            "cancel_followup, phase_started_ns, naked_started_ns, clamped_emergency_stop_px, "
+            "rearm_attempts, noop_force_market, pending_cancel_cids, defective_stop_cancel_cids"
+        )
+        vals = "%s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s, %s, %s, %s::text[], TRUE, %s, %s, %s, %s, %s, %s, %s, %s::text[], %s::text[]"
+        params: tuple[object, ...] = (
+            ticket.ticket_id, ticket.dedup_key, ticket.position_key.broker.value.lower(),
+            ticket.position_key.environment.value, ticket.position_key.symbol.upper(),
+            [lot.value for lot in ticket.lot_ids], ticket.requested_qty, ticket.reason.value,
+            ticket.issued_session, ticket.status.value, ticket.attempt,
+            list(ticket.broker_client_order_ids), ticket.updated_at_ns,
+            ticket.cancel_followup.value if ticket.cancel_followup is not None else None,
+            ticket.phase_started_ns, ticket.naked_started_ns, ticket.clamped_emergency_stop_px,
+            ticket.rearm_attempts, ticket.noop_force_market, list(ticket.pending_cancel_cids),
+            list(ticket.defective_stop_cancel_cids),
         )
         if explicit_seq is not None:
-            cur.execute(
-                """
-                INSERT INTO exit_tickets (
-                    event_seq, ticket_id, dedup_key, broker, environment, symbol,
-                    lot_ids, requested_qty, reason, issued_session,
-                    status, attempt, broker_client_order_ids,
-                    is_latest, updated_at_ns
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s,
-                    %s::uuid[], %s, %s, %s,
-                    %s, %s, %s::text[],
-                    TRUE, %s
-                )
-                """,
-                (explicit_seq,) + base_params,
-            )
+            cur.execute(f"INSERT INTO exit_tickets (event_seq, {cols}) VALUES (%s, {vals})", (explicit_seq,) + params)
             return
-        cur.execute(
-            """
-            INSERT INTO exit_tickets (
-                ticket_id, dedup_key, broker, environment, symbol,
-                lot_ids, requested_qty, reason, issued_session,
-                status, attempt, broker_client_order_ids,
-                is_latest, updated_at_ns
-            )
-            VALUES (
-                %s, %s, %s, %s, %s,
-                %s::uuid[], %s, %s, %s,
-                %s, %s, %s::text[],
-                TRUE, %s
-            )
-            """,
-            base_params,
-        )
+        cur.execute(f"INSERT INTO exit_tickets ({cols}) VALUES ({vals})", params)

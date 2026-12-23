@@ -76,6 +76,18 @@ fn is_shared_contingency(order: &OrderAny) -> bool {
     )
 }
 
+fn is_mutually_shared_contingency(a: &OrderAny, b: &OrderAny) -> bool {
+    if a.client_order_id() == b.client_order_id() {
+        return false;
+    }
+    is_shared_contingency(a)
+        && a.contingency_type() == b.contingency_type()
+        && a.linked_order_ids()
+            .is_some_and(|ids| ids.contains(&b.client_order_id()))
+        && b.linked_order_ids()
+            .is_some_and(|ids| ids.contains(&a.client_order_id()))
+}
+
 struct ReservedOrderFilter {
     side: OrderSide,
     account_id: AccountId,
@@ -95,45 +107,40 @@ fn should_skip_reserved_order(open: &OrderAny, filter: &ReservedOrderFilter) -> 
     filter.exclude_order_list_id.is_some() && filter.exclude_order_list_id == open.order_list_id()
 }
 
-fn accumulate_reserved_order(
-    open: &OrderAny,
-    filter: &ReservedOrderFilter,
-    seen: &mut HashSet<ClientOrderId>,
-    standalone: &mut Decimal,
-    grouped: &mut HashMap<OrderListId, Decimal>,
-) {
-    if should_skip_reserved_order(open, filter) || !seen.insert(open.client_order_id()) {
-        return;
-    }
-    let leaves = open.leaves_qty().as_decimal();
-    if leaves <= Decimal::ZERO {
-        return;
-    }
-    if is_shared_contingency(open)
-        && let Some(lid) = open.order_list_id()
-    {
-        let entry = grouped.entry(lid).or_insert(Decimal::ZERO);
-        *entry = (*entry).max(leaves);
-    } else {
-        *standalone += leaves;
-    }
-}
-
 fn working_same_side_reserved_qty(
     cache: &Cache,
     instrument_id: &InstrumentId,
     filter: &ReservedOrderFilter,
 ) -> Decimal {
     let mut seen: HashSet<ClientOrderId> = HashSet::new();
-    let mut standalone = Decimal::ZERO;
-    let mut grouped: HashMap<OrderListId, Decimal> = HashMap::new();
-    for open in cache.orders_open(None, Some(instrument_id), None, None, None) {
-        accumulate_reserved_order(&open, filter, &mut seen, &mut standalone, &mut grouped);
+    let mut collected = Vec::new();
+    for ord in cache
+        .orders_open(None, Some(instrument_id), None, None, None)
+        .into_iter()
+        .chain(cache.orders_inflight(None, Some(instrument_id), None, None, None))
+    {
+        if should_skip_reserved_order(&ord, filter) || !seen.insert(ord.client_order_id()) {
+            continue;
+        }
+        if ord.leaves_qty().as_decimal() > Decimal::ZERO {
+            collected.push(ord);
+        }
     }
-    for inflight in cache.orders_inflight(None, Some(instrument_id), None, None, None) {
-        accumulate_reserved_order(&inflight, filter, &mut seen, &mut standalone, &mut grouped);
+    let mut cliques: Vec<(Vec<&OrderAny>, Decimal)> = Vec::new();
+    for ord in &collected {
+        let ord_ref: &OrderAny = &**ord;
+        let leaves = ord_ref.leaves_qty().as_decimal();
+        if let Some((members, max_qty)) = cliques
+            .iter_mut()
+            .find(|(members, _)| members.iter().all(|m| is_mutually_shared_contingency(ord_ref, m)))
+        {
+            members.push(ord_ref);
+            *max_qty = (*max_qty).max(leaves);
+        } else {
+            cliques.push((vec![ord_ref], leaves));
+        }
     }
-    standalone + grouped.values().copied().sum::<Decimal>()
+    cliques.into_iter().map(|(_, max_q)| max_q).sum()
 }
 
 fn available_exit_capacity(net_signed: Decimal, side: OrderSide, reserved: Decimal) -> Decimal {
@@ -402,6 +409,12 @@ fn build_oto_order_request(first: &OrderAny, second: &OrderAny) -> AlpacaResult<
     match second.order_type() {
         OrderType::Limit => req.take_profit = Some(extract_take_profit_spec(second)?),
         OrderType::StopMarket | OrderType::StopLimit => {
+            if req.time_in_force == AlpacaTimeInForce::Day {
+                return Err(AlpacaError::Parse(
+                    "Alpaca DAY parent OTO with stop_loss is forbidden; submit a GTC protective stop"
+                        .to_string(),
+                ));
+            }
             req.stop_loss = Some(extract_stop_loss_spec(second)?);
         }
         other => {
@@ -420,6 +433,12 @@ fn build_bracket_order_request(
 ) -> AlpacaResult<AlpacaOrderRequest> {
     let (tp_leg, sl_leg) = split_tp_sl_legs(leg_a, leg_b, "Bracket OrderList child legs")?;
     let mut req = build_single_order_request(parent)?;
+    if req.time_in_force == AlpacaTimeInForce::Day {
+        return Err(AlpacaError::Parse(
+            "Alpaca DAY parent Bracket with stop_loss is forbidden; submit a GTC protective stop"
+                .to_string(),
+        ));
+    }
     req.order_class = Some(AlpacaOrderClass::Bracket);
     req.take_profit = Some(extract_take_profit_spec(tp_leg)?);
     req.stop_loss = Some(extract_stop_loss_spec(sl_leg)?);

@@ -62,7 +62,10 @@ use nautilus_portfolio::Portfolio;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-use balance_checks::{PositionReservation, is_mutually_shared_contingency};
+use balance_checks::{
+    PositionReservation, is_mutually_shared_contingency, is_valid_opposite_oto_parent,
+    pending_clique_exposure_with_parents_raw,
+};
 
 use crate::gate::PreTradeRiskGate;
 
@@ -1123,14 +1126,14 @@ impl RiskEngine {
 
         let state_reason = match self.trading_state {
             TradingState::Halted => Some(OrderDeniedReason::TradingHalted.to_string()),
-            TradingState::Reducing => Some(
+            TradingState::Reducing if !order.is_reduce_only() => Some(
                 OrderDeniedReason::TradingStateReducing {
                     order_side: order.order_side(),
                     instrument_id: instrument.id(),
                 }
                 .to_string(),
             ),
-            TradingState::Active => None,
+            TradingState::Reducing | TradingState::Active => None,
         };
 
         if let Some(reason) = state_reason {
@@ -1453,18 +1456,17 @@ impl RiskEngine {
             check,
         );
 
-        let available_short_qty_raw =
-            if matches!(account, AccountAny::Margin(_) | AccountAny::Betting(_)) {
-                self.available_position_quantity(
-                    instrument.id(),
-                    account.id(),
-                    PositionSide::Short,
-                    OrderSide::Buy,
-                    check,
-                )
-            } else {
-                0
-            };
+        let available_short_qty_raw = if !matches!(account, AccountAny::Wallet(_)) {
+            self.available_position_quantity(
+                instrument.id(),
+                account.id(),
+                PositionSide::Short,
+                OrderSide::Buy,
+                check,
+            )
+        } else {
+            0
+        };
 
         // Amendments are checked against the account alone and stay venue-enforced
         let unreflected = match check {
@@ -1541,7 +1543,7 @@ impl RiskEngine {
             .map(|position| position.quantity.raw())
             .sum();
         let mut seen_order_ids: AHashSet<ClientOrderId> = AHashSet::new();
-        let pending_quantity: QuantityRaw = cache
+        let pending_orders: Vec<_> = cache
             .orders_open(
                 None,
                 Some(&instrument_id),
@@ -1573,8 +1575,23 @@ impl RiskEngine {
                 }
                 true
             })
-            .map(|order| order.leaves_qty().raw())
-            .fold(0, QuantityRaw::saturating_add);
+            .collect();
+        let pending_with_parents: Vec<(&OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)> =
+            pending_orders
+                .iter()
+                .map(|order| {
+                    let parent_opt = order
+                        .parent_order_id()
+                        .and_then(|pid| cache.order(&pid).map(|p| (pid, p)))
+                        .filter(|(_, parent)| {
+                            (parent.is_open() || parent.is_inflight())
+                                && is_valid_opposite_oto_parent(order, parent)
+                        })
+                        .map(|(pid, parent)| (pid, parent.leaves_qty().raw()));
+                    (&**order, order.leaves_qty().raw(), parent_opt)
+                })
+                .collect();
+        let pending_quantity = pending_clique_exposure_with_parents_raw(&pending_with_parents);
         let available = position_quantity.saturating_sub(pending_quantity);
 
         if self.config.debug && position_quantity > 0 {
@@ -2405,7 +2422,11 @@ impl AccountRisk<'_> {
             original.leaves_qty(),
             original_price,
         )?;
+        let is_cash_unmarked_buy = matches!(self.account, AccountAny::Cash(_))
+            && original.is_buy()
+            && !original.is_reduce_only();
         let is_reducing = !matches!(self.account, AccountAny::Wallet(_))
+            && !is_cash_unmarked_buy
             && ((original.is_sell()
                 && self.available_long_qty_raw > 0
                 && self.cum_original_sell_qty_raw + quantity.raw()
@@ -2647,6 +2668,7 @@ impl AccountRisk<'_> {
 
         // Check MAX notional per order limit
         if !self.full_position_exit
+            && !self.is_verified_reducing_order(order)
             && let Some(max_notional_value) = self.max_notional
             && notional > max_notional_value
         {

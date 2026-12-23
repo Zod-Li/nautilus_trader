@@ -266,6 +266,19 @@ pub struct EntryModifyRequest {
     pub market_ctx: ModifyMarketContext,
 }
 
+/// Verified position capacity context required for any `exit_or_reduce_only` admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.core.nautilus_pyo3.quant_execution", from_py_object)
+)]
+pub struct ReduceOnlyVerificationContext {
+    pub open_position_qty: Decimal,
+    pub reserved_same_side_qty: Decimal,
+    #[serde(default)]
+    pub batch_exclusion_group: Option<String>,
+}
+
 /// Normalized pre-trade order admission request evaluated in $O(1)$ memory by `RustPlanGateEngine`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -293,6 +306,8 @@ pub struct RustPlanGateOrderRequest {
     pub stop_loss_price: Option<Decimal>,
     #[serde(default)]
     pub stop_floor_policy: RustStopFloorPolicy,
+    #[serde(default)]
+    pub reduce_only_ctx: Option<ReduceOnlyVerificationContext>,
 }
 
 impl RustPlanGateOrderRequest {
@@ -300,6 +315,13 @@ impl RustPlanGateOrderRequest {
     #[must_use]
     pub fn with_stop_floor_policy(mut self, policy: RustStopFloorPolicy) -> Self {
         self.stop_floor_policy = policy;
+        self
+    }
+
+    /// Returns a clone with verified reduce-only position capacity context.
+    #[must_use]
+    pub fn with_reduce_only_ctx(mut self, ctx: ReduceOnlyVerificationContext) -> Self {
+        self.reduce_only_ctx = Some(ctx);
         self
     }
 }

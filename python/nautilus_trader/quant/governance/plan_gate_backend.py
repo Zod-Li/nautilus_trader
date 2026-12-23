@@ -118,34 +118,26 @@ class PlanGateOrderRequest:
     cache_filled_entry_qty: Decimal = Decimal(0)
 
     def to_rust_request(
-        self, stop_floor_policy: RustStopFloorPolicy = RustStopFloorPolicy.StrictPlanInitialStop
+        self,
+        stop_floor_policy: RustStopFloorPolicy = RustStopFloorPolicy.StrictPlanInitialStop,
+        reduce_only_ctx: object | None = None,
     ) -> RustPlanGateOrderRequest:
         eval_ts = self.evaluation_ts if self.evaluation_ts.tzinfo is not None else self.evaluation_ts.replace(tzinfo=UTC)
-        intent_mode = _resolve_intent_mode_str(
-            bool(self.is_reduce_only),
-            bool(self.is_exit_intent),
-            bool(self.collar_market_order),
-        )
+        intent_mode = _resolve_intent_mode_str(bool(self.is_reduce_only), bool(self.is_exit_intent), bool(self.collar_market_order))
         identity = RustOrderIdentity(
-            client_order_id=self.client_order_id,
-            strategy_id=self.strategy_id,
-            instrument_id=self.instrument_id,
-            symbol=self.symbol,
-            venue=self.venue,
+            client_order_id=self.client_order_id, strategy_id=self.strategy_id,
+            instrument_id=self.instrument_id, symbol=self.symbol, venue=self.venue,
         )
         command = RustOrderCommandSpec(
-            order_side=str(self.order_side),
-            order_type=str(self.order_type),
-            quantity=str(self.quantity),
-            intent_mode=intent_mode,
+            order_side=str(self.order_side), order_type=str(self.order_type),
+            quantity=str(self.quantity), intent_mode=intent_mode,
         )
         prices = RustOrderPrices(
             limit_price=str(self.limit_price) if self.limit_price is not None else None,
             stop_loss_price=str(self.stop_loss_price) if self.stop_loss_price is not None else None,
         )
         eval_ctx = RustOrderEvalContext(
-            evaluation_ts_ns=int(eval_ts.timestamp() * 1_000_000_000),
-            evaluation_ts_iso=eval_ts.isoformat(),
+            evaluation_ts_ns=int(eval_ts.timestamp() * 1_000_000_000), evaluation_ts_iso=eval_ts.isoformat(),
             reference_price=str(self.reference_price) if self.reference_price is not None else None,
             atr=str(self.atr) if self.atr is not None else None,
         )
@@ -153,9 +145,8 @@ class PlanGateOrderRequest:
             cache_open_entry_qty=str(self.cache_open_entry_qty),
             cache_filled_entry_qty=str(self.cache_filled_entry_qty),
         )
-        return RustPlanGateOrderRequest(
-            identity, command, prices, eval_ctx, cache_state
-        ).with_stop_floor_policy(stop_floor_policy)
+        req = RustPlanGateOrderRequest(identity, command, prices, eval_ctx, cache_state).with_stop_floor_policy(stop_floor_policy)
+        return req.with_reduce_only_ctx(reduce_only_ctx) if reduce_only_ctx is not None else req
 
 
 @dataclass(frozen=True)

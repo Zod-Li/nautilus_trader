@@ -28,7 +28,10 @@ use nautilus_model::{
 };
 use nautilus_quant_execution::{
     RustOrderIntentMode, RustPlanGateEngine, RustPlanGateOrderRequest, RustPlanItemEnvelope,
-    models::{EntryModifyRequest, ModifyMarketContext, ModifyOrderDeltas, RustStopFloorPolicy},
+    models::{
+        EntryModifyRequest, ModifyMarketContext, ModifyOrderDeltas,
+        ReduceOnlyVerificationContext, RustStopFloorPolicy,
+    },
 };
 use nautilus_risk::PreTradeRiskGate;
 use rust_decimal::Decimal;
@@ -245,6 +248,7 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
         cache_filled_entry_qty: dec!(0),
         stop_loss_price: Some(dec!(77.50)),
         stop_floor_policy: RustStopFloorPolicy::CollarTranslatedDistance,
+        reduce_only_ctx: None,
     };
     let d_gap_bad = gap_engine.evaluate_and_reserve(&gap_long_base);
     assert!(!d_gap_bad.allowed);
@@ -356,6 +360,7 @@ fn test_round4_d5_p1_9_validate_entry_modify_enforces_stop_loss_when_only_stop_o
         cache_filled_entry_qty: dec!(0),
         stop_loss_price: Some(dec!(123.00)),
         stop_floor_policy: RustStopFloorPolicy::CollarTranslatedDistance,
+        reduce_only_ctx: None,
     };
     let d_short_gap_bad = gap_engine.evaluate_and_reserve(&gap_short_base);
     assert!(!d_short_gap_bad.allowed);
@@ -635,4 +640,493 @@ fn test_w2_10_rust_order_intent_mode_bijection_and_contradiction_fail_closed() {
             "unknown intent mode {bad_raw:?} must fail closed"
         );
     }
+}
+
+fn make_ro_req(
+    cid: &str,
+    symbol: &str,
+    order_side: &str,
+    qty: Decimal,
+    intent_mode: RustOrderIntentMode,
+    reduce_only_ctx: Option<ReduceOnlyVerificationContext>,
+) -> RustPlanGateOrderRequest {
+    let base = RustPlanGateOrderRequest {
+        client_order_id: cid.to_string(),
+        strategy_id: "STRAT-R1".to_string(),
+        instrument_id: format!("{symbol}.ALPACA"),
+        symbol: symbol.to_string(),
+        venue: "ALPACA".to_string(),
+        order_side: order_side.to_string(),
+        order_type: "LIMIT".to_string(),
+        quantity: qty,
+        intent_mode,
+        evaluation_ts_ns: TS_NOW as i64,
+        evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
+        limit_price: Some(dec!(100.00)),
+        reference_price: Some(dec!(100.00)),
+        atr: Some(dec!(2.00)),
+        cache_open_entry_qty: dec!(0),
+        cache_filled_entry_qty: dec!(0),
+        stop_loss_price: None,
+        stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
+        reduce_only_ctx: None,
+    };
+    match reduce_only_ctx {
+        Some(ctx) => base.with_reduce_only_ctx(ctx),
+        None => base,
+    }
+}
+
+fn ro_ctx(
+    open_position_qty: Decimal,
+    reserved_same_side_qty: Decimal,
+    batch_exclusion_group: Option<&str>,
+) -> Option<ReduceOnlyVerificationContext> {
+    Some(ReduceOnlyVerificationContext {
+        open_position_qty,
+        reserved_same_side_qty,
+        batch_exclusion_group: batch_exclusion_group.map(str::to_string),
+    })
+}
+
+#[test]
+fn test_wave_r1_reduce_only_ctx_unverified_overcommit_and_batch_accumulation() {
+    let engine = RustPlanGateEngine::new(false, String::new());
+    engine.upsert_plan_item(
+        make_item("AAPL", "LONG", dec!(50), dec!(5000), dec!(90.00), dec!(500)),
+        false,
+    );
+    engine.upsert_plan_item(
+        make_item("MSFT", "LONG", dec!(50), dec!(5000), dec!(90.00), dec!(500)),
+        false,
+    );
+
+    // 1) Missing reduce_only_ctx must fail closed with REDUCE_ONLY_UNVERIFIED across all
+    //    exit/reduce-only intent modes (single evaluate_and_reserve and atomic batch).
+    for (idx, mode) in [
+        RustOrderIntentMode::ReduceOnlyOrder,
+        RustOrderIntentMode::ExitIntent,
+        RustOrderIntentMode::ReduceOnlyExit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cid = format!("R1-UNV-{idx}");
+        let d = engine.evaluate_and_reserve(&make_ro_req(
+            &cid,
+            "AAPL",
+            "SELL",
+            dec!(5),
+            mode,
+            None,
+        ));
+        assert!(!d.allowed, "mode {mode:?} with None ctx must be denied");
+        let reason = d.reason.unwrap_or_default();
+        assert!(
+            reason.contains("REDUCE_ONLY_UNVERIFIED"),
+            "mode {mode:?} expected REDUCE_ONLY_UNVERIFIED, got: {reason}"
+        );
+        assert!(!engine.has_admitted_reservation(&cid));
+    }
+
+    // Batch atomicity: valid entry + unverified reduce-only leg must fail closed with zero leakage.
+    let valid_entry = RustPlanGateOrderRequest {
+        client_order_id: "R1-ENT-UNV".to_string(),
+        strategy_id: "STRAT-R1".to_string(),
+        instrument_id: "AAPL.ALPACA".to_string(),
+        symbol: "AAPL".to_string(),
+        venue: "ALPACA".to_string(),
+        order_side: "BUY".to_string(),
+        order_type: "LIMIT".to_string(),
+        quantity: dec!(10),
+        intent_mode: RustOrderIntentMode::EntryExplicitLimit,
+        evaluation_ts_ns: TS_NOW as i64,
+        evaluation_ts_iso: "2026-10-22T14:30:00Z".to_string(),
+        limit_price: Some(dec!(100.00)),
+        reference_price: Some(dec!(100.00)),
+        atr: Some(dec!(2.00)),
+        cache_open_entry_qty: dec!(0),
+        cache_filled_entry_qty: dec!(0),
+        stop_loss_price: Some(dec!(95.00)),
+        stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
+        reduce_only_ctx: None,
+    };
+    let unv_exit = make_ro_req(
+        "R1-EXIT-UNV-BATCH",
+        "AAPL",
+        "SELL",
+        dec!(5),
+        RustOrderIntentMode::ReduceOnlyOrder,
+        None,
+    );
+    let err_batch_unv = engine
+        .evaluate_and_reserve_batch(&[valid_entry.clone(), unv_exit])
+        .expect_err("batch with unverified reduce-only leg must fail");
+    assert!(
+        err_batch_unv.contains("REDUCE_ONLY_UNVERIFIED"),
+        "expected REDUCE_ONLY_UNVERIFIED, got: {err_batch_unv}"
+    );
+    assert_eq!(engine.reserved_qty("AAPL"), dec!(0));
+    assert!(!engine.has_admitted_reservation("R1-ENT-UNV"));
+
+    // 2) Insufficient / overcommitted position capacity must fail closed with REDUCE_ONLY_OVERCOMMIT.
+    for (label, open_qty, reserved_qty, req_qty) in [
+        ("flat_account", dec!(0), dec!(0), dec!(10)),
+        ("over_open_pos", dec!(10), dec!(0), dec!(11)),
+        ("over_after_reserved", dec!(10), dec!(4), dec!(7)),
+        ("reserved_exceeds_open", dec!(5), dec!(8), dec!(1)),
+        ("negative_open_pos", dec!(-1), dec!(0), dec!(1)),
+    ] {
+        let req = make_ro_req(
+            &format!("R1-OC-{label}"),
+            "AAPL",
+            "SELL",
+            req_qty,
+            RustOrderIntentMode::ReduceOnlyOrder,
+            ro_ctx(open_qty, reserved_qty, None),
+        );
+        let d = engine.evaluate_and_reserve(&req);
+        assert!(!d.allowed, "case {label} must be rejected");
+        let reason = d.reason.unwrap_or_default();
+        assert!(
+            reason.contains("REDUCE_ONLY_OVERCOMMIT"),
+            "case {label} expected REDUCE_ONLY_OVERCOMMIT, got: {reason}"
+        );
+    }
+
+    // Exact boundary (4 reserved + 6 requested == 10 open) must be admitted.
+    let exact_ok = engine.evaluate_and_reserve(&make_ro_req(
+        "R1-OK-EXACT",
+        "AAPL",
+        "SELL",
+        dec!(6),
+        RustOrderIntentMode::ReduceOnlyOrder,
+        ro_ctx(dec!(10), dec!(4), None),
+    ));
+    assert!(
+        exact_ok.allowed,
+        "exact boundary reduce-only order must be admitted, got: {:?}",
+        exact_ok.reason
+    );
+
+    // 3) Batch accumulation via `batch_exclusion_group: Option<String>`.
+    // 3a) Un-grouped (`None`) legs accumulate: 6 + 5 = 11 > 10 -> REDUCE_ONLY_OVERCOMMIT.
+    let err_ungrouped = engine
+        .evaluate_and_reserve_batch(&[
+            make_ro_req(
+                "R1-NG-1",
+                "AAPL",
+                "SELL",
+                dec!(6),
+                RustOrderIntentMode::ReduceOnlyOrder,
+                ro_ctx(dec!(10), dec!(0), None),
+            ),
+            make_ro_req(
+                "R1-NG-2",
+                "AAPL",
+                "SELL",
+                dec!(5),
+                RustOrderIntentMode::ReduceOnlyOrder,
+                ro_ctx(dec!(10), dec!(0), None),
+            ),
+        ])
+        .expect_err("ungrouped batch 6+5>10 must fail");
+    assert!(
+        err_ungrouped.contains("REDUCE_ONLY_OVERCOMMIT"),
+        "expected REDUCE_ONLY_OVERCOMMIT, got: {err_ungrouped}"
+    );
+
+    // 3b) Un-grouped exact boundary: 2 (reserved) + 4 + 4 == 10 -> Ok.
+    let ok_ungrouped = engine.evaluate_and_reserve_batch(&[
+        make_ro_req(
+            "R1-NG-OK-1",
+            "AAPL",
+            "SELL",
+            dec!(4),
+            RustOrderIntentMode::ReduceOnlyOrder,
+            ro_ctx(dec!(10), dec!(2), None),
+        ),
+        make_ro_req(
+            "R1-NG-OK-2",
+            "AAPL",
+            "SELL",
+            dec!(4),
+            RustOrderIntentMode::ReduceOnlyOrder,
+            ro_ctx(dec!(10), dec!(2), None),
+        ),
+    ]);
+    assert!(
+        ok_ungrouped.is_ok(),
+        "ungrouped batch 2+4+4==10 must be admitted, got: {ok_ungrouped:?}"
+    );
+
+    // 3c) Empty string group `Some("")` must NOT share mutual-exclusion max: 6 + 5 > 10 -> REDUCE_ONLY_OVERCOMMIT.
+    let err_empty_group = engine
+        .evaluate_and_reserve_batch(&[
+            make_ro_req(
+                "R1-EG-1",
+                "AAPL",
+                "SELL",
+                dec!(6),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(10), dec!(0), Some("")),
+            ),
+            make_ro_req(
+                "R1-EG-2",
+                "AAPL",
+                "SELL",
+                dec!(5),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(10), dec!(0), Some("")),
+            ),
+        ])
+        .expect_err("empty batch_exclusion_group must not share mutual exclusion");
+    assert!(
+        err_empty_group.contains("REDUCE_ONLY_OVERCOMMIT"),
+        "expected REDUCE_ONLY_OVERCOMMIT for empty group, got: {err_empty_group}"
+    );
+
+    // 3d) Same non-empty group `Some("g1")` shares capacity (`max`): max(10, 10) == 10 -> Ok.
+    let ok_same_group = engine.evaluate_and_reserve_batch(&[
+        make_ro_req(
+            "R1-G1-OK-TP",
+            "AAPL",
+            "SELL",
+            dec!(10),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(10), dec!(0), Some("g1")),
+        ),
+        make_ro_req(
+            "R1-G1-OK-SL",
+            "AAPL",
+            "SELL",
+            dec!(10),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(10), dec!(0), Some("g1")),
+        ),
+    ]);
+    assert!(
+        ok_same_group.is_ok(),
+        "same batch_exclusion_group g1 (10/10 on open=10) must be admitted, got: {ok_same_group:?}"
+    );
+
+    // 3e) Same non-empty group exceeding open qty: max(10, 11) > 10 -> REDUCE_ONLY_OVERCOMMIT.
+    let err_same_group_over = engine
+        .evaluate_and_reserve_batch(&[
+            make_ro_req(
+                "R1-G1-BAD-TP",
+                "AAPL",
+                "SELL",
+                dec!(10),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(10), dec!(0), Some("g1")),
+            ),
+            make_ro_req(
+                "R1-G1-BAD-SL",
+                "AAPL",
+                "SELL",
+                dec!(11),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(10), dec!(0), Some("g1")),
+            ),
+        ])
+        .expect_err("same group g1 with leg 11 > 10 must fail");
+    assert!(
+        err_same_group_over.contains("REDUCE_ONLY_OVERCOMMIT"),
+        "expected REDUCE_ONLY_OVERCOMMIT, got: {err_same_group_over}"
+    );
+
+    // 3f) Regression [F01#H3]/[F02#H1]: Two independent OCO groups `Some("g1")` {TP1=100, SL1=100}
+    //     and `Some("g2")` {TP2=100, SL2=100} on open=100 accumulate group maxes -> 200 > 100 -> REDUCE_ONLY_OVERCOMMIT!
+    let err_two_groups = engine
+        .evaluate_and_reserve_batch(&[
+            make_ro_req(
+                "R1-2G-TP1",
+                "AAPL",
+                "SELL",
+                dec!(100),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(100), dec!(0), Some("g1")),
+            ),
+            make_ro_req(
+                "R1-2G-SL1",
+                "AAPL",
+                "SELL",
+                dec!(100),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(100), dec!(0), Some("g1")),
+            ),
+            make_ro_req(
+                "R1-2G-TP2",
+                "AAPL",
+                "SELL",
+                dec!(100),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(100), dec!(0), Some("g2")),
+            ),
+            make_ro_req(
+                "R1-2G-SL2",
+                "AAPL",
+                "SELL",
+                dec!(100),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(100), dec!(0), Some("g2")),
+            ),
+        ])
+        .expect_err("two independent OCO groups g1(100) + g2(100) on open=100 must fail");
+    assert!(
+        err_two_groups.contains("REDUCE_ONLY_OVERCOMMIT"),
+        "expected REDUCE_ONLY_OVERCOMMIT for two independent OCO groups, got: {err_two_groups}"
+    );
+
+    // Contrast: two independent OCO groups whose maxes sum to open_position_qty (60 + 40 == 100) succeed.
+    let ok_two_groups_fit = engine.evaluate_and_reserve_batch(&[
+        make_ro_req(
+            "R1-2G-OK-TP1",
+            "AAPL",
+            "SELL",
+            dec!(60),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(100), dec!(0), Some("g1")),
+        ),
+        make_ro_req(
+            "R1-2G-OK-SL1",
+            "AAPL",
+            "SELL",
+            dec!(60),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(100), dec!(0), Some("g1")),
+        ),
+        make_ro_req(
+            "R1-2G-OK-TP2",
+            "AAPL",
+            "SELL",
+            dec!(40),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(100), dec!(0), Some("g2")),
+        ),
+        make_ro_req(
+            "R1-2G-OK-SL2",
+            "AAPL",
+            "SELL",
+            dec!(40),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(100), dec!(0), Some("g2")),
+        ),
+    ]);
+    assert!(
+        ok_two_groups_fit.is_ok(),
+        "two independent OCO groups max(60,60)+max(40,40)==100 must be admitted, got: {ok_two_groups_fit:?}"
+    );
+
+    // 3g) Mixed `Some("g1")` + `None` in same batch: max(6, 6) + 5 = 11 > 10 -> REDUCE_ONLY_OVERCOMMIT;
+    //     max(6, 6) + 4 == 10 -> Ok.
+    let err_mixed = engine
+        .evaluate_and_reserve_batch(&[
+            make_ro_req(
+                "R1-MX-TP",
+                "AAPL",
+                "SELL",
+                dec!(6),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(10), dec!(0), Some("g1")),
+            ),
+            make_ro_req(
+                "R1-MX-SL",
+                "AAPL",
+                "SELL",
+                dec!(6),
+                RustOrderIntentMode::ReduceOnlyExit,
+                ro_ctx(dec!(10), dec!(0), Some("g1")),
+            ),
+            make_ro_req(
+                "R1-MX-EXTRA",
+                "AAPL",
+                "SELL",
+                dec!(5),
+                RustOrderIntentMode::ReduceOnlyOrder,
+                ro_ctx(dec!(10), dec!(0), None),
+            ),
+        ])
+        .expect_err("mixed batch g1(6,6) + None(5) = 11 > 10 must fail");
+    assert!(
+        err_mixed.contains("REDUCE_ONLY_OVERCOMMIT"),
+        "expected REDUCE_ONLY_OVERCOMMIT, got: {err_mixed}"
+    );
+
+    let ok_mixed = engine.evaluate_and_reserve_batch(&[
+        make_ro_req(
+            "R1-MX-OK-TP",
+            "AAPL",
+            "SELL",
+            dec!(6),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(10), dec!(0), Some("g1")),
+        ),
+        make_ro_req(
+            "R1-MX-OK-SL",
+            "AAPL",
+            "SELL",
+            dec!(6),
+            RustOrderIntentMode::ReduceOnlyExit,
+            ro_ctx(dec!(10), dec!(0), Some("g1")),
+        ),
+        make_ro_req(
+            "R1-MX-OK-EXTRA",
+            "AAPL",
+            "SELL",
+            dec!(4),
+            RustOrderIntentMode::ReduceOnlyOrder,
+            ro_ctx(dec!(10), dec!(0), None),
+        ),
+    ]);
+    assert!(
+        ok_mixed.is_ok(),
+        "mixed batch g1(6,6) + None(4) == 10 must be admitted, got: {ok_mixed:?}"
+    );
+
+    // 3h) Cross-symbol un-grouped legs do NOT accumulate across symbols.
+    let ok_cross_sym = engine.evaluate_and_reserve_batch(&[
+        make_ro_req(
+            "R1-CS-AAPL",
+            "AAPL",
+            "SELL",
+            dec!(6),
+            RustOrderIntentMode::ReduceOnlyOrder,
+            ro_ctx(dec!(10), dec!(0), None),
+        ),
+        make_ro_req(
+            "R1-CS-MSFT",
+            "MSFT",
+            "SELL",
+            dec!(6),
+            RustOrderIntentMode::ReduceOnlyOrder,
+            ro_ctx(dec!(10), dec!(0), None),
+        ),
+    ]);
+    assert!(
+        ok_cross_sym.is_ok(),
+        "cross-symbol ungrouped legs must be scoped per symbol, got: {ok_cross_sym:?}"
+    );
+
+    // 3i) Atomic rollback when entry leg passes and reduce-only leg overcommits.
+    let err_entry_oc = engine
+        .evaluate_and_reserve_batch(&[
+            valid_entry,
+            make_ro_req(
+                "R1-ENT-OC-EXIT",
+                "AAPL",
+                "SELL",
+                dec!(11),
+                RustOrderIntentMode::ReduceOnlyOrder,
+                ro_ctx(dec!(10), dec!(0), None),
+            ),
+        ])
+        .expect_err("entry + overcommitting reduce-only batch must fail");
+    assert!(
+        err_entry_oc.contains("REDUCE_ONLY_OVERCOMMIT"),
+        "expected REDUCE_ONLY_OVERCOMMIT, got: {err_entry_oc}"
+    );
+    assert_eq!(engine.reserved_qty("AAPL"), dec!(0));
+    assert!(!engine.has_admitted_reservation("R1-ENT-UNV"));
 }

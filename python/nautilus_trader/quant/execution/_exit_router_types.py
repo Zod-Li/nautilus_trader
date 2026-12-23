@@ -12,6 +12,8 @@ from typing import Protocol
 from quant_kernel.contracts import ExitReason
 from quant_kernel.contracts import PositionKey
 
+from nautilus_trader.quant.contracts.ports import CancelFollowup
+from nautilus_trader.quant.contracts.ports import ExitTicket
 from nautilus_trader.quant.contracts.ports import OrderEventView
 
 
@@ -101,14 +103,6 @@ class ExitBrokerAdapter(Protocol):
         ...
 
 
-class CancelFollowup(StrEnum):
-    """Action to take once pending open-order cancellations settle."""
-
-    SUBMIT_RTH_MARKET = "SUBMIT_RTH_MARKET"
-    SUBMIT_MOO = "SUBMIT_MOO"
-    REARM_GTC_STOP = "REARM_GTC_STOP"
-
-
 @dataclass
 class TicketRuntimeState:
     """Per-ticket transient timers and retry tracking held in `ExitRouter`."""
@@ -134,6 +128,52 @@ class TicketRuntimeState:
     last_reject_open_cids: frozenset[str] = field(default_factory=frozenset)
     reject_cancel_retries: int = 0
     last_cancel_saw_already_terminal: bool = False
+
+
+def hydrate_ticket_runtime(ticket: ExitTicket, now_ns: int) -> TicketRuntimeState:
+    """Hydrate `TicketRuntimeState` from a persisted `ExitTicket` (safe on legacy NULL cols)."""
+    cid = ticket.broker_client_order_ids[-1] if ticket.broker_client_order_ids else ""
+    return TicketRuntimeState(
+        phase_started_ns=ticket.phase_started_ns if ticket.phase_started_ns is not None else now_ns,
+        last_action_ns=now_ns,
+        naked_started_ns=ticket.naked_started_ns,
+        pending_cancel_cids=ticket.pending_cancel_cids,
+        defective_stop_cancel_cids=ticket.defective_stop_cancel_cids,
+        cancel_followup=(
+            ticket.cancel_followup
+            if ticket.cancel_followup is not None
+            else CancelFollowup.SUBMIT_RTH_MARKET
+        ),
+        active_client_order_id=cid,
+        clamped_emergency_stop_px=ticket.clamped_emergency_stop_px,
+        rearm_attempts=ticket.rearm_attempts if ticket.rearm_attempts is not None else 0,
+        noop_force_market=bool(ticket.noop_force_market),
+    )
+
+
+def snapshot_ticket_runtime(rt: TicketRuntimeState | None, ticket: ExitTicket) -> dict[str, object]:
+    """Snapshot durable runtime fields onto `ExitTicket` kwargs before journal append."""
+    if rt is not None:
+        return {
+            "cancel_followup": rt.cancel_followup,
+            "phase_started_ns": rt.phase_started_ns,
+            "naked_started_ns": rt.naked_started_ns,
+            "clamped_emergency_stop_px": rt.clamped_emergency_stop_px,
+            "rearm_attempts": rt.rearm_attempts,
+            "noop_force_market": rt.noop_force_market,
+            "pending_cancel_cids": rt.pending_cancel_cids,
+            "defective_stop_cancel_cids": rt.defective_stop_cancel_cids,
+        }
+    return {
+        "cancel_followup": ticket.cancel_followup,
+        "phase_started_ns": ticket.phase_started_ns,
+        "naked_started_ns": ticket.naked_started_ns,
+        "clamped_emergency_stop_px": ticket.clamped_emergency_stop_px,
+        "rearm_attempts": ticket.rearm_attempts,
+        "noop_force_market": ticket.noop_force_market,
+        "pending_cancel_cids": ticket.pending_cancel_cids,
+        "defective_stop_cancel_cids": ticket.defective_stop_cancel_cids,
+    }
 
 
 def tick_size_rule_612(price: Decimal) -> Decimal:

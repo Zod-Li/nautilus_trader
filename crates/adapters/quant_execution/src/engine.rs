@@ -216,6 +216,25 @@ impl RustPlanGateEngine {
         let plan_id_opt = item_opt.map(|i| i.plan_id.clone());
 
         if request.intent_mode.is_exit_or_reduce_only() {
+            if let Err(reason) = Self::verify_reduce_only_capacity(request, Decimal::ZERO) {
+                enqueue_denied_mutation(
+                    &mut guard,
+                    request,
+                    &reason,
+                    "WARN",
+                    (item_id_opt.as_deref(), plan_id_opt.as_deref()),
+                );
+                return RustPlanGateDecision {
+                    allowed: false,
+                    reason: Some(reason),
+                    is_exit_bypass: false,
+                    derived_limit_price: None,
+                    item_id: item_id_opt,
+                    plan_id: plan_id_opt,
+                    new_reserved_qty: None,
+                    added_notional_usd: None,
+                };
+            }
             if !request.client_order_id.is_empty() {
                 guard.admitted_exit_cids.insert(request.client_order_id.clone());
             }
@@ -255,22 +274,108 @@ impl RustPlanGateEngine {
         }
     }
 
+    fn verify_reduce_only_capacity(
+        request: &RustPlanGateOrderRequest,
+        extra_batch_qty: Decimal,
+    ) -> Result<(), String> {
+        let Some(ref ctx) = request.reduce_only_ctx else {
+            return Err(
+                "REDUCE_ONLY_UNVERIFIED: reduce-only or exit order missing ReduceOnlyVerificationContext"
+                    .to_string(),
+            );
+        };
+        if request.quantity <= Decimal::ZERO {
+            return Err("REDUCE_ONLY_NON_POSITIVE_QTY: quantity must be > 0".to_string());
+        }
+        if ctx.open_position_qty < Decimal::ZERO || ctx.reserved_same_side_qty < Decimal::ZERO {
+            return Err(format!(
+                "REDUCE_ONLY_OVERCOMMIT: negative capacity symbol={} open_position_qty={} reserved_same_side_qty={}",
+                request.symbol, ctx.open_position_qty, ctx.reserved_same_side_qty
+            ));
+        }
+        let available = (ctx.open_position_qty - ctx.reserved_same_side_qty).max(Decimal::ZERO);
+        if extra_batch_qty + request.quantity > available {
+            return Err(format!(
+                "REDUCE_ONLY_OVERCOMMIT: symbol={} requested={} extra_batch={} available={}",
+                request.symbol, request.quantity, extra_batch_qty, available
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_reduce_only_batch_leg<'a>(
+        guard: &mut PlanGateMemoryState,
+        request: &'a RustPlanGateOrderRequest,
+        batch_ro: &mut AHashMap<(String, String), (Decimal, AHashMap<String, Decimal>)>,
+    ) -> Result<BatchLegValidation<'a>, String> {
+        let key = (request.symbol.clone(), request.order_side.clone());
+        let entry = batch_ro
+            .entry(key)
+            .or_insert_with(|| (Decimal::ZERO, AHashMap::new()));
+        let group_opt = request
+            .reduce_only_ctx
+            .as_ref()
+            .and_then(|c| c.batch_exclusion_group.as_deref())
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        let extra = match group_opt {
+            Some(g) => {
+                entry.0
+                    + entry
+                        .1
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != g)
+                        .map(|(_, v)| *v)
+                        .sum::<Decimal>()
+            }
+            None => entry.0 + entry.1.values().copied().sum::<Decimal>(),
+        };
+        if let Err(reason) = Self::verify_reduce_only_capacity(request, extra) {
+            let item_opt = guard.items_by_symbol.get(&request.symbol);
+            let item_id_opt = item_opt.map(|i| i.item_id.clone());
+            let plan_id_opt = item_opt.map(|i| i.plan_id.clone());
+            enqueue_denied_mutation(
+                guard,
+                request,
+                &reason,
+                "WARN",
+                (item_id_opt.as_deref(), plan_id_opt.as_deref()),
+            );
+            return Err(reason);
+        }
+        match group_opt {
+            Some(g) => {
+                entry
+                    .1
+                    .entry(g.to_string())
+                    .and_modify(|m| *m = (*m).max(request.quantity))
+                    .or_insert(request.quantity);
+            }
+            None => {
+                entry.0 += request.quantity;
+            }
+        }
+        let item_opt = guard.items_by_symbol.get(&request.symbol);
+        Ok(BatchLegValidation::Bypass {
+            client_order_id: request.client_order_id.as_str(),
+            item_id: item_opt.map(|i| i.item_id.clone()),
+            plan_id: item_opt.map(|i| i.plan_id.clone()),
+        })
+    }
+
     fn validate_batch_legs<'a>(
         guard: &mut PlanGateMemoryState,
         requests: &'a [RustPlanGateOrderRequest],
     ) -> Result<Vec<BatchLegValidation<'a>>, String> {
         let mut batch_added: AHashMap<String, Decimal> = AHashMap::new();
+        let mut batch_ro: AHashMap<(String, String), (Decimal, AHashMap<String, Decimal>)> =
+            AHashMap::new();
         let mut seen_cids: AHashSet<&str> = AHashSet::with_capacity(requests.len());
         let mut validated = Vec::with_capacity(requests.len());
 
         for request in requests {
             if request.intent_mode.is_exit_or_reduce_only() {
-                let item_opt = guard.items_by_symbol.get(&request.symbol);
-                validated.push(BatchLegValidation::Bypass {
-                    client_order_id: request.client_order_id.as_str(),
-                    item_id: item_opt.map(|i| i.item_id.clone()),
-                    plan_id: item_opt.map(|i| i.plan_id.clone()),
-                });
+                validated.push(Self::validate_reduce_only_batch_leg(guard, request, &mut batch_ro)?);
                 continue;
             }
             if !request.client_order_id.is_empty() && !seen_cids.insert(request.client_order_id.as_str()) {

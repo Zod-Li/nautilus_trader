@@ -812,15 +812,30 @@ fn test_submit_order_list_atomic_two_phase_and_zero_leakage() {
     assert_eq!(gate.reserved_qty("AAPL"), dec!(0));
     assert!(!gate.has_admitted_reservation("OL-B-1"));
 
-    // Case C: Leg 1 is valid entry (60), Leg 2 is reduce_only protective stop -> admitted with 60 reserved.
-    let leg1_c = make_limit_order(inst.id(), "OL-C-1", OrderSide::Buy, "60", "150.10", false);
-    let leg2_c = make_stop_market_order(
+    // Case C: Leg 1 is valid entry (60), Leg 2 is linked OTO reduce_only protective stop -> admitted with 60 reserved.
+    let leg1_c = make_contingent_limit_order(
+        inst.id(),
+        "OL-C-1",
+        OrderSide::Buy,
+        "60",
+        "150.10",
+        false,
+        Some(ContingencyType::Oto),
+        Some("OL-C"),
+        Some(vec!["OL-C-2"]),
+        None,
+    );
+    let leg2_c = make_contingent_stop_market_order(
         inst.id(),
         "OL-C-2",
         OrderSide::Sell,
         "60",
         "145.00",
         true,
+        None,
+        Some("OL-C"),
+        None,
+        Some("OL-C-1"),
     );
     cache.add_order(leg1_c.clone(), None, None, false).unwrap();
     cache.add_order(leg2_c.clone(), None, None, false).unwrap();
@@ -844,13 +859,54 @@ fn test_submit_order_list_atomic_two_phase_and_zero_leakage() {
         UnixNanos::from(TS_NOW),
         None,
     ));
-    assert!(
-        gate.check_command(&cmd_c, &cache, UnixNanos::from(TS_NOW))
-            .is_ok()
-    );
+    let res_c = gate.check_command(&cmd_c, &cache, UnixNanos::from(TS_NOW));
+    assert!(res_c.is_ok(), "linked OTO stop should be admitted: {res_c:?}");
     assert_eq!(gate.reserved_qty("AAPL"), dec!(60));
     assert!(gate.has_admitted_reservation("OL-C-1"));
     assert!(!gate.has_admitted_reservation("OL-C-2"));
+
+    // Case C2 (Wave R1 fail-closed): Unlinked/unparented reduce_only stop on flat account must be denied atomically.
+    let leg1_c2 = make_limit_order(inst.id(), "OL-C2-1", OrderSide::Buy, "20", "150.10", false);
+    let leg2_c2 = make_stop_market_order(
+        inst.id(),
+        "OL-C2-2",
+        OrderSide::Sell,
+        "20",
+        "145.00",
+        true,
+    );
+    cache.add_order(leg1_c2.clone(), None, None, false).unwrap();
+    cache.add_order(leg2_c2.clone(), None, None, false).unwrap();
+    let list_c2 = OrderList::new(
+        OrderListId::from("OL-C2"),
+        inst.id(),
+        leg1_c2.strategy_id(),
+        vec![leg1_c2.client_order_id(), leg2_c2.client_order_id()],
+        UnixNanos::from(TS_NOW),
+    );
+    let cmd_c2 = TradingCommand::SubmitOrderList(SubmitOrderList::new(
+        leg1_c2.trader_id(),
+        Some(ClientId::from("ALPACA")),
+        leg1_c2.strategy_id(),
+        list_c2,
+        vec![leg1_c2.init_event().clone(), leg2_c2.init_event().clone()],
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(TS_NOW),
+        None,
+    ));
+    let err_c2 = gate
+        .check_command(&cmd_c2, &cache, UnixNanos::from(TS_NOW))
+        .expect_err("unlinked/unparented reduce_only stop on flat account must fail closed");
+    assert!(
+        err_c2.contains("REDUCE_ONLY_OVERCOMMIT") || err_c2.contains("REDUCE_ONLY_UNVERIFIED"),
+        "expected REDUCE_ONLY_OVERCOMMIT or REDUCE_ONLY_UNVERIFIED, got: {err_c2}"
+    );
+    assert_eq!(gate.reserved_qty("AAPL"), dec!(60));
+    assert!(!gate.has_admitted_reservation("OL-C2-1"));
+    assert!(!gate.has_admitted_reservation("OL-C2-2"));
 }
 
 #[test]
@@ -1412,25 +1468,53 @@ fn test_mixed_instrument_submit_order_list_stop_scoping_both_orderings() {
             .add_quote(make_quote(inst_aapl.id(), "149.90", "149.95"))
             .unwrap();
 
-        let msft_entry =
-            make_limit_order(inst_msft.id(), "OL-MSFT-ENT", OrderSide::Buy, "20", "300.00", false);
-        let msft_stop = make_stop_market_order(
+        let msft_entry = make_contingent_limit_order(
+            inst_msft.id(),
+            "OL-MSFT-ENT",
+            OrderSide::Buy,
+            "20",
+            "300.00",
+            false,
+            Some(ContingencyType::Oto),
+            Some(list_id),
+            Some(vec!["OL-MSFT-SL"]),
+            None,
+        );
+        let msft_stop = make_contingent_stop_market_order(
             inst_msft.id(),
             "OL-MSFT-SL",
             OrderSide::Sell,
             "20",
             "290.00",
             true,
+            None,
+            Some(list_id),
+            None,
+            Some("OL-MSFT-ENT"),
         );
-        let aapl_entry =
-            make_limit_order(inst_aapl.id(), "OL-AAPL-ENT", OrderSide::Buy, "30", "150.00", false);
-        let aapl_stop = make_stop_market_order(
+        let aapl_entry = make_contingent_limit_order(
+            inst_aapl.id(),
+            "OL-AAPL-ENT",
+            OrderSide::Buy,
+            "30",
+            "150.00",
+            false,
+            Some(ContingencyType::Oto),
+            Some(list_id),
+            Some(vec!["OL-AAPL-SL"]),
+            None,
+        );
+        let aapl_stop = make_contingent_stop_market_order(
             inst_aapl.id(),
             "OL-AAPL-SL",
             OrderSide::Sell,
             "30",
             "145.00",
             true,
+            None,
+            Some(list_id),
+            None,
+            Some("OL-AAPL-ENT"),
         );
 
         let ordered = if interleaved {
@@ -1519,15 +1603,29 @@ fn test_mixed_instrument_submit_order_list_one_with_stop_one_without_stop() {
             .add_quote(make_quote(inst_aapl.id(), "149.95", "150.05"))
             .unwrap();
 
-        let msft_entry =
-            make_limit_order(inst_msft.id(), "OL-NS-MSFT-ENT", OrderSide::Buy, "20", "300.00", false);
-        let msft_stop = make_stop_market_order(
+        let msft_entry = make_contingent_limit_order(
+            inst_msft.id(),
+            "OL-NS-MSFT-ENT",
+            OrderSide::Buy,
+            "20",
+            "300.00",
+            false,
+            Some(ContingencyType::Oto),
+            Some(list_id),
+            Some(vec!["OL-NS-MSFT-SL"]),
+            None,
+        );
+        let msft_stop = make_contingent_stop_market_order(
             inst_msft.id(),
             "OL-NS-MSFT-SL",
             OrderSide::Sell,
             "20",
             "290.00",
             true,
+            None,
+            Some(list_id),
+            None,
+            Some("OL-NS-MSFT-ENT"),
         );
         let aapl_order_side = if aapl_side == "LONG" {
             OrderSide::Buy
@@ -1618,25 +1716,53 @@ fn test_mixed_instrument_submit_order_list_stop_floor_violation_atomic_zero_leak
             .add_quote(make_quote(inst_aapl.id(), "149.90", "149.95"))
             .unwrap();
 
-        let msft_entry =
-            make_limit_order(inst_msft.id(), "OL-NEG-MSFT-ENT", OrderSide::Buy, "20", "300.00", false);
-        let msft_stop = make_stop_market_order(
+        let msft_entry = make_contingent_limit_order(
+            inst_msft.id(),
+            "OL-NEG-MSFT-ENT",
+            OrderSide::Buy,
+            "20",
+            "300.00",
+            false,
+            Some(ContingencyType::Oto),
+            Some(list_id),
+            Some(vec!["OL-NEG-MSFT-SL"]),
+            None,
+        );
+        let msft_stop = make_contingent_stop_market_order(
             inst_msft.id(),
             "OL-NEG-MSFT-SL",
             OrderSide::Sell,
             "20",
             msft_stop_px,
             true,
+            None,
+            Some(list_id),
+            None,
+            Some("OL-NEG-MSFT-ENT"),
         );
-        let aapl_entry =
-            make_limit_order(inst_aapl.id(), "OL-NEG-AAPL-ENT", OrderSide::Buy, "30", "150.00", false);
-        let aapl_stop = make_stop_market_order(
+        let aapl_entry = make_contingent_limit_order(
+            inst_aapl.id(),
+            "OL-NEG-AAPL-ENT",
+            OrderSide::Buy,
+            "30",
+            "150.00",
+            false,
+            Some(ContingencyType::Oto),
+            Some(list_id),
+            Some(vec!["OL-NEG-AAPL-SL"]),
+            None,
+        );
+        let aapl_stop = make_contingent_stop_market_order(
             inst_aapl.id(),
             "OL-NEG-AAPL-SL",
             OrderSide::Sell,
             "30",
             aapl_stop_px,
             true,
+            None,
+            Some(list_id),
+            None,
+            Some("OL-NEG-AAPL-ENT"),
         );
 
         let orders = vec![
@@ -1674,10 +1800,12 @@ fn test_mixed_instrument_submit_order_list_stop_floor_violation_atomic_zero_leak
         );
 
         let cmd = make_mixed_order_list_cmd(list_id, &orders);
-        let res = gate.check_command(&cmd, &cache, UnixNanos::from(TS_NOW));
+        let err = gate
+            .check_command(&cmd, &cache, UnixNanos::from(TS_NOW))
+            .expect_err("mixed-instrument OrderList with stop violation must fail closed");
         assert!(
-            res.is_err(),
-            "mixed-instrument OrderList ({list_id}) with stop violation must fail closed: {res:?}"
+            err.contains("STOP_LOSS_FLOOR_VIOLATION"),
+            "mixed-instrument OrderList ({list_id}) must fail with STOP_LOSS_FLOOR_VIOLATION, got: {err}"
         );
         assert_eq!(gate.reserved_qty("MSFT"), dec!(0));
         assert_eq!(gate.reserved_qty("AAPL"), dec!(0));
@@ -2022,6 +2150,14 @@ fn test_lit_tp_with_unparented_or_unlinked_stop_loss_validated_for_long_and_shor
                 for (is_valid, sl_px) in [(true, valid_sl), (false, bad_sl)] {
                     let (inst, mut cache, gate) =
                         setup_aapl_cache_and_gate(plan_side, dec!(50), initial_stop);
+                    open_position_in_cache(
+                        &mut cache,
+                        &inst,
+                        entry_side,
+                        "20",
+                        "150.00",
+                        &format!("P-{plan_side}-{shape}"),
+                    );
                     let tag = if is_valid { "VALID" } else { "BAD" };
                     let cont_tag = match exit_cont {
                         ContingencyType::Oco => "OCO",

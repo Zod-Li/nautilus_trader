@@ -1134,3 +1134,38 @@ async fn test_r2_submit_order_list_reduce_only_exits_deducts_committed_and_oco_m
     let _ = stop_tx.send(());
     let _ = srv.await;
 }
+
+#[test]
+fn test_wave_r1_retain_order_status_reports_matches_end_retains_working_orders() {
+    let now_ns = 1_750_000_000_000_000_000u64;
+    let hour_ns = 3_600_000_000_000u64;
+    let start = UnixNanos::from(now_ns - 24 * hour_ns);
+    let end = UnixNanos::from(now_ns - 2 * hour_ns);
+    let after_end = UnixNanos::from(now_ns - hour_ns);
+
+    let working_after_end =
+        make_status_report("VEN-END-OPEN", "META", "accepted", "gtc", after_end);
+    let inflight_after_end =
+        make_status_report("VEN-END-INFLIGHT", "META", "pending_cancel", "gtc", after_end);
+    let terminal_after_end =
+        make_status_report("VEN-END-FILLED", "META", "filled", "day", after_end);
+
+    let cmd = GenerateOrderStatusReportsBuilder::default()
+        .ts_init(UnixNanos::from(now_ns))
+        .open_only(false)
+        .start(Some(start))
+        .end(Some(end))
+        .build()
+        .unwrap();
+
+    let retained = retain_order_status_reports(
+        vec![working_after_end, inflight_after_end, terminal_after_end],
+        &cmd,
+    );
+    let ids: Vec<&str> = retained.iter().map(|r| r.venue_order_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["VEN-END-OPEN", "VEN-END-INFLIGHT"],
+        "matches_end must symmetrically preserve working/inflight orders while filtering terminal orders past end"
+    );
+}

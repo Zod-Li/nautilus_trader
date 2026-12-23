@@ -16631,10 +16631,7 @@ fn test_emulated_startup_denial_does_not_reactivate_canceled_sibling(
 fn test_emulated_oto_denial_does_not_reactivate_canceled_child(instrument_eth_usdt: InstrumentAny) {
     std::thread::spawn(move || {
         let instrument = instrument_eth_usdt;
-        let mut config = RiskEngineConfig::default();
-        config
-            .max_notional_per_order
-            .insert(instrument.id(), dec!(100));
+        let config = RiskEngineConfig::default();
         let flow = EmulatedExecution::new(&instrument, false, config);
         let position_id = PositionId::from("P-OTO-DENIAL");
         add_position_for_close_position(
@@ -16714,6 +16711,9 @@ fn test_emulated_oto_denial_does_not_reactivate_canceled_child(instrument_eth_us
         let event = OrderEventAny::Filled(fill);
         flow.cache.borrow_mut().update_order(&event).unwrap();
 
+        // Wave R1 exempts verified reducing orders from internal `max_notional_per_order`;
+        // halt the RiskEngine so the released reducing child is denied by risk checks.
+        flow.risk.borrow_mut().set_trading_state(TradingState::Halted);
         flow.emulator.borrow_mut().on_event(&event);
 
         let quote = QuoteTick::new(

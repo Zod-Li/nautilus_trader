@@ -339,6 +339,30 @@ class ComposableSleeveStrategy(Strategy):
     def on_order_filled(self, event: Any) -> None:
         self._slot_manager.on_parent_order_filled(event)
 
+    def on_order_accepted(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("accepted", event)
+
+    def on_order_updated(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("updated", event)
+
+    def on_order_rejected(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("rejected", event)
+
+    def on_order_denied(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("denied", event)
+
+    def on_order_canceled(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("canceled", event)
+
+    def on_order_expired(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("expired", event)
+
+    def on_order_modify_rejected(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("modify_rejected", event)
+
+    def on_order_cancel_rejected(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_event("cancel_rejected", event)
+
     def on_position_opened(self, event: Any) -> None:
         self._slot_manager.on_parent_position_opened(event)
 

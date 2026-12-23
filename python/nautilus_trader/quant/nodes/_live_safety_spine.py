@@ -519,6 +519,20 @@ class LiveSafetySpineRuntime:
                 logger.exception("SafetySpineRuntime sleeve.on_clock_tick failed for %s", sleeve.sleeve_id)
         return False
 
+    def _evaluate_entry_protection_all(self, eff_ns: int) -> None:
+        targets: list[object] = list(self._strategies_by_symbol.values())
+        seen_ids = {id(t) for t in targets}
+        for sleeve in tuple(self._sleeves_by_id.values()):
+            for slot in sleeve.slot_manager.all_slots():
+                if id(slot) not in seen_ids:
+                    seen_ids.add(id(slot))
+                    targets.append(slot)
+        for target in targets:
+            try:
+                target.evaluate_entry_protection_at(eff_ns)  # type: ignore[attr-defined]
+            except Exception:
+                logger.exception("SafetySpineRuntime evaluate_entry_protection_at failed for %s", getattr(target, "instrument_id", target))
+
     def on_clock_tick(self, now_ns: int | None = None) -> None:
         """Main-loop tick: O(1) mode broadcast + main-thread sleeve/control/T_naked execution."""
         now_inst = self._deps.calendar.now_instant()
@@ -530,11 +544,7 @@ class LiveSafetySpineRuntime:
             self._broadcast_mode_decision(mode_dec)
         if isolated or self._drain_main_thread_actions(now_inst):
             return
-        for strat in self._strategies_by_symbol.values():
-            try:
-                strat.evaluate_entry_protection_at(eff_ns)
-            except Exception:
-                logger.exception("SafetySpineRuntime evaluate_entry_protection_at failed for %s", strat.instrument_id)
+        self._evaluate_entry_protection_all(eff_ns)
 
     def on_nautilus_order_event(self, event: object) -> None:
         """Record real entry lots, resolve cumulative `filled_qty`, and update `ExitRouter`."""

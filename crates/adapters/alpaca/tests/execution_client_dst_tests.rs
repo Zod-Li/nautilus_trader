@@ -239,11 +239,12 @@ fn build_ws_trade_update_frame(
 //Order Construction Helpers
 // =================================================================================================
 
-fn make_market_order(
+fn make_market_order_with_tif(
     cid: &str,
     symbol: &str,
     side: OrderSide,
     qty: &str,
+    tif: TimeInForce,
     contingency: Option<ContingencyType>,
     order_list_id: Option<OrderListId>,
     linked: Option<Vec<ClientOrderId>>,
@@ -257,7 +258,7 @@ fn make_market_order(
             ClientOrderId::from(cid),
             side,
             Quantity::from(qty),
-            TimeInForce::Day,
+            tif,
             UUID4::new(),
             UnixNanos::from(1_700_000_000_000_000_000u64),
             false,
@@ -275,13 +276,37 @@ fn make_market_order(
     )
 }
 
+fn make_market_order(
+    cid: &str,
+    symbol: &str,
+    side: OrderSide,
+    qty: &str,
+    contingency: Option<ContingencyType>,
+    order_list_id: Option<OrderListId>,
+    linked: Option<Vec<ClientOrderId>>,
+    parent: Option<ClientOrderId>,
+) -> OrderAny {
+    make_market_order_with_tif(
+        cid,
+        symbol,
+        side,
+        qty,
+        TimeInForce::Day,
+        contingency,
+        order_list_id,
+        linked,
+        parent,
+    )
+}
+
 #[expect(clippy::too_many_arguments)]
-fn make_limit_order(
+fn make_limit_order_with_tif(
     cid: &str,
     symbol: &str,
     side: OrderSide,
     qty: &str,
     price: &str,
+    tif: TimeInForce,
     contingency: Option<ContingencyType>,
     order_list_id: Option<OrderListId>,
     linked: Option<Vec<ClientOrderId>>,
@@ -296,7 +321,7 @@ fn make_limit_order(
             side,
             Quantity::from(qty),
             Price::from(price),
-            TimeInForce::Day,
+            tif,
             None,
             false,
             false,
@@ -316,6 +341,32 @@ fn make_limit_order(
             UnixNanos::from(1_700_000_000_000_000_000u64),
         )
         .expect("valid LimitOrder"),
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn make_limit_order(
+    cid: &str,
+    symbol: &str,
+    side: OrderSide,
+    qty: &str,
+    price: &str,
+    contingency: Option<ContingencyType>,
+    order_list_id: Option<OrderListId>,
+    linked: Option<Vec<ClientOrderId>>,
+    parent: Option<ClientOrderId>,
+) -> OrderAny {
+    make_limit_order_with_tif(
+        cid,
+        symbol,
+        side,
+        qty,
+        price,
+        TimeInForce::Day,
+        contingency,
+        order_list_id,
+        linked,
+        parent,
     )
 }
 
@@ -984,12 +1035,13 @@ async fn test_single_leg_limit_stoplimit_and_bracket_oco_oto_order_lists_dst() {
 
     // 3. Submit Bracket OrderList (ContingencyType::Oto on parent, Oco on children)
     let brk_list_id = OrderListId::from("OL-BRACKET-1");
-    let brk_parent = make_limit_order(
+    let brk_parent = make_limit_order_with_tif(
         "CID-BRK-PARENT",
         "AAPL",
         OrderSide::Buy,
         "50",
         "200.00",
+        TimeInForce::Gtc,
         Some(ContingencyType::Oto),
         Some(brk_list_id),
         Some(vec![
@@ -1153,11 +1205,12 @@ async fn test_single_leg_limit_stoplimit_and_bracket_oco_oto_order_lists_dst() {
 
     // 5. Submit OTO OrderList (ContingencyType::Oto)
     let oto_list_id = OrderListId::from("OL-OTO-1");
-    let oto_parent = make_market_order(
+    let oto_parent = make_market_order_with_tif(
         "CID-OTO-PARENT",
         "TSLA",
         OrderSide::Buy,
         "20",
+        TimeInForce::Gtc,
         Some(ContingencyType::Oto),
         Some(oto_list_id),
         Some(vec![ClientOrderId::from("CID-OTO-SL")]),
@@ -2303,12 +2356,13 @@ async fn test_submit_order_and_order_list_idempotent_recovery_and_ws_fill_dedup_
 
     // --- Case 3: Bracket `submit_order_list` recovered after 502 via get_order_by_client_id ---
     let brk_list_id = OrderListId::from("OL-IDEMP-BRK");
-    let brk_p = make_limit_order(
+    let brk_p = make_limit_order_with_tif(
         "CID-IDEMP-BRK-P",
         "MSFT",
         OrderSide::Buy,
         "40",
         "410.00",
+        TimeInForce::Gtc,
         Some(ContingencyType::Oto),
         Some(brk_list_id),
         Some(vec![
@@ -3556,5 +3610,174 @@ async fn test_ticket03_per_instrument_fifo_order_serialization_dst() {
             "FINISH PATCH /v2/orders/VEN-FIFO-NEW-1".to_string(),
         ],
         "Per-instrument FIFO queue must strictly serialize DELETE (+ post-cancel GET) -> POST -> PATCH without overlapping"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wave_r1_day_parent_oto_and_bracket_with_stop_loss_rejected() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx.clone());
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let config = make_test_config("http://127.0.0.1:9", "ws://127.0.0.1:9/stream");
+    let mut client = AlpacaExecutionClient::new(
+        TraderId::from("TRADER-001"),
+        ClientId::from(ALPACA_VENUE),
+        AccountId::from("ALPACA-001"),
+        config,
+        cache.clone(),
+    )
+    .unwrap()
+    .with_ws_enabled(false);
+    client.set_sender(tx);
+
+    // 1. DAY parent OTO with stop_loss leg -> rejected before hitting network
+    let oto_lid = OrderListId::from("OL-R1-DAY-OTO");
+    let oto_p = make_market_order_with_tif(
+        "CID-R1-OTO-P",
+        "TSLA",
+        OrderSide::Buy,
+        "10",
+        TimeInForce::Day,
+        Some(ContingencyType::Oto),
+        Some(oto_lid),
+        Some(vec![ClientOrderId::from("CID-R1-OTO-SL")]),
+        None,
+    );
+    let oto_sl = make_stop_market_order(
+        "CID-R1-OTO-SL",
+        "TSLA",
+        OrderSide::Sell,
+        "10",
+        "240.00",
+        None,
+        Some(oto_lid),
+        None,
+        Some(ClientOrderId::from("CID-R1-OTO-P")),
+    );
+    let oto_orders = vec![oto_p, oto_sl];
+    let oto_list = OrderList::new(
+        oto_lid,
+        InstrumentId::from("TSLA.ALPACA"),
+        StrategyId::from("STRAT-001"),
+        oto_orders.iter().map(|o| o.client_order_id()).collect(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+    );
+    {
+        let mut c = cache.borrow_mut();
+        for o in &oto_orders {
+            c.add_order(o.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+                .unwrap();
+        }
+        c.add_order_list(oto_list.clone()).unwrap();
+    }
+    let oto_res = client.submit_order_list(SubmitOrderList::new(
+        TraderId::from("TRADER-001"),
+        Some(ClientId::from(ALPACA_VENUE)),
+        StrategyId::from("STRAT-001"),
+        oto_list,
+        oto_orders.iter().map(|o| o.init_event().clone()).collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+        None,
+    ));
+    let oto_evs = drain_events(&mut rx);
+    let oto_rejected = oto_res.is_err()
+        || oto_evs.iter().any(|ev| {
+            matches!(
+                ev,
+                ExecutionEvent::Order(OrderEventAny::Rejected(_))
+                    | ExecutionEvent::Order(OrderEventAny::Denied(_))
+            )
+        });
+    assert!(
+        oto_rejected,
+        "DAY parent OTO with stop_loss leg must be rejected; res={oto_res:?}, evs={oto_evs:?}"
+    );
+
+    // 2. DAY parent Bracket with stop_loss leg -> rejected before hitting network
+    let brk_lid = OrderListId::from("OL-R1-DAY-BRK");
+    let brk_p = make_limit_order_with_tif(
+        "CID-R1-BRK-P",
+        "AAPL",
+        OrderSide::Buy,
+        "10",
+        "200.00",
+        TimeInForce::Day,
+        Some(ContingencyType::Oto),
+        Some(brk_lid),
+        Some(vec![
+            ClientOrderId::from("CID-R1-BRK-TP"),
+            ClientOrderId::from("CID-R1-BRK-SL"),
+        ]),
+        None,
+    );
+    let brk_tp = make_limit_order_with_tif(
+        "CID-R1-BRK-TP",
+        "AAPL",
+        OrderSide::Sell,
+        "10",
+        "220.00",
+        TimeInForce::Gtc,
+        Some(ContingencyType::Oco),
+        Some(brk_lid),
+        Some(vec![ClientOrderId::from("CID-R1-BRK-SL")]),
+        Some(ClientOrderId::from("CID-R1-BRK-P")),
+    );
+    let brk_sl = make_stop_market_order(
+        "CID-R1-BRK-SL",
+        "AAPL",
+        OrderSide::Sell,
+        "10",
+        "190.00",
+        Some(ContingencyType::Oco),
+        Some(brk_lid),
+        Some(vec![ClientOrderId::from("CID-R1-BRK-TP")]),
+        Some(ClientOrderId::from("CID-R1-BRK-P")),
+    );
+    let brk_orders = vec![brk_p, brk_tp, brk_sl];
+    let brk_list = OrderList::new(
+        brk_lid,
+        InstrumentId::from("AAPL.ALPACA"),
+        StrategyId::from("STRAT-001"),
+        brk_orders.iter().map(|o| o.client_order_id()).collect(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+    );
+    {
+        let mut c = cache.borrow_mut();
+        for o in &brk_orders {
+            c.add_order(o.clone(), None, Some(ClientId::from(ALPACA_VENUE)), false)
+                .unwrap();
+        }
+        c.add_order_list(brk_list.clone()).unwrap();
+    }
+    let brk_res = client.submit_order_list(SubmitOrderList::new(
+        TraderId::from("TRADER-001"),
+        Some(ClientId::from(ALPACA_VENUE)),
+        StrategyId::from("STRAT-001"),
+        brk_list,
+        brk_orders.iter().map(|o| o.init_event().clone()).collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+        None,
+    ));
+    let brk_evs = drain_events(&mut rx);
+    let brk_rejected = brk_res.is_err()
+        || brk_evs.iter().any(|ev| {
+            matches!(
+                ev,
+                ExecutionEvent::Order(OrderEventAny::Rejected(_))
+                    | ExecutionEvent::Order(OrderEventAny::Denied(_))
+            )
+        });
+    assert!(
+        brk_rejected,
+        "DAY parent Bracket with stop_loss leg must be rejected; res={brk_res:?}, evs={brk_evs:?}"
     );
 }

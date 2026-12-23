@@ -70,6 +70,7 @@ fn check_submit_order(
         ts_now,
         sibling_stop_price: None,
         exclude_cids: &exclude,
+        batch_orders: &[],
         plan_item: plan_item.as_ref(),
         is_verified_exit: false,
     })?;
@@ -134,6 +135,7 @@ fn check_submit_order_list(
             ts_now,
             sibling_stop_price: sibling_stop,
             exclude_cids: cids,
+            batch_orders: &orders,
             plan_item: plan_item.as_ref(),
             is_verified_exit,
         })?);

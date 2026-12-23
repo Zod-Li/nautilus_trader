@@ -209,6 +209,14 @@ class OrderEventView:
     filled_avg_price: Decimal | None = None
 
 
+class CancelFollowup(StrEnum):
+    """Action to take once pending open-order cancellations settle."""
+
+    SUBMIT_RTH_MARKET = "SUBMIT_RTH_MARKET"
+    SUBMIT_MOO = "SUBMIT_MOO"
+    REARM_GTC_STOP = "REARM_GTC_STOP"
+
+
 @dataclass(frozen=True, slots=True)
 class ExitTicket:
     """Persistent coalesced exit ticket tracked by `ExitTicketJournal`."""
@@ -224,6 +232,14 @@ class ExitTicket:
     attempt: int
     broker_client_order_ids: tuple[str, ...]
     updated_at_ns: int
+    cancel_followup: CancelFollowup | None = None
+    phase_started_ns: int | None = None
+    naked_started_ns: int | None = None
+    clamped_emergency_stop_px: Decimal | None = None
+    rearm_attempts: int | None = None
+    noop_force_market: bool | None = None
+    pending_cancel_cids: tuple[str, ...] = ()
+    defective_stop_cancel_cids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +488,7 @@ __all__ = [
     "BrokerOrderType",
     "BrokerPositionProbe",
     "BrokerProbeResult",
+    "CancelFollowup",
     "CancelRemainingEntryAction",
     "CorporateActionAdjustment",
     "EntryFillView",

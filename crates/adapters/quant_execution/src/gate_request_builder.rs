@@ -24,12 +24,13 @@ use crate::{
     engine::RustPlanGateEngine,
     exit_intent::{
         format_order_side, get_param_str, has_exit_intent, is_active_entry_order,
-        is_effective_take_profit, is_opposite_to_plan_side, is_stop_order_type, normalize_symbol,
-        same_instrument_or_symbol,
+        is_effective_take_profit, is_mutually_oco_or_ouo_linked, is_opposite_to_plan_side,
+        is_oto_child_of, is_stop_order_type, normalize_symbol, open_opposite_pos_qty,
+        resolve_order_account_id, same_instrument_or_symbol,
     },
     models::{
-        DEFAULT_MAX_QUOTE_AGE_NS, RustOrderIntentMode, RustPlanGateOrderRequest,
-        RustPlanItemEnvelope, RustStopFloorPolicy,
+        DEFAULT_MAX_QUOTE_AGE_NS, ReduceOnlyVerificationContext, RustOrderIntentMode,
+        RustPlanGateOrderRequest, RustPlanItemEnvelope, RustStopFloorPolicy,
     },
 };
 
@@ -61,6 +62,7 @@ pub(crate) struct GateRequestBuildContext<'a> {
     pub ts_now: UnixNanos,
     pub sibling_stop_price: Option<Decimal>,
     pub exclude_cids: &'a [ClientOrderId],
+    pub batch_orders: &'a [OrderAny],
     pub plan_item: Option<&'a RustPlanItemEnvelope>,
     pub is_verified_exit: bool,
 }
@@ -381,6 +383,121 @@ pub(crate) fn reconcile_cache_reservations(engine: &RustPlanGateEngine, symbol: 
     }
 }
 
+fn oto_parent_entry_qty(order: &OrderAny, cache: &Cache, batch_orders: &[OrderAny]) -> Decimal {
+    let Some(parent_cid) = order.parent_order_id() else {
+        return Decimal::ZERO;
+    };
+    if let Some(parent) = batch_orders.iter().find(|o| o.client_order_id() == parent_cid) {
+        return if is_oto_child_of(order, parent)
+            && !has_exit_intent(parent)
+            && same_instrument_or_symbol(&parent.instrument_id(), &order.instrument_id())
+            && parent.order_side() != order.order_side()
+        {
+            parent.quantity().as_decimal()
+        } else {
+            Decimal::ZERO
+        };
+    }
+    cache
+        .order(&parent_cid)
+        .filter(|parent| {
+            is_oto_child_of(order, parent)
+                && !has_exit_intent(parent)
+                && same_instrument_or_symbol(&parent.instrument_id(), &order.instrument_id())
+                && parent.order_side() != order.order_side()
+                && !parent.is_closed()
+        })
+        .map_or(Decimal::ZERO, |parent| parent.leaves_qty().as_decimal().max(Decimal::ZERO))
+}
+
+fn clique_reserved_qty(orders: &[OrderAny]) -> Decimal {
+    let mut cliques: Vec<(Vec<&OrderAny>, Decimal)> = Vec::new();
+    for existing in orders {
+        let leaves = existing.leaves_qty().as_decimal().max(Decimal::ZERO);
+        if let Some((members, max_q)) = cliques
+            .iter_mut()
+            .find(|(members, _)| members.iter().all(|m| is_mutually_oco_or_ouo_linked(existing, m)))
+        {
+            members.push(existing);
+            *max_q = (*max_q).max(leaves);
+        } else {
+            cliques.push((vec![existing], leaves));
+        }
+    }
+    cliques.into_iter().map(|(_, max_q)| max_q).sum()
+}
+
+fn collect_reserved_same_side_orders(ctx: &GateRequestBuildContext<'_>) -> Vec<OrderAny> {
+    let order = ctx.order;
+    let inst_id = order.instrument_id();
+    let acc_id = resolve_order_account_id(ctx.cache, order);
+    let mut reserved: Vec<OrderAny> = Vec::new();
+    let candidates = ctx
+        .cache
+        .orders_open(None, Some(&inst_id), None, acc_id.as_ref(), Some(order.order_side()))
+        .into_iter()
+        .chain(ctx.cache.orders_inflight(None, Some(&inst_id), None, acc_id.as_ref(), Some(order.order_side())));
+    for existing in candidates {
+        let skip = existing.client_order_id() == order.client_order_id()
+            || ctx.exclude_cids.contains(&existing.client_order_id())
+            || is_mutually_oco_or_ouo_linked(order, &existing)
+            || reserved.iter().any(|r| r.client_order_id() == existing.client_order_id());
+        if !skip {
+            reserved.push((*existing).clone());
+        }
+    }
+    reserved
+}
+
+fn resolve_batch_exclusion_group(ctx: &GateRequestBuildContext<'_>) -> Option<String> {
+    let order = ctx.order;
+    let mut same_scope: Vec<&OrderAny> = ctx
+        .batch_orders
+        .iter()
+        .filter(|b| b.instrument_id() == order.instrument_id() && b.order_side() == order.order_side())
+        .collect();
+    same_scope.sort_by_key(|o| o.client_order_id());
+    let mut cliques: Vec<Vec<&OrderAny>> = Vec::new();
+    for candidate in same_scope {
+        if let Some(members) = cliques.iter_mut().find(|members| {
+            members.iter().all(|m| {
+                m.client_order_id() == candidate.client_order_id()
+                    || is_mutually_oco_or_ouo_linked(candidate, m)
+            })
+        }) {
+            members.push(candidate);
+        } else {
+            cliques.push(vec![candidate]);
+        }
+    }
+    let my_clique = cliques
+        .into_iter()
+        .find(|members| members.iter().any(|m| m.client_order_id() == order.client_order_id()))?;
+    if my_clique.len() < 2 {
+        return None;
+    }
+    let cids: Vec<String> = my_clique.into_iter().map(|m| m.client_order_id().to_string()).collect();
+    Some(cids.join("\0"))
+}
+
+fn build_reduce_only_ctx(ctx: &GateRequestBuildContext<'_>) -> Option<ReduceOnlyVerificationContext> {
+    let order = ctx.order;
+    if !order.is_reduce_only() && !ctx.is_verified_exit {
+        return None;
+    }
+    let inst_id = order.instrument_id();
+    let acc_id = resolve_order_account_id(ctx.cache, order);
+    let open_pos = open_opposite_pos_qty(ctx.cache, &inst_id, order.order_side(), acc_id.as_ref());
+    let oto_qty = oto_parent_entry_qty(order, ctx.cache, ctx.batch_orders);
+    let reserved_same_side_qty = clique_reserved_qty(&collect_reserved_same_side_orders(ctx));
+    let batch_exclusion_group = resolve_batch_exclusion_group(ctx);
+    Some(ReduceOnlyVerificationContext {
+        open_position_qty: open_pos + oto_qty,
+        reserved_same_side_qty,
+        batch_exclusion_group,
+    })
+}
+
 pub(crate) fn build_gate_request(ctx: &GateRequestBuildContext<'_>) -> Result<RustPlanGateOrderRequest, String> {
     let order = ctx.order;
     let norm_sym = normalize_symbol(&order.instrument_id());
@@ -399,6 +516,7 @@ pub(crate) fn build_gate_request(ctx: &GateRequestBuildContext<'_>) -> Result<Ru
     };
     // PreTradeRiskGate cannot rewrite a MarketOrder into a LimitOrder; uncollared MARKET entries must fail closed.
     let intent_mode = RustOrderIntentMode::from_flags(order.is_reduce_only(), ctx.is_verified_exit, false)?;
+    let reduce_only_ctx = build_reduce_only_ctx(ctx);
 
     Ok(RustPlanGateOrderRequest {
         client_order_id: order.client_order_id().to_string(),
@@ -419,5 +537,6 @@ pub(crate) fn build_gate_request(ctx: &GateRequestBuildContext<'_>) -> Result<Ru
         cache_filled_entry_qty,
         stop_loss_price,
         stop_floor_policy: RustStopFloorPolicy::StrictPlanInitialStop,
+        reduce_only_ctx,
     })
 }
