@@ -28,11 +28,14 @@ from nautilus_trader.quant.nodes.live_node_types import ResolvedInstrumentEntry
 from nautilus_trader.quant.nodes.live_node_types import RolloverLifecycleState
 from nautilus_trader.quant.nodes.live_node_types import SymbolRolloverDecision
 from nautilus_trader.quant.nodes.live_node_types import ThesisExitDispatchMode
+from nautilus_trader.quant.strategies._sleeve_symbol_slots import SleeveSymbolSlot
+from nautilus_trader.quant.strategies._sleeve_symbol_slots import (
+    instantiate_execution_handle_from_contract,
+)
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import OrderPricingMode
 from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
 from nautilus_trader.quant.strategies.base import StrategyProtectiveStopPolicy
-from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
 
 
 if TYPE_CHECKING:
@@ -160,14 +163,17 @@ def _mount_carry_over_strategy(
     pos_qty: Decimal,
 ) -> BaseArchetypeStrategy:
     options = _build_contract_options(ctx.order_submission, ctx.protective_stop)
-    strat = instantiate_strategy_from_contract(contract, options=options)
+    strat = instantiate_execution_handle_from_contract(contract, options=options)
     if ctx.telemetry_actor is not None and hasattr(strat, "bind_telemetry_actor"):
         strat.bind_telemetry_actor(ctx.telemetry_actor)
     strat.set_tracked_position_signed_qty(pos_qty)
-    ctx.mount_strategy_fn(strat)
-    ctx.strategies_by_symbol[symbol] = strat
+    if not isinstance(strat, SleeveSymbolSlot):
+        ctx.mount_strategy_fn(strat)
+    elif ctx.backend is not None and hasattr(ctx.backend, "register_plan_sync_callback"):
+        ctx.backend.register_plan_sync_callback(strat.on_plan_item_sync_delta)
+    ctx.strategies_by_symbol[symbol] = strat  # type: ignore[assignment]
     ctx.stopped_symbols.discard(symbol)
-    return strat
+    return strat  # type: ignore[return-value]
 
 
 def _mount_new_entry_strategy(
@@ -176,15 +182,18 @@ def _mount_new_entry_strategy(
     contract: PlanItemContract,
 ) -> BaseArchetypeStrategy:
     options = _build_contract_options(ctx.order_submission, ctx.protective_stop)
-    strat = instantiate_strategy_from_contract(contract, options=options)
+    strat = instantiate_execution_handle_from_contract(contract, options=options)
     if ctx.telemetry_actor is not None and hasattr(strat, "bind_telemetry_actor"):
         strat.bind_telemetry_actor(ctx.telemetry_actor)
     if hasattr(strat, "bind_warmup_loader"):
-        ctx.bind_warmup_fn(strat)
-    ctx.mount_strategy_fn(strat)
-    ctx.strategies_by_symbol[symbol] = strat
+        ctx.bind_warmup_fn(strat)  # type: ignore[arg-type]
+    if not isinstance(strat, SleeveSymbolSlot):
+        ctx.mount_strategy_fn(strat)
+    elif ctx.backend is not None and hasattr(ctx.backend, "register_plan_sync_callback"):
+        ctx.backend.register_plan_sync_callback(strat.on_plan_item_sync_delta)
+    ctx.strategies_by_symbol[symbol] = strat  # type: ignore[assignment]
     ctx.stopped_symbols.discard(symbol)
-    return strat
+    return strat  # type: ignore[return-value]
 
 
 def _upsert_runtime_plan_item(

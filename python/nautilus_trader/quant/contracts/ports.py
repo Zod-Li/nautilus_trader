@@ -22,6 +22,7 @@ from quant_kernel.contracts import HealthFactStore
 from quant_kernel.contracts import LotId
 from quant_kernel.contracts import PositionKey
 from quant_kernel.contracts import StrategyArchetypeId
+from quant_kernel.contracts import StrategyMechanismSpec
 
 
 BrokerOrderSide = Literal["buy", "sell"]
@@ -408,16 +409,35 @@ class EntryWindow:
         archetype: StrategyArchetypeId,
         session: SessionCalendarView,
         cfg: ExecutionConfig,
+        *,
+        spec: StrategyMechanismSpec | None = None,
     ) -> EntryWindow:
-        """Construct `EntryWindow` anchored to `session.now_instant()` and `cfg.entry_ttl_bars`."""
+        """Construct `EntryWindow` anchored to RTH open + first bar (`09:45 ET`, `>= 10:15 ET` expiry)."""
+        from zoneinfo import ZoneInfo
+
         inst = session.now_instant()
         resolved = StrategyArchetypeId(archetype)
-        collar = Decimal("0.10") if resolved is StrategyArchetypeId.MEAN_REVERSION else Decimal("0.25")
-        bar_minutes = 15 if cfg.bar_timeframe == "15m" else 1
-        expires_at = inst.now_et + timedelta(minutes=bar_minutes * max(1, cfg.entry_ttl_bars))
+        et_tz = inst.now_et.tzinfo or ZoneInfo("America/New_York")
+        rth_open_et = datetime(
+            inst.trading_session.year,
+            inst.trading_session.month,
+            inst.trading_session.day,
+            9,
+            30,
+            tzinfo=et_tz,
+        )
+        bar_minutes = 15
+        opens_at = max(inst.now_et, rth_open_et + timedelta(minutes=bar_minutes))
+        ttl_bars = max(1, int(spec.entry_ttl_bars)) if spec is not None else max(1, int(cfg.entry_ttl_bars))
+        min_expiry = rth_open_et + timedelta(minutes=45)
+        expires_at = max(min_expiry, opens_at + timedelta(minutes=bar_minutes * ttl_bars))
+        if spec is not None and float(spec.limit_collar_atr) > 0.0:
+            collar = Decimal(str(spec.limit_collar_atr))
+        else:
+            collar = Decimal("0.10") if resolved is StrategyArchetypeId.MEAN_REVERSION else Decimal("0.25")
         return EntryWindow(
             anchor=EntryWindowAnchor.FIRST_SIGNAL_BAR_CLOSE,
-            opens_at=inst.now_et,
+            opens_at=opens_at,
             expires_at=expires_at,
             limit_collar_atr=collar,
         )

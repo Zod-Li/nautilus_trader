@@ -109,6 +109,13 @@ class LiveReconcileStopPolicy(StrEnum):
     DISABLED = "DISABLED"
 
 
+class InitialPlanSeedMode(StrEnum):
+    """Initial `plan_id` seeding policy for `DailyPlanRolloverListener`."""
+
+    EXPLICIT = "EXPLICIT"
+    INFER_FROM_RECONCILER = "INFER_FROM_RECONCILER"
+
+
 class OcoPositionEnforcementPolicy(StrEnum):
     """Protective OCO enforcement mode on position lifecycle events."""
 
@@ -413,6 +420,8 @@ class PlanRolloverListenerConfig:
     market: str = "US_EQUITY"
     channel: str = PLAN_LOCKED_NOTIFY_CHANNEL
     connect_timeout_secs: int = 5
+    initial_plan_id: str | None = None
+    initial_plan_seed_mode: InitialPlanSeedMode = InitialPlanSeedMode.INFER_FROM_RECONCILER
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,6 +441,7 @@ class AssembledLiveNodeBundle:
     intraday_catalyst_defense: IntradayCatalystDefenseConsumer | None = None
     guard_coordinator: LiveGuardCoordinator | None = None
     safety_spine: object | None = None
+    loaded_plan_id: str | None = None
 
     @property
     def instruments(self) -> tuple[str, ...]:
@@ -439,7 +449,7 @@ class AssembledLiveNodeBundle:
 
 
 __all__ = [
-    "PLAN_LOCKED_NOTIFY_CHANNEL", "AccountEquityMetadataRecord", "AssembledLiveNodeBundle", "DailyPlanReconcilerConfig", "DailyPlanReconcilerDeps", "DailyPlanRolloverReport", "ExtraVenueClientSpec", "FreezeErrorPolicy", "InstrumentCriticalAlert", "InstrumentPersistencePolicy",
+    "PLAN_LOCKED_NOTIFY_CHANNEL", "AccountEquityMetadataRecord", "AssembledLiveNodeBundle", "DailyPlanReconcilerConfig", "DailyPlanReconcilerDeps", "DailyPlanRolloverReport", "ExtraVenueClientSpec", "FreezeErrorPolicy", "InitialPlanSeedMode", "InstrumentCriticalAlert", "InstrumentPersistencePolicy",
     "InstrumentReadinessContext", "LiveNodeAlertRecord", "LiveNodeAssemblerConfig", "LiveNodeAssemblerDeps", "LiveNodeBuildOptions", "LiveReconcileStopPolicy", "OcoPositionEnforcementPolicy", "OrderSubmissionPolicy", "PlanRolloverListenerConfig", "ReconcileOptions",
     "ReloadStopMode", "ResolveInstrumentsFn", "ResolvedInstrumentEntry", "RolloverLifecycleState", "SipFeederConfigPolicy", "SipFeederSyncResult", "SymbolRolloverDecision", "TelemetryPersistenceMode", "ThesisExitDispatchMode", "WarmupBarQuerySpec", "resolve_position_check_interval_secs",
 ]

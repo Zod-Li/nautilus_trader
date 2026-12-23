@@ -57,6 +57,7 @@ from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
     phase_b_bp_reservation_usd as _phase_b_bp_reservation_usd,
 )
+from nautilus_trader.quant.strategies._sleeve_symbol_slots import SleeveSymbolSlot
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.composable_sleeve_executor import (
     ComposableSleeveArchetypeStrategy,
@@ -467,37 +468,16 @@ def _build_entry_window(item: PlanItemContract, now_instant: SessionInstant) -> 
     )
 
 
-def _build_locked_entry_item(
-    item: PlanItemContract,
-    sleeve_id: StrategySleeveId,
-    now_instant: SessionInstant,
-) -> LockedEntryItem:
+def _build_locked_entry_item(item: PlanItemContract, sleeve_id: StrategySleeveId, now_instant: SessionInstant) -> LockedEntryItem:
     env = item.risk_envelope
-    floor_raw = item.sizing_trace.get("adverse_drop_floor_price")
-    rank_raw = item.sizing_trace.get("phase_b_release_rank")
-    worst_raw = item.sizing_trace.get("worst_limit_price")
-    qty_f = float(env.target_qty)
-    notional_f = float(item.reserved_notional_usd or env.target_notional_usd)
-    if worst_raw is not None and str(worst_raw).strip():
-        limit_px = Decimal(str(worst_raw))
-    else:
-        limit_px = (
-            env.target_notional_usd / env.target_qty if env.target_qty > Decimal(0) else Decimal(1)
-        )
+    floor_raw, rank_raw, worst_raw = item.sizing_trace.get("adverse_drop_floor_price"), item.sizing_trace.get("phase_b_release_rank"), item.sizing_trace.get("worst_limit_price")
+    qty_f, notional_f = float(env.target_qty), float(item.reserved_notional_usd or env.target_notional_usd)
+    limit_px = Decimal(str(worst_raw)) if (worst_raw is not None and str(worst_raw).strip()) else (env.target_notional_usd / env.target_qty if env.target_qty > Decimal(0) else Decimal(1))
     return LockedEntryItem(
-        plan_item_id=str(item.item_id),
-        symbol=item.symbol.upper(),
-        archetype=StrategyArchetypeId(item.strategy_config.archetype_id.value),
-        entry_window=_build_entry_window(item, now_instant),
-        worst_limit_price=limit_px,
-        stop_price=env.initial_stop_price,
-        sizing=SizingDecision(
-            approved=qty_f > 0.0 and notional_f > 0.0,
-            qty=qty_f,
-            notional_usd=notional_f,
-        ),
-        sleeve_id=sleeve_id,
-        phase_b_release_rank=int(str(rank_raw)) if rank_raw is not None else None,
+        plan_item_id=str(item.item_id), symbol=item.symbol.upper(), archetype=StrategyArchetypeId(item.strategy_config.archetype_id.value),
+        entry_window=_build_entry_window(item, now_instant), worst_limit_price=limit_px, stop_price=env.initial_stop_price,
+        sizing=SizingDecision(approved=qty_f > 0.0 and notional_f > 0.0, qty=qty_f, notional_usd=notional_f),
+        sleeve_id=sleeve_id, phase_b_release_rank=int(str(rank_raw)) if rank_raw is not None else None,
         adverse_drop_floor_price=Decimal(str(floor_raw)) if floor_raw is not None else None,
     )
 
@@ -525,9 +505,12 @@ def _bind_sleeve_symbol_executors(
     pairs: list[tuple[PlanItemContract, BaseArchetypeStrategy]],
 ) -> None:
     sleeve_strat.reset_symbol_executors()
+    sleeve_strat.slot_manager.reset_slots()
     for item, sym_strat in pairs:
         sym_strat.bind_exit_and_stop_kind(directive.exit_kind)
-        if isinstance(sym_strat, ComposableSleeveArchetypeStrategy):
+        if isinstance(sym_strat, SleeveSymbolSlot):
+            sleeve_strat.slot_manager.register_slot(sym_strat)
+        elif isinstance(sym_strat, ComposableSleeveArchetypeStrategy):
             sym_strat.bind_sleeve_strategy(sleeve_strat)
             sym_strat._active_directive = directive
         else:
@@ -589,6 +572,7 @@ def _retire_inactive_sleeves(
         if old_sid not in active_ids:
             old_sleeve.clear_active_directive()
             old_sleeve.reset_symbol_executors()
+            old_sleeve.slot_manager.reset_slots()
 
 
 def _build_shared_bp_ledger(
@@ -619,6 +603,9 @@ def wire_composable_sleeves_for_runtime(
     for strat in strategies:
         sym = str(strat.instrument_id).split(".", 1)[0].strip().upper()
         if (item := by_sym.get(sym)) is None:
+            continue
+        if isinstance(strat, SleeveSymbolSlot):
+            grouped.setdefault(strat.sleeve_id, []).append((item, strat))  # type: ignore[arg-type]
             continue
         explicit_sid = _resolve_sleeve_id(item)
         if not isinstance(strat, ComposableSleeveArchetypeStrategy) and explicit_sid is None:

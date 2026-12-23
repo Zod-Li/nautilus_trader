@@ -23,6 +23,7 @@ from quant_kernel.contracts import CUSUM_QUARANTINE_R_H
 from quant_kernel.contracts import MEDIUM_HORIZON_FULL_HOLDOUT_MIN_BARS
 from quant_kernel.contracts import ConfigCenterPort
 from quant_kernel.contracts import SystemConfig
+from quant_kernel.contracts import assert_db_environment_isolated
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.model import Bar
@@ -657,6 +658,7 @@ def create_production_mcp_server(dsn: str | None = None, environment: str | None
     raw_cap = os.environ.get("CAPITAL_BASIS_USD", "").strip()
     capital_basis = Decimal(raw_cap) if raw_cap else None
     resolved_env = str(environment or resolve_trading_mode()).strip().upper()
+    assert_db_environment_isolated(resolved_dsn, resolved_env)
     cfg = McpServerConfig(
         dsn=resolved_dsn, datainfra_config=datainfra_cfg, capital_basis_usd=capital_basis,
         venue_name=os.environ.get("DEFAULT_VENUE", "ALPACA"), environment=resolved_env, live_healthz_url=live_healthz_url,

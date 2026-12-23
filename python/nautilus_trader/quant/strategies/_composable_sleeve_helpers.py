@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from datetime import datetime
 from datetime import time
 from decimal import ROUND_DOWN
@@ -12,10 +16,12 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from quant_kernel.contracts import AccountSettlementMode
+from quant_kernel.contracts import PositionKey
 
 from nautilus_trader.model import Bar
 from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.directive import LockedEntryItem
+from nautilus_trader.quant.contracts.ports import ProbeUnavailable
 from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.execution_algorithms._market_price_resolver import PriceProbeRequest
 from nautilus_trader.quant.execution_algorithms._market_price_resolver import PricePurpose
@@ -35,6 +41,63 @@ _RTH_OPEN_ET = time(9, 30, 0)
 _RTH_CLOSE_ET = time(16, 0, 0)
 _MAX_DISASTER_STOP_PCT = Decimal("0.15")
 _ADVERSE_DROP_MAX_AGE_NS = 15_000_000_000
+_log = logging.getLogger(__name__)
+_OUTER_PREFETCH_WORKERS = 8
+_OUTER_PREFETCH_POOL = ThreadPoolExecutor(
+    max_workers=_OUTER_PREFETCH_WORKERS, thread_name_prefix="phase-b-prefetch"
+)
+_OUTER_PREFETCH_SEM = threading.BoundedSemaphore(_OUTER_PREFETCH_WORKERS)
+
+
+def _submit_prefetch_task(
+    probe_fn: Callable[[PositionKey], object],
+    key: PositionKey,
+) -> object:
+    if not _OUTER_PREFETCH_SEM.acquire(blocking=False):
+        return ProbeUnavailable("phase-b prefetch bulkhead saturated")
+
+    def _run() -> object:
+        try:
+            return probe_fn(key)
+        finally:
+            _OUTER_PREFETCH_SEM.release()
+
+    try:
+        return _OUTER_PREFETCH_POOL.submit(_run)
+    except Exception:
+        _OUTER_PREFETCH_SEM.release()
+        raise
+
+
+def prefetch_probes_concurrent(
+    probe_fn: Callable[[PositionKey], object],
+    keys: list[tuple[str, PositionKey]],
+    max_budget_secs: float = 2.5,
+) -> dict[str, object]:
+    """Prefetch network probes via isolated outer bulkhead; timed-out symbols defer directly."""
+    if len(keys) <= 1:
+        return {}
+    results: dict[str, object] = {}
+    futs: dict[object, str] = {}
+    for sym, key in keys:
+        submitted = _submit_prefetch_task(probe_fn, key)
+        if isinstance(submitted, ProbeUnavailable):
+            results[sym] = submitted
+        else:
+            futs[submitted] = sym
+    try:
+        for fut in as_completed(futs, timeout=max_budget_secs):  # type: ignore[arg-type]
+            sym = futs[fut]
+            try:
+                results[sym] = fut.result()  # type: ignore[attr-defined]
+            except ProbeUnavailable as exc:
+                results[sym] = exc
+    except TimeoutError:
+        timed_out = [sym for fut, sym in futs.items() if sym not in results]
+        _log.warning("Phase-B probe prefetch timed out after %.2fs for symbols=%s; deferring directly", max_budget_secs, timed_out)
+        for sym in timed_out:
+            results[sym] = ProbeUnavailable(f"prefetch timeout for {sym}")
+    return results
 
 
 class PhaseBDispatchOutcome(StrEnum):

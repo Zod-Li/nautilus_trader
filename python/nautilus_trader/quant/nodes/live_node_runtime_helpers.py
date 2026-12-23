@@ -197,6 +197,100 @@ def load_warmup_bars_for_strategy_with_sources(
     return load_warmup_bars_for_spec(spec, bars_override=bars_override, historical_bar_loader=historical_bar_loader, datainfra_config=datainfra_config)
 
 
+def _query_clickhouse_warmup_group(
+    datainfra_config: DataInfraConfig,
+    group_specs: Sequence[tuple[str, WarmupBarQuerySpec, int]],
+    tf_venue: tuple[str, str],
+) -> dict[str, list[Bar]]:
+    bar_tf, venue = tf_venue
+    syms = [sym for sym, _, _ in group_specs]
+    catalog = DataInfraCatalog(datainfra_config)
+    now_ns = int(time.time() * 1_000_000_000)
+    min_start_ns = min(compute_warmup_query_start_ns(bar_tf, req_b, end_ts_ns=now_ns) for _, _, req_b in group_specs)
+    if hasattr(catalog, "register_equity"):
+        for sym in syms:
+            catalog.register_equity(sym, venue=venue, lot_size=1)
+    try:
+        raw = catalog.query_bars(
+            syms, start_ts_ns=min_start_ns, end_ts_ns=now_ns, timeframe=bar_tf,
+            adjustment="adjusted", market_session="REG", venue=venue,
+        )
+    except TypeError:
+        raw = catalog.query_bars(syms, start_ns=min_start_ns, end_ns=now_ns, timeframe=bar_tf)
+    by_sym: dict[str, list[Bar]] = {sym: [] for sym in syms}
+    for bar in raw:
+        sym_k = str(bar.bar_type.instrument_id).split(".", 1)[0].strip().upper()
+        if sym_k in by_sym:
+            by_sym[sym_k].append(bar)
+    return {sym: _sort_and_trim_bars(by_sym.get(sym, ()), req_b) for sym, _, req_b in group_specs}
+
+
+def load_warmup_bars_batch_with_sources(
+    specs_by_symbol: Mapping[str, WarmupBarQuerySpec],
+    *,
+    bars_override_by_symbol: Mapping[str, Sequence[Bar]] | None = None,
+    historical_bar_loader: Callable[[str, str, int], Sequence[Bar]] | None = None,
+    datainfra_config: DataInfraConfig | None = None,
+) -> dict[str, list[Bar]]:
+    """Batch-load historical warmup bars across symbols with 1 ClickHouse query per `(timeframe, venue)`."""
+    out: dict[str, list[Bar]] = {}
+    groups: dict[tuple[str, str], list[tuple[str, WarmupBarQuerySpec, int]]] = {}
+    for raw_sym, spec in specs_by_symbol.items():
+        sym = str(raw_sym).strip().upper()
+        if bars_override_by_symbol and sym in bars_override_by_symbol:
+            out[sym] = sorted(bars_override_by_symbol[sym], key=_bar_sort_key)
+            continue
+        req_bars = required_warmup_bars(spec.lookback_window)
+        if historical_bar_loader is not None:
+            out[sym] = _sort_and_trim_bars(historical_bar_loader(sym, spec.bar_timeframe, req_bars), req_bars)
+            continue
+        if datainfra_config is None or not getattr(datainfra_config, "clickhouse_url", None):
+            out[sym] = []
+            continue
+        inst_s = str(spec.instrument_id)
+        venue = inst_s.split(".", 1)[1].strip().upper() if "." in inst_s else "ALPACA"
+        groups.setdefault((spec.bar_timeframe, venue), []).append((sym, spec, req_bars))
+    for tf_venue, grp in groups.items():
+        out.update(_query_clickhouse_warmup_group(datainfra_config, grp, tf_venue))  # type: ignore[arg-type]
+    return out
+
+
+def prefetch_plan_item_warmup_bars(
+    items: Sequence[PlanItemContract],
+    *,
+    bars_override_by_symbol: Mapping[str, Sequence[Bar]] | None = None,
+    historical_bar_loader: Callable[[str, str, int], Sequence[Bar]] | None = None,
+    datainfra_config: DataInfraConfig | None = None,
+) -> dict[str, list[Bar]]:
+    """Batch-prefetch historical warmup bars for `PlanItemContract`s (1 CH query per timeframe/venue)."""
+    specs = {
+        str(it.symbol).strip().upper(): WarmupBarQuerySpec(
+            instrument_id=it.strategy_config.instrument_id,
+            bar_timeframe=it.strategy_config.bar_timeframe,
+            lookback_window=it.strategy_config.lookback_window,
+        )
+        for it in items
+    }
+    return load_warmup_bars_batch_with_sources(
+        specs,
+        bars_override_by_symbol=bars_override_by_symbol,
+        historical_bar_loader=historical_bar_loader,
+        datainfra_config=datainfra_config,
+    )
+
+
+def mount_strategy_on_node_and_trader(node: Any, strategy: Any) -> None:
+    """Mount a `Strategy` onto `LiveNode` and its underlying `Trader` (ignoring duplicate-already-added)."""
+    node.add_strategy(strategy)
+    trader = getattr(node, "trader", None)
+    if trader is not None and hasattr(trader, "add_strategy"):
+        try:
+            trader.add_strategy(strategy)
+        except Exception as trader_exc:
+            if "already" not in str(trader_exc).lower() and "duplicate" not in str(trader_exc).lower():
+                raise
+
+
 def verify_rust_live_node_contract(node: object) -> object | None:
     """Verify the target runtime node exposes a compiled cache supporting instrument registration."""
     try:

@@ -92,12 +92,14 @@ def _persist_corporate_action_updates(
     cur: PgCursor,
     corporate_action_id: int,
     updates: list[tuple[str, Decimal, Decimal, Decimal, Decimal]],
+    split_ratio: Decimal = Decimal(1),
 ) -> None:
     for lid, new_qty, new_entry, new_init, new_cur in updates:
         cur.execute(
             """
             UPDATE position_lots
                SET open_qty = %s,
+                   initial_qty = CASE WHEN initial_qty IS NOT NULL THEN initial_qty * %s ELSE NULL END,
                    avg_entry_price = %s,
                    initial_stop = %s,
                    current_stop = %s,
@@ -107,7 +109,7 @@ def _persist_corporate_action_updates(
                    updated_at = NOW()
              WHERE lot_id = %s::uuid
             """,
-            (new_qty, new_entry, new_init, new_cur, corporate_action_id, new_qty, lid),
+            (new_qty, split_ratio, new_entry, new_init, new_cur, corporate_action_id, new_qty, lid),
         )
 
 
@@ -238,12 +240,12 @@ class LotLedger(LotLedgerPort):
         if (existing := LotLedger._find_existing_entry_lot(cur, broker, env, entry_cid, entry_tid)) is not None:
             return existing
         cur.execute(
-            "INSERT INTO position_lots (lot_id, broker, environment, symbol, sleeve_id, archetype, management, opened_session, horizon_sessions, open_qty, avg_entry_price, initial_stop, current_stop, stop_seq, factor_linkage, plan_item_id, entry_client_order_id, entry_trade_id) "
-            "VALUES (%s::uuid, %s, %s, %s, %s, %s, 'MANAGED', %s, %s, %s, %s, %s, %s, 0, %s::jsonb, %s::uuid, %s, %s) "
+            "INSERT INTO position_lots (lot_id, broker, environment, symbol, sleeve_id, archetype, management, opened_session, horizon_sessions, open_qty, initial_qty, avg_entry_price, initial_stop, current_stop, stop_seq, factor_linkage, plan_item_id, entry_client_order_id, entry_trade_id) "
+            "VALUES (%s::uuid, %s, %s, %s, %s, %s, 'MANAGED', %s, %s, %s, %s, %s, %s, %s, 0, %s::jsonb, %s::uuid, %s, %s) "
             "ON CONFLICT (broker, environment, entry_client_order_id, entry_trade_id) WHERE entry_client_order_id IS NOT NULL AND entry_trade_id IS NOT NULL DO NOTHING",
             (
                 lot_uuid, broker, env, symbol, sleeve_id.value if sleeve_id is not None else None, fill.archetype.value,
-                fill.opened_session, fill.horizon_sessions, fill.filled_qty, fill.fill_price, fill.initial_stop, fill.initial_stop,
+                fill.opened_session, fill.horizon_sessions, fill.filled_qty, fill.filled_qty, fill.fill_price, fill.initial_stop, fill.initial_stop,
                 _encode_factor_linkage(fill.factor_linkage), fill.plan_item_id, entry_cid, entry_tid,
             ),
         )
@@ -412,7 +414,7 @@ class LotLedger(LotLedgerPort):
             _, updates = _build_corporate_action_updates(rows, adj, ex_date=ex_date)
             if not updates:
                 return False
-            _persist_corporate_action_updates(cur, adj.corporate_action_id, updates)
+            _persist_corporate_action_updates(cur, adj.corporate_action_id, updates, adj.split_ratio)
             return True
 
     @staticmethod
@@ -469,17 +471,17 @@ class LotLedger(LotLedgerPort):
                     """
                     INSERT INTO position_lots (
                         lot_id, broker, environment, symbol, sleeve_id, archetype,
-                        management, opened_session, horizon_sessions, open_qty,
+                        management, opened_session, horizon_sessions, open_qty, initial_qty,
                         avg_entry_price, initial_stop, current_stop, stop_seq,
                         factor_linkage, external_actor
                     )
                     VALUES (
                         %s::uuid, %s, %s, %s, NULL, 'EXTERNAL',
-                        'EXTERNAL_DECLARED', (NOW() AT TIME ZONE 'America/New_York')::date, 0, %s,
+                        'EXTERNAL_DECLARED', (NOW() AT TIME ZONE 'America/New_York')::date, 0, %s, %s,
                         0, 0, 0, 0, '[]'::jsonb, %s
                     )
                     """,
-                    (str(uuid.uuid4()), broker, env, symbol, ext_qty, clean_actor),
+                    (str(uuid.uuid4()), broker, env, symbol, ext_qty, ext_qty, clean_actor),
                 )
 
     def open_lots_for_key(self, key: PositionKey) -> tuple[LotView, ...]:

@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import logging
-import threading
 import time as monotonic_time
 from collections.abc import Callable
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import as_completed
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import time
 from decimal import Decimal
+from typing import Any
 from typing import Protocol
 
 from quant_kernel.contracts import AccountSettlementMode
@@ -28,6 +26,7 @@ from quant_kernel.contracts import permits
 
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.model import Bar
+from nautilus_trader.model import StrategyId
 from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
 from nautilus_trader.quant.contracts.directive import CarryOverDecision
 from nautilus_trader.quant.contracts.directive import ComposableSleeveConfig
@@ -58,8 +57,12 @@ from nautilus_trader.quant.strategies._composable_sleeve_helpers import evaluate
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import normalize_dispatch_outcome
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import phase_b_bp_reservation_usd
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
+    prefetch_probes_concurrent as _prefetch_probes_concurrent,
+)
+from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
     session_instant_from_bar as _session_instant_from_bar,
 )
+from nautilus_trader.quant.strategies._sleeve_symbol_slots import SleeveSymbolSlotManager
 from nautilus_trader.quant.strategies.composable_sleeve_archetype import (
     ComposableSleeveArchetypeConfig as ComposableSleeveArchetypeConfig,
 )
@@ -73,11 +76,6 @@ _log = logging.getLogger(__name__)
 _PHASE_B_RELEASE_ET = time(9, 45, 0)
 _CLOCK_DISPATCH_INTERVAL_NS = 5_000_000_000
 _HALT_PROBE_TTL_SECS = 15.0
-_OUTER_PREFETCH_WORKERS = 8
-_OUTER_PREFETCH_POOL = ThreadPoolExecutor(
-    max_workers=_OUTER_PREFETCH_WORKERS, thread_name_prefix="phase-b-prefetch"
-)
-_OUTER_PREFETCH_SEM = threading.BoundedSemaphore(_OUTER_PREFETCH_WORKERS)
 _TERMINAL_EXIT_STATUSES: frozenset[ExitStatus] = frozenset(
     {
         ExitStatus.FILLED,
@@ -86,57 +84,6 @@ _TERMINAL_EXIT_STATUSES: frozenset[ExitStatus] = frozenset(
         ExitStatus.FAILED_TERMINAL,
     }
 )
-
-
-def _submit_prefetch_task(
-    probe_fn: Callable[[PositionKey], object],
-    key: PositionKey,
-) -> object:
-    if not _OUTER_PREFETCH_SEM.acquire(blocking=False):
-        return ProbeUnavailable("phase-b prefetch bulkhead saturated")
-
-    def _run() -> object:
-        try:
-            return probe_fn(key)
-        finally:
-            _OUTER_PREFETCH_SEM.release()
-
-    try:
-        return _OUTER_PREFETCH_POOL.submit(_run)
-    except Exception:
-        _OUTER_PREFETCH_SEM.release()
-        raise
-
-
-def _prefetch_probes_concurrent(
-    probe_fn: Callable[[PositionKey], object],
-    keys: list[tuple[str, PositionKey]],
-    max_budget_secs: float = 2.5,
-) -> dict[str, object]:
-    """Prefetch network probes via isolated outer bulkhead; timed-out symbols defer directly."""
-    if len(keys) <= 1:
-        return {}
-    results: dict[str, object] = {}
-    futs: dict[object, str] = {}
-    for sym, key in keys:
-        submitted = _submit_prefetch_task(probe_fn, key)
-        if isinstance(submitted, ProbeUnavailable):
-            results[sym] = submitted
-        else:
-            futs[submitted] = sym
-    try:
-        for fut in as_completed(futs, timeout=max_budget_secs):  # type: ignore[arg-type]
-            sym = futs[fut]
-            try:
-                results[sym] = fut.result()  # type: ignore[attr-defined]
-            except ProbeUnavailable as exc:
-                results[sym] = exc
-    except TimeoutError:
-        timed_out = [sym for fut, sym in futs.items() if sym not in results]
-        _log.warning("Phase-B probe prefetch timed out after %.2fs for symbols=%s; deferring directly", max_budget_secs, timed_out)
-        for sym in timed_out:
-            results[sym] = ProbeUnavailable(f"prefetch timeout for {sym}")
-    return results
 
 
 class SleeveExitRouterPort(Protocol):
@@ -189,16 +136,18 @@ class ComposableSleeveStrategy(Strategy):
         config: ComposableSleeveConfig,
         deps: ComposableSleeveDeps,
     ) -> ComposableSleeveStrategy:
-        return super().__new__(cls)
+        strat_cfg = StrategyConfig(strategy_id=StrategyId(f"SLEEVE-{config.sleeve_id.value}"))
+        return super().__new__(cls, strat_cfg)
 
     def __init__(
         self,
         config: ComposableSleeveConfig,
         deps: ComposableSleeveDeps,
     ) -> None:
-        super().__init__(StrategyConfig())
+        super().__init__(StrategyConfig(strategy_id=StrategyId(f"SLEEVE-{config.sleeve_id.value}")))
         self._config = config
         self._deps = deps
+        self._slot_manager = SleeveSymbolSlotManager(self)
         self._pinned_fence_epoch: int | None = (
             deps.lease_guard.current_fence_epoch() if deps.lease_guard is not None else None
         )
@@ -378,8 +327,27 @@ class ComposableSleeveStrategy(Strategy):
         ready = not self._has_blocking_phase_a_pending()
         return self._execute_phase_b_if_ready(now) if (ready and now is not None) else None
 
+    def on_start(self) -> None:
+        self._slot_manager.on_parent_start()
+
+    def on_stop(self) -> None:
+        self._slot_manager.on_parent_stop()
+
+    def on_quote(self, tick: Any) -> None:
+        self._slot_manager.on_parent_quote(tick)
+
+    def on_order_filled(self, event: Any) -> None:
+        self._slot_manager.on_parent_order_filled(event)
+
+    def on_position_opened(self, event: Any) -> None:
+        self._slot_manager.on_parent_position_opened(event)
+
+    def on_position_closed(self, event: Any) -> None:
+        self._slot_manager.on_parent_position_closed(event)
+
     def on_bar(self, bar: Bar) -> None:
-        """Drive deferred Phase-A retries and Phase-B entry release at `09:45 ET`."""
+        """Forward bar to owning symbol slot and drive Phase-A retries / Phase-B release."""
+        self._slot_manager.on_parent_bar(bar)
         directive = self._active_directive
         if directive is None:
             return
@@ -453,6 +421,11 @@ class ComposableSleeveStrategy(Strategy):
     def sleeve_id(self) -> object:
         """Return configured `StrategySleeveId`."""
         return self._config.sleeve_id
+
+    @property
+    def slot_manager(self) -> SleeveSymbolSlotManager:
+        """Return per-symbol slot manager owned by this sleeve singleton."""
+        return self._slot_manager
 
     @property
     def chandelier_enabled(self) -> bool:

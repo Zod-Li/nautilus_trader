@@ -24,6 +24,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from datetime import date
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
@@ -40,6 +41,7 @@ from quant_kernel.contracts import ConfigSnapshot
 from quant_kernel.contracts import ConfigState
 from quant_kernel.contracts import ConfigUnavailableError
 from quant_kernel.contracts import apply_migrations
+from quant_kernel.contracts import assert_db_environment_isolated
 from quant_kernel.contracts import require_runtime_environment
 from quant_kernel.contracts import resolve_database_dsn
 
@@ -54,6 +56,7 @@ from nautilus_trader.quant.nodes.live_node import build_live_node_from_config_po
 from nautilus_trader.quant.nodes.live_node import create_live_config_loader
 from nautilus_trader.quant.nodes.live_node import resolve_trading_mode
 from nautilus_trader.quant.nodes.live_node import validate_paper_live_isolation
+from nautilus_trader.quant.nodes.live_node_types import InitialPlanSeedMode
 from nautilus_trader.quant.nodes.live_node_types import LiveNodeAssemblerConfig
 from nautilus_trader.quant.nodes.live_node_types import LiveNodeAssemblerDeps
 from nautilus_trader.quant.nodes.live_node_types import LiveNodeBuildOptions
@@ -96,6 +99,39 @@ def _default_offline_defense_snapshot() -> Dict[str, Any]:
     }
 
 
+DEFAULT_BOOT_GRACE_SECS = 45.0
+DEFAULT_SPINE_HEARTBEAT_STALE_SECS = 30.0
+
+
+def _evaluate_defense_payload(provider: Callable[[], Mapping[str, Any]] | None) -> Dict[str, Any]:
+    if provider is None:
+        return _default_offline_defense_snapshot()
+    try:
+        raw = provider()
+        return dict(raw) if isinstance(raw, Mapping) else _default_offline_defense_snapshot()
+    except Exception as exc:
+        return {**_default_offline_defense_snapshot(), "errors_count": 1, "last_error": str(exc)}
+
+
+def _evaluate_spine_health(spine: object | None, stale_secs: float) -> tuple[bool, str | None, Dict[str, Any]]:
+    worker = getattr(spine, "background_worker", None) if spine is not None else None
+    if worker is None:
+        return True, None, {"attached": False, "started": False, "alive": False, "isolated": False}
+    _, is_isolated, _ = worker.snapshot()
+    started, alive = bool(worker.is_started), bool(worker.is_alive)
+    hb_mono = float(worker.last_heartbeat_monotonic)
+    hb_age = (time.monotonic() - hb_mono) if hb_mono > 0.0 else None
+    summary: Dict[str, Any] = {
+        "attached": True, "started": started, "alive": alive, "isolated": bool(is_isolated),
+        "heartbeat_age_secs": round(hb_age, 2) if hb_age is not None else None,
+    }
+    if is_isolated:
+        return False, "safety_spine_isolated", summary
+    if started and (not alive or hb_age is None or hb_age > stale_secs):
+        return False, "safety_spine_worker_stale", summary
+    return True, None, summary
+
+
 class LiveHealthState:
     """Thread-safe read-only health snapshot coordinator for `nautilus-live`."""
 
@@ -105,64 +141,78 @@ class LiveHealthState:
         git_sha: str | None = None,
         trading_mode: str = "",
         trading_date: date | None = None,
+        boot_grace_secs: float = DEFAULT_BOOT_GRACE_SECS,
+        spine_stale_secs: float = DEFAULT_SPINE_HEARTBEAT_STALE_SECS,
     ) -> None:
         self._lock = threading.Lock()
-        resolved_sha = (
-            git_sha if git_sha is not None else os.environ.get("GIT_SHA", "unknown")
-        )
+        resolved_sha = git_sha if git_sha is not None else os.environ.get("GIT_SHA", "unknown")
         self._git_sha = str(resolved_sha or "unknown").strip() or "unknown"
         self._trading_mode = require_runtime_environment(trading_mode or None).value
         self._trading_date: date | None = trading_date
         self._intraday_defense_provider: Callable[[], Mapping[str, Any]] | None = None
+        self._safety_spine: object | None = None
+        self._cycle_bound = False
+        self._started_mono = time.monotonic()
+        self._boot_grace_secs = max(1.0, float(boot_grace_secs))
+        self._spine_stale_secs = max(1.0, float(spine_stale_secs))
 
     def bind_cycle(
         self,
         *,
         trading_date: date,
         intraday_defense_provider: Callable[[], Mapping[str, Any]] | None,
+        safety_spine: object | None = None,
     ) -> None:
         with self._lock:
             self._trading_date = trading_date
             self._intraday_defense_provider = intraday_defense_provider
+            self._safety_spine = safety_spine
+            self._cycle_bound = True
 
     def clear_defense_provider(self) -> None:
         with self._lock:
             self._intraday_defense_provider = None
+            self._safety_spine = None
 
-    def snapshot(self) -> Dict[str, Any]:
+    def evaluate_liveness(self) -> tuple[int, Dict[str, Any]]:
+        """Evaluate `/healthz` liveness (HTTP 503 if boot stuck >45s, spine stale >30s, or isolated)."""
         with self._lock:
-            git_sha = self._git_sha
-            trading_mode = self._trading_mode
-            trading_date = self._trading_date
-            provider = self._intraday_defense_provider
-
-        if provider is None:
-            defense_payload = _default_offline_defense_snapshot()
-        else:
-            try:
-                raw = provider()
-                defense_payload = (
-                    dict(raw)
-                    if isinstance(raw, Mapping)
-                    else _default_offline_defense_snapshot()
-                )
-            except Exception as exc:
-                defense_payload = {
-                    **_default_offline_defense_snapshot(),
-                    "errors_count": 1,
-                    "last_error": str(exc),
-                }
-
-        return {
-            "status": "ok",
+            git_sha, trading_mode, trading_date = self._git_sha, self._trading_mode, self._trading_date
+            provider, spine, cycle_bound = self._intraday_defense_provider, self._safety_spine, self._cycle_bound
+            boot_age = time.monotonic() - self._started_mono
+        spine_ok, spine_reason, spine_summary = _evaluate_spine_health(spine, self._spine_stale_secs)
+        status_code, status_txt, reason = 200, "ok", None
+        if not cycle_bound and boot_age > self._boot_grace_secs:
+            status_code, status_txt, reason = 503, "unhealthy", "boot_timeout"
+        elif not spine_ok:
+            status_code, status_txt, reason = 503, "unhealthy", spine_reason
+        payload: Dict[str, Any] = {
+            "status": status_txt,
             "service": "nautilus-live",
             "git_sha": git_sha,
             "trading_mode": trading_mode,
-            "trading_date": (
-                trading_date.isoformat() if trading_date is not None else None
-            ),
-            "intraday_defense": defense_payload,
+            "trading_date": trading_date.isoformat() if trading_date is not None else None,
+            "phase": "running" if cycle_bound else "booting",
+            "intraday_defense": _evaluate_defense_payload(provider),
+            "safety_spine": spine_summary,
         }
+        if reason is not None:
+            payload["reason"] = reason
+        return status_code, payload
+
+    def evaluate_readiness(self) -> tuple[int, Dict[str, Any]]:
+        """Evaluate `/readyz` readiness (HTTP 200 once cycle bound and safety spine healthy)."""
+        code, payload = self.evaluate_liveness()
+        with self._lock:
+            cycle_bound = self._cycle_bound
+        if code != 200:
+            return 503, payload
+        if not cycle_bound:
+            return 503, {**payload, "status": "not_ready", "reason": "booting"}
+        return 200, payload
+
+    def snapshot(self) -> Dict[str, Any]:
+        return self.evaluate_liveness()[1]
 
 
 def create_live_healthz_http_server(
@@ -171,7 +221,7 @@ def create_live_healthz_http_server(
     host: str = "127.0.0.1",
     port: int = 8017,
 ) -> ThreadingHTTPServer:
-    """Creates a lightweight read-only localhost HTTP server exposing `GET /healthz`."""
+    """Creates a lightweight read-only localhost HTTP server exposing `GET /healthz` and `GET /readyz`."""
 
     class _LiveHealthzHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -179,15 +229,19 @@ def create_live_healthz_http_server(
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path in ("/healthz", "/health"):
-                body = json.dumps(state.snapshot()).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+                code, payload = state.evaluate_liveness()
+            elif self.path == "/readyz":
+                code, payload = state.evaluate_readiness()
+            else:
+                self.send_response(404)
                 self.end_headers()
-                self.wfile.write(body)
                 return
-            self.send_response(404)
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
 
     class _LiveHealthzHttpServer(ThreadingHTTPServer):
         allow_reuse_address = True
@@ -217,8 +271,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--listen-timeout-secs",
         type=float,
-        default=float(os.environ.get("PLAN_LISTEN_TIMEOUT_SECS", "86400")),
-        help="Seconds to wait on LISTEN nautilus_plan_locked if plan is not yet locked",
+        default=float(os.environ.get("PLAN_LISTEN_TIMEOUT_SECS", "0")),
+        help="Seconds to wait on LISTEN nautilus_plan_locked if plan is not yet locked (0 = start immediately and await rollover)",
     )
     parser.add_argument(
         "--healthz-host",
@@ -313,7 +367,12 @@ def _run_live_node_cycle(
     reconciler.bind_intraday_defense(intraday_defense)
     rollover_listener = DailyPlanRolloverListener(
         reconciler,
-        config=PlanRolloverListenerConfig(dsn=dsn, market=market_name),
+        config=PlanRolloverListenerConfig(
+            dsn=dsn,
+            market=market_name,
+            initial_plan_id=getattr(bundle, "loaded_plan_id", None),
+            initial_plan_seed_mode=InitialPlanSeedMode.EXPLICIT,
+        ),
         repository=assembler.repository,
         on_rollover_callback=lambda report: logger.info(
             "Completed daily TradingPlan rollover for %s: new=%s renewed=%s carry_over=%s invalidated=%s",
@@ -326,7 +385,9 @@ def _run_live_node_cycle(
             return False, None
         if health_state is not None:
             health_state.bind_cycle(
-                trading_date=bundle.trading_date, intraday_defense_provider=intraday_defense.status_snapshot,
+                trading_date=bundle.trading_date,
+                intraday_defense_provider=intraday_defense.status_snapshot,
+                safety_spine=getattr(bundle, "safety_spine", None),
             )
         _drive_cycle_execution(bundle, reconciler, rollover_listener, intraday_defense)
         return bool(getattr(reconciler, "node_reload_required", False)), reconciler.trading_date or active_trading_date
@@ -389,6 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     env_mode = Environment.LIVE if trading_mode == "LIVE" else Environment.SANDBOX
 
     dsn = resolve_database_dsn()
+    assert_db_environment_isolated(dsn, trading_mode)
     apply_migrations(dsn)
     trading_date = resolve_trading_date(args.trading_date)
 

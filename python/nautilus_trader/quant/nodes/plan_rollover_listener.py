@@ -24,6 +24,7 @@ from nautilus_trader.quant.contracts.repository import PlanContractRepository
 from nautilus_trader.quant.nodes.daily_plan_reconciler import DailyPlanReconciler
 from nautilus_trader.quant.nodes.live_node_types import PLAN_LOCKED_NOTIFY_CHANNEL
 from nautilus_trader.quant.nodes.live_node_types import DailyPlanRolloverReport
+from nautilus_trader.quant.nodes.live_node_types import InitialPlanSeedMode
 from nautilus_trader.quant.nodes.live_node_types import PlanRolloverListenerConfig
 from nautilus_trader.quant.nodes.live_node_types import ReconcileOptions
 
@@ -109,9 +110,13 @@ class DailyPlanRolloverListener:
         self._pipe_closed = False
         self._connected_once = False
         self._pending_missed_plan_date: date | None = None
+        self._initial_plan_seed_mode = cfg.initial_plan_seed_mode
+        self._explicit_initial_plan_id = cfg.initial_plan_id
         self._last_processed_plan_id, self._last_processed_locked_at = self._infer_initial_plan_metadata()
 
     def _infer_initial_plan_metadata(self) -> tuple[str | None, str | None]:
+        if self._initial_plan_seed_mode is InitialPlanSeedMode.EXPLICIT:
+            return self._explicit_initial_plan_id, None
         plan_id: str | None = None
         locked_at: str | None = None
         items_map = self._reconciler.plan_items_by_symbol
@@ -141,7 +146,7 @@ class DailyPlanRolloverListener:
             return True
         if r_date < cur_rec_date:
             return False
-        if self._last_processed_plan_id is not None and r_pid and r_pid != self._last_processed_plan_id:
+        if r_pid and r_pid != self._last_processed_plan_id:
             return True
         return bool(
             self._connected_once

@@ -370,13 +370,13 @@ class DailyPlanReconciler:
         if not offthread_items:
             return warmup_map
         vetoed_upper = {str(s).strip().upper() for s in opts.vetoed_symbols if str(s).strip()}
-        for it in offthread_items:
-            if not self._should_preload_warmup_item(it, vetoed_upper, offthread_resolved, opts):
-                continue
-            warmup_map = {} if warmup_map is None else warmup_map
-            spec = _types.WarmupBarQuerySpec(it.strategy_config.instrument_id, it.strategy_config.bar_timeframe, it.strategy_config.lookback_window)
-            warmup_map[it.symbol] = _helpers.load_warmup_bars_for_spec(spec, historical_bar_loader=self._warmup_bar_loader, datainfra_config=self._datainfra_config)
-        return warmup_map
+        needed = [it for it in offthread_items if self._should_preload_warmup_item(it, vetoed_upper, offthread_resolved, opts)]
+        if not needed:
+            return warmup_map
+        loaded = _helpers.prefetch_plan_item_warmup_bars(
+            needed, historical_bar_loader=self._warmup_bar_loader, datainfra_config=self._datainfra_config,
+        )
+        return {**(warmup_map or {}), **loaded}
 
     def _load_plan_items(self, trading_date: date, new_plan_items: Sequence[PlanItemContract] | None) -> list[PlanItemContract]:
         if new_plan_items is not None:

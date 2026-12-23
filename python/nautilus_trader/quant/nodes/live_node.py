@@ -84,7 +84,6 @@ from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryAc
 from nautilus_trader.quant.nodes._config_center_wiring import bind_plan_gate_to_config_port
 from nautilus_trader.quant.nodes._config_center_wiring import resolve_live_system_config
 from nautilus_trader.quant.nodes._config_center_wiring import should_route_broker_exec
-from nautilus_trader.quant.nodes._live_mode_facts_helper import emit_directive_fallback_fact
 from nautilus_trader.quant.nodes._live_safety_spine import SafetySpineAttachRequest
 from nautilus_trader.quant.nodes._live_safety_spine import attach_live_safety_spine
 from nautilus_trader.quant.nodes.daily_plan_reconciler import DailyPlanReconciler
@@ -105,6 +104,8 @@ from nautilus_trader.quant.nodes.live_node_runtime_helpers import is_carry_over_
 from nautilus_trader.quant.nodes.live_node_runtime_helpers import (
     load_warmup_bars_for_strategy_with_sources,
 )
+from nautilus_trader.quant.nodes.live_node_runtime_helpers import mount_strategy_on_node_and_trader
+from nautilus_trader.quant.nodes.live_node_runtime_helpers import prefetch_plan_item_warmup_bars
 from nautilus_trader.quant.nodes.live_node_runtime_helpers import sync_sip_feeder_with_alert
 from nautilus_trader.quant.nodes.live_node_runtime_helpers import trip_critical_freeze
 from nautilus_trader.quant.nodes.live_node_runtime_helpers import verify_plan_instruments_ready
@@ -132,12 +133,15 @@ from nautilus_trader.quant.nodes.live_node_types import SymbolRolloverDecision
 from nautilus_trader.quant.nodes.live_node_types import TelemetryPersistenceMode
 from nautilus_trader.quant.nodes.live_node_types import resolve_position_check_interval_secs
 from nautilus_trader.quant.nodes.plan_rollover_listener import DailyPlanRolloverListener
+from nautilus_trader.quant.strategies._sleeve_symbol_slots import SleeveSymbolSlot
+from nautilus_trader.quant.strategies._sleeve_symbol_slots import (
+    instantiate_execution_handle_from_contract,
+)
 from nautilus_trader.quant.strategies.alpha_swing_execution import AlphaSwingExecutionStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import OrderPricingMode
 from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
 from nautilus_trader.quant.strategies.base import StrategyProtectiveStopPolicy
-from nautilus_trader.quant.strategies.registry import instantiate_strategy_from_contract
 
 
 def _build_contract_options_from_live_opts(
@@ -910,6 +914,13 @@ class NautilusLiveNodeAssembler:
         )
         return strategy.warmup_historical_bars(resolved_bars)
 
+    def _lookup_locked_plan_id(self, td: date, locked_items: Sequence[PlanItemContract]) -> str | None:
+        if locked_items:
+            return str(locked_items[0].plan_id)
+        load_meta = getattr(self._repo, "load_locked_plan_metadata", None)
+        meta = load_meta(trading_date=td, market=self._market) if callable(load_meta) else None
+        return str(meta[0]) if meta and meta[0] else None
+
     def _wait_pg_notify_and_load(self, td: date, listen_timeout_secs: float) -> List[PlanItemContract] | None:
         conn = psycopg2.connect(self._dsn, connect_timeout=5)
         try:
@@ -918,6 +929,7 @@ class NautilusLiveNodeAssembler:
                 cur.execute(f"LISTEN {PLAN_LOCKED_NOTIFY_CHANNEL};")
                 rechecked = self._repo.load_locked_plan_items(trading_date=td, market=self._market)
                 if rechecked or self._has_locked_plan(td):
+                    self._last_loaded_plan_id = self._lookup_locked_plan_id(td, rechecked)
                     return self._hydrate_carry_over_items(td, rechecked)
                 deadline = time.monotonic() + float(listen_timeout_secs)
                 while (remaining := deadline - time.monotonic()) > 0.0:
@@ -928,6 +940,7 @@ class NautilusLiveNodeAssembler:
                     conn.notifies.clear()
                     notified_items = self._repo.load_locked_plan_items(trading_date=td, market=self._market)
                     if notified_items or self._has_locked_plan(td):
+                        self._last_loaded_plan_id = self._lookup_locked_plan_id(td, notified_items)
                         return self._hydrate_carry_over_items(td, notified_items)
         finally:
             conn.close()
@@ -938,23 +951,17 @@ class NautilusLiveNodeAssembler:
         trading_date: date | str,
         listen_timeout_secs: float = 0.0,
     ) -> List[PlanItemContract]:
-        """
-        Loads today's `LOCKED` `PlanItemContract` list (plus any open overnight carry-over positions)
-        or waits via PG `LISTEN nautilus_plan_locked`. Returns immediately (including `[]`) when a
-        `LOCKED` 0-item `LOCKED_NO_TRADE` plan is present in `trading_plans`.
-        """
+        """Loads today's `LOCKED` `PlanItemContract` list (plus open carry-overs) or awaits `LISTEN`."""
         td = _coerce_trading_date(trading_date)
+        self._last_loaded_plan_id = None
         existing = self._repo.load_locked_plan_items(trading_date=td, market=self._market)
         if existing or self._has_locked_plan(td):
+            self._last_loaded_plan_id = self._lookup_locked_plan_id(td, existing)
             return self._hydrate_carry_over_items(td, existing)
         if listen_timeout_secs <= 0.0:
-            emit_directive_fallback_fact(self._dsn, td)
             return self._hydrate_carry_over_items(td, [])
         awaited = self._wait_pg_notify_and_load(td, listen_timeout_secs)
-        if awaited is not None:
-            return awaited
-        emit_directive_fallback_fact(self._dsn, td)
-        return self._hydrate_carry_over_items(td, [])
+        return awaited if awaited is not None else self._hydrate_carry_over_items(td, [])
 
     def _hydrate_swing_strategy(self, strategy: Any, symbol: str, td: date) -> None:
         if isinstance(strategy, AlphaSwingExecutionStrategy):
@@ -964,28 +971,24 @@ class NautilusLiveNodeAssembler:
             strategy.hydrate_held_sessions(entry_fill_date=fill_dt, current_trading_date=td, market=self._market)
 
     def _mount_built_strategy(self, node: Any, strategy: Any, symbol: str, pg_backend: Any) -> None:
-        try:
-            node.add_strategy(strategy)
-            trader = getattr(node, "trader", None)
-            if trader is not None and hasattr(trader, "add_strategy"):
-                try:
-                    trader.add_strategy(strategy)
-                except Exception as trader_exc:
-                    if "already" not in str(trader_exc).lower() and "duplicate" not in str(trader_exc).lower():
-                        raise
-        except Exception as add_exc:
-            trip_critical_freeze(pg_backend, self._dsn, event_type="LIVE_NODE_ADD_STRATEGY_FAILED", symbol=symbol, reason=str(add_exc))
-            raise
+        if not isinstance(strategy, SleeveSymbolSlot):
+            try:
+                mount_strategy_on_node_and_trader(node, strategy)
+            except Exception as add_exc:
+                trip_critical_freeze(pg_backend, self._dsn, event_type="LIVE_NODE_ADD_STRATEGY_FAILED", symbol=symbol, reason=str(add_exc))
+                raise
         if pg_backend is not None:
             pg_backend.register_plan_sync_callback(strategy.on_plan_item_sync_delta)
 
     def _resolve_initial_active_items(
         self, td: date, opts: LiveNodeBuildOptions
-    ) -> tuple[List[PlanItemContract], Dict[str, ResolvedInstrumentEntry], Dict[str, str]]:
+    ) -> tuple[List[PlanItemContract], Dict[str, ResolvedInstrumentEntry], Dict[str, str], str | None]:
+        self._last_loaded_plan_id = None
         if opts.plan_items is not None:
             locked_items = list(opts.plan_items)
-            if not locked_items and not self._has_locked_plan(td):
-                emit_directive_fallback_fact(self._dsn, td)
+            if locked_items or self._has_locked_plan(td):
+                self._last_loaded_plan_id = self._lookup_locked_plan_id(td, locked_items)
+            else:
                 locked_items = self._hydrate_carry_over_items(td, [])
         else:
             locked_items = self.load_locked_plan_items_or_wait(trading_date=td, listen_timeout_secs=opts.listen_timeout_secs)
@@ -997,7 +1000,7 @@ class NautilusLiveNodeAssembler:
         resolved = self.resolve_instruments_for_items(locked_items, persistence=persistence, trading_date=td)
         statuses = {sym: entry.status for sym, entry in resolved.items()}
         active_items = [it for it in locked_items if resolved.get(it.symbol) is None or resolved[it.symbol].status != "INSTRUMENT_UNRESOLVED"]
-        return active_items, resolved, statuses
+        return active_items, resolved, statuses, self._last_loaded_plan_id
 
     def _create_live_node_builder(self, active_items: Sequence[PlanItemContract]) -> Any:
         builder = LiveNode.builder(self._node_name, TraderId(self._trader_id), self._environment)
@@ -1170,7 +1173,7 @@ class NautilusLiveNodeAssembler:
         """Constructs a `LiveNode` wired with `DataInfra`, `Alpaca`, Rust `PreTradeRiskGate`, `CollaredTwapExecAlgorithm`, `TelemetryActor`, and `Strategy`s."""
         opts = options or LiveNodeBuildOptions()
         td, persist_mode = _coerce_trading_date(trading_date), opts.telemetry_persistence
-        active_items, resolved_instruments, instrument_statuses = self._resolve_initial_active_items(td, opts)
+        active_items, resolved_instruments, instrument_statuses, loaded_plan_id = self._resolve_initial_active_items(td, opts)
         pg_backend: Any = opts.plan_gate_backend or PostgresPlanGateBackend(dsn=self._dsn, trading_date=td, market=self._market)
         guard_coordinator = LiveGuardCoordinator(
             guard_sink=pg_backend, freeze_port=pg_backend,
@@ -1193,13 +1196,15 @@ class NautilusLiveNodeAssembler:
                 resolve_strategy_owner_id,
             )
 
-            strategies: List[BaseArchetypeStrategy] = []
+            strategies: List[Any] = []
             contract_opts = _build_contract_options_from_live_opts(opts)
+            should_warmup = bool(opts.warmup_strategies) if opts.warmup_strategies is not None else self._warmup_on_build
+            eff_opts = replace(opts, warmup_bars_by_symbol=prefetch_plan_item_warmup_bars(active_items, bars_override_by_symbol=opts.warmup_bars_by_symbol, historical_bar_loader=self._historical_bar_loader, datainfra_config=self._datainfra_config)) if (active_items and should_warmup) else opts
             for item in active_items:
                 co_status, signed_co_qty, abs_pos_qty = _compute_carry_over_qty_state(item)
-                strategy = instantiate_strategy_from_contract(item, options=contract_opts)
+                strategy = instantiate_execution_handle_from_contract(item, options=contract_opts)
                 _sync_runtime_plan_item(pg_backend, item, co_status, abs_pos_qty, owner_strategy_id=resolve_strategy_owner_id(strategy))
-                self._apply_strategy_warmup(strategy, item.symbol, opts, telemetry_actor)
+                self._apply_strategy_warmup(strategy, item.symbol, eff_opts, telemetry_actor)
                 if abs_pos_qty > Decimal(0):
                     oco_monitor.record_position_qty_sync(item.symbol, abs_pos_qty)
                 self._apply_strategy_carry_over_and_halt(strategy, item, (co_status, signed_co_qty, abs_pos_qty), instrument_statuses.get(item.symbol, ""), td)
@@ -1225,7 +1230,7 @@ class NautilusLiveNodeAssembler:
                     rec.close()
 
             pg_backend.register_close_callback(_close_reconciler)
-            bundle = AssembledLiveNodeBundle(node=node, trading_date=td, plan_items=tuple(active_items), strategies=tuple(strategies), plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, routed_venues=routed_venues, exec_algorithm=collared_twap, reconciler=reconciler, instrument_statuses=instrument_statuses, guard_coordinator=guard_coordinator, safety_spine=safety_spine)
+            bundle = AssembledLiveNodeBundle(node=node, trading_date=td, plan_items=tuple(active_items), strategies=tuple(strategies), plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, routed_venues=routed_venues, exec_algorithm=collared_twap, reconciler=reconciler, instrument_statuses=instrument_statuses, guard_coordinator=guard_coordinator, safety_spine=safety_spine, loaded_plan_id=loaded_plan_id)
             intraday_defense = self.build_intraday_catalyst_defense(bundle, persistence=persist_mode)
             reconciler.bind_intraday_defense(intraday_defense)
             if self._config_port is not None:
