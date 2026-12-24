@@ -18,6 +18,7 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
+use ahash::AHashSet;
 use indexmap::IndexMap;
 use nautilus_common::{
     cache::fifo::{FifoCache, FifoCacheMap},
@@ -26,19 +27,22 @@ use nautilus_common::{
 use nautilus_execution::client::core::ExecutionClientCore;
 use nautilus_live::execution::context::OrderContext;
 use nautilus_model::{
+    enums::PositionSide,
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     orders::{Order, OrderAny},
+    reports::OrderStatusReport,
     types::{Price, Quantity},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 
 use crate::{
+    common::enums::AlpacaOrderSide,
     error::AlpacaResult,
     fill_dedup::{
         ClaimedRestFill, ClaimedWsFill, OrderFillDedupState, RestFillClaimInput, WsFillClaimInput,
     },
-    http::models::AlpacaOrderResponse,
+    http::{models::AlpacaOrderResponse, parse::infer_cold_start_reduce_only},
     websocket::{messages::AlpacaTradeEventKind, parse::AlpacaExecutionUpdate},
 };
 
@@ -99,6 +103,7 @@ pub struct SharedExecutionTracking {
     fill_dedup: Arc<Mutex<OrderFillDedupState>>,
     pub(crate) terminal_events:
         Arc<Mutex<FifoCache<(VenueOrderId, AlpacaTradeEventKind), DEDUP_CACHE_CAPACITY>>>,
+    child_leg_venue_ids: Arc<Mutex<FifoCache<VenueOrderId, DEDUP_CACHE_CAPACITY>>>,
     terminal_notifiers: Arc<Mutex<ahash::AHashMap<VenueOrderId, Arc<tokio::sync::Notify>>>>,
     instrument_locks: Arc<Mutex<IndexMap<InstrumentId, Arc<tokio::sync::Mutex<()>>>>>,
     instrument_queues:
@@ -118,6 +123,7 @@ impl Default for SharedExecutionTracking {
             emitted_updates: Arc::new(Mutex::new(IndexMap::new())),
             fill_dedup: Arc::new(Mutex::new(OrderFillDedupState::default())),
             terminal_events: Arc::new(Mutex::new(FifoCache::new())),
+            child_leg_venue_ids: Arc::new(Mutex::new(FifoCache::new())),
             terminal_notifiers: Arc::new(Mutex::new(ahash::AHashMap::new())),
             instrument_locks: Arc::new(Mutex::new(IndexMap::new())),
             instrument_queues: Arc::new(Mutex::new(IndexMap::new())),
@@ -491,6 +497,9 @@ impl SharedExecutionTracking {
             return;
         };
         let vid = VenueOrderId::new(resp.id.trim());
+        if self.is_child_leg_venue_id(&prev_vid) {
+            self.record_child_leg_venue_id(vid);
+        }
         let parsed_cid = trimmed_client_id(&resp.client_order_id);
         let Some(cid) = self.lookup_cached_or_tracked_cid(core, &prev_vid).or(parsed_cid) else {
             return;
@@ -505,12 +514,87 @@ impl SharedExecutionTracking {
         }
     }
 
+    /// Records a [`VenueOrderId`] discovered as a nested child leg of an OTO/Bracket/OCO order.
+    pub fn record_child_leg_venue_id(&self, venue_order_id: VenueOrderId) {
+        self.child_leg_venue_ids.lock().add(venue_order_id);
+    }
+
+    /// Returns `true` when `venue_order_id` was observed as a nested child leg.
+    #[must_use]
+    pub fn is_child_leg_venue_id(&self, venue_order_id: &VenueOrderId) -> bool {
+        self.child_leg_venue_ids.lock().contains(venue_order_id)
+    }
+
+    /// Resolves `reduce_only` for an order report using cache/tracking or cold-start inference.
+    #[must_use]
+    pub fn resolve_report_reduce_only(
+        &self,
+        core: &ExecutionClientCore,
+        resp: &AlpacaOrderResponse,
+        report: &OrderStatusReport,
+        cold_short_symbols: Option<&AHashSet<String>>,
+    ) -> bool {
+        if let Some(cid) = report.client_order_id
+            && let Some(existing) = core.get_order(&cid).ok().or_else(|| self.cached_order(&cid))
+        {
+            return existing.is_reduce_only();
+        }
+        let sym_upper = report.instrument_id.symbol.as_str().trim().to_ascii_uppercase();
+        let has_short = cold_short_symbols.is_some_and(|s| s.contains(&sym_upper))
+            || !core
+                .cache()
+                .positions_open(
+                    None,
+                    Some(&report.instrument_id),
+                    None,
+                    Some(&core.account_id),
+                    Some(PositionSide::Short),
+                )
+                .is_empty();
+        let is_child_leg = self.is_child_leg_venue_id(&report.venue_order_id);
+        let long_only_sell = resp.side == AlpacaOrderSide::Sell && !has_short;
+        infer_cold_start_reduce_only(resp, is_child_leg, long_only_sell)
+            || (has_short && resp.side == AlpacaOrderSide::Buy)
+    }
+
+    fn seed_nested_child_leg_ids(&self, flat_orders: &[AlpacaOrderResponse]) {
+        for resp in flat_orders {
+            for leg in resp.legs.iter().flatten() {
+                if let Some(vid) = trimmed_venue_id(Some(&leg.id)) {
+                    self.record_child_leg_venue_id(vid);
+                }
+            }
+        }
+    }
+
+    fn propagate_replaced_child_leg_ids(&self, flat_orders: &[AlpacaOrderResponse]) {
+        let max_passes = flat_orders.len().clamp(1, 16);
+        for _ in 0..max_passes {
+            let mut propagated = false;
+            for resp in flat_orders {
+                if let Some(prev_vid) = trimmed_venue_id(resp.replaces.as_deref())
+                    && let Some(vid) = trimmed_venue_id(Some(&resp.id))
+                    && self.is_child_leg_venue_id(&prev_vid)
+                    && !self.is_child_leg_venue_id(&vid)
+                {
+                    self.record_child_leg_venue_id(vid);
+                    propagated = true;
+                }
+            }
+            if !propagated {
+                break;
+            }
+        }
+    }
+
     /// Seeds initial and replaced order lineage from flattened REST order responses.
     pub fn seed_order_responses_lineage(
         &self,
         core: &ExecutionClientCore,
         flat_orders: &[AlpacaOrderResponse],
     ) {
+        self.seed_nested_child_leg_ids(flat_orders);
+        self.propagate_replaced_child_leg_ids(flat_orders);
         for resp in flat_orders.iter().rev() {
             self.seed_initial_response_lineage(core, resp);
         }
@@ -531,6 +615,7 @@ impl SharedExecutionTracking {
         self.emitted_updates.lock().clear();
         self.fill_dedup.lock().clear();
         self.terminal_events.lock().clear();
+        self.child_leg_venue_ids.lock().clear();
         for (_, notify) in self.terminal_notifiers.lock().drain() {
             notify.notify_waiters();
         }

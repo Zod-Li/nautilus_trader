@@ -52,7 +52,13 @@ from nautilus_trader.quant.contracts.position_book import LotView
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import AdverseDropStatus
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import PhaseBDispatchOutcome
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import PortfolioBuyingPowerLedger
+from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
+    apply_sleeve_live_account_bp_guard,
+)
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import clamp_wide_disaster_stop
+from nautilus_trader.quant.strategies._composable_sleeve_helpers import (
+    credit_settled_proceeds_for_sleeve,
+)
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import evaluate_adverse_drop
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import normalize_dispatch_outcome
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import phase_b_bp_reservation_usd
@@ -126,6 +132,7 @@ class ComposableSleeveDeps:
     stop_tightener: Callable[[PositionKey, LotId, Decimal], bool | None] | None = None
     settlement_mode: AccountSettlementMode = AccountSettlementMode.ZERO_LEVERAGE_MARGIN_ACCOUNT
     buying_power_ledger: PortfolioBuyingPowerLedger | None = None
+    cash_reserve_pct: Decimal = Decimal(0)
 
 
 class ComposableSleeveStrategy(Strategy):
@@ -167,6 +174,7 @@ class ComposableSleeveStrategy(Strategy):
             str, Callable[[PhaseBDispatchOrder, SessionInstant], PhaseBDispatchOutcome | bool]
         ] = {}
         self._last_clock_dispatch_ns: int = 0
+        self._last_settled_credit_ns: int = 0
         self._deferred_phase_a_trims: list[tuple[PositionKey, LotView, Decimal]] = []
         self._halt_probe_cache: dict[str, tuple[float, bool]] = {}
 
@@ -265,21 +273,24 @@ class ComposableSleeveStrategy(Strategy):
                 aliases.update((tid, pos_k))
         return aliases
 
-    def bind_settlement_mode(self, mode: AccountSettlementMode) -> None:
-        """Update settlement mode on reused singleton sleeve across session rollovers."""
-        self._deps = replace(self._deps, settlement_mode=mode)
+    def bind_settlement_mode(self, mode: AccountSettlementMode, cash_reserve_pct: Decimal | None = None) -> None:
+        """Update settlement mode (and optional cash reserve pct) on reused singleton sleeve."""
+        pct = self._deps.cash_reserve_pct if cash_reserve_pct is None else cash_reserve_pct
+        self._deps = replace(self._deps, settlement_mode=mode, cash_reserve_pct=pct)
         if self._deps.buying_power_ledger is not None:
-            self._deps.buying_power_ledger.bind_settlement_mode(mode)
+            self._deps.buying_power_ledger.bind_settlement_mode(mode, cash_reserve_pct=pct)
 
     def bind_buying_power_ledger(self, ledger: PortfolioBuyingPowerLedger | None) -> None:
         """Bind account-wide shared `PortfolioBuyingPowerLedger` across active sleeves."""
         self._deps = replace(self._deps, buying_power_ledger=ledger)
 
     def _credit_settled_proceeds(self, released_proceeds_usd: Decimal) -> None:
-        if self._deps.buying_power_ledger is not None:
-            self._deps.buying_power_ledger.credit_settled(released_proceeds_usd)
-        elif self._deps.settlement_mode is not AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT:
-            self._released_buying_power += max(Decimal(0), released_proceeds_usd)
+        d = self._deps
+        self._released_buying_power, credit_ns = credit_settled_proceeds_for_sleeve(
+            d.probe, d.settlement_mode, d.buying_power_ledger, self._released_buying_power, released_proceeds_usd,
+        )
+        if credit_ns is not None:
+            self._last_settled_credit_ns = credit_ns
 
     def _pop_settled_tickets(self, key_or_ticket_id: PositionKey | str, aliases: set[str]) -> bool:
         matched = [(tid, t) for tid, t in list(self._pending_phase_a_tickets.items()) if tid == key_or_ticket_id or t.position_key == key_or_ticket_id]
@@ -408,20 +419,31 @@ class ComposableSleeveStrategy(Strategy):
             self._dispatched_entry_ids.add(dispatch.item.plan_item_id)
         return Decimal(0)
 
+    def _apply_live_account_bp_guard(self, now: SessionInstant) -> tuple[bool, Decimal]:
+        bp_ctx = (self._released_buying_power, self._last_settled_credit_ns)
+        ok, next_bp, next_mode, avail_bp = apply_sleeve_live_account_bp_guard(
+            self._deps, now, _PHASE_B_RELEASE_ET, self._config.sleeve_id.value, bp_ctx
+        )
+        if next_mode is not self._deps.settlement_mode:
+            self.bind_settlement_mode(next_mode)
+        self._released_buying_power = next_bp
+        return ok, avail_bp
+
     def _execute_phase_b_if_ready(self, now: SessionInstant) -> PhaseBWaterfillResult | None:
         directive = self._active_directive
         if directive is None or self._has_blocking_phase_a_pending():
             return None
-        pending_items = tuple(it for it in directive.phase_b_entries if it.plan_item_id not in self._dispatched_entry_ids)
-        if not pending_items:
+        pending = tuple(it for it in directive.phase_b_entries if it.plan_item_id not in self._dispatched_entry_ids)
+        if not pending:
             return None
-        filtered = replace(directive, phase_a_exits=(), phase_b_entries=pending_items)
-        ledger = self._deps.buying_power_ledger
-        initial_bp = ledger.available_usd if ledger is not None else self._released_buying_power
+        ok, initial_bp = self._apply_live_account_bp_guard(now)
+        if not ok:
+            return PhaseBWaterfillResult((), (), tuple(it.symbol for it in pending), initial_bp)
+        filtered = replace(directive, phase_a_exits=(), phase_b_entries=pending)
         result = self.plan_phase_b_entries(filtered, initial_bp, now, mode_decision=self._mode_decision)
-        self._record_aborted_items(pending_items, result.aborted_adverse_drop_symbols)
+        self._record_aborted_items(pending, result.aborted_adverse_drop_symbols)
         spent = sum((self._dispatch_with_bp_ledger(d, now) for d in result.dispatches), Decimal(0))
-        if ledger is None:
+        if self._deps.buying_power_ledger is None:
             self._released_buying_power = max(Decimal(0), initial_bp - spent)
         return result
 
@@ -643,12 +665,9 @@ class ComposableSleeveStrategy(Strategy):
 
     @staticmethod
     def _map_exit_reason(decision: CarryOverDecision) -> ExitReason | None:
-        if isinstance(decision, ExitAlphaDecayCarryOver):
-            return ExitReason.ALPHA_RANK_DECAY
-        if isinstance(decision, ExitCircuitCarryOver):
-            return ExitReason.CIRCUIT_DEMOTED
-        if isinstance(decision, ExitHorizonCarryOver):
-            return ExitReason.HORIZON_MATURITY
-        if isinstance(decision, ExitThesisSevereCarryOver):
-            return ExitReason.THESIS_INVALIDATED_SEVERE
-        return None
+        return {
+            ExitAlphaDecayCarryOver: ExitReason.ALPHA_RANK_DECAY,
+            ExitCircuitCarryOver: ExitReason.CIRCUIT_DEMOTED,
+            ExitHorizonCarryOver: ExitReason.HORIZON_MATURITY,
+            ExitThesisSevereCarryOver: ExitReason.THESIS_INVALIDATED_SEVERE,
+        }.get(type(decision))

@@ -26,7 +26,7 @@ use nautilus_model::{
     enums::{LiquiditySide, OrderStatus, OrderType},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
-        OrderRejected, OrderTriggered, OrderUpdated,
+        OrderRejected, OrderSubmitted, OrderTriggered, OrderUpdated,
     },
     identifiers::{AccountId, PositionId, TradeId},
     instruments::{Instrument, InstrumentAny},
@@ -427,11 +427,10 @@ pub fn reconcile_order_report_with_commission(
             create_reconciliation_terminal_fill_void(order, report, instrument, ts_now)
         }
 
-        OrderStatus::PendingUpdate | OrderStatus::PendingCancel => None,
+        OrderStatus::Submitted | OrderStatus::PendingUpdate | OrderStatus::PendingCancel => None,
 
         // Internal states - should not appear in venue reports
         OrderStatus::Initialized
-        | OrderStatus::Submitted
         | OrderStatus::Denied
         | OrderStatus::Emulated
         | OrderStatus::Released => {
@@ -500,6 +499,16 @@ pub fn generate_external_order_status_events_with_commission(
     ));
 
     match report.order_status {
+        OrderStatus::Submitted => vec![OrderEventAny::Submitted(OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            *account_id,
+            UUID4::new(),
+            report.ts_accepted,
+            ts_now,
+        ))],
         OrderStatus::Accepted | OrderStatus::Triggered => vec![accepted],
         OrderStatus::PartiallyFilled | OrderStatus::Filled => {
             let mut events = vec![accepted];
@@ -1413,7 +1422,8 @@ fn pending_terminal_quantity_update(order: &OrderAny, report: &OrderStatusReport
 }
 
 fn should_accept_before_reconciliation(order: &OrderAny, report: &OrderStatusReport) -> bool {
-    order.status() == OrderStatus::Submitted && report.order_status != OrderStatus::Rejected
+    order.status() == OrderStatus::Submitted
+        && !matches!(report.order_status, OrderStatus::Rejected | OrderStatus::Submitted)
 }
 
 /// Handles fill quantity mismatch between cached order and venue report.

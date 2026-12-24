@@ -255,9 +255,8 @@ impl AlpacaOrderStatus {
             | Self::Accepted
             | Self::AcceptedForBidding
             | Self::Calculated
-            | Self::Held
             | Self::Stopped => OrderStatus::Accepted,
-            Self::PendingNew => OrderStatus::Submitted,
+            Self::PendingNew | Self::Held => OrderStatus::Submitted,
             Self::PartiallyFilled => OrderStatus::PartiallyFilled,
             Self::Filled => OrderStatus::Filled,
             Self::DoneForDay | Self::Canceled | Self::Replaced => OrderStatus::Canceled,

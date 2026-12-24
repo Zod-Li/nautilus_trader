@@ -25,6 +25,7 @@ from quant_kernel.contracts import Environment
 from quant_kernel.contracts import PositionKey
 
 from nautilus_trader.quant.contracts.ports import TERMINAL_BROKER_ORDER_STATUSES
+from nautilus_trader.quant.contracts.ports import BrokerAccountSnapshot
 from nautilus_trader.quant.contracts.ports import BrokerOpenOrderView
 from nautilus_trader.quant.contracts.ports import BrokerOrderSide
 from nautilus_trader.quant.contracts.ports import BrokerOrderStatus
@@ -40,6 +41,8 @@ from nautilus_trader.quant.contracts.ports import StopLimitOrderPrice
 from nautilus_trader.quant.contracts.ports import StopOrderPrice
 from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.ports import TrailingStopOrderPrice
+from nautilus_trader.quant.execution._alpaca_account_probe import AccountSnapshotTtlCache
+from nautilus_trader.quant.execution._alpaca_account_probe import parse_account_snapshot
 
 
 _DEFAULT_TIMEOUT_SECS = 2.0
@@ -162,6 +165,8 @@ _TRADING_BULKHEAD_MAX_WAIT_SECS = 0.50
 _TRADING_BULKHEAD_RESERVE_SECS = 0.30
 _MIN_SOCKET_TIMEOUT_SECS = 0.05
 _MIN_TRADE_FALLBACK_BUDGET_SECS = 0.20
+_HTTP_STATUS_OK_MIN = 200
+_HTTP_STATUS_OK_MAX = 300
 
 
 def _submit_trading_pair(
@@ -245,7 +250,7 @@ def _read_http_response_bytes(
     resp = conn.getresponse()
     if resp.status == 404 and allow_404:
         return None
-    if resp.status >= 400:
+    if not (_HTTP_STATUS_OK_MIN <= resp.status < _HTTP_STATUS_OK_MAX):
         raise ProbeUnavailable(f"Alpaca HTTP error code={resp.status} for {url}")
     if conn.sock is not None:
         conn.sock.settimeout(_remaining_secs(deadline, "read"))
@@ -441,6 +446,26 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
     ) -> None:
         self._config = config
         self._calendar = calendar
+        self._account_cache = AccountSnapshotTtlCache()
+
+    def probe_account(self) -> BrokerAccountSnapshot:
+        """Query live Alpaca `/v2/account` with bounded deadline and 5s short-TTL dedup."""
+        deadline_secs = min(_DEFAULT_TIMEOUT_SECS, max(0.5, float(self._config.timeout_secs)))
+        deadline = time.monotonic() + deadline_secs
+        return self._account_cache.get_or_fetch(
+            deadline,
+            lambda dl: _submit_bulkhead(
+                _TRADING_PROBE_POOL, _TRADING_PROBE_BULKHEAD, self._fetch_account_snapshot, dl, label="account"
+            ),
+        )
+
+    def _fetch_account_snapshot(self, deadline: float) -> BrokerAccountSnapshot:
+        url = f"{self._config.trading_base_url}/v2/account"
+        return parse_account_snapshot(self._get_json(url, allow_404=False, deadline=deadline))
+
+    def invalidate_account_cache(self) -> None:
+        """Invalidate the 5s `/v2/account` snapshot cache."""
+        self._account_cache.invalidate()
 
     def probe(self, key: PositionKey) -> BrokerProbeResult:
         """Query live Alpaca position, open nested orders, and quote via isolated bounded bulkheads."""
@@ -630,6 +655,13 @@ class BacktestCachePositionProbe(BrokerPositionProbe):
     ) -> None:
         self._cache = cache
         self._calendar = calendar
+
+    def probe_account(self) -> BrokerAccountSnapshot | None:
+        """Backtest probe performs zero network calls; return None to keep offline BP ledger."""
+        return None
+
+    def invalidate_account_cache(self) -> None:
+        """Backtest probe has no account cache to invalidate."""
 
     def probe(self, key: PositionKey) -> BrokerProbeResult:
         """Snapshot backtest position, open orders, and price from cache."""

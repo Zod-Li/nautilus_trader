@@ -634,7 +634,7 @@ async fn test_round3_oco_sl_then_tp_leg_order_and_unparented_reduce_only_stop_gu
                                     "side":"sell",
                                     "time_in_force":"day",
                                     "stop_price":"135.00",
-                                    "status":"held"
+                                    "status":"accepted"
                                 }
                             ]
                         }"#,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -302,8 +303,21 @@ class SleeveSymbolSlot:
             self._in_warmup = False
 
     def resolve_daily_atr_14(self) -> float:
-        raw = self._item.sizing_trace.get("daily_atr_14") if isinstance(self._item.sizing_trace, Mapping) else None
-        return max(0.0, float(raw)) if raw is not None else 0.0
+        candidates: tuple[object, ...] = (
+            self._item.daily_atr_14,
+            self._item.risk_envelope.daily_atr_14,
+            self._item.sizing_trace.get("daily_atr_14") if isinstance(self._item.sizing_trace, Mapping) else None,
+        )
+        for raw in candidates:
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(val) and val > 0.0:
+                return val
+        return 0.0
 
     def current_tightest_stop_price(self) -> Decimal | None:
         return self._tightest_stop_price

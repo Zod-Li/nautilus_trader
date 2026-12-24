@@ -34,7 +34,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    common::enums::parse_alpaca_order_status,
+    common::enums::AlpacaOrderStatus,
     error::AlpacaError,
     fees::{AlpacaRegFeeSchedule, IncrementalFillFeeInput},
     fill_dedup::{RestFillClaimInput, WsFillClaimInput},
@@ -157,7 +157,12 @@ impl AlpacaOrderReconciler {
             if let Some(ref mut fill) = update.fill_report { fill.client_order_id = Some(canonical_cid); }
             canonical_cid
         } else { update.client_order_id };
-        if let Some(replaces_vid) = update.replaces { self.tracking.record_venue_order_id(target_cid, replaces_vid); }
+        if let Some(replaces_vid) = update.replaces {
+            self.tracking.record_venue_order_id(target_cid, replaces_vid);
+            if self.tracking.is_child_leg_venue_id(&replaces_vid) {
+                self.tracking.record_child_leg_venue_id(update.venue_order_id);
+            }
+        }
         self.tracking.record_venue_order_id(target_cid, update.venue_order_id);
     }
 
@@ -239,13 +244,28 @@ impl AlpacaOrderReconciler {
             WsTerminalKind::Expired => AlpacaTradeEventKind::Expired,
             WsTerminalKind::Rejected => AlpacaTradeEventKind::Rejected,
         };
-        self.tracking.add_terminal_event(update.venue_order_id, AlpacaTradeEventKind::New);
+        let need_accept_before_expire = matches!(kind, WsTerminalKind::Expired)
+            && cached.is_some_and(|o| {
+                matches!(
+                    o.status(),
+                    OrderStatus::Initialized | OrderStatus::Released | OrderStatus::Submitted
+                )
+            })
+            && !self.tracking.has_emitted_update(&update.venue_order_id);
+        let inserted_new = self
+            .tracking
+            .insert_terminal_event(update.venue_order_id, AlpacaTradeEventKind::New);
         let inserted = self.tracking.insert_terminal_event(update.venue_order_id, ev_kind);
         self.tracking.notify_terminal(update.venue_order_id);
         if !inserted { return; }
         match (kind, cached) {
             (WsTerminalKind::Canceled, Some(o)) => self.emitter.emit_order_canceled(o, Some(update.venue_order_id), update.ts_event),
-            (WsTerminalKind::Expired, Some(o)) => self.emitter.emit_order_expired(o, Some(update.venue_order_id), update.ts_event),
+            (WsTerminalKind::Expired, Some(o)) => {
+                if need_accept_before_expire && inserted_new {
+                    self.emitter.emit_order_accepted(o, update.venue_order_id, update.ts_event);
+                }
+                self.emitter.emit_order_expired(o, Some(update.venue_order_id), update.ts_event);
+            }
             (WsTerminalKind::Rejected, Some(o)) => self.emitter.emit_order_rejected(o, "alpaca_ws_rejected", update.ts_event, false),
             (WsTerminalKind::Rejected, None) => match self.tracking.order_context(&update.client_order_id) {
                 Some(ctx) => self.emitter.emit_order_rejected_event(ctx.identity.strategy_id, ctx.identity.instrument_id, ctx.identity.client_order_id, "alpaca_ws_rejected", update.ts_event, false),
@@ -290,7 +310,17 @@ impl AlpacaOrderReconciler {
         if self.tracking.insert_terminal_event(vid, kind) && let Some(order) = cached {
             match kind {
                 AlpacaTradeEventKind::Canceled => self.emitter.emit_order_canceled(order, Some(vid), ts_done),
-                AlpacaTradeEventKind::Expired => self.emitter.emit_order_expired(order, Some(vid), ts_done),
+                AlpacaTradeEventKind::Expired => {
+                    if matches!(
+                        order.status(),
+                        OrderStatus::Initialized | OrderStatus::Released | OrderStatus::Submitted
+                    ) && !self.tracking.has_emitted_update(&vid)
+                        && self.tracking.insert_terminal_event(vid, AlpacaTradeEventKind::New)
+                    {
+                        self.emitter.emit_order_accepted(order, vid, ts_done);
+                    }
+                    self.emitter.emit_order_expired(order, Some(vid), ts_done);
+                }
                 _ => {}
             }
         }
@@ -417,7 +447,12 @@ impl AlpacaOrderReconciler {
     }
 
     fn emit_submitted_terminal(&self, order: &OrderAny, vid: VenueOrderId, resp: &AlpacaOrderResponse, ts_now: UnixNanos) {
-        match parse_alpaca_order_status(&resp.status).unwrap_or(OrderStatus::Accepted) {
+        let status = resp
+            .status
+            .parse::<AlpacaOrderStatus>()
+            .ok()
+            .map_or(OrderStatus::Submitted, AlpacaOrderStatus::to_order_status);
+        match status {
             OrderStatus::Filled => self.tracking.record_and_notify_terminal(vid, AlpacaTradeEventKind::Fill),
             OrderStatus::Canceled => { self.emit_terminal_if_inserted(vid, Some(order), AlpacaTradeEventKind::Canceled, resp_ts(resp.canceled_at.as_deref(), resp.updated_at.as_deref(), ts_now)); }
             OrderStatus::Expired => { self.emit_terminal_if_inserted(vid, Some(order), AlpacaTradeEventKind::Expired, resp_ts(resp.expired_at.as_deref(), resp.updated_at.as_deref(), ts_now)); }
@@ -425,12 +460,36 @@ impl AlpacaOrderReconciler {
         }
     }
 
+    fn should_emit_rest_accepted(
+        &self,
+        order: &OrderAny,
+        vid: VenueOrderId,
+        raw_status: Option<AlpacaOrderStatus>,
+        status: OrderStatus,
+    ) -> bool {
+        !self.tracking.has_emitted_update(&vid)
+            && raw_status.is_some()
+            && raw_status != Some(AlpacaOrderStatus::Held)
+            && !matches!(status, OrderStatus::Canceled | OrderStatus::Expired)
+            && order.status() != OrderStatus::PartiallyFilled
+            && order.filled_qty().is_zero()
+            && self.tracking.insert_terminal_event(vid, AlpacaTradeEventKind::New)
+    }
+
     /// Reconciles an HTTP [`AlpacaOrderResponse`] against local tracked order state.
     pub fn reconcile_submitted_order_response_with(&self, order: &OrderAny, resp: &AlpacaOrderResponse, ts_now: UnixNanos) {
         let (cid, vid) = (order.client_order_id(), VenueOrderId::new(resp.id.trim()));
         self.tracking.record_venue_order_id(cid, vid);
         let ts_accepted = resp_ts(resp.submitted_at.as_deref(), Some(resp.created_at.as_str()), ts_now);
-        let status = parse_alpaca_order_status(&resp.status).unwrap_or(OrderStatus::Accepted);
+        let raw_status = resp.status.parse::<AlpacaOrderStatus>().ok();
+        if raw_status.is_none() {
+            log::warn!(
+                "Unrecognized Alpaca order status '{}' for {}; defaulting fail-closed to Submitted",
+                resp.status,
+                resp.id.trim()
+            );
+        }
+        let status = raw_status.map_or(OrderStatus::Submitted, AlpacaOrderStatus::to_order_status);
         if status == OrderStatus::Rejected {
             if self.tracking.insert_terminal_event(vid, AlpacaTradeEventKind::Rejected) {
                 self.emitter.emit_order_rejected(order, &format!("Broker order {} status is rejected", resp.id.trim()), ts_accepted, false);
@@ -438,10 +497,7 @@ impl AlpacaOrderReconciler {
             self.tracking.notify_terminal(vid);
             return;
         }
-        if !self.tracking.has_emitted_update(&vid) && !matches!(status, OrderStatus::Canceled | OrderStatus::Expired)
-            && order.status() != OrderStatus::PartiallyFilled && order.filled_qty().is_zero()
-            && self.tracking.insert_terminal_event(vid, AlpacaTradeEventKind::New)
-        {
+        if self.should_emit_rest_accepted(order, vid, raw_status, status) {
             self.emitter.emit_order_accepted(order, vid, ts_accepted);
         }
         let ts_filled = resp.filled_at.as_deref().or(resp.updated_at.as_deref()).or(Some(resp.created_at.as_str()))

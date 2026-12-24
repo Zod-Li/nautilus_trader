@@ -27,6 +27,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use ahash::AHashSet;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use nautilus_common::{
@@ -70,8 +71,9 @@ use crate::{
         client::{ALPACA_ORDERS_PAGE_LIMIT, AlpacaHttpClient},
         models::AlpacaOrderResponse,
         parse::{
-            DEFAULT_EQUITY_PRICE_PRECISION, DEFAULT_EQUITY_SIZE_PRECISION, parse_account_state,
-            parse_order_status_report, parse_position_status_report,
+            DEFAULT_EQUITY_PRICE_PRECISION, DEFAULT_EQUITY_SIZE_PRECISION,
+            collect_open_short_symbols, parse_account_state, parse_order_status_report,
+            parse_position_status_report,
         },
     },
     order_builder::{
@@ -87,14 +89,14 @@ use crate::{
 };
 pub(crate) use crate::tracking::block_on_alpaca_future;
 
-/// Default lookback window (30 days) for bounded `status=all` order/fill reconciliation
-/// when `cmd.start` is unspecified.
-pub const DEFAULT_RECON_LOOKBACK_SECS: u64 = 30 * 86_400;
+/// Default lookback window (95 days) for bounded `status=all` order/fill reconciliation
+/// when `cmd.start` is unspecified (covers Alpaca 90-day GTC lifetime + 5-day buffer).
+pub const DEFAULT_RECON_LOOKBACK_SECS: u64 = 95 * 86_400;
 
-/// Safety buffer (14 days) subtracted from `cmd.start` when querying Alpaca `status=all`
-/// so multi-week GTC stops filled within `[cmd.start, cmd.end]` are not excluded by
+/// Safety buffer (95 days) subtracted from `cmd.start` when querying Alpaca `status=all`
+/// so multi-month GTC stops filled within `[cmd.start, cmd.end]` are not excluded by
 /// Alpaca's submission-timestamp `after` filter.
-pub const GTC_SUBMIT_SAFETY_BUFFER_SECS: u64 = 14 * 86_400;
+pub const GTC_SUBMIT_SAFETY_BUFFER_SECS: u64 = 95 * 86_400;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -265,9 +267,19 @@ impl AlpacaExecutionClient {
         if let Some(task) = self.ws_dispatch_task.take() { task.abort(); }
     }
 
-    fn parse_order_status_from_resp(&self, mut resp: AlpacaOrderResponse, ts_init: UnixNanos) -> anyhow::Result<OrderStatusReport> {
+    fn parse_order_status_from_resp_with_shorts(
+        &self, mut resp: AlpacaOrderResponse, ts_init: UnixNanos, cold_short_symbols: Option<&AHashSet<String>>,
+    ) -> anyhow::Result<OrderStatusReport> {
         self.tracking.resolve_order_response_lineage(&self.core, &mut resp);
-        Ok(parse_order_status_report(&resp, self.core.account_id, &self.config.venue, ts_init)?)
+        let mut report = parse_order_status_report(&resp, self.core.account_id, &self.config.venue, ts_init)?;
+        report.reduce_only = self.tracking.resolve_report_reduce_only(&self.core, &resp, &report, cold_short_symbols);
+        Ok(report)
+    }
+
+    fn parse_order_status_from_resp(
+        &self, resp: AlpacaOrderResponse, ts_init: UnixNanos,
+    ) -> anyhow::Result<OrderStatusReport> {
+        self.parse_order_status_from_resp_with_shorts(resp, ts_init, None)
     }
 
     fn deny_order_list(&self, orders: &[nautilus_model::orders::OrderAny], reason: &str) {
@@ -597,10 +609,20 @@ impl ExecutionClient for AlpacaExecutionClient {
             self.list_bounded_all_union_open(cmd.start, cmd.end).await?
         };
         self.tracking.seed_order_responses_lineage(&self.core, &flat_orders);
+        let acct = self.core.account_id;
+        let has_cached_positions = !self.core.cache().positions_open(None, None, None, Some(&acct), None).is_empty();
+        let cold_shorts = if !has_cached_positions {
+            let positions = self.http_client.list_positions().await.inspect_err(|err| {
+                log::warn!("Alpaca cold-start list_positions failed during order reconciliation: {err}");
+            })?;
+            Some(collect_open_short_symbols(&positions))
+        } else {
+            None
+        };
         let ts_init = self.clock.get_time_ns();
         let mut reports = Vec::with_capacity(flat_orders.len());
         for resp in flat_orders {
-            reports.push(self.parse_order_status_from_resp(resp, ts_init)?);
+            reports.push(self.parse_order_status_from_resp_with_shorts(resp, ts_init, cold_shorts.as_ref())?);
         }
         Ok(retain_order_status_reports(reports, cmd))
     }

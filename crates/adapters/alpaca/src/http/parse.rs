@@ -20,6 +20,7 @@
 
 use std::str::FromStr;
 
+use ahash::AHashSet;
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -40,7 +41,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::{
-    common::enums::parse_alpaca_order_status,
+    common::enums::{AlpacaOrderClass, AlpacaOrderSide, AlpacaOrderType, parse_alpaca_order_status},
     error::{AlpacaError, AlpacaResult},
     fees::{AlpacaRegFeeSchedule, IncrementalFillFeeInput},
     http::models::{
@@ -340,6 +341,36 @@ fn populate_order_status_optional_fields(
     Ok(())
 }
 
+/// Extracts uppercased symbols with non-zero open short positions from Alpaca REST responses.
+#[must_use]
+pub fn collect_open_short_symbols(positions: &[AlpacaPositionResponse]) -> AHashSet<String> {
+    positions
+        .iter()
+        .filter(|p| p.side.trim().eq_ignore_ascii_case("short") && !p.qty.is_zero())
+        .map(|p| p.symbol.trim().to_ascii_uppercase())
+        .collect()
+}
+
+/// Deterministically infers `reduce_only` for an Alpaca REST order response during cold-start
+/// reconciliation when in-memory order metadata is unavailable.
+///
+/// Under INV-G1 (long-only equities, protective stops only), `Stop`/`StopLimit`/`TrailingStop`
+/// orders are conservatively treated as protective exit legs (`reduce_only = true`).
+#[must_use]
+pub fn infer_cold_start_reduce_only(
+    order: &AlpacaOrderResponse,
+    is_child_leg: bool,
+    long_only_sell: bool,
+) -> bool {
+    matches!(
+        order.order_type,
+        AlpacaOrderType::Stop | AlpacaOrderType::StopLimit | AlpacaOrderType::TrailingStop
+    ) || order.order_class == Some(AlpacaOrderClass::Oco)
+        || is_child_leg
+        || order.client_order_id.trim().starts_with("x-")
+        || (long_only_sell && order.side == AlpacaOrderSide::Sell)
+}
+
 /// Converts an [`AlpacaOrderResponse`] into a Nautilus [`OrderStatusReport`].
 ///
 /// # Errors
@@ -380,6 +411,7 @@ pub fn parse_order_status_report(
         quantity, filled_qty, ts_accepted_ns, ts_last_ns, ts_init, Some(UUID4::new()),
     );
     populate_order_status_optional_fields(&mut report, order)?;
+    report.reduce_only = infer_cold_start_reduce_only(order, false, false);
     Ok(report)
 }
 

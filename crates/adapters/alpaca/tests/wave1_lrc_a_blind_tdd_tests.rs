@@ -295,6 +295,8 @@ async fn test_wave1_a_p0_3_bounded_all_window_always_unioned_with_unbounded_open
                         write_http_response(&mut s, "200 OK", open_payload).await;
                     } else if path.contains("status=all") {
                         write_http_response(&mut s, "200 OK", all_payload).await;
+                    } else if path.starts_with("/v2/positions") {
+                        write_http_response(&mut s, "200 OK", "[]").await;
                     } else {
                         write_http_response(&mut s, "404 Not Found", "{}").await;
                     }
@@ -348,7 +350,7 @@ async fn test_wave1_a_p0_3_bounded_all_window_always_unioned_with_unbounded_open
         "status=open collision MUST win over stale status=all entry"
     );
     assert_eq!(by_vid("VEN-COLLIDE").filled_qty, Quantity::from("4"));
-    assert_eq!(by_vid("VEN-GRANDCHILD").order_status, OrderStatus::Accepted);
+    assert_eq!(by_vid("VEN-GRANDCHILD").order_status, OrderStatus::Submitted);
     assert_eq!(
         by_vid("VEN-OLD-60D-GTC").order_status,
         OrderStatus::PartiallyFilled,
@@ -367,26 +369,28 @@ async fn test_wave1_a_p0_3_bounded_all_window_always_unioned_with_unbounded_open
     let encoded_until = expected_until.replace(':', "%3A").replace('+', "%2B");
     {
         let paths = captured_paths.lock();
-        assert_eq!(paths.len(), 2, "expected status=all + status=open, got {paths:?}");
+        let order_paths: Vec<&String> = paths.iter().filter(|p| p.starts_with("/v2/orders")).collect();
+        assert_eq!(order_paths.len(), 2, "expected status=all + status=open, got {paths:?}");
         assert!(
-            paths[0].contains("status=all")
-                && (paths[0].contains(&expected_after) || paths[0].contains(&encoded_after))
-                && (paths[0].contains(&expected_until) || paths[0].contains(&encoded_until))
-                && paths[0].contains("direction=desc"),
+            order_paths[0].contains("status=all")
+                && (order_paths[0].contains(&expected_after) || order_paths[0].contains(&encoded_after))
+                && (order_paths[0].contains(&expected_until) || order_paths[0].contains(&encoded_until))
+                && order_paths[0].contains("direction=desc"),
             "bounded status=all wire query mismatch: {}",
-            paths[0]
+            order_paths[0]
         );
         assert!(
-            paths[1].contains("status=open")
-                && !paths[1].contains("after=")
-                && !paths[1].contains("until="),
+            order_paths[1].contains("status=open")
+                && !order_paths[1].contains("after=")
+                && !order_paths[1].contains("until="),
             "status=open union request MUST be unbounded, got {}",
-            paths[1]
+            order_paths[1]
         );
     }
 
-    // 2) Unspecified `start=None, end=None` -> status=all MUST STILL be bounded by default 30d lookback!
-    assert_eq!(DEFAULT_RECON_LOOKBACK_SECS, 30 * 86_400);
+    // 2) Unspecified `start=None, end=None` -> status=all MUST STILL be bounded by default 95d lookback!
+    assert_eq!(DEFAULT_RECON_LOOKBACK_SECS, 95 * 86_400);
+    assert_eq!(GTC_SUBMIT_SAFETY_BUFFER_SECS, 95 * 86_400);
     let default_cmd = GenerateOrderStatusReportsBuilder::default()
         .ts_init(end_ns)
         .open_only(false)
@@ -398,21 +402,22 @@ async fn test_wave1_a_p0_3_bounded_all_window_always_unioned_with_unbounded_open
         .expect("default lookback generate_order_status_reports must succeed");
     {
         let paths = captured_paths.lock();
-        assert_eq!(paths.len(), 4);
+        let order_paths: Vec<&String> = paths.iter().filter(|p| p.starts_with("/v2/orders")).collect();
+        assert_eq!(order_paths.len(), 4);
         assert!(
-            paths[2].contains("status=all")
-                && paths[2].contains("after=")
-                && !paths[2].contains("until=")
-                && paths[2].contains("direction=asc"),
-            "default start=None status=all MUST apply bounded 30d after= lookback, got {}",
-            paths[2]
+            order_paths[2].contains("status=all")
+                && order_paths[2].contains("after=")
+                && !order_paths[2].contains("until=")
+                && order_paths[2].contains("direction=asc"),
+            "default start=None status=all MUST apply bounded 95d after= lookback, got {}",
+            order_paths[2]
         );
         assert!(
-            paths[3].contains("status=open")
-                && !paths[3].contains("after=")
-                && !paths[3].contains("until="),
+            order_paths[3].contains("status=open")
+                && !order_paths[3].contains("after=")
+                && !order_paths[3].contains("until="),
             "default sweep MUST still union unbounded status=open, got {}",
-            paths[3]
+            order_paths[3]
         );
     }
 
@@ -437,12 +442,13 @@ async fn test_wave1_a_p0_3_bounded_all_window_always_unioned_with_unbounded_open
     );
     {
         let paths = captured_paths.lock();
-        assert_eq!(paths.len(), 6);
-        assert!(paths[4].contains("status=all") && paths[4].contains("after="));
+        let order_paths: Vec<&String> = paths.iter().filter(|p| p.starts_with("/v2/orders")).collect();
+        assert_eq!(order_paths.len(), 6);
+        assert!(order_paths[4].contains("status=all") && order_paths[4].contains("after="));
         assert!(
-            paths[5].contains("status=open")
-                && !paths[5].contains("after=")
-                && !paths[5].contains("until=")
+            order_paths[5].contains("status=open")
+                && !order_paths[5].contains("after=")
+                && !order_paths[5].contains("until=")
         );
     }
 

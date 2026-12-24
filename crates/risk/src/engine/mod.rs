@@ -18,7 +18,7 @@
 mod balance_checks;
 pub mod config;
 
-use std::{cell::RefCell, fmt::Debug, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, fmt::Debug, rc::Rc, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use config::RiskEngineConfig;
@@ -63,8 +63,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use balance_checks::{
-    PositionReservation, is_mutually_shared_contingency, is_valid_opposite_oto_parent,
-    pending_clique_exposure_with_parents_raw,
+    PositionReservation, is_valid_opposite_oto_parent, pending_clique_exposure_with_parents_raw,
 };
 
 use crate::gate::PreTradeRiskGate;
@@ -88,6 +87,9 @@ pub struct RiskEngine {
     throttler_submit: Throttler<TradingCommand, SubmitCommandFn>,
     throttler_modify: Throttler<ModifyOrder, ModifyOrderFn>,
     reservations: Vec<Reservation>,
+    pub(super) position_reservations: Vec<PositionQtyReservation>,
+    deferred_reservation_clears: Rc<RefCell<Vec<DeferredReservationClear>>>,
+    local_modify_reject_event_ids: Rc<RefCell<VecDeque<UUID4>>>,
     pre_trade_gate: Rc<RefCell<Option<Arc<dyn PreTradeRiskGate>>>>,
     command_count: u64,
     event_count: u64,
@@ -116,14 +118,22 @@ impl RiskEngine {
         cache: Rc<RefCell<Cache>>,
     ) -> Self {
         let pre_trade_gate = Rc::new(RefCell::new(None));
+        let deferred_reservation_clears = Rc::new(RefCell::new(Vec::new()));
+        let local_modify_reject_event_ids = Rc::new(RefCell::new(VecDeque::new()));
         let throttler_submit = Self::create_submit_throttler(
             &config,
             Rc::clone(&clock),
             Rc::clone(&cache),
             Rc::clone(&pre_trade_gate),
+            Rc::clone(&deferred_reservation_clears),
         );
-        let throttler_modify =
-            Self::create_modify_throttler(&config, Rc::clone(&clock), Rc::clone(&cache));
+        let throttler_modify = Self::create_modify_throttler(
+            &config,
+            Rc::clone(&clock),
+            Rc::clone(&cache),
+            Rc::clone(&deferred_reservation_clears),
+            Rc::clone(&local_modify_reject_event_ids),
+        );
         let max_notional_per_order = config.max_notional_per_order.clone();
 
         Self {
@@ -136,6 +146,9 @@ impl RiskEngine {
             throttler_submit,
             throttler_modify,
             reservations: Vec::new(),
+            position_reservations: Vec::new(),
+            deferred_reservation_clears,
+            local_modify_reject_event_ids,
             pre_trade_gate,
             command_count: 0,
             event_count: 0,
@@ -191,22 +204,34 @@ impl RiskEngine {
 
         let weak_order_events = weak.clone();
         let pre_trade_gate_cb = Rc::clone(&engine.borrow().pre_trade_gate);
+        let deferred_clears_cb = Rc::clone(&engine.borrow().deferred_reservation_clears);
+        let local_reject_ids_cb = Rc::clone(&engine.borrow().local_modify_reject_event_ids);
+        let cache_cb = Rc::clone(&engine.borrow().cache);
         msgbus::subscribe_order_events(
             "events.order.*".into(),
             TypedHandler::from(move |event: &OrderEventAny| {
-                // Risk-generated events can publish while `execute` still owns the engine,
-                // and processing is observational, so skipping reentrant events is safe.
-                // Reentrant `Updated` events still reconcile pre-trade capacity on the gate.
+                // Risk-generated events can publish while `execute` still owns the engine;
+                // ignore locally emitted `OrderModifyRejected` events by `event_id` (sync or async).
                 if let Some(rc) = weak_order_events.upgrade() {
                     if let Ok(mut engine) = rc.try_borrow_mut() {
                         engine.process(event.clone());
-                    } else if let OrderEventAny::Updated(updated) = event
-                        && let Some(gate) = pre_trade_gate_cb.borrow().as_ref()
-                    {
-                        gate.on_order_updated(
-                            &updated.client_order_id,
-                            updated.quantity.as_decimal(),
-                        );
+                    } else {
+                        let is_local_reject =
+                            Self::consume_local_modify_reject_id(&local_reject_ids_cb, event);
+                        if !is_local_reject
+                            && let Some(clear) =
+                                Self::deferred_clear_for_event(event, &cache_cb.borrow())
+                        {
+                            deferred_clears_cb.borrow_mut().push(clear);
+                        }
+                        if let OrderEventAny::Updated(updated) = event
+                            && let Some(gate) = pre_trade_gate_cb.borrow().as_ref()
+                        {
+                            gate.on_order_updated(
+                                &updated.client_order_id,
+                                updated.quantity.as_decimal(),
+                            );
+                        }
                     }
                 }
             }),
@@ -230,6 +255,7 @@ impl RiskEngine {
         clock: Rc<RefCell<dyn Clock>>,
         cache: Rc<RefCell<Cache>>,
         pre_trade_gate: Rc<RefCell<Option<Arc<dyn PreTradeRiskGate>>>>,
+        deferred_clears: Rc<RefCell<Vec<DeferredReservationClear>>>,
     ) -> Throttler<TradingCommand, SubmitCommandFn> {
         let success_handler = {
             Box::new(move |command: TradingCommand| {
@@ -242,6 +268,7 @@ impl RiskEngine {
             let cache = cache;
             let clock = Rc::clone(&clock);
             let pre_trade_gate = pre_trade_gate;
+            let deferred_clears = deferred_clears;
             Box::new(move |command: TradingCommand| {
                 let reason = OrderDeniedReason::RateLimitExceeded.to_string();
                 let gate = pre_trade_gate.borrow().as_ref().map(Arc::clone);
@@ -254,6 +281,9 @@ impl RiskEngine {
                         );
 
                         Self::handle_submit_order_cache(&cache, &submit_order);
+                        deferred_clears
+                            .borrow_mut()
+                            .push(DeferredReservationClear::Close(submit_order.client_order_id));
                         if let Some(gate) = gate.as_ref() {
                             gate.on_order_denied(&submit_order.client_order_id);
                         }
@@ -277,6 +307,9 @@ impl RiskEngine {
                         let timestamp = clock.borrow().timestamp_ns();
 
                         for order in &orders {
+                            deferred_clears
+                                .borrow_mut()
+                                .push(DeferredReservationClear::Close(order.client_order_id()));
                             if matches!(
                                 order.status(),
                                 OrderStatus::Initialized | OrderStatus::Released
@@ -320,6 +353,8 @@ impl RiskEngine {
         config: &RiskEngineConfig,
         clock: Rc<RefCell<dyn Clock>>,
         cache: Rc<RefCell<Cache>>,
+        deferred_clears: Rc<RefCell<Vec<DeferredReservationClear>>>,
+        local_modify_reject_event_ids: Rc<RefCell<VecDeque<UUID4>>>,
     ) -> Throttler<ModifyOrder, ModifyOrderFn> {
         let success_handler = {
             Box::new(move |order: ModifyOrder| {
@@ -331,6 +366,8 @@ impl RiskEngine {
         let failure_handler = {
             let cache = cache;
             let clock = Rc::clone(&clock);
+            let deferred_clears = deferred_clears;
+            let local_reject_ids = local_modify_reject_event_ids;
             Box::new(move |order: ModifyOrder| {
                 let reason = "Exceeded MAX_ORDER_MODIFY_RATE";
                 log::warn!(
@@ -339,11 +376,21 @@ impl RiskEngine {
                     reason
                 );
 
+                deferred_clears
+                    .borrow_mut()
+                    .push(DeferredReservationClear::ModifyRejectedCommand(
+                        order.client_order_id,
+                        order.command_id,
+                    ));
+
                 let Some(order) = Self::get_existing_order(&cache, &order) else {
                     return;
                 };
 
                 let rejected = Self::create_modify_rejected(&order, reason, &clock);
+                if let OrderEventAny::ModifyRejected(ref ev) = rejected {
+                    Self::record_local_modify_reject_id(&local_reject_ids, ev.event_id);
+                }
 
                 let endpoint = MessagingSwitchboard::exec_engine_process();
                 msgbus::send_order_event(endpoint, rejected);
@@ -514,6 +561,9 @@ impl RiskEngine {
         self.throttler_modify.reset();
         self.max_notional_per_order = self.config.max_notional_per_order.clone();
         self.reservations.clear();
+        self.position_reservations.clear();
+        self.deferred_reservation_clears.borrow_mut().clear();
+        self.local_modify_reject_event_ids.borrow_mut().clear();
         self.command_count = 0;
         self.event_count = 0;
 
@@ -940,13 +990,18 @@ impl RiskEngine {
             return;
         }
 
-        if !self.validate_modify_order(&command)
-            || !self.check_modify_orders_risk(std::slice::from_ref(&command), command.client_id)
-        {
+        if !self.validate_modify_order(&command) {
             return;
         }
+        let Some(reservations) =
+            self.check_modify_orders_risk(std::slice::from_ref(&command), command.client_id)
+        else {
+            return;
+        };
 
+        self.record_reservations(reservations);
         self.throttler_modify.send(command);
+        self.drain_deferred_reservation_clears();
     }
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
@@ -964,9 +1019,11 @@ impl RiskEngine {
             return;
         }
 
-        if !self.check_modify_orders_risk(&command.modifies, command.client_id) {
+        let Some(reservations) =
+            self.check_modify_orders_risk(&command.modifies, command.client_id)
+        else {
             return;
-        }
+        };
 
         if !self.throttler_modify.try_reserve(command.modifies.len()) {
             let reason = "Exceeded MAX_ORDER_MODIFY_RATE";
@@ -982,6 +1039,7 @@ impl RiskEngine {
             return;
         }
 
+        self.record_reservations(reservations);
         Self::send_to_execution(TradingCommand::ModifyOrders(command));
     }
 
@@ -1148,13 +1206,13 @@ impl RiskEngine {
         &self,
         commands: &[ModifyOrder],
         client_id: Option<ClientId>,
-    ) -> bool {
+    ) -> Option<ApprovedReservations> {
         let mut originals = Vec::with_capacity(commands.len());
         let mut orders = Vec::with_capacity(commands.len());
         let cache = self.cache.borrow();
         for command in commands {
             let Some(order) = cache.order(&command.client_order_id) else {
-                return false;
+                return None;
             };
 
             originals.push(order.clone());
@@ -1196,11 +1254,23 @@ impl RiskEngine {
         let check = RiskCheck::Modify(&originals);
 
         let Some(instrument) = instrument else {
-            return false;
+            return None;
         };
 
-        self.check_orders_risk(&instrument, &orders, false, check, client_id)
-            .is_some()
+        let mut approved = self.check_orders_risk(&instrument, &orders, false, check, client_id)?;
+        let mut used_cmd_indices = vec![false; commands.len()];
+        for res in &mut approved.position {
+            if res.is_modify
+                && let Some((idx, cmd)) = commands
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, c)| !used_cmd_indices[*idx] && c.client_order_id == res.client_order_id)
+            {
+                used_cmd_indices[idx] = true;
+                res.command_id = Some(cmd.command_id);
+            }
+        }
+        Some(approved)
     }
 
     fn check_order(
@@ -1289,7 +1359,7 @@ impl RiskEngine {
         full_position_exit: bool,
         check: RiskCheck<'_>,
         client_id: Option<ClientId>,
-    ) -> Option<Vec<Reservation>> {
+    ) -> Option<ApprovedReservations> {
         let venue = instrument.id().venue;
         let mut orders_by_account: AHashMap<Option<AccountId>, Vec<&OrderAny>> = AHashMap::new();
         for order in orders {
@@ -1299,35 +1369,62 @@ impl RiskEngine {
                 .push(order);
         }
 
-        let mut reservations = Vec::new();
+        let mut approved = ApprovedReservations::default();
 
         for (account_id, account_orders) in &orders_by_account {
-            reservations.extend(self.check_orders_risk_for_account(
+            let chunk = self.check_orders_risk_for_account(
                 instrument,
                 account_orders,
                 *account_id,
                 client_id,
                 full_position_exit,
                 check,
-            )?);
+            )?;
+            approved.balance.extend(chunk.balance);
+            approved.position.extend(chunk.position);
         }
 
-        Some(reservations)
+        Some(approved)
     }
 
-    // Holds the free balance of orders sent for execution until their account reflects them,
-    // replacing any earlier reservation of a re-checked order
-    fn record_reservations(&mut self, reservations: Vec<Reservation>) {
+    // Holds the free balance & reducing position qty of orders sent for execution until their
+    // account/cache reflects them, replacing any earlier reservation of a re-checked order
+    fn record_reservations(&mut self, approved: ApprovedReservations) {
         self.reservations.retain(|held| {
-            reservations
+            approved
+                .balance
                 .iter()
                 .all(|reservation| reservation.client_order_id != held.client_order_id)
         });
-        self.reservations.extend(reservations);
+        self.reservations.extend(approved.balance);
+
+        for incoming in approved.position {
+            if !incoming.is_modify {
+                self.position_reservations
+                    .retain(|held| held.client_order_id != incoming.client_order_id || held.is_modify);
+            }
+            self.position_reservations.push(incoming);
+        }
+    }
+
+    fn drain_deferred_reservation_clears(&mut self) {
+        let pending_clears: Vec<DeferredReservationClear> = self
+            .deferred_reservation_clears
+            .borrow_mut()
+            .drain(..)
+            .collect();
+        if !pending_clears.is_empty() {
+            let cache = self.cache.borrow();
+            for clear in pending_clears {
+                Self::apply_deferred_clear(&mut self.position_reservations, clear, &cache);
+            }
+        }
     }
 
     fn release_reservations(&mut self) {
-        if self.reservations.is_empty() {
+        self.drain_deferred_reservation_clears();
+
+        if self.reservations.is_empty() && self.position_reservations.is_empty() {
             return;
         }
 
@@ -1336,6 +1433,11 @@ impl RiskEngine {
             cache
                 .order(&reservation.client_order_id)
                 .is_some_and(|order| !reservation.is_released(&order))
+        });
+        self.position_reservations.retain(|reservation| {
+            cache
+                .order(&reservation.client_order_id)
+                .is_some_and(|order| reservation.is_unsettled(&order))
         });
     }
 
@@ -1398,7 +1500,7 @@ impl RiskEngine {
         client_id: Option<ClientId>,
         full_position_exit: bool,
         check: RiskCheck<'_>,
-    ) -> Option<Vec<Reservation>> {
+    ) -> Option<ApprovedReservations> {
         let max_notional = match self.order_notional_limit(instrument) {
             Ok(limit) => limit,
             Err(reason) => {
@@ -1448,25 +1550,61 @@ impl RiskEngine {
             AccountAny::Margin(_) | AccountAny::Betting(_) | AccountAny::Wallet(_) => false,
         };
 
-        let available_long_qty_raw = self.available_position_quantity(
+        let (long_position_qty_raw, unmodified_sell_pending) = self.collect_unmodified_pending_orders(
             instrument.id(),
             account.id(),
             PositionSide::Long,
             OrderSide::Sell,
             check,
         );
+        let sell_pending_refs: Vec<(&OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)> =
+            unmodified_sell_pending
+                .iter()
+                .map(|(o, q, p)| (o, *q, *p))
+                .collect();
+        let sell_pending_exposure_raw =
+            pending_clique_exposure_with_parents_raw(&sell_pending_refs);
+        let available_long_qty_raw =
+            long_position_qty_raw.saturating_sub(sell_pending_exposure_raw);
+        if self.config.debug && long_position_qty_raw > 0 {
+            log::debug!(
+                "Net {} qty (raw): {}, pending {}: {}, available: {}",
+                PositionSide::Long,
+                long_position_qty_raw,
+                OrderSide::Sell,
+                sell_pending_exposure_raw,
+                available_long_qty_raw,
+            );
+        }
 
-        let available_short_qty_raw = if !matches!(account, AccountAny::Wallet(_)) {
-            self.available_position_quantity(
-                instrument.id(),
-                account.id(),
+        let (short_position_qty_raw, unmodified_buy_pending, buy_pending_exposure_raw) =
+            if !matches!(account, AccountAny::Wallet(_)) {
+                let (pos_qty, pending) = self.collect_unmodified_pending_orders(
+                    instrument.id(),
+                    account.id(),
+                    PositionSide::Short,
+                    OrderSide::Buy,
+                    check,
+                );
+                let refs: Vec<(&OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)> =
+                    pending.iter().map(|(o, q, p)| (o, *q, *p)).collect();
+                let exp = pending_clique_exposure_with_parents_raw(&refs);
+                (pos_qty, pending, exp)
+            } else {
+                (0, Vec::new(), 0)
+            };
+        let available_short_qty_raw =
+            short_position_qty_raw.saturating_sub(buy_pending_exposure_raw);
+        if self.config.debug && short_position_qty_raw > 0 {
+            log::debug!(
+                "Net {} qty (raw): {}, pending {}: {}, available: {}",
                 PositionSide::Short,
+                short_position_qty_raw,
                 OrderSide::Buy,
-                check,
-            )
-        } else {
-            0
-        };
+                buy_pending_exposure_raw,
+                available_short_qty_raw,
+            );
+        }
 
         // Amendments are checked against the account alone and stay venue-enforced
         let unreflected = match check {
@@ -1481,9 +1619,14 @@ impl RiskEngine {
             check,
             batch_orders: orders,
             reserved_batch: Vec::new(),
+            checked_originals: Vec::new(),
             full_position_exit,
             max_notional,
             allow_borrowing,
+            long_position_qty_raw,
+            short_position_qty_raw,
+            unmodified_sell_pending,
+            unmodified_buy_pending,
             available_long_qty_raw,
             available_short_qty_raw,
             cum_sell_qty_raw: 0,
@@ -1495,6 +1638,7 @@ impl RiskEngine {
             cum_margin_required: None,
             unreflected,
             reservations: Vec::new(),
+            position_reservations: Vec::new(),
         };
 
         for (&order, market_price) in orders.iter().zip(market_prices) {
@@ -1503,7 +1647,10 @@ impl RiskEngine {
             }
         }
 
-        Some(risk.reservations)
+        Some(ApprovedReservations {
+            balance: risk.reservations,
+            position: risk.position_reservations,
+        })
     }
 
     fn order_notional_limit(
@@ -1522,14 +1669,40 @@ impl RiskEngine {
             })
     }
 
-    fn available_position_quantity(
+    pub(super) fn pending_modify_qty_raw(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        order_side: OrderSide,
+        order: &OrderAny,
+    ) -> QuantityRaw {
+        let cid = order.client_order_id();
+        self.position_reservations
+            .iter()
+            .filter(|res| {
+                res.is_modify
+                    && res.client_order_id == cid
+                    && res.account_id == account_id
+                    && res.instrument_id == instrument_id
+                    && res.order_side == order_side
+                    && res.is_unsettled(order)
+            })
+            .map(|res| res.quantity_raw)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn collect_unmodified_pending_orders(
         &self,
         instrument_id: InstrumentId,
         account_id: AccountId,
         position_side: PositionSide,
         order_side: OrderSide,
         check: RiskCheck<'_>,
-    ) -> QuantityRaw {
+    ) -> (
+        QuantityRaw,
+        Vec<(OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)>,
+    ) {
         let cache = self.cache.borrow();
         let position_quantity: QuantityRaw = cache
             .positions_open(
@@ -1543,7 +1716,10 @@ impl RiskEngine {
             .map(|position| position.quantity.raw())
             .sum();
         let mut seen_order_ids: AHashSet<ClientOrderId> = AHashSet::new();
-        let pending_orders: Vec<_> = cache
+        let mut pending_orders: Vec<(OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)> =
+            Vec::new();
+
+        for order in cache
             .orders_open(
                 None,
                 Some(&instrument_id),
@@ -1559,48 +1735,79 @@ impl RiskEngine {
                 Some(&account_id),
                 Some(order_side),
             ))
-            .filter(|order| {
-                if !seen_order_ids.insert(order.client_order_id()) {
-                    return false;
-                }
-                if check.original(order).is_some() {
-                    return false;
-                }
-                if let RiskCheck::Modify(originals) = check
-                    && originals
-                        .iter()
-                        .any(|orig| is_mutually_shared_contingency(order, orig))
-                {
-                    return false;
-                }
-                true
-            })
-            .collect();
-        let pending_with_parents: Vec<(&OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)> =
-            pending_orders
-                .iter()
-                .map(|order| {
-                    let parent_opt = order
-                        .parent_order_id()
-                        .and_then(|pid| cache.order(&pid).map(|p| (pid, p)))
-                        .filter(|(_, parent)| {
-                            (parent.is_open() || parent.is_inflight())
-                                && is_valid_opposite_oto_parent(order, parent)
-                        })
-                        .map(|(pid, parent)| (pid, parent.leaves_qty().raw()));
-                    (&**order, order.leaves_qty().raw(), parent_opt)
+        {
+            if !seen_order_ids.insert(order.client_order_id())
+                || !Self::should_include_pending_order(&order, check)
+            {
+                continue;
+            }
+            let mod_qty = self.pending_modify_qty_raw(account_id, instrument_id, order_side, &order);
+            let qty_raw = order.leaves_qty().raw().max(mod_qty);
+            let parent_opt = order
+                .parent_order_id()
+                .and_then(|pid| cache.order(&pid).map(|p| (pid, p)))
+                .filter(|(_, parent)| {
+                    (parent.is_open() || parent.is_inflight())
+                        && is_valid_opposite_oto_parent(&order, parent)
                 })
-                .collect();
-        let pending_quantity = pending_clique_exposure_with_parents_raw(&pending_with_parents);
-        let available = position_quantity.saturating_sub(pending_quantity);
-
-        if self.config.debug && position_quantity > 0 {
-            log::debug!(
-                "Net {position_side} qty (raw): {position_quantity}, pending {order_side}: {pending_quantity}, available: {available}"
-            );
+                .map(|(pid, parent)| (pid, parent.leaves_qty().raw()));
+            pending_orders.push((order.clone(), qty_raw, parent_opt));
         }
 
-        available
+        for res in &self.position_reservations {
+            if res.account_id != account_id
+                || res.instrument_id != instrument_id
+                || res.order_side != order_side
+                || !seen_order_ids.insert(res.client_order_id)
+            {
+                continue;
+            }
+            let Some(order) = cache.order(&res.client_order_id) else {
+                continue;
+            };
+            if !Self::should_include_pending_order(&order, check) {
+                continue;
+            }
+            let mut max_qty: QuantityRaw = 0;
+            let mut fallback_parent: Option<(ClientOrderId, QuantityRaw)> = None;
+            for entry in &self.position_reservations {
+                if entry.client_order_id == res.client_order_id
+                    && entry.account_id == account_id
+                    && entry.instrument_id == instrument_id
+                    && entry.order_side == order_side
+                    && entry.is_unsettled(&order)
+                {
+                    max_qty = max_qty.max(entry.quantity_raw);
+                    if fallback_parent.is_none() {
+                        fallback_parent = entry.oto_parent;
+                    }
+                }
+            }
+            if max_qty > 0 {
+                let parent_opt = order
+                    .parent_order_id()
+                    .and_then(|pid| cache.order(&pid).map(|p| (pid, p)))
+                    .filter(|(_, parent)| {
+                        (parent.is_open() || parent.is_inflight())
+                            && is_valid_opposite_oto_parent(&order, parent)
+                    })
+                    .map(|(pid, parent)| (pid, parent.leaves_qty().raw()))
+                    .or_else(|| {
+                        fallback_parent.filter(|(pid, _)| {
+                            cache.order(pid).is_some_and(|parent| {
+                                !parent.is_closed() && is_valid_opposite_oto_parent(&order, &parent)
+                            })
+                        })
+                    });
+                pending_orders.push((order.clone(), max_qty, parent_opt));
+            }
+        }
+
+        (position_quantity, pending_orders)
+    }
+
+    fn should_include_pending_order(order: &OrderAny, check: RiskCheck<'_>) -> bool {
+        check.original(order).is_none()
     }
 
     fn order_risk_quantity(
@@ -2046,13 +2253,14 @@ impl RiskEngine {
 
     fn reject_modify_order(&self, order: &OrderAny, reason: &str) {
         let ts_event = self.clock.borrow().timestamp_ns();
+        let event_id = UUID4::new();
         let denied = OrderEventAny::ModifyRejected(OrderModifyRejected::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
             reason.into(),
-            UUID4::new(),
+            event_id,
             ts_event,
             ts_event,
             false,
@@ -2060,11 +2268,12 @@ impl RiskEngine {
             order.account_id(),
         ));
 
+        Self::record_local_modify_reject_id(&self.local_modify_reject_event_ids, event_id);
         let endpoint = MessagingSwitchboard::exec_engine_process();
         msgbus::send_order_event(endpoint, denied);
     }
 
-    fn execution_gateway(&mut self, command: TradingCommand, reservations: Vec<Reservation>) {
+    fn execution_gateway(&mut self, command: TradingCommand, reservations: ApprovedReservations) {
         match self.trading_state {
             TradingState::Halted => match command {
                 TradingCommand::SubmitOrder(submit_order) => {
@@ -2117,6 +2326,7 @@ impl RiskEngine {
                         self.record_reservations(reservations);
                         self.throttler_submit
                             .send(TradingCommand::SubmitOrder(submit_order));
+                        self.drain_deferred_reservation_clears();
                     } else {
                         self.deny_order_with_notify(
                             &order,
@@ -2157,6 +2367,7 @@ impl RiskEngine {
                 TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
                     self.record_reservations(reservations);
                     self.throttler_submit.send(command);
+                    self.drain_deferred_reservation_clears();
                 }
                 _ => {}
             },
@@ -2168,7 +2379,122 @@ impl RiskEngine {
         msgbus::send_trading_command(endpoint, command);
     }
 
-    fn handle_event(&self, event: &OrderEventAny) {
+    fn deferred_clear_for_event(
+        event: &OrderEventAny,
+        cache: &Cache,
+    ) -> Option<DeferredReservationClear> {
+        let cid = event.client_order_id();
+        match event {
+            OrderEventAny::Rejected(_)
+            | OrderEventAny::Denied(_)
+            | OrderEventAny::Canceled(_)
+            | OrderEventAny::Expired(_) => Some(DeferredReservationClear::Close(cid)),
+            OrderEventAny::Filled(_) => {
+                if cache.order(&cid).is_none_or(|o| o.is_closed()) {
+                    Some(DeferredReservationClear::Close(cid))
+                } else {
+                    Some(DeferredReservationClear::SubmitSettled(cid))
+                }
+            }
+            OrderEventAny::Submitted(_) | OrderEventAny::Accepted(_) => {
+                Some(DeferredReservationClear::SubmitSettled(cid))
+            }
+            OrderEventAny::ModifyRejected(_) => {
+                Some(DeferredReservationClear::ModifyRejectedVenue(cid))
+            }
+            OrderEventAny::Updated(updated) => {
+                Some(DeferredReservationClear::Updated(cid, updated.quantity.raw()))
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_deferred_clear(
+        reservations: &mut Vec<PositionQtyReservation>,
+        clear: DeferredReservationClear,
+        cache: &Cache,
+    ) {
+        match clear {
+            DeferredReservationClear::Close(cid) => {
+                reservations.retain(|res| res.client_order_id != cid);
+            }
+            DeferredReservationClear::SubmitSettled(cid) => {
+                reservations.retain(|res| res.client_order_id != cid || res.is_modify);
+            }
+            DeferredReservationClear::ModifyRejectedCommand(cid, cmd_id) => {
+                if let Some(pos) = reservations.iter().position(|res| {
+                    res.client_order_id == cid && res.is_modify && res.command_id == Some(cmd_id)
+                }) {
+                    reservations.remove(pos);
+                }
+            }
+            DeferredReservationClear::ModifyRejectedVenue(cid) => {
+                if let Some((pos, _)) = reservations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, res)| res.client_order_id == cid && res.is_modify)
+                    .min_by_key(|(_, res)| res.quantity_raw)
+                {
+                    reservations.remove(pos);
+                }
+            }
+            DeferredReservationClear::Updated(cid, updated_qty_raw) => {
+                let order_opt = cache.order(&cid);
+                reservations.retain(|res| {
+                    if res.client_order_id != cid {
+                        return true;
+                    }
+                    if !res.is_modify {
+                        return false;
+                    }
+                    order_opt.as_ref().is_some_and(|o| {
+                        let post_leaves = o
+                            .leaves_qty()
+                            .raw()
+                            .max(updated_qty_raw.saturating_sub(o.filled_qty().raw()));
+                        !o.is_closed() && post_leaves < res.quantity_raw
+                    })
+                });
+            }
+        }
+    }
+
+    fn record_local_modify_reject_id(ids: &RefCell<VecDeque<UUID4>>, event_id: UUID4) {
+        const MAX_LOCAL_REJECT_IDS: usize = 1024;
+        let mut queue = ids.borrow_mut();
+        if queue.len() >= MAX_LOCAL_REJECT_IDS {
+            queue.pop_front();
+        }
+        queue.push_back(event_id);
+    }
+
+    fn consume_local_modify_reject_id(
+        ids: &RefCell<VecDeque<UUID4>>,
+        event: &OrderEventAny,
+    ) -> bool {
+        let OrderEventAny::ModifyRejected(rejected) = event else {
+            return false;
+        };
+        let mut queue = ids.borrow_mut();
+        if let Some(pos) = queue.iter().position(|id| *id == rejected.event_id) {
+            queue.remove(pos);
+            return true;
+        }
+        false
+    }
+
+    fn handle_event(&mut self, event: &OrderEventAny) {
+        self.drain_deferred_reservation_clears();
+        if !Self::consume_local_modify_reject_id(&self.local_modify_reject_event_ids, event) {
+            let clear = {
+                let cache = self.cache.borrow();
+                Self::deferred_clear_for_event(event, &cache)
+            };
+            if let Some(clear) = clear {
+                let cache = self.cache.borrow();
+                Self::apply_deferred_clear(&mut self.position_reservations, clear, &cache);
+            }
+        }
         if let OrderEventAny::Updated(updated) = event {
             let gate = self.pre_trade_gate.borrow().as_ref().map(Arc::clone);
             if let Some(gate) = gate {
@@ -2187,6 +2513,45 @@ impl RiskEngine {
             log::debug!("{RECV}{EVT} {event:?}");
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum DeferredReservationClear {
+    Close(ClientOrderId),
+    SubmitSettled(ClientOrderId),
+    ModifyRejectedCommand(ClientOrderId, UUID4),
+    ModifyRejectedVenue(ClientOrderId),
+    Updated(ClientOrderId, QuantityRaw),
+}
+
+// Position quantity reserved by an approved command until cache reflects the order/modify
+pub(super) struct PositionQtyReservation {
+    pub(super) client_order_id: ClientOrderId,
+    pub(super) account_id: AccountId,
+    pub(super) instrument_id: InstrumentId,
+    pub(super) order_side: OrderSide,
+    pub(super) quantity_raw: QuantityRaw,
+    pub(super) is_modify: bool,
+    pub(super) command_id: Option<UUID4>,
+    pub(super) oto_parent: Option<(ClientOrderId, QuantityRaw)>,
+}
+
+impl PositionQtyReservation {
+    pub(super) fn is_unsettled(&self, order: &OrderAny) -> bool {
+        if self.is_modify {
+            !order.is_closed()
+                && ((!order.is_open() && !order.is_inflight())
+                    || order.leaves_qty().raw() < self.quantity_raw)
+        } else {
+            !order.is_open() && !order.is_inflight() && !order.is_closed()
+        }
+    }
+}
+
+#[derive(Default)]
+struct ApprovedReservations {
+    balance: Vec<Reservation>,
+    position: Vec<PositionQtyReservation>,
 }
 
 // Free balance an approved order uses until its account reflects the order
@@ -2256,10 +2621,15 @@ struct AccountRisk<'a> {
     account: AccountAny,
     check: RiskCheck<'a>,
     batch_orders: &'a [&'a OrderAny],
-    reserved_batch: Vec<(usize, QuantityRaw)>,
+    reserved_batch: Vec<(usize, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)>,
+    checked_originals: Vec<(&'a OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)>,
     full_position_exit: bool,
     max_notional: Option<Money>,
     allow_borrowing: bool,
+    long_position_qty_raw: QuantityRaw,
+    short_position_qty_raw: QuantityRaw,
+    unmodified_sell_pending: Vec<(OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)>,
+    unmodified_buy_pending: Vec<(OrderAny, QuantityRaw, Option<(ClientOrderId, QuantityRaw)>)>,
     available_long_qty_raw: QuantityRaw,
     available_short_qty_raw: QuantityRaw,
     cum_sell_qty_raw: QuantityRaw,
@@ -2271,6 +2641,7 @@ struct AccountRisk<'a> {
     cum_margin_required: Option<Money>,
     unreflected: Vec<Money>,
     reservations: Vec<Reservation>,
+    position_reservations: Vec<PositionQtyReservation>,
 }
 
 impl AccountRisk<'_> {
@@ -2377,16 +2748,24 @@ impl AccountRisk<'_> {
         } else {
             None
         };
-        let original_leaves_raw = self
+        let unsettled_orig_raw = self
             .check
             .original(order)
-            .filter(|orig| orig.is_open())
-            .map_or(0, |orig| orig.leaves_qty().raw());
+            .filter(|orig| !orig.is_closed())
+            .map_or(0, |orig| {
+                let mod_qty = self.engine.pending_modify_qty_raw(
+                    self.account.id(),
+                    self.instrument.id(),
+                    orig.order_side(),
+                    orig,
+                );
+                orig.leaves_qty().raw().max(mod_qty)
+            });
         // Pending reductions cannot release closing capacity for other amendments
-        let reserved_quantity = original.map_or_else(
-            || effective_quantity.raw().max(original_leaves_raw),
-            |(_, quantity, _)| quantity.raw().max(effective_quantity.raw()),
-        );
+        let reserved_quantity = original
+            .map_or(0, |(_, quantity, _)| quantity.raw())
+            .max(unsettled_orig_raw)
+            .max(effective_quantity.raw());
         if matches!(self.account, AccountAny::Margin(_)) {
             return self.check_margin(order, effective_quantity, last_px, original, reserved_quantity);
         }
@@ -2427,19 +2806,16 @@ impl AccountRisk<'_> {
             && !original.is_reduce_only();
         let is_reducing = !matches!(self.account, AccountAny::Wallet(_))
             && !is_cash_unmarked_buy
-            && ((original.is_sell()
-                && self.available_long_qty_raw > 0
-                && self.cum_original_sell_qty_raw + quantity.raw()
-                    <= self.available_long_qty_raw)
-                || (original.is_buy()
-                    && self.available_short_qty_raw > 0
-                    && self.cum_original_buy_qty_raw + quantity.raw()
-                        <= self.available_short_qty_raw));
+            && self.evaluate_original_reducing(original, quantity.raw());
+        let orig_parent = self.cached_oto_parent_cap(original);
+        self.checked_originals.push((original, quantity.raw(), orig_parent));
 
         if original.is_sell() {
-            self.cum_original_sell_qty_raw += quantity.raw();
+            self.cum_original_sell_qty_raw =
+                self.cum_original_sell_qty_raw.saturating_add(quantity.raw());
         } else {
-            self.cum_original_buy_qty_raw += quantity.raw();
+            self.cum_original_buy_qty_raw =
+                self.cum_original_buy_qty_raw.saturating_add(quantity.raw());
         }
 
         Ok(Some((original_price, quantity, is_reducing)))

@@ -6,6 +6,7 @@ import logging
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import Decimal
 from functools import partial
 from zoneinfo import ZoneInfo
@@ -115,6 +116,7 @@ class SleeveWiringInput:
     carry_over_decisions: Sequence[Mapping[str, object]] = ()
     free_cash_bp_usd: Decimal | None = None
     settlement_mode: AccountSettlementMode = AccountSettlementMode.ZERO_LEVERAGE_MARGIN_ACCOUNT
+    cash_reserve_pct: Decimal = Decimal("0.20")
 
 
 def _build_entry_window(item: PlanItemContract, now_instant: SessionInstant) -> EntryWindow:
@@ -220,12 +222,13 @@ def _instantiate_sleeve_singleton(
             book=wiring.book, lots=wiring.lots, exit_router=wiring.exit_router, probe=wiring.probe,
             lease_guard=wiring.lease_guard, stop_tightener=wiring.stop_tightener,  # type: ignore[arg-type]
             settlement_mode=wiring.settlement_mode, buying_power_ledger=shared_ledger,
+            cash_reserve_pct=wiring.cash_reserve_pct,
         ),
     )
     if wiring.mode_decision is not None:
         sleeve_strat.bind_mode_decision(wiring.mode_decision)
     sleeve_strat.bind_buying_power_ledger(shared_ledger)
-    sleeve_strat.bind_settlement_mode(wiring.settlement_mode)
+    sleeve_strat.bind_settlement_mode(wiring.settlement_mode, cash_reserve_pct=wiring.cash_reserve_pct)
     phase_a_exits = _build_phase_a_decisions(sid, wiring.book, all_plan_items, wiring.now_instant, wiring.carry_over_decisions)
     entries_b = tuple(_build_locked_entry_item(it, sid, wiring.now_instant) for it, _ in pairs)
     directive = SleeveRebalanceDirective(
@@ -262,20 +265,42 @@ def _retire_inactive_sleeves(
             old_sleeve.slot_manager.reset_slots()
 
 
+def _resolve_monotonic_settlement_mode(
+    wiring: SleeveWiringInput,
+    prev: Mapping[StrategySleeveId, ComposableSleeveStrategy],
+) -> AccountSettlementMode:
+    if wiring.settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT:
+        return AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+    for sl in prev.values():
+        if getattr(sl, "_active_session_date", None) != wiring.now_instant.trading_session:
+            continue
+        ledger = sl._deps.buying_power_ledger
+        if sl._deps.settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT or (
+            ledger is not None and ledger.settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+        ):
+            return AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+    return wiring.settlement_mode
+
+
 def _build_shared_bp_ledger(
     wiring: SleeveWiringInput,
     prev: Mapping[StrategySleeveId, ComposableSleeveStrategy],
 ) -> PortfolioBuyingPowerLedger | None:
     if wiring.free_cash_bp_usd is None:
         return None
-    same_day = [
-        sl._deps.buying_power_ledger.available_usd
+    same_day_ledgers = [
+        sl._deps.buying_power_ledger
         for sl in prev.values()
         if getattr(sl, "_active_session_date", None) == wiring.now_instant.trading_session
         and sl._deps.buying_power_ledger is not None
     ]
-    eff_bp = min([wiring.free_cash_bp_usd, *same_day]) if same_day else wiring.free_cash_bp_usd
-    return PortfolioBuyingPowerLedger(eff_bp, wiring.settlement_mode)
+    eff_bp = (
+        min([wiring.free_cash_bp_usd, *(lg.available_usd for lg in same_day_ledgers)])
+        if same_day_ledgers
+        else wiring.free_cash_bp_usd
+    )
+    eff_mode = _resolve_monotonic_settlement_mode(wiring, prev)
+    return PortfolioBuyingPowerLedger(eff_bp, eff_mode, cash_reserve_pct=wiring.cash_reserve_pct)
 
 
 def wire_composable_sleeves_for_runtime(
@@ -300,10 +325,11 @@ def wire_composable_sleeves_for_runtime(
         grouped.setdefault(explicit_sid or StrategySleeveId.CROSS_SECTIONAL_CORE_1D, []).append((item, strat))
     _include_open_book_sleeves(wiring, grouped)
     prev = existing_sleeves or {}
-    shared_ledger = _build_shared_bp_ledger(wiring, prev)
+    eff_wiring = replace(wiring, settlement_mode=_resolve_monotonic_settlement_mode(wiring, prev))
+    shared_ledger = _build_shared_bp_ledger(eff_wiring, prev)
     _retire_inactive_sleeves(prev, grouped)
     return {
-        sid: _instantiate_sleeve_singleton(wiring, sid, pairs, plan_items, (prev.get(sid), shared_ledger))
+        sid: _instantiate_sleeve_singleton(eff_wiring, sid, pairs, plan_items, (prev.get(sid), shared_ledger))
         for sid, pairs in grouped.items()
     }
 

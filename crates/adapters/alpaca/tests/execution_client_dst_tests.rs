@@ -1107,26 +1107,14 @@ async fn test_single_leg_limit_stoplimit_and_bracket_oco_oto_order_lists_dst() {
     );
     client.submit_order_list(brk_cmd).unwrap();
 
-    let brk_events = recv_events(&mut rx, 6).await;
-    // 3 Submitted + 3 Accepted = 6 events
-    assert_eq!(brk_events.len(), 6);
+    let brk_events = recv_events(&mut rx, 4).await;
+    // 3 Submitted + 1 Accepted (parent only; held child legs stay Submitted until activated) = 4 events
+    assert_eq!(brk_events.len(), 4);
     assert!(matches!(
         brk_events[3],
         ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
             if a.client_order_id == ClientOrderId::from("CID-BRK-PARENT")
                 && a.venue_order_id == VenueOrderId::from("VEN-BRK-PARENT")
-    ));
-    assert!(matches!(
-        brk_events[4],
-        ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
-            if a.client_order_id == ClientOrderId::from("CID-BRK-TP")
-                && a.venue_order_id == VenueOrderId::from("VEN-BRK-TP")
-    ));
-    assert!(matches!(
-        brk_events[5],
-        ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
-            if a.client_order_id == ClientOrderId::from("CID-BRK-SL")
-                && a.venue_order_id == VenueOrderId::from("VEN-BRK-SL")
     ));
 
     // 4. Submit OCO OrderList (ContingencyType::Oco)
@@ -1261,19 +1249,14 @@ async fn test_single_leg_limit_stoplimit_and_bracket_oco_oto_order_lists_dst() {
     );
     client.submit_order_list(oto_cmd).unwrap();
 
-    let oto_events = recv_events(&mut rx, 4).await;
-    assert_eq!(oto_events.len(), 4);
+    let oto_events = recv_events(&mut rx, 3).await;
+    // 2 Submitted + 1 Accepted (parent only; held stop child stays Submitted until activated)
+    assert_eq!(oto_events.len(), 3);
     assert!(matches!(
         oto_events[2],
         ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
             if a.client_order_id == ClientOrderId::from("CID-OTO-PARENT")
                 && a.venue_order_id == VenueOrderId::from("VEN-OTO-PARENT")
-    ));
-    assert!(matches!(
-        oto_events[3],
-        ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
-            if a.client_order_id == ClientOrderId::from("CID-OTO-SL")
-                && a.venue_order_id == VenueOrderId::from("VEN-OTO-SL")
     ));
 
     http_server.await.unwrap();
@@ -1758,13 +1741,13 @@ async fn test_reconciliation_order_fill_position_reports_and_mass_status_dst() {
     ]"#;
 
     let http_server = tokio::spawn(async move {
-        // Serve 15 requests (A-P0-3: both order and fill sweeps union bounded status=all + unbounded status=open):
-        // 1..=2. generate_order_status_reports -> GET /v2/orders?status=all + status=open
-        // 3..=4. generate_fill_reports -> GET /v2/orders?status=all + status=open
-        // 5. generate_position_status_reports -> GET /v2/positions
-        // 6..=10. generate_mass_status (same client -> 0 duplicate fills; all+open + all+open + positions)
-        // 11..=15. generate_mass_status (fresh client -> 1 fill report; all+open + all+open + positions)
-        for _ in 0..15 {
+        // Serve 18 requests (A-P0-3 + K3-S3 cold-start /v2/positions probe per generate_order_status_reports):
+        // 1..=3. generate_order_status_reports -> GET /v2/orders?status=all + status=open + /v2/positions
+        // 4..=5. generate_fill_reports -> GET /v2/orders?status=all + status=open
+        // 6. generate_position_status_reports -> GET /v2/positions
+        // 7..=12. generate_mass_status (same client -> 0 duplicate fills; all+open+pos + all+open + positions)
+        // 13..=18. generate_mass_status (fresh client -> 1 fill report; all+open+pos + all+open + positions)
+        for _ in 0..18 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (_method, path, _) = read_http_request(&mut sock).await;
             if path.starts_with("/v2/orders") {
@@ -1820,7 +1803,7 @@ async fn test_reconciliation_order_fill_position_reports_and_mass_status_dst() {
         order_reports[2].venue_order_id,
         VenueOrderId::from("VEN-REC-SL")
     );
-    assert_eq!(order_reports[2].order_status, OrderStatus::Accepted);
+    assert_eq!(order_reports[2].order_status, OrderStatus::Submitted);
     assert_eq!(
         order_reports[3].venue_order_id,
         VenueOrderId::from("VEN-REC-REPL-2")
@@ -1947,8 +1930,9 @@ async fn test_generate_fill_reports_and_mass_status_with_uuid_order_id_and_empty
 
     let http_server = tokio::spawn(async move {
         // 1..=2. generate_fill_reports -> GET /v2/orders?status=all + status=open
-        // 3..=7. generate_mass_status -> (status=all + status=open) * 2 + GET /v2/positions
-        for _ in 0..7 {
+        // 3..=8. generate_mass_status -> (status=all + status=open) * 2 + 2 * GET /v2/positions
+        //        (cold-start order status report positions lookup + position status reports)
+        for _ in 0..8 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (_method, path, _) = read_http_request(&mut sock).await;
             if path.starts_with("/v2/orders") {
@@ -2428,25 +2412,17 @@ async fn test_submit_order_and_order_list_idempotent_recovery_and_ws_fill_dedup_
     );
     client.submit_order_list(brk_cmd).unwrap();
 
-    let ev_brk = recv_events(&mut rx, 6).await;
-    assert_eq!(ev_brk.len(), 6, "3 Submitted + 3 Accepted on bracket recovery");
+    let ev_brk = recv_events(&mut rx, 4).await;
+    assert_eq!(
+        ev_brk.len(),
+        4,
+        "3 Submitted + 1 Accepted (parent only; held child legs stay Submitted) on bracket recovery"
+    );
     assert!(matches!(
         ev_brk[3],
         ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
             if a.client_order_id == ClientOrderId::from("CID-IDEMP-BRK-P")
                 && a.venue_order_id == VenueOrderId::from("VEN-IDEMP-BRK-P")
-    ));
-    assert!(matches!(
-        ev_brk[4],
-        ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
-            if a.client_order_id == ClientOrderId::from("CID-IDEMP-BRK-TP")
-                && a.venue_order_id == VenueOrderId::from("VEN-IDEMP-BRK-TP")
-    ));
-    assert!(matches!(
-        ev_brk[5],
-        ExecutionEvent::Order(OrderEventAny::Accepted(ref a))
-            if a.client_order_id == ClientOrderId::from("CID-IDEMP-BRK-SL")
-                && a.venue_order_id == VenueOrderId::from("VEN-IDEMP-BRK-SL")
     ));
 
     // --- Case 4: Genuine pre-trade 422 (`wash trade`) -> OrderRejected ---
@@ -2674,7 +2650,9 @@ async fn test_cross_path_ws_and_rest_fill_reconciliation_dedup_and_delta_notiona
                     "status":"filled"
                 }
             ]"#;
-        for _ in 0..7 {
+        // 2 calls for generate_fill_reports + 6 calls for generate_mass_status
+        // (orders all/open x2 + cold-start positions lookup + position reports)
+        for _ in 0..8 {
             let (mut sock, _) = http_listener.accept().await.unwrap();
             let (m, p, _) = read_http_request(&mut sock).await;
             assert_eq!(m, "GET");

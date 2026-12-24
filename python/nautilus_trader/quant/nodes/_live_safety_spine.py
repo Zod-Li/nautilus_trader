@@ -69,6 +69,7 @@ from nautilus_trader.quant.nodes._live_safety_spine_worker import (
 from nautilus_trader.quant.nodes._live_spine_co_decisions import (
     load_account_buying_power_and_settlement,
 )
+from nautilus_trader.quant.nodes._live_spine_co_decisions import load_active_cash_reserve_pct
 from nautilus_trader.quant.nodes._live_spine_co_decisions import (
     load_locked_carry_over_decisions_for_session,
 )
@@ -363,6 +364,7 @@ class LiveSafetySpineRuntime:
         now = self._deps.calendar.now_instant()
         eff_co = carry_over_decisions or load_locked_carry_over_decisions_for_session(self._deps.dsn, now.trading_session)
         free_bp, settle_mode = load_account_buying_power_and_settlement(self._deps.dsn, self._deps.environment)
+        reserve_pct = load_active_cash_reserve_pct(self._deps.dsn)
         mode_dec = self._eval_mode_at(now.trading_session, now.now_ns)
         if mode_dec is not None:
             self._broadcast_mode_decision(mode_dec)
@@ -372,6 +374,7 @@ class LiveSafetySpineRuntime:
                 exit_router=self._deps.exit_router, probe=self._deps.probe, lease_guard=self._deps.lease_guard,
                 now_instant=now, mode_decision=mode_dec, stop_tightener=self._tighten_live_broker_stop,
                 carry_over_decisions=eff_co, free_cash_bp_usd=free_bp, settlement_mode=settle_mode,
+                cash_reserve_pct=reserve_pct,
             ),
             plan_items, strategies, existing_sleeves={**self._sleeves_by_id, **self._mounted_sleeves},
         )

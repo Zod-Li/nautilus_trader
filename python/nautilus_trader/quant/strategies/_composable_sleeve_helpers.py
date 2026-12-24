@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time as _time_mod
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import as_completed
@@ -21,6 +22,8 @@ from quant_kernel.contracts import PositionKey
 from nautilus_trader.model import Bar
 from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.directive import LockedEntryItem
+from nautilus_trader.quant.contracts.ports import BrokerAccountSnapshot
+from nautilus_trader.quant.contracts.ports import BrokerPositionProbe
 from nautilus_trader.quant.contracts.ports import ProbeUnavailable
 from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.execution_algorithms._market_price_resolver import PriceProbeRequest
@@ -33,6 +36,7 @@ from nautilus_trader.quant.strategies.entry_models import PlanGatedEntryRequest
 
 if TYPE_CHECKING:
     from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
+    from nautilus_trader.quant.strategies.composable_sleeve_executor import ComposableSleeveDeps
     from nautilus_trader.quant.strategies.composable_sleeve_executor import PhaseBDispatchOrder
 
 
@@ -186,10 +190,16 @@ class PortfolioBuyingPowerLedger:
         self,
         free_cash_bp_usd: Decimal,
         settlement_mode: AccountSettlementMode = AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT,
+        *,
+        cash_reserve_pct: Decimal = Decimal(0),
     ) -> None:
         self._lock = threading.RLock()
         self._available_usd = max(Decimal(0), free_cash_bp_usd)
         self._settlement_mode = settlement_mode
+        self._cash_reserve_pct = max(Decimal(0), min(Decimal(1), cash_reserve_pct))
+        self._live_ceiling_usd: Decimal | None = None
+        self._settled_cash_ceiling_usd: Decimal | None = None
+        self._last_credit_ns: int = 0
 
     @property
     def available_usd(self) -> Decimal:
@@ -201,9 +211,52 @@ class PortfolioBuyingPowerLedger:
         with self._lock:
             return self._settlement_mode
 
-    def bind_settlement_mode(self, mode: AccountSettlementMode) -> None:
+    def bind_settlement_mode(
+        self,
+        mode: AccountSettlementMode,
+        *,
+        cash_reserve_pct: Decimal | None = None,
+    ) -> None:
         with self._lock:
-            self._settlement_mode = mode
+            if mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT:
+                self._settlement_mode = mode
+            if cash_reserve_pct is not None:
+                self._cash_reserve_pct = max(Decimal(0), min(Decimal(1), cash_reserve_pct))
+
+    def reconcile_live_ceiling(
+        self,
+        live_free_bp_usd: Decimal,
+        *,
+        settled_cash_usd: Decimal | None = None,
+    ) -> Decimal:
+        """Monotonically tighten (only-decrease) available BP against a live broker ceiling."""
+        with self._lock:
+            capped = max(Decimal(0), live_free_bp_usd)
+            if self._settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT and settled_cash_usd is not None:
+                sc = max(Decimal(0), settled_cash_usd)
+                self._settled_cash_ceiling_usd = (
+                    sc if self._settled_cash_ceiling_usd is None else min(self._settled_cash_ceiling_usd, sc)
+                )
+                capped = min(capped, self._settled_cash_ceiling_usd)
+            self._live_ceiling_usd = (
+                capped if self._live_ceiling_usd is None else min(self._live_ceiling_usd, capped)
+            )
+            self._available_usd = min(self._available_usd, self._live_ceiling_usd)
+            return self._available_usd
+
+    def reconcile_account_snapshot(self, snap: BrokerAccountSnapshot) -> Decimal:
+        """Tighten settlement mode and BP ceiling from a live `/v2/account` snapshot (only-decrease)."""
+        with self._lock:
+            if snap.account_type == "CASH":
+                self._settlement_mode = AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+            is_cash = self._settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+            if not is_cash and snap.observed_at_ns < self._last_credit_ns:
+                return self._available_usd
+            reserve = max(Decimal(0), snap.equity * self._cash_reserve_pct)
+            eff_cash = min(snap.cash, snap.settled_cash) if is_cash else snap.cash
+            live_free = max(Decimal(0), min(eff_cash, snap.buying_power) - reserve)
+            settled_cap = max(Decimal(0), snap.settled_cash - reserve) if is_cash else None
+            return self.reconcile_live_ceiling(live_free, settled_cash_usd=settled_cap)
 
     def try_reserve(self, amount_usd: Decimal) -> bool:
         req = max(Decimal(0), amount_usd)
@@ -216,12 +269,141 @@ class PortfolioBuyingPowerLedger:
     def refund(self, amount_usd: Decimal) -> None:
         with self._lock:
             self._available_usd += max(Decimal(0), amount_usd)
+            if self._live_ceiling_usd is not None:
+                self._available_usd = min(self._available_usd, self._live_ceiling_usd)
+            if (
+                self._settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+                and self._settled_cash_ceiling_usd is not None
+            ):
+                self._available_usd = min(self._available_usd, self._settled_cash_ceiling_usd)
 
     def credit_settled(self, proceeds_usd: Decimal) -> None:
         with self._lock:
             if self._settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT:
                 return
-            self._available_usd += max(Decimal(0), proceeds_usd)
+            delta = max(Decimal(0), proceeds_usd)
+            if delta <= Decimal(0):
+                return
+            self._available_usd += delta
+            if self._live_ceiling_usd is not None:
+                self._live_ceiling_usd += delta
+            self._last_credit_ns = _time_mod.time_ns()
+
+
+def clamp_released_bp_from_account_snapshot(
+    released_bp: Decimal,
+    settlement_mode: AccountSettlementMode,
+    snap: BrokerAccountSnapshot,
+    *,
+    cash_reserve_pct: Decimal = Decimal(0),
+) -> tuple[Decimal, AccountSettlementMode]:
+    """Clamp fallback sleeve BP and promote settlement mode monotonically from `/v2/account`."""
+    next_mode = (
+        AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+        if snap.account_type == "CASH"
+        else settlement_mode
+    )
+    is_cash = next_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+    eff_cash = min(snap.cash, snap.settled_cash) if is_cash else snap.cash
+    pct = max(Decimal(0), min(Decimal(1), cash_reserve_pct))
+    reserve = max(Decimal(0), snap.equity * pct)
+    live_cap = max(Decimal(0), min(eff_cash, snap.buying_power) - reserve)
+    return min(released_bp, live_cap), next_mode
+
+
+def credit_settled_proceeds_for_sleeve(
+    probe: BrokerPositionProbe,
+    settlement_mode: AccountSettlementMode,
+    ledger: PortfolioBuyingPowerLedger | None,
+    released_bp: Decimal,
+    proceeds_usd: Decimal,
+) -> tuple[Decimal, int | None]:
+    """Credit settled Phase-A proceeds and invalidate cached `/v2/account` on non-cash proceeds."""
+    delta = max(Decimal(0), proceeds_usd)
+    is_cash = settlement_mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+    if ledger is not None:
+        ledger.credit_settled(delta)
+    elif not is_cash:
+        released_bp += delta
+    if delta > Decimal(0) and not is_cash:
+        probe.invalidate_account_cache()
+        return released_bp, _time_mod.time_ns()
+    return released_bp, None
+
+
+def apply_sleeve_live_account_bp_guard(
+    deps: ComposableSleeveDeps,
+    now: SessionInstant,
+    release_et: time,
+    sleeve_label: str,
+    bp_and_credit: tuple[Decimal, int],
+) -> tuple[bool, Decimal, AccountSettlementMode, Decimal]:
+    """Run live `/v2/account` guard for a sleeve and return `(ok, next_bp, next_mode, avail_bp)`."""
+    released_bp, last_credit_ns = bp_and_credit
+    state = (released_bp, deps.settlement_mode, deps.buying_power_ledger, deps.cash_reserve_pct, last_credit_ns)
+    ok, next_bp, next_mode = reconcile_phase_b_live_account_bp(deps.probe, now, release_et, sleeve_label, state)
+    avail_bp = deps.buying_power_ledger.available_usd if deps.buying_power_ledger is not None else next_bp
+    return ok, next_bp, next_mode, avail_bp
+
+
+def reconcile_phase_b_live_account_bp(
+    probe: BrokerPositionProbe,
+    now: SessionInstant,
+    release_et: time,
+    sleeve_label: str,
+    state: tuple[Decimal, AccountSettlementMode, PortfolioBuyingPowerLedger | None, Decimal, int],
+) -> tuple[bool, Decimal, AccountSettlementMode]:
+    """Probe `/v2/account` at `>= release_et` and tighten BP/mode monotonically (fail-closed defer)."""
+    released_bp, mode, ledger, reserve_pct, last_credit_ns = state
+    ok, snap = probe_phase_b_live_account(probe, now, release_et, sleeve_label)
+    if not ok:
+        return False, released_bp, mode
+    if snap is None:
+        return True, released_bp, mode
+    next_mode = (
+        AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+        if snap.account_type == "CASH"
+        else mode
+    )
+    if ledger is not None:
+        ledger.reconcile_account_snapshot(snap)
+        return True, released_bp, next_mode
+    if next_mode is not AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT and snap.observed_at_ns < last_credit_ns:
+        return True, released_bp, next_mode
+    clamped_bp, next_mode = clamp_released_bp_from_account_snapshot(
+        released_bp, mode, snap, cash_reserve_pct=reserve_pct
+    )
+    return True, clamped_bp, next_mode
+
+
+def probe_phase_b_live_account(
+    probe: BrokerPositionProbe,
+    now: SessionInstant,
+    release_et: time,
+    sleeve_label: str,
+) -> tuple[bool, BrokerAccountSnapshot | None]:
+    """Query `probe.probe_account()` at `>= release_et`; return `(ok, snap)` fail-closed."""
+    if not (now.is_rth_open and now.now_et.time() >= release_et):
+        return True, None
+    try:
+        snap = probe.probe_account()
+    except (ProbeUnavailable, OSError, TimeoutError, RuntimeError) as exc:
+        _log.warning(
+            "ComposableSleeveStrategy(%s) Phase-B account probe failed (fail-closed defer): %s",
+            sleeve_label,
+            exc,
+        )
+        return False, None
+    if snap is None:
+        return True, None
+    if not isinstance(snap, BrokerAccountSnapshot):
+        _log.warning(
+            "ComposableSleeveStrategy(%s) Phase-B account probe returned invalid type=%s (fail-closed defer)",
+            sleeve_label,
+            type(snap).__name__,
+        )
+        return False, None
+    return True, snap
 
 
 def _resolve_strategy_adverse_drop_price(

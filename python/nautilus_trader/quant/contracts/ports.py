@@ -171,6 +171,18 @@ class BrokerOpenOrderView:
 
 
 @dataclass(frozen=True, slots=True)
+class BrokerAccountSnapshot:
+    """Fresh (<=2s RPC deadline, <=5s TTL) point-in-time broker account buying-power snapshot."""
+
+    cash: Decimal
+    equity: Decimal
+    buying_power: Decimal
+    settled_cash: Decimal
+    account_type: Literal["CASH", "MARGIN"]
+    observed_at_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class BrokerProbeResult:
     """Fresh (<=2s) point-in-time broker position and open-order probe snapshot."""
 
@@ -192,6 +204,14 @@ class BrokerPositionProbe(Protocol):
 
     def probe(self, key: PositionKey) -> BrokerProbeResult:
         """Query live broker position and open orders for `key`."""
+        ...
+
+    def probe_account(self) -> BrokerAccountSnapshot | None:
+        """Query live broker account snapshot (`None` for offline backtest probes)."""
+        ...
+
+    def invalidate_account_cache(self) -> None:
+        """Invalidate any short-TTL cached account snapshot after settled proceeds change."""
         ...
 
 
@@ -482,6 +502,7 @@ class SafetySpineRuntimePort(Protocol):
 
 __all__ = [
     "ArmStopAction",
+    "BrokerAccountSnapshot",
     "BrokerOpenOrderView",
     "BrokerOrderSide",
     "BrokerOrderStatus",

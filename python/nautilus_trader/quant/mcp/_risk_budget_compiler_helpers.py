@@ -5,6 +5,9 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from decimal import ROUND_DOWN
+from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from quant_kernel.contracts import EVIDENCE_SCALAR_BY_TIER
 from quant_kernel.contracts import AllocationRequest
@@ -32,6 +35,10 @@ from quant_kernel.contracts import resolve_execution_profile
 
 from nautilus_trader.quant.mcp._target_book_codec import CandidateRiskBudgetInputs
 from nautilus_trader.quant.mcp.schemas import McpPlanLockRejectedError
+
+
+if TYPE_CHECKING:
+    from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 
 
 logger = logging.getLogger(__name__)
@@ -184,20 +191,124 @@ def build_five_risk_scalars(
     )
 
 
-def allocate_and_verify_sizing(
+def allocate_sizing(
     req: AllocationRequest,
     portfolio_state: PortfolioState,
     cfg: SystemConfig,
     snapshot_version: str,
 ) -> SizingDecision:
-    """Allocate and immediately fail-closed verify via `RiskBudgetAllocator.verify`."""
+    """Allocate deterministic sizing via `RiskBudgetAllocator.allocate`."""
     frozen_state = FrozenPortfolioState(state=portfolio_state, snapshot_version=snapshot_version)
-    decision = RiskBudgetAllocator.allocate(req, frozen_state, cfg)
-    try:
-        RiskBudgetAllocator.verify(decision, req, frozen_state, cfg)
-    except SizingDigestMismatch as exc:
-        raise McpPlanLockRejectedError(f"RiskBudgetAllocator.verify failed: {exc}") from exc
-    return decision
+    return RiskBudgetAllocator.allocate(req, frozen_state, cfg)
+
+
+def _quantize_positive_risk_usd(sym: str, raw_budget: float, scaled_eff: float) -> tuple[Decimal, Decimal]:
+    budget_cap = Decimal(str(raw_budget)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    if budget_cap <= Decimal("0.00"):
+        raise McpPlanLockRejectedError(f"Quantized risk_budget_usd for {sym} is non-positive: {raw_budget}")
+    eff_dec = Decimal(f"{scaled_eff:.6f}").quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    if scaled_eff > 0.0 and eff_dec <= Decimal("0.00"):
+        eff_dec = min(Decimal("0.01"), budget_cap)
+    if eff_dec <= Decimal("0.00"):
+        raise McpPlanLockRejectedError(f"Quantized effective_gap_risk_usd for {sym} is non-positive")
+    return budget_cap, eff_dec
+
+
+def _require_finite_float(sym: str, label: str, raw: object, *, allow_zero: bool = False) -> float:
+    if raw is None:
+        raise McpPlanLockRejectedError(f"Missing {label} on SizingDecision for {sym}")
+    val = float(raw)
+    if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0):
+        raise McpPlanLockRejectedError(f"Invalid {label} for {sym}: {val}")
+    return val
+
+
+def _resolve_scaled_gap_risk_bounds(
+    sym: str,
+    decision: SizingDecision,
+    inc_qty: float | None,
+) -> tuple[Decimal, Decimal]:
+    if not decision.approved:
+        raise McpPlanLockRejectedError(f"Unapproved SizingDecision for {sym}")
+    raw_budget = _require_finite_float(sym, "risk_budget_usd", decision.risk_budget_usd)
+    raw_eff = _require_finite_float(sym, "effective_gap_risk_usd", decision.effective_gap_risk_usd, allow_zero=True)
+    eff_risk = raw_eff if raw_eff > 0.0 else _require_finite_float(sym, "risk_usd", decision.risk_usd)
+    if eff_risk > raw_budget + 1e-6:
+        raise McpPlanLockRejectedError(
+            f"Invalid effective_gap_risk_usd ({eff_risk:.4f}) vs risk_budget_usd ({raw_budget:.4f}) for {sym}"
+        )
+    dec_qty = _require_finite_float(sym, "qty", decision.qty)
+    if inc_qty is not None:
+        eff_inc = _require_finite_float(sym, "incremental qty", inc_qty)
+        eff_risk *= min(1.0, eff_inc / dec_qty)
+    return _quantize_positive_risk_usd(sym, raw_budget, eff_risk)
+
+
+def compute_approved_effective_gap_risk(
+    sym: str,
+    decision: SizingDecision,
+    *,
+    inc_qty: float | None = None,
+    caps: tuple[Decimal, Decimal],
+) -> Decimal:
+    """Resolve and proportionally scale `effective_gap_risk_usd` capped by `(req_max, notional)`."""
+    budget_cap, eff_dec = _resolve_scaled_gap_risk_bounds(sym, decision, inc_qty)
+    req_max, approved_notional = caps
+    expected = min(approved_notional, budget_cap, eff_dec)
+    if req_max < expected:
+        raise McpPlanLockRejectedError(
+            f"Requested max_risk_budget_usd ({req_max}) is below effective_gap_risk_usd ({expected}) for {sym}"
+        )
+    return expected
+
+
+def _verify_envelope_qty_and_notional(
+    sized_env: PlanRiskEnvelope,
+    decision: SizingDecision,
+    co_filled_qty: Decimal,
+    prior_exposure_usd: float,
+) -> Decimal:
+    if sized_env.target_qty > sized_env.approved_qty_cap:
+        raise McpPlanLockRejectedError(
+            f"Assembled target_qty ({sized_env.target_qty}) exceeds approved_qty_cap ({sized_env.approved_qty_cap})"
+        )
+    is_co = co_filled_qty > Decimal(0) and prior_exposure_usd > 0.0
+    inc_qty = sized_env.approved_qty_cap - co_filled_qty if is_co else sized_env.approved_qty_cap
+    if inc_qty <= Decimal(0) or float(inc_qty) > float(decision.qty) + 1e-6:
+        raise McpPlanLockRejectedError(f"Assembled incremental qty ({inc_qty}) violates (0, {decision.qty}] bound")
+    inc_notional = (
+        max(0.0, float(sized_env.target_notional_usd) - prior_exposure_usd)
+        if is_co
+        else float(sized_env.target_notional_usd)
+    )
+    if inc_notional > float(decision.notional_usd) + 0.01 + 1e-6:
+        raise McpPlanLockRejectedError(
+            f"Assembled incremental notional ({inc_notional:.2f}) exceeds decision ({decision.notional_usd:.2f})"
+        )
+    return inc_qty
+
+
+def verify_assembled_envelope_against_decision(
+    sized_env: PlanRiskEnvelope,
+    decision: SizingDecision,
+    *,
+    co_filled_qty: Decimal = Decimal(0),
+    prior_exposure_usd: float = 0.0,
+) -> None:
+    """Enforce cross-boundary hard invariants on the final assembled `PlanRiskEnvelope`."""
+    if not decision.approved:
+        raise McpPlanLockRejectedError("Cannot assemble envelope for unapproved SizingDecision")
+    inc_qty = _verify_envelope_qty_and_notional(sized_env, decision, co_filled_qty, prior_exposure_usd)
+    if not (Decimal("0.00") < sized_env.max_risk_budget_usd <= sized_env.target_notional_usd):
+        raise McpPlanLockRejectedError(
+            f"Assembled max_risk_budget_usd ({sized_env.max_risk_budget_usd}) violates (0, notional] bound"
+        )
+    budget_cap, eff_dec = _resolve_scaled_gap_risk_bounds("envelope", decision, float(inc_qty))
+    expected_floor = min(sized_env.target_notional_usd, budget_cap, eff_dec)
+    if sized_env.max_risk_budget_usd < expected_floor or sized_env.max_risk_budget_usd > budget_cap:
+        raise McpPlanLockRejectedError(
+            f"Assembled risk ({sized_env.max_risk_budget_usd}) violates [{expected_floor}, {budget_cap}] bound"
+        )
 
 
 def verify_target_book_if_present(

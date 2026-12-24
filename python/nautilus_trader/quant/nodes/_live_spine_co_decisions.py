@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
 from decimal import Decimal
+from decimal import InvalidOperation
 
 import psycopg2
 from quant_kernel.contracts import AccountSettlementMode
@@ -68,17 +69,47 @@ _PDT_EQUITY_THRESHOLD_USD = Decimal(30000)
 _DEFAULT_CASH_RESERVE_PCT = Decimal("0.20")
 
 
-def _resolve_settlement_mode(equity: Decimal) -> AccountSettlementMode:
+def _resolve_settlement_mode(equity: Decimal, account_type: object = None) -> AccountSettlementMode:
     env_override = str(os.environ.get("ACCOUNT_SETTLEMENT_MODE", "")).strip().upper()
     if env_override == AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT.value:
         return AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
     if env_override == AccountSettlementMode.ZERO_LEVERAGE_MARGIN_ACCOUNT.value:
+        return AccountSettlementMode.ZERO_LEVERAGE_MARGIN_ACCOUNT
+    acct_norm = str(account_type or "").strip().upper()
+    if acct_norm == "CASH":
+        return AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+    if acct_norm == "MARGIN":
         return AccountSettlementMode.ZERO_LEVERAGE_MARGIN_ACCOUNT
     return (
         AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
         if equity < _PDT_EQUITY_THRESHOLD_USD
         else AccountSettlementMode.ZERO_LEVERAGE_MARGIN_ACCOUNT
     )
+
+
+def _fetch_account_row_with_settlement(
+    cur: psycopg2.extensions.cursor,
+    environment: Environment,
+) -> tuple[object, ...] | None:
+    cur.execute(
+        "SELECT equity, cash_balance, buying_power, account_type, settled_cash "
+        "FROM trading_accounts WHERE UPPER(environment) = UPPER(%s) "
+        "ORDER BY updated_at DESC LIMIT 1",
+        (environment.value,),
+    )
+    return cur.fetchone()
+
+
+def _parse_nonneg_decimal(raw: object) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        dec = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite() or dec < Decimal(0):
+        return None
+    return dec
 
 
 def _query_open_buy_notional_usd(cur: object, environment: Environment) -> Decimal:
@@ -130,37 +161,64 @@ def _query_active_cash_reserve_pct(cur: object, explicit_pct: Decimal | None) ->
     return _normalize_approved_reserve_pct(row[0]) if (row and row[0] is not None) else _DEFAULT_CASH_RESERVE_PCT
 
 
+def _compute_free_bp_from_account_row(
+    row: tuple[object, ...],
+    open_buy_usd: Decimal,
+    eff_reserve_pct: Decimal,
+) -> tuple[Decimal, AccountSettlementMode]:
+    eq = _parse_nonneg_decimal(row[0])
+    cash = _parse_nonneg_decimal(row[1])
+    bp = _parse_nonneg_decimal(row[2]) if row[2] is not None else cash
+    if eq is None or cash is None or bp is None:
+        return Decimal(0), AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
+    mode = _resolve_settlement_mode(eq, row[3])
+    eff_cash = cash
+    if mode is AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT:
+        settled_dec = _parse_nonneg_decimal(row[4])
+        if settled_dec is None:
+            return Decimal(0), mode
+        eff_cash = min(cash, settled_dec)
+    reserve = max(Decimal(0), eq * eff_reserve_pct)
+    free_bp = max(Decimal(0), min(max(Decimal(0), eff_cash - open_buy_usd), bp) - reserve)
+    return free_bp, mode
+
+
+def load_active_cash_reserve_pct(
+    dsn: str,
+    cash_reserve_pct: Decimal | None = None,
+) -> Decimal:
+    """Load effective cash reserve fraction from approved config (fail-safe to 20%)."""
+    dsn_str = str(dsn or "").strip()
+    if not dsn_str.lower().startswith(("postgresql://", "postgres://")):
+        return _DEFAULT_CASH_RESERVE_PCT
+    try:
+        with closing(psycopg2.connect(dsn_str, connect_timeout=3)) as conn, conn.cursor() as cur:
+            return _query_active_cash_reserve_pct(cur, cash_reserve_pct)
+    except (psycopg2.Error, OSError, ValueError, TypeError, InvalidOperation) as exc:
+        _log.warning("load_active_cash_reserve_pct failed (using default 20%%): %s", exc)
+        return _DEFAULT_CASH_RESERVE_PCT
+
+
 def load_account_buying_power_and_settlement(
     dsn: str,
     environment: Environment,
     cash_reserve_pct: Decimal | None = None,
 ) -> tuple[Decimal, AccountSettlementMode]:
-    """Load deployable free BP (`min(cash - open_buys, bp) - equity*reserve`) & settlement mode (Fail-Closed)."""
+    """Load deployable free BP (`min(eff_cash - open_buys, bp) - equity*reserve`) & settlement mode (Fail-Closed)."""
     dsn_str = str(dsn or "").strip()
     if not dsn_str.lower().startswith(("postgresql://", "postgres://")):
         return Decimal(0), AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
     try:
         with closing(psycopg2.connect(dsn_str, connect_timeout=3)) as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT equity, cash_balance, buying_power FROM trading_accounts "
-                "WHERE UPPER(environment) = UPPER(%s) ORDER BY updated_at DESC LIMIT 1",
-                (environment.value,),
-            )
-            row = cur.fetchone()
+            row = _fetch_account_row_with_settlement(cur, environment)
             if not row:
                 return Decimal(0), AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
             open_buy_usd = _query_open_buy_notional_usd(cur, environment)
             eff_reserve_pct = _query_active_cash_reserve_pct(cur, cash_reserve_pct)
+            return _compute_free_bp_from_account_row(row, open_buy_usd, eff_reserve_pct)
     except Exception as exc:
         _log.warning("load_account_buying_power_and_settlement(%s) failed (fail-closed): %s", environment.value, exc)
         return Decimal(0), AccountSettlementMode.T_PLUS_1_CASH_ACCOUNT
-    eq = max(Decimal(0), Decimal(str(row[0] or 0)))
-    cash = max(Decimal(0), Decimal(str(row[1] or 0)))
-    bp = max(Decimal(0), Decimal(str(row[2] if row[2] is not None else cash)))
-    mode = _resolve_settlement_mode(eq)
-    reserve = max(Decimal(0), eq * eff_reserve_pct)
-    free_bp = max(Decimal(0), min(max(Decimal(0), cash - open_buy_usd), bp) - reserve)
-    return free_bp, mode
 
 
 def _query_pending_split_rows(
@@ -492,6 +550,7 @@ __all__ = [
     "decision_from_status_and_meta",
     "hydrate_and_guard_carry_over",
     "load_account_buying_power_and_settlement",
+    "load_active_cash_reserve_pct",
     "load_locked_carry_over_decisions_for_session",
     "resolve_strategy_owner_id",
     "trigger_post_spine_severe_exits",

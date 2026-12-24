@@ -36,11 +36,17 @@ from nautilus_trader.quant.mcp._plan_compiler_helpers import compute_trace_atr
 from nautilus_trader.quant.mcp._plan_compiler_helpers import sync_plan_sip_feeder_or_abort
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import AllocationBuildInput
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import RiskResolutionInput
-from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import allocate_and_verify_sizing
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import allocate_sizing
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import build_allocation_request
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import build_five_risk_scalars
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import compute_and_emit_price_bias_rate
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import (
+    compute_approved_effective_gap_risk,
+)
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import resolve_real_risk_parts
+from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import (
+    verify_assembled_envelope_against_decision,
+)
 from nautilus_trader.quant.mcp._risk_budget_compiler_helpers import verify_target_book_if_present
 from nautilus_trader.quant.mcp._security_and_capital import CapitalSnapshotValidator
 from nautilus_trader.quant.mcp._target_book_plan_builder import attach_sleeve_trace_fields
@@ -349,7 +355,7 @@ class TradingPlanCompiler:
                 gap=gap_stats, stress=stress_verdict, experiment_caps=exp_caps,
             )
         )
-        decision = allocate_and_verify_sizing(alloc_req, portfolio_state, ledger.active_sys_cfg, str(ledger.plan_uuid))
+        decision = allocate_sizing(alloc_req, portfolio_state, ledger.active_sys_cfg, str(ledger.plan_uuid))
         if not decision.approved and str(decision.reject_reason or "").strip().upper() == "BELOW_MIN_LOT" and co_ctx.co_filled_qty <= Decimal(0):
             ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), Decimal("0.00"), Decimal("0.00"), "REJECTED_WHOLE_SHARE_BUDGET", audit_sizing_trace(decision))
             ledger.scaled_to_zero_items += 1
@@ -474,23 +480,34 @@ class TradingPlanCompiler:
         return min(hard_cap, co_risk) if co_risk > Decimal("0.00") else min(hard_cap, Decimal("0.01"))
 
     @staticmethod
+    def _is_zero_incremental_co(bundle: _ItemSizingBundle, target_qty: Decimal, _prior_exp: float = 0.0) -> bool:
+        co_qty = bundle.co_ctx.co_filled_qty
+        return bundle.zero_inc_co or (co_qty > Decimal(0) and target_qty <= co_qty)
+
+    @staticmethod
     def _resolve_approved_risk_budget(
         bundle: _ItemSizingBundle,
         approved_notional: Decimal,
         equity_usd: float | None = None,
+        *,
+        target_qty: Decimal | None = None,
+        prior_exp: float = 0.0,
     ) -> Decimal:
-        if bundle.zero_inc_co:
+        eff_zero = bundle.zero_inc_co or (
+            target_qty is not None and TradingPlanCompiler._is_zero_incremental_co(bundle, target_qty, prior_exp)
+        )
+        if eff_zero:
             return TradingPlanCompiler._resolve_zero_inc_co_risk_budget(bundle, approved_notional, equity_usd)
-        ctx = bundle.ctx
-        raw_budget, raw_risk = float(bundle.decision.risk_budget_usd), float(bundle.decision.risk_usd)
-        if not math.isfinite(raw_budget) or raw_budget <= 0.0:
-            raise McpPlanLockRejectedError(f"Non-positive risk_budget_usd for {ctx.sym}: {raw_budget}")
-        if not math.isfinite(raw_risk) or raw_risk > raw_budget + 1e-6:
-            raise McpPlanLockRejectedError(f"Allocated risk_usd ({raw_risk:.4f}) exceeds risk_budget_usd ({raw_budget:.4f}) for {ctx.sym}")
-        risk_usd = Decimal(str(raw_budget)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-        if risk_usd <= Decimal("0.00"):
-            raise McpPlanLockRejectedError(f"Quantized risk_budget_usd for {ctx.sym} is non-positive: {raw_budget}")
-        return min(ctx.req_env.max_risk_budget_usd, approved_notional, risk_usd)
+        co_qty = bundle.co_ctx.co_filled_qty
+        inc_qty: float | None = None
+        if target_qty is not None:
+            inc_qty = float(target_qty - co_qty) if (co_qty > Decimal(0) and prior_exp > 0.0) else float(target_qty)
+        return compute_approved_effective_gap_risk(
+            bundle.ctx.sym,
+            bundle.decision,
+            inc_qty=inc_qty,
+            caps=(bundle.ctx.req_env.max_risk_budget_usd, approved_notional),
+        )
 
     @staticmethod
     def _apply_ceilings_and_dust_gate(
@@ -512,15 +529,27 @@ class TradingPlanCompiler:
                 co_clamped, co_unclamped, raw_notional = True, raw_notional, hard_ceiling
                 approved_cap, target_qty = co_ctx.co_filled_qty, co_ctx.co_filled_qty
         approved_notional = Decimal(f"{raw_notional:.2f}")
-        if approved_notional < min_notional and not bundle.zero_inc_co:
+        prior_exp = float(ledger.exposure.symbol_exposure_usd.get(ctx.sym, 0.0) or 0.0)
+        eff_zero = TradingPlanCompiler._is_zero_incremental_co(bundle, target_qty, prior_exp)
+        if approved_notional < min_notional and not eff_zero:
             ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(Decimal(0), Decimal(0), approved_notional, Decimal("0.00"), "REJECTED_DUST_NOTIONAL", audit_sizing_trace(bundle.decision))
             return None
-        approved_risk = TradingPlanCompiler._resolve_approved_risk_budget(bundle, approved_notional, ledger.exposure.equity_usd)
-        return _SizedQuantities(target_qty, approved_cap, approved_notional, approved_risk, bundle.zero_inc_co, co_clamped, co_unclamped, eff_tp, tp_cleared)
+        approved_risk = TradingPlanCompiler._resolve_approved_risk_budget(
+            bundle, approved_notional, ledger.exposure.equity_usd, target_qty=target_qty, prior_exp=prior_exp
+        )
+        return _SizedQuantities(
+            target_qty, approved_cap, approved_notional, approved_risk,
+            eff_zero, co_clamped, co_unclamped, eff_tp, tp_cleared,
+        )
 
     def _record_locked_item(self, bundle: _ItemSizingBundle, sized: _SizedQuantities, ledger: _CompileLedgerState) -> None:
         ctx, co_ctx = bundle.ctx, bundle.co_ctx
         sized_env = PlanRiskEnvelope(side=ctx.req_env.side, target_qty=sized.target_qty, approved_qty_cap=sized.approved_qty_cap, target_notional_usd=sized.approved_notional, max_risk_budget_usd=sized.approved_risk_budget, initial_stop_price=co_ctx.effective_stop_px, take_profit_price=sized.effective_tp_px, collar=ctx.req_env.collar, valid_until=ctx.req_env.valid_until, daily_atr_14=ctx.req_env.daily_atr_14, execution_spec=ctx.req_env.execution_spec)
+        prior_exp = float(ledger.exposure.symbol_exposure_usd.get(ctx.sym, 0.0) or 0.0)
+        if not sized.zero_incremental_co:
+            verify_assembled_envelope_against_decision(
+                sized_env, bundle.decision, co_filled_qty=co_ctx.co_filled_qty, prior_exposure_usd=prior_exp
+            )
         macro_reg = str(bundle.item.macro_regime or bundle.request.committee_attestation.macro_regime or "").strip()
         if not macro_reg:
             raise McpPlanLockRejectedError(f"Missing required macro_regime for {ctx.sym} in item or committee_attestation")
@@ -533,7 +562,6 @@ class TradingPlanCompiler:
         ledger.sizing_decisions[ctx.sym] = SizingDecisionRecord(sized.target_qty, sized.approved_qty_cap, sized.approved_notional, sized.approved_risk_budget, bc, trace)
         from quant_kernel.contracts import norm_group
 
-        prior_exp = float(ledger.exposure.symbol_exposure_usd.get(ctx.sym, 0.0) or 0.0)
         inc_usd = max(0.0, float(sized.approved_notional) - prior_exp) if co_ctx.co_filled_qty > Decimal(0) else float(sized.approved_notional)
         ledger.committed_by_symbol[ctx.sym] = ledger.committed_by_symbol.get(ctx.sym, 0.0) + inc_usd
         sec_key = norm_group(ctx.sector)

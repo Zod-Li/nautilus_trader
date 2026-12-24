@@ -490,7 +490,7 @@ async fn expect_all_accepted(
     context: &str,
 ) {
     let mut accepted_ids = Vec::with_capacity(expected_cids.len());
-    for _ in 0..(expected_cids.len() * 3) {
+    for _ in 0..(expected_cids.len() * 3 + 4) {
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap_or_else(|_| panic!("{context}: timed out waiting for OrderAccepted"))
@@ -1057,7 +1057,7 @@ async fn test_submit_order_list_valid_2leg_oto_and_3leg_bracket_reduce_only_chil
         &[oto_parent, oto_sl],
         1_700_000_000_000_000_020,
     );
-    expect_all_accepted(&mut rx, &["CID-OTO-PARENT", "CID-OTO-SL"], "valid 2-leg OTO").await;
+    expect_all_accepted(&mut rx, &["CID-OTO-PARENT"], "valid 2-leg OTO").await;
 
     // 2. Valid 3-leg Bracket: non-reduce_only Buy parent + reduce_only Sell TP & SL children
     let brk_id = OrderListId::from("OL-VALID-BRACKET");
@@ -1110,7 +1110,7 @@ async fn test_submit_order_list_valid_2leg_oto_and_3leg_bracket_reduce_only_chil
     );
     expect_all_accepted(
         &mut rx,
-        &["CID-BRK-PARENT", "CID-BRK-TP", "CID-BRK-SL"],
+        &["CID-BRK-PARENT"],
         "valid 3-leg Bracket",
     )
     .await;
@@ -1681,7 +1681,7 @@ async fn test_submit_order_list_2leg_oco_never_exempted_and_validates_side_instr
                                 "side":"sell",
                                 "time_in_force":"gtc",
                                 "stop_price":"185.00",
-                                "status":"held"
+                                "status":"accepted"
                             }]
                         }"#,
                     )
@@ -2053,7 +2053,7 @@ async fn test_reduce_only_open_union_inflight_dedup_and_oco_ouo_max_grouping() {
                     post_cids_srv.lock().push(cid.clone());
                     let resp = if order_class == "oco" {
                         format!(
-                            r#"{{"id":"VEN-DEDUP-TP-{seq}","client_order_id":"{cid}","created_at":"2026-03-31T15:00:00Z","submitted_at":"2026-03-31T15:00:00Z","symbol":"{sym}","qty":"{qty}","filled_qty":"0","order_class":"oco","type":"limit","side":"sell","time_in_force":"gtc","limit_price":"230.00","status":"accepted","legs":[{{"id":"VEN-DEDUP-SL-{seq}","client_order_id":"CID-AMD-OCO-OK-SL","created_at":"2026-03-31T15:00:00Z","submitted_at":"2026-03-31T15:00:00Z","symbol":"{sym}","qty":"{qty}","filled_qty":"0","order_class":"oco","type":"stop","side":"sell","time_in_force":"gtc","stop_price":"135.00","status":"held"}}]}}"#
+                            r#"{{"id":"VEN-DEDUP-TP-{seq}","client_order_id":"{cid}","created_at":"2026-03-31T15:00:00Z","submitted_at":"2026-03-31T15:00:00Z","symbol":"{sym}","qty":"{qty}","filled_qty":"0","order_class":"oco","type":"limit","side":"sell","time_in_force":"gtc","limit_price":"230.00","status":"accepted","legs":[{{"id":"VEN-DEDUP-SL-{seq}","client_order_id":"CID-AMD-OCO-OK-SL","created_at":"2026-03-31T15:00:00Z","submitted_at":"2026-03-31T15:00:00Z","symbol":"{sym}","qty":"{qty}","filled_qty":"0","order_class":"oco","type":"stop","side":"sell","time_in_force":"gtc","stop_price":"135.00","status":"accepted"}}]}}"#
                         )
                     } else {
                         format!(

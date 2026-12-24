@@ -956,7 +956,7 @@ async fn test_r2_submit_order_list_reduce_only_exits_deducts_committed_and_oco_m
                                 "side":"sell",
                                 "time_in_force":"gtc",
                                 "stop_price":"390.00",
-                                "status":"held"
+                                "status":"accepted"
                             }]
                         }"#,
                     )

@@ -1073,10 +1073,24 @@ async fn test_round4_d5_p1_8_nested_query_and_submit_order_list_single_probe_no_
             _ => None,
         })
         .collect();
-    assert_eq!(acc1.len(), 3, "expected all 3 bracket legs accepted via single probe: {acc1:?}");
+    assert_eq!(
+        acc1.len(),
+        1,
+        "only active parent emits Accepted via single probe while held bracket children stay Submitted: {acc1:?}"
+    );
     assert!(acc1.contains(&("CID-B1-ENTRY".to_string(), "VEN-BRK-1".to_string())));
-    assert!(acc1.contains(&("CID-B1-TP".to_string(), "VEN-B1-TP".to_string())));
-    assert!(acc1.contains(&("CID-B1-SL".to_string(), "VEN-B1-SL".to_string())));
+    assert!(evs1.iter().any(|e| matches!(
+        e,
+        OrderEventAny::Submitted(s) if s.client_order_id == ClientOrderId::from("CID-B1-TP")
+    )));
+    assert!(evs1.iter().any(|e| matches!(
+        e,
+        OrderEventAny::Submitted(s) if s.client_order_id == ClientOrderId::from("CID-B1-SL")
+    )));
+    assert!(!evs1.iter().any(|e| matches!(
+        e,
+        OrderEventAny::Accepted(a) if a.venue_order_id.as_str().contains("-LEG-")
+    )));
 
     // Bracket 2 (SL leg still missing after single probe -> stays Submitted without fabricated VenueOrderId)
     let olid2 = OrderListId::from("OL-B2");
