@@ -235,7 +235,7 @@ class ExitRouter:
                 self._check_noop_stop_timer(ticket, rt, now)
                 with self._guard_lock:
                     return self._tickets[ticket.ticket_id]
-            if ticket.status == ExitStatus.SCHEDULED_NEXT_OPEN and is_next_trading_session_overdue(self._deps.calendar, ticket.issued_session, now.trading_session):
+            if ticket.status == ExitStatus.SCHEDULED_NEXT_OPEN and is_next_trading_session_overdue(self._deps.calendar, ticket.issued_session, now.trading_session, now_et=now.now_et):
                 return self._sm.fail_terminal(ticket, now)
             return self._advance_ticket(ticket, rt, now)
 
@@ -416,7 +416,7 @@ class ExitRouter:
         return self._submit_moo(ticket, eff_probe, rt, now)
 
     def _advance_scheduled_next_open(self, ticket: ExitTicket, rt: TicketRuntimeState, now: SessionInstant) -> ExitTicket:
-        if is_next_trading_session_overdue(self._deps.calendar, ticket.issued_session, now.trading_session):
+        if is_next_trading_session_overdue(self._deps.calendar, ticket.issued_session, now.trading_session, now_et=now.now_et):
             return self._sm.fail_terminal(ticket, now)
         if now.is_rth_open:
             if self._deps.calendar.halt_state(ticket.position_key.symbol) == TradingHaltState.HALTED_OR_PAUSED:

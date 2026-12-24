@@ -9,17 +9,16 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Protocol
 from typing import runtime_checkable
+from zoneinfo import ZoneInfo
 
 from quant_kernel.contracts import ExitAndStopKind
-from quant_kernel.contracts import ExitIntent
-from quant_kernel.contracts import ExitReason
 from quant_kernel.contracts import ExitTiming
+from quant_kernel.contracts import LotId
 from quant_kernel.contracts import ModeDecision
 from quant_kernel.contracts import OrderClass
 from quant_kernel.contracts import StrategySleeveId
@@ -42,9 +41,13 @@ from nautilus_trader.quant.strategies._composable_sleeve_helpers import evaluate
 from nautilus_trader.quant.strategies._sleeve_slot_lifecycle import SlotStopAckTracker
 from nautilus_trader.quant.strategies._sleeve_slot_lifecycle import route_slot_order_event
 from nautilus_trader.quant.strategies._sleeve_slot_protection import SlotProtectiveStopAdapter
+from nautilus_trader.quant.strategies._sleeve_slot_protection import assert_slot_fence_current
 from nautilus_trader.quant.strategies._sleeve_slot_protection import bar_type_for_config
 from nautilus_trader.quant.strategies._sleeve_slot_protection import evaluate_slot_t_naked
 from nautilus_trader.quant.strategies._sleeve_slot_protection import update_slot_chandelier_ratchet
+from nautilus_trader.quant.strategies._spine_exit_dispatch import BoundSpineExitSpec
+from nautilus_trader.quant.strategies._spine_exit_dispatch import dispatch_bound_spine_exit
+from nautilus_trader.quant.strategies._spine_exit_dispatch import resolve_spine_lot_targets
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategyConfig
 from nautilus_trader.quant.strategies.base import StrategyContractBuildOptions
@@ -60,6 +63,7 @@ if TYPE_CHECKING:
 
 
 _log = logging.getLogger(__name__)
+_ET_ZONE = ZoneInfo("America/New_York")
 
 
 @runtime_checkable
@@ -165,6 +169,8 @@ class SleeveSymbolSlot:
         self._tightest_stop_price: Decimal | None = item.risk_envelope.initial_stop_price
         self._confirmed_stop_price: float | None = None
         self._first_unprotected_fill_ns: int | None = None
+        self._last_cancel_retry_ns: int = 0
+        self._stop_rejected: bool = False
         self._stop_ack_tracker = SlotStopAckTracker()
         self._stop_manager = SlotProtectiveStopAdapter(self)
 
@@ -367,63 +373,85 @@ class SleeveSymbolSlot:
                     return q2
         return Decimal(0)
 
-    def _resolve_live_lot_id(self) -> Any:
+    def _resolve_live_lot_id(self) -> LotId | None:
         lot_id = getattr(self._safety_spine, "lot_id", None)
         if lot_id is not None:
             return lot_id
         resolver = getattr(self._safety_spine, "resolve_lot_fn", None)
         return resolver(self.instrument_id, "") if callable(resolver) else None
 
+    def _resolve_live_lot_targets(self, total_qty: Decimal) -> tuple[tuple[LotId, Decimal], ...]:
+        if self._safety_spine is None or total_qty <= Decimal(0):
+            return ()
+        return resolve_spine_lot_targets(self._safety_spine, self.instrument_id, total_qty)
+
     def trigger_thesis_invalidated_exit(
-        self, *, execute_immediately: bool = True, reason_tag: str = "THESIS_INVALIDATED_EXIT",
+        self,
+        *,
+        execute_immediately: bool = True,
+        reason_tag: str = "THESIS_INVALIDATED_EXIT",
     ) -> None:
         self._thesis_invalidated = True
         self._carry_over_exit_only = True
         qty = self._resolve_live_exit_qty()
-        if not execute_immediately or self._safety_spine is None or qty <= Decimal(0):
+        if self._safety_spine is None or qty <= Decimal(0):
             return
-        exit_router = getattr(self._safety_spine, "exit_router", None)
-        pos_key = getattr(self._safety_spine, "position_key", None)
-        lot_id = self._resolve_live_lot_id()
-        if exit_router is None or pos_key is None or lot_id is None:
-            _log.critical("Cannot submit %s for %s: exit_router/pos_key/lot_id unavailable", reason_tag, self._symbol)
-            return
-        now_dt = datetime.now()
-        exit_router.submit(
-            ExitIntent(
-                lot=lot_id, position_key=pos_key, requested_qty=qty,
-                reason=ExitReason.THESIS_INVALIDATED_SEVERE, timing=ExitTiming.NOW_IF_RTH_ELSE_NEXT_OPEN,
-                issued_session=now_dt.date(), issued_at_ns=int(now_dt.timestamp() * 1_000_000_000),
-            )
+        timing = ExitTiming.NOW_IF_RTH_ELSE_NEXT_OPEN if execute_immediately else ExitTiming.NEXT_OPEN
+        dispatch_bound_spine_exit(
+            self._safety_spine,
+            None,
+            BoundSpineExitSpec(
+                instrument_id=self.instrument_id,
+                quantity=qty,
+                reason_tag=reason_tag,
+                timing=timing,
+            ),
+            0,
         )
 
-    def cancel_all_working_entries(self) -> int:
-        parent = self._parent_sleeve
-        cache = self.cache
-        if parent is None or cache is None or not callable(getattr(cache, "orders_open", None)):
-            return 0
+    @staticmethod
+    def _cancel_working_entry_batch(cancel_fn: Callable[[object], object], orders: Sequence[object], seen: set[str]) -> int:
         canceled = 0
-        for order in cache.orders_open(instrument_id=self.instrument_id) or ():
-            if not bool(getattr(order, "is_reduce_only", False)) and callable(getattr(parent, "cancel_order", None)):
-                parent.cancel_order(order)
-                canceled += 1
+        for order in orders:
+            cid = str(order.client_order_id).strip() if hasattr(order, "client_order_id") and order.client_order_id else ""
+            key = cid or str(id(order))
+            if key in seen or (hasattr(order, "is_reduce_only") and bool(order.is_reduce_only)):
+                continue
+            seen.add(key)
+            if "STOP" in (str(order.order_type).upper() if hasattr(order, "order_type") else ""):
+                continue
+            cancel_fn(order)
+            canceled += 1
         return canceled
 
-    def _arm_entry_fill_stop(self, event: Any) -> None:
-        self._first_unprotected_fill_ns = int(getattr(event, "ts_event", 0) or time.time_ns())
-        stop_px = self._tightest_stop_price or self._item.risk_envelope.initial_stop_price
-        if stop_px is not None and stop_px > Decimal(0):
-            self._stop_manager.arm_initial_stop_on_fill(self.instrument_id, abs(self._tracked_signed_qty), stop_px)
+    def cancel_all_working_entries(self) -> int:
+        parent, cache = self._parent_sleeve, self.cache
+        cancel_fn = getattr(parent, "cancel_order", None) if parent is not None else None
+        if cache is None or not callable(cancel_fn):
+            return 0
+        seen: set[str] = set()
+        canceled = 0
+        for method in ("orders_open", "orders_inflight"):
+            if callable(fetch_fn := getattr(cache, method, None)):
+                raw = fetch_fn(instrument_id=self.instrument_id)
+                if isinstance(raw, Sequence):
+                    canceled += self._cancel_working_entry_batch(cancel_fn, raw, seen)
+        return canceled
 
     def _apply_fill_delta(self, event: Any, fill_qty: Decimal) -> None:
         is_buy = "BUY" in str(getattr(event, "order_side", "")).upper()
         self._tracked_signed_qty += fill_qty if is_buy else -fill_qty
         if is_buy and self._tracked_signed_qty > Decimal(0):
-            self._arm_entry_fill_stop(event)
+            self._stop_rejected = False
+            ts_ns = int(getattr(event, "ts_event", 0) or time.time_ns())
+            if self._first_unprotected_fill_ns is None:
+                self._first_unprotected_fill_ns = ts_ns
+            evaluate_slot_t_naked(self, ts_ns)
             return
         if self._tracked_signed_qty <= Decimal(0):
             self._tracked_signed_qty = Decimal(0)
             self._first_unprotected_fill_ns = None
+            self._stop_rejected = False
 
     def on_order_filled(self, event: Any) -> None:
         """Update tracked exposure, arm GTC protective stop on entry fill, and notify telemetry."""
@@ -440,6 +468,8 @@ class SleeveSymbolSlot:
     def on_position_closed(self, _event: Any) -> None:
         self._tracked_signed_qty = Decimal(0)
         self._first_unprotected_fill_ns = None
+        self._last_cancel_retry_ns = 0
+        self._stop_rejected = False
         self._chandelier_hwm = None
         self._stop_ack_tracker.reset()
         self._confirmed_stop_price = None
@@ -484,6 +514,10 @@ class SleeveSymbolSlot:
         )
         if exec_alg is not None:
             kw["exec_algorithm_id"] = exec_alg
+            if dispatch.adverse_drop_floor_price is not None:
+                kw["exec_algorithm_params"] = {
+                    "adverse_drop_floor_price": str(dispatch.adverse_drop_floor_price),
+                }
         return kw
 
     def _check_adverse_drop_outcome(self, dispatch: PhaseBDispatchOrder) -> PhaseBDispatchOutcome | None:
@@ -498,7 +532,7 @@ class SleeveSymbolSlot:
         self, dispatch: PhaseBDispatchOrder, now: SessionInstant,
     ) -> PhaseBDispatchOutcome:
         """Execute a Phase-B entry order directly via the parent singleton `ComposableSleeveStrategy`."""
-        if not self._can_submit_phase_b():
+        if not self._can_submit_phase_b() or not assert_slot_fence_current(self):
             return PhaseBDispatchOutcome.DEFERRED_NOT_READY
         if (blocked := self._check_adverse_drop_outcome(dispatch)) is not None:
             return blocked

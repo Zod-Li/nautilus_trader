@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from decimal import Decimal
 from typing import TYPE_CHECKING
 from typing import Any
@@ -14,6 +15,9 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 _ACCEPTED_CACHE_STATUSES = frozenset(("ACCEPTED", "OPEN", "PARTIALLY_FILLED", "TRIGGERED", "PENDING_UPDATE"))
+_UNCONFIRMED_CACHE_STATUSES = frozenset(
+    ("INITIALIZED", "SUBMITTED", "PENDING_CANCEL", "FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "DENIED")
+)
 
 
 def _event_cid(event: Any) -> str:
@@ -35,20 +39,27 @@ def _order_trigger_price(order: Any) -> Decimal | None:
     return None
 
 
-def _is_order_broker_accepted(order: Any) -> bool:
+def _normalized_order_status(order: Any) -> str:
     status_fn = getattr(order, "status_string", None)
     if callable(status_fn):
-        status = str(status_fn() or "").strip().upper()
-        return status in _ACCEPTED_CACHE_STATUSES
-    status = str(getattr(order, "status", "") or "").strip().upper()
-    return status in _ACCEPTED_CACHE_STATUSES
+        return str(status_fn() or "").strip().upper()
+    st = getattr(order, "status", None)
+    raw = st.name if hasattr(st, "name") else (str(st) if st is not None else "")
+    return raw.strip().upper().split(".")[-1]
+
+
+def _is_order_broker_accepted(order: Any) -> bool:
+    return _normalized_order_status(order) in _ACCEPTED_CACHE_STATUSES
 
 
 def _is_cancel_owned_by_router(slot: SleeveSymbolSlot, cid: str) -> bool:
     spine = slot._safety_spine
     if spine is None or spine.exit_router is None or spine.position_key is None:
         return False
-    return bool(spine.exit_router.is_cancel_owned_by_router(spine.position_key, cid))
+    if bool(spine.exit_router.is_cancel_owned_by_router(spine.position_key, cid)):
+        return True
+    has_exec = getattr(spine.exit_router, "has_active_execution_ticket", None)
+    return bool(callable(has_exec) and has_exec(spine.position_key))
 
 
 def _seed_existing_stops_from_cache(slot: SleeveSymbolSlot) -> None:
@@ -154,10 +165,11 @@ def _handle_stop_accepted_or_updated(
         else tracker.on_order_updated(cid, px)
     )
     if confirmed_px is not None:
+        slot._stop_rejected = False
         slot._record_confirmed_stop(confirmed_px)
 
 
-def _handle_stop_lost(slot: SleeveSymbolSlot, event_kind: str, cid: str) -> None:
+def _handle_stop_lost(slot: SleeveSymbolSlot, event_kind: str, cid: str, now_ns: int) -> None:
     router_owned = _is_cancel_owned_by_router(slot, cid)
     slot._stop_ack_tracker.on_order_terminal(cid)
     slot._sync_confirmed_stop_from_tracker()
@@ -166,25 +178,16 @@ def _handle_stop_lost(slot: SleeveSymbolSlot, event_kind: str, cid: str) -> None
     pos_qty = abs(slot.open_position_signed_qty())
     if pos_qty <= Decimal(0):
         return
+    if event_kind in ("rejected", "denied"):
+        slot._stop_rejected = True
     _log.warning(
-        "Sleeve slot %s lost protective stop %s (%s) with open_qty=%s; re-arming coverage",
+        "Sleeve slot %s lost protective stop %s (%s) with open_qty=%s; driving EntryProtectionProtocol",
         slot.symbol,
         cid,
         event_kind,
         pos_qty,
     )
-    rearmed = slot.protective_stop_manager.arm_initial_stop_on_fill(
-        slot.instrument_id,
-        pos_qty,
-        slot.current_tightest_stop_price() or Decimal(0),
-    )
-    # Only fail-closed immediately if no replacement stop order could be submitted;
-    # otherwise T_naked watchdog escalates if the broker does not ACK in time.
-    if rearmed is None and slot.protective_stop_manager.covered_protective_stop_qty(slot.instrument_id) < pos_qty:
-        slot.trigger_thesis_invalidated_exit(
-            execute_immediately=True,
-            reason_tag=f"PROTECTIVE_STOP_{event_kind.upper()}",
-        )
+    slot.evaluate_entry_protection_at(now_ns)
 
 
 def _handle_modify_rejected(slot: SleeveSymbolSlot, cid: str) -> None:
@@ -216,14 +219,18 @@ def route_slot_order_event(slot: SleeveSymbolSlot, event_kind: str, event: Any) 
         return
     if event_kind in ("rejected", "denied", "canceled", "expired"):
         if slot._stop_ack_tracker.is_tracked_stop(cid):
-            _handle_stop_lost(slot, event_kind, cid)
+            now_ns = int(getattr(event, "ts_event", 0) or time.time_ns())
+            _handle_stop_lost(slot, event_kind, cid, now_ns)
 
 
 def is_stop_order_confirmed_in_cache(slot: SleeveSymbolSlot, order: Any) -> bool:
+    status = _normalized_order_status(order)
+    if status in _UNCONFIRMED_CACHE_STATUSES:
+        return False
     cid = _event_cid(order)
     if cid and cid in slot._stop_ack_tracker._confirmed:
         return True
-    return _is_order_broker_accepted(order)
+    return status in _ACCEPTED_CACHE_STATUSES
 
 
 __all__ = [

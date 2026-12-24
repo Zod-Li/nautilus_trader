@@ -81,6 +81,7 @@ from nautilus_trader.quant.governance.protective_oco_monitor import build_protec
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActor
 from nautilus_trader.quant.governance.telemetry_actor import PostgresTelemetryActorConfig
+from nautilus_trader.quant.nodes import _live_spine_co_decisions as _co_dec
 from nautilus_trader.quant.nodes._config_center_wiring import bind_plan_gate_to_config_port
 from nautilus_trader.quant.nodes._config_center_wiring import resolve_live_system_config
 from nautilus_trader.quant.nodes._config_center_wiring import should_route_broker_exec
@@ -1114,28 +1115,17 @@ class NautilusLiveNodeAssembler:
         elif should_warmup:
             self.warmup_strategy_from_catalog(strategy)
 
-    def _apply_strategy_carry_over_and_halt(
-        self,
-        strategy: BaseArchetypeStrategy,
-        item: PlanItemContract,
-        co_state: tuple[str, Decimal, Decimal],
-        inst_status: str,
-        td: date,
-    ) -> None:
-        co_status, signed_co_qty, _ = co_state
-        if signed_co_qty != Decimal(0):
-            strategy.set_tracked_position_signed_qty(signed_co_qty)
-            self._hydrate_swing_strategy(strategy, item.symbol, td)
-        severe_st = frozenset({"THESIS_INVALIDATED_EXIT", "EXIT_THESIS_SEVERE", "EXIT_CIRCUIT"})
-        exit_only_st = frozenset({"CARRY_OVER_EXIT_ONLY", "EXIT_HORIZON", "EXIT_ALPHA_DECAY", "TRIM_REBALANCE", "TIGHTEN_STOP"})
-        if co_status in severe_st:
-            strategy.trigger_thesis_invalidated_exit(execute_immediately=False, reason_tag=co_status)
-        elif co_status in exit_only_st or (inst_status == "DEGRADED_CACHED_INSTRUMENT"):
-            strategy.enter_carry_over_exit_only_mode()
-        if inst_status == "VENUE_HALTED_FROZEN":
-            strategy.mark_instrument_halted()
-            if co_status not in severe_st:
-                strategy.enter_carry_over_exit_only_mode()
+    def _prefetch_warmup_opts(
+        self, active_items: Sequence[PlanItemContract], opts: LiveNodeBuildOptions,
+    ) -> LiveNodeBuildOptions:
+        should_warmup = bool(opts.warmup_strategies) if opts.warmup_strategies is not None else self._warmup_on_build
+        if not (active_items and should_warmup):
+            return opts
+        prefetched = prefetch_plan_item_warmup_bars(
+            active_items, bars_override_by_symbol=opts.warmup_bars_by_symbol,
+            historical_bar_loader=self._historical_bar_loader, datainfra_config=self._datainfra_config,
+        )
+        return replace(opts, warmup_bars_by_symbol=prefetched)
 
     def _prepare_node_clients_and_cache(
         self,
@@ -1189,36 +1179,46 @@ class NautilusLiveNodeAssembler:
             telemetry_actor.bind_live_guard_coordinator(guard_coordinator)
             _register_node_components(node, collared_twap, telemetry_actor)
 
-            from nautilus_trader.quant.nodes._live_spine_co_decisions import (
-                load_locked_carry_over_decisions_for_session,
-            )
-            from nautilus_trader.quant.nodes._live_spine_co_decisions import (
-                resolve_strategy_owner_id,
-            )
-
             strategies: List[Any] = []
+            pending_severe_co: list[_co_dec.PendingCarryOverState] = []
             contract_opts = _build_contract_options_from_live_opts(opts)
-            should_warmup = bool(opts.warmup_strategies) if opts.warmup_strategies is not None else self._warmup_on_build
-            eff_opts = replace(opts, warmup_bars_by_symbol=prefetch_plan_item_warmup_bars(active_items, bars_override_by_symbol=opts.warmup_bars_by_symbol, historical_bar_loader=self._historical_bar_loader, datainfra_config=self._datainfra_config)) if (active_items and should_warmup) else opts
+            eff_opts = self._prefetch_warmup_opts(active_items, opts)
             for item in active_items:
                 co_status, signed_co_qty, abs_pos_qty = _compute_carry_over_qty_state(item)
                 strategy = instantiate_execution_handle_from_contract(item, options=contract_opts)
-                _sync_runtime_plan_item(pg_backend, item, co_status, abs_pos_qty, owner_strategy_id=resolve_strategy_owner_id(strategy))
+                owner_id = _co_dec.resolve_strategy_owner_id(strategy)
+                _sync_runtime_plan_item(pg_backend, item, co_status, abs_pos_qty, owner_strategy_id=owner_id)
                 self._apply_strategy_warmup(strategy, item.symbol, eff_opts, telemetry_actor)
                 if abs_pos_qty > Decimal(0):
                     oco_monitor.record_position_qty_sync(item.symbol, abs_pos_qty)
-                self._apply_strategy_carry_over_and_halt(strategy, item, (co_status, signed_co_qty, abs_pos_qty), instrument_statuses.get(item.symbol, ""), td)
+                inst_st = instrument_statuses.get(item.symbol, "")
+                co_state = _co_dec.PendingCarryOverState(strategy, item.symbol, co_status, signed_co_qty, inst_st)
+                _co_dec.hydrate_and_guard_carry_over(co_state, self._hydrate_swing_strategy, td, pending_severe_co)
                 self._mount_built_strategy(node, strategy, item.symbol, pg_backend)
                 strategies.append(strategy)
-
             safety_env = L0Environment.LIVE if self._environment == Environment.LIVE else L0Environment.PAPER
-            locked_co = load_locked_carry_over_decisions_for_session(self._dsn, td, self._market)
-            safety_spine = attach_live_safety_spine(SafetySpineAttachRequest(dsn=self._dsn, environment=safety_env, pg_backend=pg_backend, telemetry_actor=telemetry_actor, cache=cache_obj, plan_items=active_items, strategies=strategies, mode_evaluator=guard_coordinator.evaluate_joined_mode, node=node, carry_over_decisions=locked_co))
-            self._sync_sip_feeder_subscriptions(active_symbols=_prioritize_active_symbols(active_items), pg_backend=pg_backend)
-            reconciler = DailyPlanReconciler(
-                DailyPlanReconcilerDeps(plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, node=node, node_handle=node_handle, strategies_by_symbol={it.symbol: s for it, s in zip(active_items, strategies, strict=False)}, plan_items_by_symbol={it.symbol: it for it in active_items}, resolve_instruments_fn=self.resolve_instruments_for_items, repository=self._repo, warmup_bar_loader=self._historical_bar_loader, datainfra_config=self._datainfra_config, sip_feeder_client=self._sip_feeder_client),
-                config=DailyPlanReconcilerConfig(market=self._market, dsn=self._dsn, order_submission=opts.order_submission, protective_stop=opts.protective_stop),
+            locked_co = _co_dec.load_locked_carry_over_decisions_for_session(self._dsn, td, self._market)
+            spine_req = SafetySpineAttachRequest(
+                dsn=self._dsn, environment=safety_env, pg_backend=pg_backend, telemetry_actor=telemetry_actor,
+                cache=cache_obj, plan_items=active_items, strategies=strategies,
+                mode_evaluator=guard_coordinator.evaluate_joined_mode, node=node, carry_over_decisions=locked_co,
             )
+            safety_spine = attach_live_safety_spine(spine_req)
+            _co_dec.trigger_post_spine_severe_exits(pending_severe_co)
+            self._sync_sip_feeder_subscriptions(active_symbols=_prioritize_active_symbols(active_items), pg_backend=pg_backend)
+            rec_deps = DailyPlanReconcilerDeps(
+                plan_gate_backend=pg_backend, telemetry_actor=telemetry_actor, node=node, node_handle=node_handle,
+                strategies_by_symbol={it.symbol: s for it, s in zip(active_items, strategies, strict=False)},
+                plan_items_by_symbol={it.symbol: it for it in active_items},
+                resolve_instruments_fn=self.resolve_instruments_for_items, repository=self._repo,
+                warmup_bar_loader=self._historical_bar_loader, datainfra_config=self._datainfra_config,
+                sip_feeder_client=self._sip_feeder_client,
+            )
+            rec_cfg = DailyPlanReconcilerConfig(
+                market=self._market, dsn=self._dsn,
+                order_submission=opts.order_submission, protective_stop=opts.protective_stop,
+            )
+            reconciler = DailyPlanReconciler(rec_deps, config=rec_cfg)
             reconciler.bind_live_guard_coordinator(guard_coordinator, routed_alpaca_config=self.routed_alpaca_config)
             if safety_spine is not None:
                 reconciler.bind_safety_spine(safety_spine)

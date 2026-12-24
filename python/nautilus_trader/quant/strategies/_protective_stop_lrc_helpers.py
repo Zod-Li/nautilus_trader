@@ -15,20 +15,11 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from quant_kernel.contracts import BrokerId
-from quant_kernel.contracts import ClearPolicyKind
 from quant_kernel.contracts import Environment
 from quant_kernel.contracts import ExitIntent
-from quant_kernel.contracts import ExitReason
-from quant_kernel.contracts import ExitTiming
-from quant_kernel.contracts import FactOwner
-from quant_kernel.contracts import HealthDetailCode
-from quant_kernel.contracts import HealthFactKind
 from quant_kernel.contracts import HealthFactStore
-from quant_kernel.contracts import HealthFactWrite
-from quant_kernel.contracts import HealthScope
 from quant_kernel.contracts import LotId
 from quant_kernel.contracts import PositionKey
-from quant_kernel.contracts import ScopeKind
 
 from nautilus_trader.model import Bar
 from nautilus_trader.model import InstrumentId
@@ -36,8 +27,19 @@ from nautilus_trader.model import OrderSide
 from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.contracts.ports import SessionInstant
+from nautilus_trader.quant.contracts.position_book import LotView
 from nautilus_trader.quant.strategies import protective_stop_models as _m
 from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryProtectionWiring
+from nautilus_trader.quant.strategies._spine_exit_dispatch import BoundSpineExitSpec
+from nautilus_trader.quant.strategies._spine_exit_dispatch import allocate_fifo_lot_views
+from nautilus_trader.quant.strategies._spine_exit_dispatch import dispatch_bound_spine_exit
+from nautilus_trader.quant.strategies._spine_exit_dispatch import emit_protection_coverage_gap
+from nautilus_trader.quant.strategies._spine_exit_dispatch import map_reason_tag_to_exit_reason
+from nautilus_trader.quant.strategies._spine_exit_dispatch import raise_missing_lot_exit_failed_fact
+from nautilus_trader.quant.strategies._spine_exit_dispatch import resolve_spine_lot_targets
+from nautilus_trader.quant.strategies._spine_exit_dispatch import resolve_spine_session_and_ns
+from nautilus_trader.quant.strategies._spine_exit_dispatch import submit_spine_exit_intents
 from nautilus_trader.quant.strategies.entry_protection import StopCoverageState
 from nautilus_trader.quant.strategies.protective_stop_models import EntryFillStopSyncRequest
 
@@ -58,6 +60,14 @@ def _no_resolved_lot(_inst: InstrumentId, _cid: str) -> LotId | None:
     return None
 
 
+def _no_resolved_lots(_inst: InstrumentId, _cid: str) -> tuple[LotId, ...]:
+    return ()
+
+
+def _no_resolved_lot_views(_inst: InstrumentId, _cid: str) -> tuple[LotView, ...]:
+    return ()
+
+
 def _no_recorded_lot(_event: object) -> LotId | None:
     return None
 
@@ -73,6 +83,9 @@ class ProtectiveCoverageSpineBindings:
     resolve_lot_fn: Callable[[InstrumentId, str], LotId | None] = _no_resolved_lot
     lease_guard: ExecutionLeaseGuardPort | None = None
     pinned_fence_epoch: int | None = None
+    resolve_lots_fn: Callable[[InstrumentId, str], tuple[LotId, ...]] = _no_resolved_lots
+    resolve_lot_views_fn: Callable[[InstrumentId, str], tuple[LotView, ...]] = _no_resolved_lot_views
+    now_instant_fn: Callable[[], SessionInstant] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +103,9 @@ class StrategySafetySpineBindings:
     ratchet_lot_stop_fn: Callable[[InstrumentId, Decimal], None] | None = None
     lease_guard: ExecutionLeaseGuardPort | None = None
     pinned_fence_epoch: int | None = None
+    resolve_lots_fn: Callable[[InstrumentId, str], tuple[LotId, ...]] = _no_resolved_lots
+    resolve_lot_views_fn: Callable[[InstrumentId, str], tuple[LotView, ...]] = _no_resolved_lot_views
+    now_instant_fn: Callable[[], SessionInstant] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +382,9 @@ def bind_strategy_safety_spine(
             resolve_lot_fn=bindings.resolve_lot_fn,
             lease_guard=bindings.lease_guard,
             pinned_fence_epoch=bindings.pinned_fence_epoch,
+            resolve_lots_fn=bindings.resolve_lots_fn,
+            resolve_lot_views_fn=bindings.resolve_lot_views_fn,
+            now_instant_fn=bindings.now_instant_fn,
         )
     )
     cb = _build_local_stop_callbacks(strategy, stop_manager, entry_dispatcher)
@@ -414,55 +433,14 @@ def extract_valid_bar_ohlc(bar: Bar, target_inst: InstrumentId) -> tuple[float, 
     if not all(math.isfinite(p) and p > 0.0 for p in (o, h, low_px, c)) or h < low_px:
         logging.getLogger(__name__).warning(
             "Skipping malformed bar in stop/tp check for %s: OHLC=(%s,%s,%s,%s)",
-            target_inst, o, h, low_px, c,
+            target_inst,
+            o,
+            h,
+            low_px,
+            c,
         )
         return None
     return o, h, low_px, c
-
-
-def emit_protection_coverage_gap(
-    bindings: ProtectiveCoverageSpineBindings | None,
-    symbol: str,
-    abs_pos: Decimal,
-    now_ns: int,
-    inst: InstrumentId | None = None,
-) -> ExitIntent | None:
-    """Raise `EXIT_EXECUTION_FAILED` (`NAUTILUS_EXIT`, `HUMAN_ACK`) and emit `ExitIntent(PROTECTIVE_COVERAGE_UNRECOVERABLE)`."""
-    if bindings is None:
-        return None
-    session_date = datetime.fromtimestamp(now_ns / 1_000_000_000, tz=_ET_ZONE).date()
-    bindings.fact_store.raise_fact(
-        HealthFactWrite(
-            kind=HealthFactKind.EXIT_EXECUTION_FAILED,
-            scope=HealthScope(kind=ScopeKind.SYMBOL, symbol=symbol.upper()),
-            owner=FactOwner.NAUTILUS_EXIT,
-            detail=HealthDetailCode.STOP_QTY_OR_PRICE_DEFICIT,
-            clear_policy=ClearPolicyKind.HUMAN_ACK,
-            observed_session=session_date,
-            observed_at_ns=now_ns,
-        )
-    )
-    if abs_pos <= Decimal(0):
-        return None
-    eff_inst = inst or InstrumentId.from_str(f"{symbol.upper()}.ALPACA")
-    eff_lot = bindings.resolve_lot_fn(eff_inst, "") or bindings.lot_id
-    if eff_lot is None:
-        logging.getLogger(__name__).error(
-            "Cannot submit ExitRouter exit for %s: no live UUID LotId in LotLedger",
-            symbol,
-        )
-        return None
-    intent = ExitIntent(
-        lot=eff_lot,
-        position_key=bindings.position_key,
-        requested_qty=abs_pos,
-        reason=ExitReason.PROTECTIVE_COVERAGE_UNRECOVERABLE,
-        timing=ExitTiming.NOW_IF_RTH_ELSE_NEXT_OPEN,
-        issued_session=session_date,
-        issued_at_ns=now_ns,
-    )
-    bindings.exit_router.submit(intent)
-    return intent
 
 
 def resolve_fail_closed_ref_price(
@@ -603,7 +581,10 @@ def is_live_modify_rejection_breached(
     """Evaluate if a live stop-modify rejection means market has breached the stop."""
     latest_px = host.resolve_latest_market_price(target_inst)
     fmt_live = _m.extract_price_float(host.format_price(live_px, target_inst))
-    has_exposure = host.current_position_qty(target_inst) > 0.0 or host.open_position_signed_qty(target_inst) != Decimal(0)
+    has_exposure = (
+        host.current_position_qty(target_inst) > 0.0
+        or host.open_position_signed_qty(target_inst) != Decimal(0)
+    )
     breached = has_exposure and _m.is_modify_rejection_breached(reason_l, fmt_live, latest_px, disp)
     return breached, latest_px
 
@@ -650,3 +631,34 @@ def compute_uncovered_stop_qty(
         if qty_dec > Decimal(0):
             covered += qty_dec
     return max(Decimal(0), total_qty - covered)
+
+
+__all__ = [
+    "BoundSpineExitSpec",
+    "ExitRouterSubmitPort",
+    "FailClosedContext",
+    "OcoFailClosedReasons",
+    "ProtectiveCoverageSpineBindings",
+    "StrategySafetySpineBindings",
+    "allocate_fifo_lot_views",
+    "bind_strategy_safety_spine",
+    "build_replacement_notice",
+    "clamp_stop_to_market",
+    "classify_cancel_rejection_event",
+    "compute_live_reject_prices",
+    "compute_uncovered_stop_qty",
+    "dispatch_bound_spine_exit",
+    "emit_protection_coverage_gap",
+    "evaluate_strategy_entry_protection",
+    "extract_valid_bar_ohlc",
+    "is_cancel_owned_by_exit_router",
+    "is_exit_router_active",
+    "is_live_modify_rejection_breached",
+    "map_reason_tag_to_exit_reason",
+    "raise_missing_lot_exit_failed_fact",
+    "record_stop_submission_tca",
+    "resolve_fail_closed_ref_price",
+    "resolve_spine_lot_targets",
+    "resolve_spine_session_and_ns",
+    "submit_spine_exit_intents",
+]

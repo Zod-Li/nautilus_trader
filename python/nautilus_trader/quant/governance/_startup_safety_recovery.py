@@ -80,24 +80,31 @@ class StartupSafetyRecoveryReport:
     verified_managed_symbols: tuple[str, ...]
 
 
+def _collect_order_ids_into(
+    raw_orders: object,
+    venue_ids: set[str],
+    client_ids: set[str],
+) -> None:
+    if not isinstance(raw_orders, (list, tuple)):
+        return
+    for order in raw_orders:
+        vid = order.venue_order_id if hasattr(order, "venue_order_id") else None
+        cid = order.client_order_id if hasattr(order, "client_order_id") else None
+        if vid is not None and str(vid).strip():
+            venue_ids.add(str(vid).strip())
+        if cid is not None and str(cid).strip():
+            client_ids.add(str(cid).strip())
+
+
 def _extract_cache_order_ids(cache: object | None) -> tuple[set[str], set[str]]:
     venue_ids: set[str] = set()
     client_ids: set[str] = set()
     if cache is None:
         return venue_ids, client_ids
-    orders_open_fn = getattr(cache, "orders_open", None)
-    if not callable(orders_open_fn):
-        return venue_ids, client_ids
-    raw_orders = orders_open_fn()
-    if not isinstance(raw_orders, (list, tuple)):
-        return venue_ids, client_ids
-    for order in raw_orders:
-        vid = getattr(order, "venue_order_id", None)
-        cid = getattr(order, "client_order_id", None)
-        if vid is not None and str(vid).strip():
-            venue_ids.add(str(vid).strip())
-        if cid is not None and str(cid).strip():
-            client_ids.add(str(cid).strip())
+    for method_name in ("orders_open", "orders_inflight"):
+        fetch_fn = getattr(cache, method_name, None)
+        if callable(fetch_fn):
+            _collect_order_ids_into(fetch_fn(), venue_ids, client_ids)
     return venue_ids, client_ids
 
 
@@ -154,6 +161,18 @@ class StartupSafetyRecoveryCoordinator:
         except Exception as exc:
             logger.warning("Failed sending NOTIFY broker_truth_refresh for %s: %s", symbol, exc)
 
+    @staticmethod
+    def _extract_router_cids(recovered: tuple[ExitTicket, ...]) -> frozenset[str]:
+        return frozenset(cid.strip() for t in recovered for cid in t.broker_client_order_ids if cid and cid.strip())
+
+    def _ensure_managed_stop_coverage(self, managed: list[BookPosition], recovered: tuple[ExitTicket, ...]) -> None:
+        if self._deps.ensure_stop_coverage is None:
+            return
+        active_exec_keys = frozenset(t.position_key for t in recovered if t.status in _ACTIVE_EXECUTION_STATUSES)
+        for pos in managed:
+            if not self._has_active_execution_ticket(pos.key, active_exec_keys):
+                self._deps.ensure_stop_coverage(pos)
+
     def run(
         self,
         cache: object | None,
@@ -161,40 +180,22 @@ class StartupSafetyRecoveryCoordinator:
         now_ns: int,
         corporate_actions: tuple[CorporateActionAdjustment, ...] = (),
     ) -> StartupSafetyRecoveryReport:
-        """Run startup recovery: Superset -> ExitTickets -> CA -> Anomalies -> Stops -> CleanFeed."""
+        """Run startup recovery (LRC-A §3.3 rule 6): ExitTickets -> Superset -> CA -> Anomalies -> Stops -> CleanFeed."""
+        recovered = self._deps.exit_router.recover_on_startup(self._deps.environment) if self._deps.exit_router is not None else ()
         positions = self._deps.book.open_positions_now()
         self._verify_cache_open_orders_superset(
-            cache,
-            self._managed_positions(positions),
-            extra_keys=self._non_terminal_exit_keys(),
-        )
-        recovered = (
-            self._deps.exit_router.recover_on_startup(self._deps.environment)
-            if self._deps.exit_router is not None
-            else ()
+            cache, self._managed_positions(positions), extra_keys=self._non_terminal_exit_keys(), router_cids=self._extract_router_cids(recovered),
         )
         applied_ca = self._apply_corporate_actions(corporate_actions)
         if applied_ca > 0:
             positions = self._deps.book.open_positions_now()
         orphan_syms, short_syms = self._report_anomalies(positions, session_date, now_ns)
         managed = self._managed_positions(positions)
-        if self._deps.ensure_stop_coverage is not None:
-            active_exec_keys = frozenset(
-                t.position_key for t in recovered if t.status in _ACTIVE_EXECUTION_STATUSES
-            )
-            for pos in managed:
-                if not self._has_active_execution_ticket(pos.key, active_exec_keys):
-                    self._deps.ensure_stop_coverage(pos)
-        self._deps.facts.reconcile_clean_on_startup(
-            FactOwner.NAUTILUS_FEED,
-            (HealthFactKind.LOCAL_FEED_DISCONNECT,),
-        )
+        self._ensure_managed_stop_coverage(managed, recovered)
+        self._deps.facts.reconcile_clean_on_startup(FactOwner.NAUTILUS_FEED, (HealthFactKind.LOCAL_FEED_DISCONNECT,))
         return StartupSafetyRecoveryReport(
-            recovered_tickets=recovered,
-            orphan_symbols=orphan_syms,
-            unexpected_short_symbols=short_syms,
-            applied_corporate_actions=applied_ca,
-            verified_managed_symbols=tuple(p.key.symbol for p in managed),
+            recovered_tickets=recovered, orphan_symbols=orphan_syms, unexpected_short_symbols=short_syms,
+            applied_corporate_actions=applied_ca, verified_managed_symbols=tuple(p.key.symbol for p in managed),
         )
 
     def _report_anomalies(
@@ -242,6 +243,7 @@ class StartupSafetyRecoveryCoordinator:
         cache: object | None,
         managed_positions: list[BookPosition],
         extra_keys: tuple[PositionKey, ...] = (),
+        router_cids: frozenset[str] = frozenset(),
     ) -> None:
         keys_to_verify = list(dict.fromkeys([*(p.key for p in managed_positions), *extra_keys]))
         if not keys_to_verify:
@@ -251,8 +253,9 @@ class StartupSafetyRecoveryCoordinator:
                 "Cache is required to verify open-order superset for managed positions and active exit tickets"
             )
         cache_vids, cache_cids = _extract_cache_order_ids(cache)
+        allowed_cids = cache_cids | router_cids
         for key in keys_to_verify:
-            self._verify_key_orders_in_cache(key, cache_vids, cache_cids)
+            self._verify_key_orders_in_cache(key, cache_vids, allowed_cids)
 
     def _verify_key_orders_in_cache(
         self,

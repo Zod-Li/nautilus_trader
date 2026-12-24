@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
 from decimal import Decimal
@@ -413,10 +415,84 @@ def build_phase_a_decisions(
     return tuple(decisions)
 
 
+_SEVERE_CO_STATUSES = frozenset({"THESIS_INVALIDATED_EXIT", "EXIT_THESIS_SEVERE", "EXIT_CIRCUIT"})
+_EXIT_ONLY_CO_STATUSES = frozenset({
+    "CARRY_OVER_EXIT_ONLY",
+    "EXIT_HORIZON",
+    "EXIT_ALPHA_DECAY",
+    "TRIM_REBALANCE",
+    "TIGHTEN_STOP",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class PendingCarryOverState:
+    """Typed two-phase carry-over state carried across `attach_live_safety_spine`."""
+
+    strategy: object
+    symbol: str
+    co_status: str
+    signed_co_qty: Decimal
+    inst_status: str
+
+
+def apply_pre_spine_carry_over_guards(state: PendingCarryOverState) -> bool:
+    """
+    Apply halt and exit-only carry-over guards BEFORE `attach_live_safety_spine`.
+
+    Returns ``True`` when the strategy also requires post-spine severe exit escalation
+    once `ExitRouter` is bound by `attach_live_safety_spine`.
+    """
+    if state.inst_status == "VENUE_HALTED_FROZEN":
+        mark_halted = getattr(state.strategy, "mark_instrument_halted", None)
+        if callable(mark_halted):
+            mark_halted()
+    is_severe = state.co_status in _SEVERE_CO_STATUSES
+    if (
+        is_severe
+        or state.co_status in _EXIT_ONLY_CO_STATUSES
+        or state.inst_status in ("DEGRADED_CACHED_INSTRUMENT", "VENUE_HALTED_FROZEN")
+    ):
+        enter_exit_only = getattr(state.strategy, "enter_carry_over_exit_only_mode", None)
+        if callable(enter_exit_only):
+            enter_exit_only()
+    return is_severe
+
+
+def hydrate_and_guard_carry_over(
+    state: PendingCarryOverState,
+    hydrate_swing_fn: Callable[[object, str, date], None],
+    trading_date: date,
+    pending_severe: list[PendingCarryOverState],
+) -> None:
+    """Hydrate carry-over position qty/swing state and apply pre-spine halt/exit-only guards."""
+    if state.signed_co_qty != Decimal(0):
+        set_qty = getattr(state.strategy, "set_tracked_position_signed_qty", None)
+        if callable(set_qty):
+            set_qty(state.signed_co_qty)
+        hydrate_swing_fn(state.strategy, state.symbol, trading_date)
+    if apply_pre_spine_carry_over_guards(state):
+        pending_severe.append(state)
+
+
+def trigger_post_spine_severe_exits(pending: Sequence[PendingCarryOverState]) -> None:
+    """Escalate severe carry-over statuses AFTER `attach_live_safety_spine` binds `ExitRouter`."""
+    for state in pending:
+        if state.co_status not in _SEVERE_CO_STATUSES:
+            continue
+        trigger = getattr(state.strategy, "trigger_thesis_invalidated_exit", None)
+        if callable(trigger):
+            trigger(execute_immediately=False, reason_tag=state.co_status)
+
+
 __all__ = [
+    "PendingCarryOverState",
+    "apply_pre_spine_carry_over_guards",
     "build_phase_a_decisions",
     "decision_from_status_and_meta",
+    "hydrate_and_guard_carry_over",
     "load_account_buying_power_and_settlement",
     "load_locked_carry_over_decisions_for_session",
     "resolve_strategy_owner_id",
+    "trigger_post_spine_severe_exits",
 ]

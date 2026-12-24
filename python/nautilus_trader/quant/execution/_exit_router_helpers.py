@@ -13,6 +13,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Protocol
 from typing import runtime_checkable
+from zoneinfo import ZoneInfo
 
 import psycopg2
 from quant_kernel.contracts import ClearPolicyKind
@@ -46,12 +47,15 @@ from ._exit_router_types import tick_size_rule_612
 
 
 _log = logging.getLogger(__name__)
+_NY_TZ = ZoneInfo("America/New_York")
 _TRIGGERED_STATUSES: frozenset[str] = frozenset({"stopped", "partially_filled"})
 _TIME_0925 = time(9, 25, 0)
 _TIME_0928 = time(9, 28, 0)
+_TIME_0930 = time(9, 30, 0)
 _TIME_093005 = time(9, 30, 5)
 _TIME_093100 = time(9, 31, 0)
 _TIME_093500 = time(9, 35, 0)
+_TIME_160000 = time(16, 0, 0)
 
 
 @runtime_checkable
@@ -204,14 +208,12 @@ def evaluate_hard_stop_coverage(
     required_min_stop: Decimal,
 ) -> bool:
     """Return True iff working hard stops cover `required_qty` at `>= required_min_stop - 1 tick`."""
-    if required_qty <= Decimal(0):
+    if required_qty <= Decimal(0) or required_min_stop <= Decimal(0):
         return False
     working_qty, stop_prices = _qualifying_working_stops(open_orders)
     if not stop_prices or working_qty < required_qty:
         return False
-    if required_min_stop <= Decimal(0):
-        return True
-    tick = tick_size_rule_612(required_min_stop)
+    tick = tick_size_rule_612(max(Decimal("0.0001"), required_min_stop - Decimal("0.0001")))
     return min(stop_prices) >= required_min_stop - tick
 
 
@@ -253,10 +255,15 @@ def is_broker_stop_stuck(
 def compute_emergency_floor_stop(
     current_stop: Decimal,
     last_or_bid: Decimal | None,
+    *,
+    attempt: int = 1,
 ) -> Decimal:
     """Compute Rule-612 emergency disaster stop clamp without mutating `LotLedger`."""
     if last_or_bid is None or last_or_bid <= Decimal(0):
-        return quantize_rule_612(current_stop)
+        factor = max(Decimal("0.85"), Decimal(1) - Decimal("0.01") * Decimal(max(1, int(attempt))))
+        stepped = current_stop * factor
+        tick = tick_size_rule_612(max(Decimal("0.0001"), stepped))
+        return max(tick, quantize_rule_612(stepped))
     tick = tick_size_rule_612(last_or_bid)
     buffer = max(Decimal(2) * tick, Decimal("0.005") * last_or_bid)
     candidate = min(current_stop, last_or_bid - buffer)
@@ -311,13 +318,21 @@ def is_next_trading_session_overdue(
     calendar: object,
     issued_session: date,
     current_session: date,
+    *,
+    now_et: datetime | None = None,
 ) -> bool:
-    """Return True only when `current_session` is strictly after the next NYSE trading session."""
-    if isinstance(calendar, NextTradingSessionQueryable):
-        expected_next = calendar.next_trading_session(issued_session)
-    else:
-        expected_next = next_trading_weekday(issued_session)
-    return current_session > expected_next
+    """Return True when `current_session` is past the target opening session or after its RTH close (16:00 ET)."""
+    expected_next = (
+        calendar.next_trading_session(issued_session)
+        if isinstance(calendar, NextTradingSessionQueryable)
+        else next_trading_weekday(issued_session)
+    )
+    if current_session > expected_next:
+        return True
+    if now_et is None or current_session != expected_next:
+        return False
+    eff_et = now_et.astimezone(_NY_TZ) if now_et.tzinfo is not None else now_et.replace(tzinfo=_NY_TZ)
+    return eff_et.time() >= _TIME_160000
 
 
 def _first_positive_lot_price(open_lots: tuple[LotView, ...], lot_ids: frozenset[object]) -> Decimal | None:

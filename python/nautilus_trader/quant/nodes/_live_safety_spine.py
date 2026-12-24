@@ -36,6 +36,7 @@ from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.position_book import BookPosition
 from nautilus_trader.quant.contracts.position_book import LivePositionBook
+from nautilus_trader.quant.contracts.position_book import LotView
 from nautilus_trader.quant.execution._exit_router_journal import ExitTicketJournal
 from nautilus_trader.quant.execution.broker_probe import AlpacaProbeConfig
 from nautilus_trader.quant.execution.broker_probe import AlpacaRestPositionProbe
@@ -206,23 +207,23 @@ class LiveSafetySpineRuntime:
     def record_entry_fill_from_event(self, event: object) -> LotId | None:
         """Idempotently record a live entry fill into `LotLedger` and return its UUID `LotId`."""
         return self._lot_tracker.record_fill_from_event(
-            event,
-            EntryFillRecordDeps(
-                environment=self._deps.environment,
-                lots=self._deps.lots,
-                strategies_by_symbol=self._strategies_by_symbol,
-                cache=self._cache,
-            ),
+            event, EntryFillRecordDeps(self._deps.environment, self._deps.lots, self._strategies_by_symbol, self._cache),
         )
+
+    def resolve_open_lot_views(self, inst: InstrumentId, cid: str = "") -> tuple[LotView, ...]:
+        """Resolve all open managed `LotView`s in FIFO order from `LiveEntryLotTracker` / `LotLedger`."""
+        sym = str(inst).strip().upper().split(".", 1)[0]
+        return self._lot_tracker.resolve_open_lot_views(inst, cid, self._deps.environment, self._deps.lots) if (sym or cid) else ()
+
+    def resolve_open_lot_ids(self, inst: InstrumentId, cid: str = "") -> tuple[LotId, ...]:
+        """Resolve all open managed `LotId`s in FIFO order (never returns empty on multi-lot)."""
+        sym = str(inst).strip().upper().split(".", 1)[0]
+        return self._lot_tracker.resolve_open_lot_ids(inst, cid, self._deps.environment, self._deps.lots) if (sym or cid) else ()
 
     def resolve_open_lot_id(self, inst: InstrumentId, cid: str = "") -> LotId | None:
         """Resolve real open UUID `LotId` from `LiveEntryLotTracker` or `LotLedger`."""
         sym = str(inst).strip().upper().split(".", 1)[0]
-        if not sym and not cid:
-            return None
-        return self._lot_tracker.resolve_open_lot_id(
-            inst, cid, self._deps.environment, self._deps.lots
-        )
+        return self._lot_tracker.resolve_open_lot_id(inst, cid, self._deps.environment, self._deps.lots) if (sym or cid) else None
 
     def bind_plan_gate_controls(
         self,
@@ -235,15 +236,13 @@ class LiveSafetySpineRuntime:
         now = self._deps.calendar.now_instant()
         mode_dec = self._eval_mode_at(now.trading_session, now.now_ns)
         self._worker.seed_mode_decision(mode_dec)
-        for strat in self._strategies_by_symbol.values():
-            strat.bind_mode_decision(mode_dec)
-        for sleeve in self._sleeves_by_id.values():
-            sleeve.bind_mode_decision(mode_dec)
+        for target in (*self._strategies_by_symbol.values(), *self._sleeves_by_id.values()):
+            target.bind_mode_decision(mode_dec)
 
         def _resolve_avail(sym: str) -> Decimal | None:
-            cache_qty = _cache_available_sell_qty(cache, sym)
-            if cache_qty is not None:
-                return cache_qty
+            cached_qty = _cache_available_sell_qty(cache, sym)
+            if cached_qty is not None:
+                return cached_qty
             return query_pg_available_sell_qty(self._deps.dsn, sym, self._deps.environment.value)
 
         bind_plan_gate_safety_controls(
@@ -353,11 +352,10 @@ class LiveSafetySpineRuntime:
                 StrategySafetySpineBindings(
                     fact_store=self._deps.facts, exit_router=self._deps.exit_router,
                     position_key=PositionKey(broker=BrokerId.ALPACA, environment=self._deps.environment, symbol=sym),
-                    lot_id=self.resolve_open_lot_id(strat.instrument_id), environment=self._deps.environment,
-                    broker=BrokerId.ALPACA, resolve_lot_fn=self.resolve_open_lot_id,
-                    record_entry_fill_fn=self.record_entry_fill_from_event,
-                    ratchet_lot_stop_fn=self._ratchet_open_lot_stop,
-                    lease_guard=self._deps.lease_guard, pinned_fence_epoch=self._pinned_fence_epoch,
+                    lot_id=self.resolve_open_lot_id(strat.instrument_id), environment=self._deps.environment, broker=BrokerId.ALPACA,
+                    resolve_lot_fn=self.resolve_open_lot_id, record_entry_fill_fn=self.record_entry_fill_from_event,
+                    ratchet_lot_stop_fn=self._ratchet_open_lot_stop, lease_guard=self._deps.lease_guard, pinned_fence_epoch=self._pinned_fence_epoch,
+                    resolve_lots_fn=self.resolve_open_lot_ids, resolve_lot_views_fn=self.resolve_open_lot_views, now_instant_fn=self._deps.calendar.now_instant,
                 )
             )
         if hasattr(self._deps.pg_backend, "register_system_flags_sync_callback"):
@@ -380,11 +378,11 @@ class LiveSafetySpineRuntime:
         self._mount_sleeves_on_node(node, self._sleeves_by_id)
 
     def _ratchet_open_lot_stop(self, instrument_id: InstrumentId, target_stop: Decimal) -> None:
-        if (lot_id := self.resolve_open_lot_id(instrument_id)) is not None:
+        for lot_id in self.resolve_open_lot_ids(instrument_id):
             try:
                 self._deps.lots.ratchet_stop(lot_id, target_stop)
             except Exception as exc:
-                logger.warning("LotLedger.ratchet_stop failed on plan_gate_sync (%s): %s", instrument_id, exc)
+                logger.warning("LotLedger.ratchet_stop failed on plan_gate_sync (%s lot=%s): %s", instrument_id, lot_id.value, exc)
 
     def _sync_mode_on_flags_notify(self) -> None:
         if self._worker.is_alive:
@@ -569,11 +567,15 @@ def build_live_safety_spine(
 ) -> LiveSafetySpineRuntime:
     """Instantiate and wire the complete LRC-A Live Safety Spine runtime."""
     strategies_by_symbol: dict[str, BaseArchetypeStrategy] = {}
+    runtime_ref: list[LiveSafetySpineRuntime] = []
 
     def _halt_lookup(sym: str) -> TradingHaltState:
-        strat = strategies_by_symbol.get(sym.upper())
-        if strat is not None and strat._is_instrument_halted(InstrumentId.from_str(str(strat.instrument_id))):
+        sym_u = sym.upper()
+        if (strat := strategies_by_symbol.get(sym_u)) is not None and strat._is_instrument_halted(InstrumentId.from_str(str(strat.instrument_id))):
             return TradingHaltState.HALTED_OR_PAUSED
+        for sleeve in (runtime_ref[0].sleeve_strategies.values() if runtime_ref else ()):
+            if (slot := sleeve.slot_manager.slot_for(sym_u)) is not None and slot._is_instrument_halted(slot.instrument_id):
+                return TradingHaltState.HALTED_OR_PAUSED
         return TradingHaltState.TRADING_NORMAL
 
     calendar, probe_cfg = NyseSessionCalendarView(halt_lookup=_halt_lookup), AlpacaProbeConfig.from_env(environment)
@@ -588,13 +590,15 @@ def build_live_safety_spine(
     control_consumer = ControlIntentConsumer(
         ControlIntentConsumerDeps(environment=environment, book=book, exit_router=exit_router, broker=BrokerId.ALPACA, dsn=dsn, cancel_adapter=StrategyControlIntentBroker(strategies_by_symbol, cancel_callback), lease_guard=lease_guard, pg_pool=pg_pool)
     )
-    return LiveSafetySpineRuntime(
+    runtime = LiveSafetySpineRuntime(
         LiveSafetySpineRuntimeDeps(
             environment=environment, dsn=dsn, lots=lots, book=book, probe=probe, facts=facts,
             lease_guard=lease_guard, exit_router=exit_router, control_consumer=control_consumer,
             calendar=calendar, pg_backend=pg_backend, strategies_by_symbol=strategies_by_symbol, pg_pool=pg_pool,
         )
     )
+    runtime_ref.append(runtime)
+    return runtime
 
 
 def start_safety_spine_timer(clock: object | None, spine: object | None) -> None:

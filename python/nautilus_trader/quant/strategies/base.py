@@ -42,6 +42,7 @@ from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.governance.plan_gate_backend import PlanGateOrderRequest
 from nautilus_trader.quant.governance.tca_context import OrderTcaContextRegistry
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import BoundSpineExitSpec
 from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import (
     StrategySafetySpineBindings,
 )
@@ -49,6 +50,7 @@ from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import (
     bind_default_local_entry_protection,
 )
 from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import bind_strategy_safety_spine
+from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import dispatch_bound_spine_exit
 from nautilus_trader.quant.strategies._protective_stop_lrc_helpers import (
     evaluate_strategy_entry_protection,
 )
@@ -1648,6 +1650,14 @@ class BaseArchetypeStrategy(Strategy):
         eff_req = exit_req if math.isclose(ref_px, exit_req.reference_price, rel_tol=1e-9, abs_tol=1e-9) else replace(exit_req, reference_price=float(ref_px))
         if self._should_defer_exit(eff_req.reason_tag):
             return self._entry_dispatcher.enqueue_delayed_exit(eff_req)
+        spine = self._stop_manager._spine_bindings
+        if spine is not None and spine.exit_router is not None:
+            return dispatch_bound_spine_exit(
+                spine,
+                self._governance,
+                BoundSpineExitSpec(eff_req.instrument_id, eff_req.quantity, eff_req.reason_tag),
+                self._capture_clock_ns(),
+            )
         stop_cids = self._open_stop_cids_for(eff_req.instrument_id)
         return self._safe_exit_machine.initiate_safe_exit(replace(eff_req, open_stop_cids=stop_cids))
 

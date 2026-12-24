@@ -297,7 +297,11 @@ class ExitStateMachine:
         res = self._ctx.broker.submit_gtc_stop_sell(ticket.position_key, qty, stop_px, cid)
         clamped_px: Decimal | None = None
         if res.status == OrderSubmitStatus.REJECTED_STOP_ABOVE_MARKET:
-            floor_stop = compute_emergency_floor_stop(stop_px, last_or_bid)
+            floor_stop = compute_emergency_floor_stop(
+                stop_px,
+                last_or_bid,
+                attempt=rt.rearm_attempts + 1,
+            )
             attempt += 1
             cid = make_client_order_id(ticket.ticket_id, attempt)
             res = self._ctx.broker.submit_gtc_stop_sell(
