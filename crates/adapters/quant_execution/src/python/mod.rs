@@ -14,8 +14,6 @@
     reason = "errors documented on underlying Rust methods"
 )]
 
-use std::str::FromStr;
-
 mod reduce_only;
 use reduce_only::{parse_dec, parse_opt_dec};
 
