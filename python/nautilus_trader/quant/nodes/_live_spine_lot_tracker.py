@@ -29,6 +29,7 @@ from nautilus_trader.quant.contracts.ports import EntryFillView
 from nautilus_trader.quant.contracts.ports import FactorLinkageShare
 from nautilus_trader.quant.contracts.ports import LotLedgerPort
 from nautilus_trader.quant.contracts.position_book import LotView
+from nautilus_trader.quant.governance.order_meta_cache import is_synthetic_reconciliation_event
 from nautilus_trader.quant.strategies.base import BaseArchetypeStrategy
 
 
@@ -349,6 +350,8 @@ class LiveEntryLotTracker:
         sym: str,
         deps: EntryFillRecordDeps,
     ) -> LotId | None:
+        if is_synthetic_reconciliation_event(event, deps.cache):
+            return None
         item, strat = self._plan_by_sym.get(sym), deps.strategies_by_symbol.get(sym)
         if item is None and strat is None:
             return None

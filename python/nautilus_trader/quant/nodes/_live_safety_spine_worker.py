@@ -22,6 +22,7 @@ from quant_kernel.contracts import join_mode_decisions
 
 from nautilus_trader.quant.contracts.ports import BrokerOrderStatus
 from nautilus_trader.quant.contracts.ports import OrderEventView
+from nautilus_trader.quant.governance.order_meta_cache import is_synthetic_reconciliation_event
 from nautilus_trader.quant.nodes._live_spine_sleeve_wiring import OrderFillAccumulator
 
 
@@ -332,6 +333,8 @@ def _extract_fill_avg_price(event: object) -> Decimal | None:
 def translate_order_event(
     event: object, env: Environment, accumulator: OrderFillAccumulator | None = None, cache: object | None = None,
 ) -> OrderEventView | None:
+    if is_synthetic_reconciliation_event(event, cache):
+        return None
     cid, inst_str = _extract_order_event_ids(event)
     if not cid or not inst_str or (status := _map_event_status(ev_name := type(event).__name__.upper())) is None:
         return None

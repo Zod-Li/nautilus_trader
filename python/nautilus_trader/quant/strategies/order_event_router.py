@@ -14,6 +14,7 @@ from nautilus_trader.quant.contracts.execution_seams import ReentryLifecyclePoli
 from nautilus_trader.quant.contracts.execution_seams import StrategyGovernancePort
 from nautilus_trader.quant.governance.bounded_collections import MAX_TRACKED_ORDER_HISTORY
 from nautilus_trader.quant.governance.bounded_collections import _BoundedFifoSet
+from nautilus_trader.quant.governance.order_meta_cache import is_synthetic_reconciliation_event
 from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryCancelRejectEvent
 from nautilus_trader.quant.strategies._entry_dispatcher_helpers import EntryFillUpdate
 from nautilus_trader.quant.strategies.bar_feature_window import BarFeatureWindow
@@ -401,6 +402,8 @@ class StrategyOrderEventRouter:
             self._entry.evaluate_entry_protection_now(ev_ts)
 
     def _handle_order_fill(self, event: Any, *, is_partial_call: bool) -> None:
+        if is_synthetic_reconciliation_event(event, self._transport.owner_cache()):
+            return
         cid = str(event_get(event, "client_order_id", "") or "")
         if not cid or self._deduplicate_fill_event(cid, event):
             return

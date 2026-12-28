@@ -995,7 +995,7 @@ class PostgresTelemetryActor(DataActor):
             if isinstance(event, ev_cls):
                 getattr(self, method_name)(event)
                 break
-        if self._safety_spine_runtime is not None:
+        if self._safety_spine_runtime is not None and not self._meta_cache.is_synthetic_reconciliation_event(event, self._safe_cache()):
             self._safety_spine_runtime.on_nautilus_order_event(event)
 
     def on_position_event(self, event: Any) -> None:

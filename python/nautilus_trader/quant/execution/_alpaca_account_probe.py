@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import http.client
+import math
+import os
 import threading
 import time
 from concurrent.futures import Future
@@ -10,6 +14,9 @@ from decimal import Decimal
 from decimal import InvalidOperation
 from typing import TYPE_CHECKING
 from typing import Literal
+from urllib.parse import ParseResult
+from urllib.parse import unquote
+from urllib.parse import urlparse
 
 from nautilus_trader.quant.contracts.ports import BrokerAccountSnapshot
 from nautilus_trader.quant.contracts.ports import ProbeUnavailable
@@ -126,3 +133,162 @@ class AccountSnapshotTtlCache:
             ):
                 self._entry = (started_m, snap)
         return snap
+
+
+def resolve_probe_timeout_secs(default_secs: float) -> float:
+    """Resolve `ALPACA_PROBE_TIMEOUT_SECS` fail-closed, falling back to `default_secs` when unset."""
+    raw = os.environ.get("ALPACA_PROBE_TIMEOUT_SECS", "").strip()
+    if not raw:
+        return default_secs
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ALPACA_PROBE_TIMEOUT_SECS={raw!r}: expected finite float") from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"Invalid ALPACA_PROBE_TIMEOUT_SECS={raw!r}: must be positive finite")
+    return max(0.5, parsed)
+
+
+def _extract_no_proxy_host(token: str) -> str:
+    if token.startswith("["):
+        return token[1:].split("]", 1)[0]
+    if token.count(":") > 1:
+        return token
+    return token.split(":", 1)[0]
+
+
+def _entry_matches_host(norm_host: str, raw_entry: str) -> bool:
+    entry_host = _extract_no_proxy_host(raw_entry.strip().lower()).rstrip(".")
+    if not entry_host:
+        return False
+    if entry_host == "*" or norm_host == entry_host:
+        return True
+    has_alpha = ":" not in entry_host and any("a" <= ch <= "z" for ch in entry_host)
+    is_domain = entry_host.startswith(".") or has_alpha
+    suffix = entry_host.lstrip(".")
+    return bool(is_domain and suffix and norm_host.endswith(f".{suffix}"))
+
+
+def _host_bypasses_no_proxy(host: str) -> bool:
+    norm = _extract_no_proxy_host(host.strip().lower()).rstrip(".")
+    if norm in ("127.0.0.1", "localhost", "::1"):
+        return True
+    raw_np = os.environ.get("NO_PROXY", "").strip() or os.environ.get("no_proxy", "").strip()
+    return any(_entry_matches_host(norm, entry) for entry in raw_np.split(","))
+
+
+def _resolve_probe_proxy_url(scheme: str, host: str) -> str | None:
+    if _host_bypasses_no_proxy(host):
+        return None
+    keys = (
+        ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+        if scheme == "https"
+        else ("HTTP_PROXY", "http_proxy")
+    )
+    for key in keys:
+        if val := os.environ.get(key, "").strip():
+            return val
+    return None
+
+
+def _build_proxy_auth_header(username: str | None, password: str | None) -> str | None:
+    if username is None and password is None:
+        return None
+    raw_creds = f"{unquote(username or '')}:{unquote(password or '')}".encode()
+    return f"Basic {base64.b64encode(raw_creds).decode('ascii')}"
+
+
+def _validate_url_port(raw_port: int | None, default_port: int, label: str) -> int:
+    if raw_port is None:
+        return default_port
+    if raw_port <= 0:
+        raise ProbeUnavailable(f"invalid {label} port for Alpaca probe")
+    return raw_port
+
+
+def _safe_urlparse_with_port(raw_url: str, err_msg: str) -> tuple[ParseResult, int | None]:
+    parsed: ParseResult | None = None
+    raw_port: int | None = None
+    failed = False
+    try:
+        parsed = urlparse(raw_url)
+        raw_port = parsed.port
+    except ValueError:
+        failed = True
+    if failed or parsed is None:
+        raise ProbeUnavailable(err_msg)
+    return parsed, raw_port
+
+
+def _parse_http_proxy_target(proxy_url: str) -> tuple[str, int, str | None]:
+    p_parsed, raw_port = _safe_urlparse_with_port(
+        proxy_url, "malformed HTTP proxy URL for Alpaca probe"
+    )
+    p_scheme = (p_parsed.scheme or "").lower()
+    if p_scheme != "http" or not p_parsed.hostname:
+        raise ProbeUnavailable(
+            f"unsupported or invalid proxy URL scheme for Alpaca probe: {p_scheme!r}"
+        )
+    auth_hdr = _build_proxy_auth_header(p_parsed.username, p_parsed.password)
+    return p_parsed.hostname, _validate_url_port(raw_port, 80, "proxy"), auth_hdr
+
+
+def _parse_target_url(url: str) -> tuple[str, str, int, str]:
+    parsed, raw_port = _safe_urlparse_with_port(url, "malformed target URL for Alpaca probe")
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+    if scheme not in ("http", "https") or not host:
+        raise ProbeUnavailable("invalid target URL scheme or host for Alpaca probe")
+    port = _validate_url_port(raw_port, 443 if scheme == "https" else 80, "target URL")
+    rel_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    return scheme, host, port, rel_path
+
+
+def _open_proxied_connection(
+    url: str,
+    proxy_url: str,
+    req_headers: dict[str, str],
+    timeout_secs: float,
+) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+    scheme, host, port, rel_path = _parse_target_url(url)
+    p_host, p_port, auth_hdr = _parse_http_proxy_target(proxy_url)
+    conn: http.client.HTTPConnection | None = None
+    try:
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(p_host, p_port, timeout=timeout_secs)
+            host_hdr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            tunnel_headers = {"Host": host_hdr}
+            if auth_hdr:
+                tunnel_headers["Proxy-Authorization"] = auth_hdr
+            conn.set_tunnel(host, port, headers=tunnel_headers)
+        else:
+            if auth_hdr:
+                req_headers["Proxy-Authorization"] = auth_hdr
+            conn = http.client.HTTPConnection(p_host, p_port, timeout=timeout_secs)
+    except (ValueError, http.client.HTTPException, OSError):
+        conn = None
+    if conn is None:
+        raise ProbeUnavailable("invalid proxy connection target for Alpaca probe")
+    return conn, (rel_path if scheme == "https" else url), req_headers
+
+
+def open_deadline_http_connection(
+    url: str,
+    headers: dict[str, str],
+    timeout_secs: float,
+) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+    """Open an `http.client` connection honoring HTTP `CONNECT` proxy env vars fail-closed."""
+    scheme, host, port, rel_path = _parse_target_url(url)
+    proxy_url = _resolve_probe_proxy_url(scheme, host)
+    req_headers = dict(headers)
+    if not proxy_url:
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = cls(host, port, timeout=timeout_secs)
+        except (ValueError, http.client.HTTPException, OSError):
+            conn = None
+        if conn is None:
+            raise ProbeUnavailable("invalid connection target for Alpaca probe")
+        return conn, rel_path, req_headers
+    return _open_proxied_connection(url, proxy_url, req_headers, timeout_secs)

@@ -42,7 +42,9 @@ from nautilus_trader.quant.contracts.ports import StopOrderPrice
 from nautilus_trader.quant.contracts.ports import TradingHaltState
 from nautilus_trader.quant.contracts.ports import TrailingStopOrderPrice
 from nautilus_trader.quant.execution._alpaca_account_probe import AccountSnapshotTtlCache
+from nautilus_trader.quant.execution._alpaca_account_probe import open_deadline_http_connection
 from nautilus_trader.quant.execution._alpaca_account_probe import parse_account_snapshot
+from nautilus_trader.quant.execution._alpaca_account_probe import resolve_probe_timeout_secs
 
 
 _DEFAULT_TIMEOUT_SECS = 2.0
@@ -143,7 +145,7 @@ class AlpacaProbeConfig:
             data_base_url=data_url,
             api_key=api_key,
             api_secret=api_secret,
-            timeout_secs=_DEFAULT_TIMEOUT_SECS,
+            timeout_secs=resolve_probe_timeout_secs(_DEFAULT_TIMEOUT_SECS),
             data_feed=data_feed,
         )
 
@@ -258,29 +260,22 @@ def _read_http_response_bytes(
 
 
 def _http_get_with_deadline(
-    url: str,
-    headers: dict[str, str],
-    deadline: float,
-    *,
-    allow_404: bool,
+    url: str, headers: dict[str, str], deadline: float, *, allow_404: bool,
 ) -> object | None:
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-    rem = _remaining_secs(deadline, "connect")
-    conn_cls = (
-        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    )
-    conn = conn_cls(host, parsed.port, timeout=rem)
+    conn: http.client.HTTPConnection | None = None
     try:
-        conn.request("GET", path, headers=headers)
+        conn, req_target, req_headers = open_deadline_http_connection(
+            url, headers, _remaining_secs(deadline, "connect")
+        )
+        conn.request("GET", req_target, headers=req_headers)
         raw_bytes = _read_http_response_bytes(conn, url, deadline, allow_404)
     except ProbeUnavailable:
         raise
     except (http.client.HTTPException, TimeoutError, OSError) as exc:
         raise ProbeUnavailable(f"Alpaca request failed for {url}: {exc}") from exc
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     if raw_bytes is None:
         return None
     try:
@@ -450,7 +445,7 @@ class AlpacaRestPositionProbe(BrokerPositionProbe):
 
     def probe_account(self) -> BrokerAccountSnapshot:
         """Query live Alpaca `/v2/account` with bounded deadline and 5s short-TTL dedup."""
-        deadline_secs = min(_DEFAULT_TIMEOUT_SECS, max(0.5, float(self._config.timeout_secs)))
+        deadline_secs = max(0.5, float(self._config.timeout_secs))
         deadline = time.monotonic() + deadline_secs
         return self._account_cache.get_or_fetch(
             deadline,

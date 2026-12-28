@@ -36,6 +36,7 @@ from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import PlanSide
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId as ModelStrategyArchetypeId
 from nautilus_trader.quant.contracts.ports import SessionInstant
+from nautilus_trader.quant.governance.order_meta_cache import is_synthetic_reconciliation_event
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import AdverseDropStatus
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import PhaseBDispatchOutcome
 from nautilus_trader.quant.strategies._composable_sleeve_helpers import evaluate_adverse_drop
@@ -221,7 +222,12 @@ class SleeveSymbolSlot:
 
     @property
     def cache(self) -> Any:
-        return getattr(self._parent_sleeve, "cache", None) if self._parent_sleeve is not None else None
+        if self._parent_sleeve is None:
+            return None
+        try:
+            return getattr(self._parent_sleeve, "cache", None)
+        except RuntimeError:
+            return None
 
     def plan_side(self) -> PlanSide:
         return self._item.risk_envelope.side
@@ -469,6 +475,8 @@ class SleeveSymbolSlot:
 
     def on_order_filled(self, event: Any) -> None:
         """Update tracked exposure, arm GTC protective stop on entry fill, and notify telemetry."""
+        if is_synthetic_reconciliation_event(event, self.cache):
+            return
         if (fill_qty := abs(_decimal_attr(event, "last_qty"))) > Decimal(0):
             self._apply_fill_delta(event, fill_qty)
         if self._telemetry_actor is not None and callable(getattr(self._telemetry_actor, "record_slot_fill", None)):

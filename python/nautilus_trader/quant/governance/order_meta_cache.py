@@ -140,6 +140,22 @@ def has_reconciliation_tag(obj: Any) -> bool:
     return any(str(tag).strip().upper() == _RECONCILIATION_TAG for tag in tags_raw)
 
 
+def is_synthetic_reconciliation_event(event: object, cache: object | None = None) -> bool:
+    """Return True when `event` (or its cached Nautilus `Order`) is tagged `RECONCILIATION`."""
+    if has_reconciliation_tag(event):
+        return True
+    order_fn = getattr(cache, "order", None) if cache is not None else None
+    if not callable(order_fn):
+        return False
+    cid = str(getattr(event, "client_order_id", "") or "").strip()
+    if not cid:
+        return False
+    try:
+        return has_reconciliation_tag(order_fn(ClientOrderId(cid)))
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def _extract_order_intent(order: Any, exec_params: Any) -> str:
     intent = _exec_param_text(exec_params, "intent", "action").upper()
     if intent:
@@ -498,6 +514,17 @@ class OrderMetadataCache:
         with self._lock:
             return self._order_meta.get(cid)
 
+    def is_synthetic_reconciliation_event(self, event: object, cache: object | None = None) -> bool:
+        """Return True when `event`, its cached `Order`, or prior metadata snapshot is `RECONCILIATION`."""
+        if is_synthetic_reconciliation_event(event, cache):
+            return True
+        cid = str(getattr(event, "client_order_id", "") or "").strip()
+        if not cid:
+            return False
+        with self._lock:
+            snap = self._order_meta.get(cid)
+            return bool(snap is not None and snap.is_synthetic_reconciliation)
+
     def clear(self) -> None:
         """Clear both order metadata and fill caches."""
         with self._lock:
@@ -525,7 +552,8 @@ def read_cached_order_status_and_vid(cache: Any | None, cid: str) -> tuple[str, 
 __all__ = [
     "EXPLICIT_EXIT_INTENTS", "TERMINAL_ORDER_STATUSES",
     "CumulativeFillSummary", "OrderMetadataCache", "OrderMetadataSnapshot",
-    "has_reconciliation_tag", "is_protective_stop_order_type", "normalize_order_type_str",
+    "has_reconciliation_tag", "is_protective_stop_order_type",
+    "is_synthetic_reconciliation_event", "normalize_order_type_str",
     "normalize_side_str", "normalize_symbol", "positive_ns",
     "read_cached_order_status_and_vid", "to_decimal",
 ]
