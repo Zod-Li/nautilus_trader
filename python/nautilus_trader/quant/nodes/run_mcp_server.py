@@ -21,6 +21,7 @@ from typing import Any
 from typing import Sequence
 
 from quant_kernel.contracts import apply_migrations
+from quant_kernel.contracts import init_telemetry
 from quant_kernel.contracts import resolve_database_dsn
 
 from nautilus_trader.quant.mcp.server import create_production_mcp_server
@@ -63,39 +64,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_arg_parser()
-    args = parser.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
-
-    auth_token = str(os.environ.get("NAUTILUS_MCP_AUTH_TOKEN") or "").strip()
-    if not auth_token:
-        logger.critical(
-            "NAUTILUS_MCP_AUTH_TOKEN is missing or empty; refusing to start unauthenticated nautilus-mcp (fail-closed)"
-        )
-        return 2
-
-    trading_mode = resolve_trading_mode()
-    dsn = resolve_database_dsn()
-    if not args.skip_migrations:
-        apply_migrations(dsn)
-
-    mcp_server = create_production_mcp_server(
-        dsn=dsn,
-        environment=trading_mode,
-        live_healthz_url=args.live_healthz_url,
-    )
-    http_server = mcp_server.create_http_server(
-        host=args.host,
-        port=args.port,
-        auth_token=auth_token,
-    )
+def _serve_mcp_http_until_stopped(
+    http_server: Any,
+    trading_mode: str,
+    live_healthz_url: str,
+    allowed_tools: Sequence[str],
+) -> None:
     bound_host, bound_port = http_server.server_address[:2]
-
     stop_event = threading.Event()
     server_thread = threading.Thread(
         target=http_server.serve_forever,
@@ -103,7 +78,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         name="nautilus-mcp-http",
         daemon=True,
     )
-
     prev_handlers: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         def _handle_shutdown(signum: int, _frame: Any) -> None:
@@ -118,11 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         server_thread.start()
         logger.info(
             "nautilus-mcp listening on http://%s:%d (mode=%s, live_healthz=%s, tools=%s)",
-            bound_host,
-            bound_port,
-            trading_mode,
-            args.live_healthz_url,
-            mcp_server.allowed_tools,
+            bound_host, bound_port, trading_mode, live_healthz_url, list(allowed_tools),
         )
         while not stop_event.is_set() and server_thread.is_alive():
             stop_event.wait(timeout=0.5)
@@ -137,6 +107,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         http_server.server_close()
         logger.info("nautilus-mcp shutdown complete")
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    init_telemetry("nautilus-mcp")
+
+    auth_token = str(os.environ.get("NAUTILUS_MCP_AUTH_TOKEN") or "").strip()
+    if not auth_token:
+        logger.critical(
+            "NAUTILUS_MCP_AUTH_TOKEN is missing or empty; refusing to start unauthenticated nautilus-mcp (fail-closed)"
+        )
+        return 2
+
+    trading_mode = resolve_trading_mode()
+    dsn = resolve_database_dsn()
+    if not args.skip_migrations:
+        apply_migrations(dsn)
+
+    mcp_server = create_production_mcp_server(dsn=dsn, environment=trading_mode, live_healthz_url=args.live_healthz_url)
+    http_server = mcp_server.create_http_server(host=args.host, port=args.port, auth_token=auth_token)
+    _serve_mcp_http_until_stopped(http_server, trading_mode, args.live_healthz_url, mcp_server.allowed_tools)
     return 0
 
 

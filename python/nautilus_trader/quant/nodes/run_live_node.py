@@ -42,8 +42,10 @@ from quant_kernel.contracts import ConfigState
 from quant_kernel.contracts import ConfigUnavailableError
 from quant_kernel.contracts import apply_migrations
 from quant_kernel.contracts import assert_db_environment_isolated
+from quant_kernel.contracts import init_telemetry
 from quant_kernel.contracts import require_runtime_environment
 from quant_kernel.contracts import resolve_database_dsn
+from quant_kernel.contracts import trace_span
 
 from nautilus_trader.common import Environment
 from nautilus_trader.quant.contracts import build_datainfra_config_from_env
@@ -228,20 +230,26 @@ def create_live_healthz_http_server(
             _ = (format, args)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/healthz", "/health"):
-                code, payload = state.evaluate_liveness()
-            elif self.path == "/readyz":
-                code, payload = state.evaluate_readiness()
-            else:
-                self.send_response(404)
+            hdr_map = {str(k): str(v) for k, v in self.headers.items()}
+            with trace_span(f"GET {self.path}", attributes={"http.request.method": "GET", "url.path": self.path}, kind="SERVER", parent_headers=hdr_map) as span:
+                if self.path in ("/healthz", "/health"):
+                    code, payload = state.evaluate_liveness()
+                elif self.path == "/readyz":
+                    code, payload = state.evaluate_readiness()
+                else:
+                    span.set_attribute("http.response.status_code", 404)
+                    logger.info("nautilus-live HTTP GET %s status=404", self.path)
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                span.set_attribute("http.response.status_code", code)
+                logger.info("nautilus-live HTTP GET %s status=%d", self.path, code)
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                return
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                self.wfile.write(body)
 
     class _LiveHealthzHttpServer(ThreadingHTTPServer):
         allow_reuse_address = True
@@ -445,6 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    init_telemetry("nautilus-live")
     trading_mode = resolve_trading_mode()
     alpaca_config = build_alpaca_config_from_env(trading_mode)
     env_mode = Environment.LIVE if trading_mode == "LIVE" else Environment.SANDBOX

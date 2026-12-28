@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 import psycopg2
+from quant_kernel.contracts import inject_trace_headers
+from quant_kernel.contracts import trace_span
 
 from nautilus_trader.adapters.datainfra import DataInfraCatalog
 from nautilus_trader.adapters.datainfra import DataInfraConfig
@@ -91,15 +93,18 @@ class SipFeederSubscriptionClient:
     def _request_subscriptions(self, method: str, symbols: Sequence[str]) -> dict[str, object]:
         payload_bytes = json.dumps({"bars": list(symbols), "quotes": list(symbols), "statuses": list(symbols)}).encode("utf-8")
         url, verb = f"{self._base_url}/v1/subscriptions", method.upper()
-        for attempt in range(self._max_retries + 1):
-            req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method=verb)
-            try:
-                with urllib.request.urlopen(req, timeout=self._timeout_secs) as resp:
-                    raw_body = resp.read().decode("utf-8")
-                    return json.loads(raw_body) if raw_body.strip() else {}
-            except Exception as exc:
-                if attempt == self._max_retries:
-                    raise RuntimeError(f"sip-feeder {verb} {url} failed for symbols={list(symbols)}: {exc}") from exc
+        with trace_span(f"sip_feeder.{verb} /v1/subscriptions", attributes={"http.request.method": verb, "symbol.count": len(symbols)}, kind="CLIENT"):
+            for attempt in range(self._max_retries + 1):
+                headers: dict[str, str] = {"Content-Type": "application/json"}
+                inject_trace_headers(headers)
+                req = urllib.request.Request(url, data=payload_bytes, headers=headers, method=verb)
+                try:
+                    with urllib.request.urlopen(req, timeout=self._timeout_secs) as resp:
+                        raw_body = resp.read().decode("utf-8")
+                        return json.loads(raw_body) if raw_body.strip() else {}
+                except Exception as exc:
+                    if attempt == self._max_retries:
+                        raise RuntimeError(f"sip-feeder {verb} {url} failed for symbols={list(symbols)}: {exc}") from exc
         raise RuntimeError(f"sip-feeder {verb} {url} failed for symbols={list(symbols)}")
 
     def sync_plan_subscriptions(self, active_symbols: Iterable[str], remove_symbols: Iterable[str] = ()) -> SipFeederSyncResult:

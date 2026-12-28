@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import logging
 import math
 import os
-import queue
 import threading
 import urllib.request
 import uuid
-from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from decimal import Decimal
-from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 from typing import Any
 
@@ -45,8 +41,9 @@ from nautilus_trader.quant.contracts.execution_seams import TrialCountQuery
 from nautilus_trader.quant.contracts.models import PlanItemContract
 from nautilus_trader.quant.contracts.models import PlanRiskEnvelope
 from nautilus_trader.quant.contracts.models import StrategyArchetypeId
-from nautilus_trader.quant.mcp._security_and_capital import McpBadContentLengthError
-from nautilus_trader.quant.mcp._security_and_capital import McpPayloadTooLargeError
+from nautilus_trader.quant.mcp._http_transport import _AffinityMcpHttpServer
+from nautilus_trader.quant.mcp._http_transport import _AffinityWorker as _AffinityWorker
+from nautilus_trader.quant.mcp._http_transport import _McpHttpHandler as _McpHttpHandler
 from nautilus_trader.quant.mcp._security_and_capital import McpRequestAuthenticator
 from nautilus_trader.quant.mcp._security_and_capital import TrialCountLedger
 from nautilus_trader.quant.mcp.bars_summary_service import DataInfraBarsSummaryService
@@ -99,135 +96,6 @@ __all__ = [
 ]
 
 _RUNNER_REF_ATTRS = ("_last_plan_gate_backend", "_last_strategy", "_last_telemetry_actor", "_last_oco_monitor")
-
-
-class _AffinityWorker:
-    """Single persistent daemon worker thread keeping PyO3 backtest objects thread-affine."""
-
-    def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[Callable[[], Any], concurrent.futures.Future[Any]] | None] = queue.Queue()
-        self._closed = False
-        self._lock = threading.Lock()
-        self._thread = threading.Thread(target=self._run, name="nautilus-mcp-affinity-worker", daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        while (item := self._queue.get()) is not None:
-            fn, fut = item
-            try:
-                fut.set_result(fn())
-            except BaseException as exc:
-                fut.set_exception(exc)
-            finally:
-                self._queue.task_done()
-        self._queue.task_done()
-
-    def submit(self, fn: Callable[[], Any]) -> Any:
-        with self._lock:
-            if self._closed:
-                return fn()
-            fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
-            self._queue.put((fn, fut))
-        return fut.result()
-
-    def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._queue.put(None)
-        if self._thread.is_alive() and threading.current_thread() is not self._thread:
-            self._thread.join(timeout=2.0)
-
-
-class _AffinityMcpHttpServer(ThreadingHTTPServer):
-    """`ThreadingHTTPServer` owning `NautilusMcpServer` HTTP dispatch state and worker lifecycle."""
-
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        mcp_server: NautilusMcpServer,
-        authenticator: McpRequestAuthenticator,
-    ) -> None:
-        self.mcp_server = mcp_server
-        self.authenticator = authenticator
-        self.affinity_worker = _AffinityWorker()
-        super().__init__(server_address, _McpHttpHandler)
-
-    def server_close(self) -> None:
-        try:
-            self.affinity_worker.close()
-        finally:
-            super().server_close()
-
-
-class _McpHttpHandler(BaseHTTPRequestHandler):
-    """HTTP JSON-RPC 2.0 handler for `POST /mcp` and `GET /healthz`."""
-
-    server: _AffinityMcpHttpServer  # type: ignore[assignment]
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-    def do_GET(self) -> None:
-        if self.path not in ("/healthz", "/health"):
-            self.send_response(404)
-            self.end_headers()
-            return
-        defense_status = self.server.mcp_server.get_intraday_defense_status()
-        payload = {
-            "status": "ok",
-            "service": "nautilus-mcp",
-            "git_sha": os.environ.get("GIT_SHA", "unknown"),
-            "tools": self.server.mcp_server.allowed_tools,
-            "intraday_catalyst_defense_online": bool(defense_status.get("online", False)),
-            "intraday_catalyst_defense": defense_status,
-        }
-        self._write_json(200, payload)
-
-    def _write_json(self, status_code: int, obj: Mapping[str, object], extra_headers: Mapping[str, str] | None = None) -> None:
-        payload = json.dumps(obj).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json")
-        for k, v in (extra_headers or {}).items():
-            self.send_header(k, v)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def do_POST(self) -> None:
-        auth = self.server.authenticator.authenticate_headers(
-            authorization_header=self.headers.get("Authorization"),
-            mcp_token_header=self.headers.get("X-MCP-Auth-Token"),
-        )
-        if not auth.authenticated:
-            hdrs = {"WWW-Authenticate": "Bearer"} if auth.http_status == 401 else None
-            self._write_json(auth.http_status, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": auth.error_message or "Unauthorized", "data": {"exception_type": "McpSecurityViolationError"}}}, extra_headers=hdrs)
-            return
-        length = self._read_content_length()
-        if length is None:
-            return
-        raw_body = self.rfile.read(length) if length > 0 else b"{}"
-        try:
-            req_obj = json.loads(raw_body.decode("utf-8"))
-            resp_obj: Mapping[str, object] = self.server.affinity_worker.submit(lambda: self.server.mcp_server.handle_jsonrpc_request(req_obj))
-            status_code = 200
-        except Exception as exc:
-            resp_obj = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-            status_code = 400
-        self._write_json(status_code, resp_obj)
-
-    def _read_content_length(self) -> int | None:
-        try:
-            return self.server.authenticator.validate_content_length(self.headers.get("Content-Length"))
-        except McpPayloadTooLargeError as exc:
-            self._write_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": str(exc)}})
-        except McpBadContentLengthError as exc:
-            self._write_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": str(exc)}})
-        return None
 
 
 def _pos_finite_float(raw_val: object) -> float:
