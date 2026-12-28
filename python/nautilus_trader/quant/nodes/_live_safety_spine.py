@@ -57,12 +57,14 @@ from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_HEARTB
 from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_POOL_MAXCONN
 from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_POOL_MINCONN
 from nautilus_trader.quant.nodes._live_safety_spine_worker import DEFAULT_WORKER_INTERVAL_SECS
+from nautilus_trader.quant.nodes._live_safety_spine_worker import LeaseSyncGate
 from nautilus_trader.quant.nodes._live_safety_spine_worker import PgConnectionPool
 from nautilus_trader.quant.nodes._live_safety_spine_worker import SafetySpineBackgroundWorker
 from nautilus_trader.quant.nodes._live_safety_spine_worker import (
     cache_available_sell_qty as _cache_available_sell_qty,
 )
 from nautilus_trader.quant.nodes._live_safety_spine_worker import resolve_node_add_strategy
+from nautilus_trader.quant.nodes._live_safety_spine_worker import start_safety_spine_timer
 from nautilus_trader.quant.nodes._live_safety_spine_worker import (
     translate_order_event as _translate_order_event,
 )
@@ -122,6 +124,7 @@ class LiveSafetySpineRuntime:
         self._pinned_fence_epoch: int = deps.lease_guard.current_fence_epoch()
         self._pending_settled_tickets: queue.Queue[tuple[tuple[object, ...], SessionInstant]] = queue.Queue()
         self._pending_control_intent = threading.Event()
+        self._lease_sync_gate = LeaseSyncGate()
         self._sleeves_by_id: dict[StrategySleeveId, ComposableSleeveStrategy] = {}
         self._mounted_sleeves: dict[StrategySleeveId, ComposableSleeveStrategy] = {}
         self._mode_evaluator, self._cache, self._recovered = mode_evaluator, None, False
@@ -453,15 +456,13 @@ class LiveSafetySpineRuntime:
         eff = self._deps.calendar.now_instant()
         if self._deps.control_consumer.is_isolated():
             return ModeDecision(global_mode=SystemMode.EXIT_ONLY, symbol_modes=(), rules_version=MODE_RULES_V1.rules_version), True
-        lease_ok = True
-        try:
-            self._deps.lease_guard.renew_lease(eff, expected_epoch=self._pinned_fence_epoch)
-        except FenceEpochMismatchError:
+        lease_ok, isolated, fence_mismatched = self._lease_sync_gate.sync_or_verify(
+            self._deps.lease_guard, eff, self._pinned_fence_epoch,
+        )
+        if fence_mismatched:
             self._pending_control_intent.set()
+        if isolated:
             return ModeDecision(global_mode=SystemMode.EXIT_ONLY, symbol_modes=(), rules_version=MODE_RULES_V1.rules_version), True
-        except Exception:
-            lease_ok = False
-            logger.exception("SafetySpineRuntime lease renewal failed; failing closed")
         self._probe_pending_control_intents()
         mode_dec = self._eval_mode_fail_closed(eff)
         if not lease_ok and (mode_dec is None or mode_dec.global_mode is SystemMode.NORMAL):
@@ -602,18 +603,6 @@ def build_live_safety_spine(
     )
     runtime_ref.append(runtime)
     return runtime
-
-
-def start_safety_spine_timer(clock: object | None, spine: object | None) -> None:
-    """Register the 1-second `safety_spine_tick` timer on a Nautilus clock."""
-    if spine is None or clock is None or not hasattr(clock, "set_timer_ns"):
-        return
-    if hasattr(clock, "timer_exists") and clock.timer_exists("safety_spine_tick"):
-        return
-    try:
-        clock.set_timer_ns(name="safety_spine_tick", interval_ns=1_000_000_000)
-    except Exception as exc:
-        logger.warning("Safety spine timer registration skipped: %s", exc)
 
 
 @dataclass(frozen=True, slots=True)

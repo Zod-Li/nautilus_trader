@@ -20,8 +20,11 @@ from quant_kernel.contracts import PositionKey
 from quant_kernel.contracts import SystemMode
 from quant_kernel.contracts import join_mode_decisions
 
+from nautilus_trader.quant.contracts.control_intent import ExecutionLeaseGuardPort
+from nautilus_trader.quant.contracts.control_intent import FenceEpochMismatchError
 from nautilus_trader.quant.contracts.ports import BrokerOrderStatus
 from nautilus_trader.quant.contracts.ports import OrderEventView
+from nautilus_trader.quant.contracts.ports import SessionInstant
 from nautilus_trader.quant.governance.order_meta_cache import is_synthetic_reconciliation_event
 from nautilus_trader.quant.nodes._live_spine_sleeve_wiring import OrderFillAccumulator
 
@@ -31,7 +34,57 @@ logger = logging.getLogger(__name__)
 DEFAULT_POOL_MINCONN = 2
 DEFAULT_POOL_MAXCONN = 8
 DEFAULT_WORKER_INTERVAL_SECS = 2.0
+DEFAULT_LEASE_RENEW_INTERVAL_SECS = 2.0
 DEFAULT_HEARTBEAT_STALE_SECS = 15.0
+
+
+class LeaseSyncGate:
+    """Thread-safe throttle ensuring `renew_lease` runs at most once per interval while fast wakes verify fence epoch."""
+
+    def __init__(self, renew_interval_secs: float = DEFAULT_LEASE_RENEW_INTERVAL_SECS) -> None:
+        self._renew_interval_secs = max(0.1, float(renew_interval_secs))
+        self._lock = threading.Lock()
+        self._last_renew_mono: float | None = None
+
+    def sync_or_verify(
+        self,
+        lease_guard: ExecutionLeaseGuardPort,
+        eff: SessionInstant,
+        expected_epoch: int,
+    ) -> tuple[bool, bool, bool]:
+        """Return `(lease_ok, isolated, fence_mismatched)`."""
+        with self._lock:
+            now_mono = time.monotonic()
+            due_for_renew = (
+                self._last_renew_mono is None
+                or (now_mono - self._last_renew_mono) >= self._renew_interval_secs
+            )
+            action = "lease renewal" if due_for_renew else "fence epoch verification"
+            try:
+                if due_for_renew:
+                    lease_guard.renew_lease(eff, expected_epoch=expected_epoch)
+                    self._last_renew_mono = time.monotonic()
+                else:
+                    lease_guard.assert_fence_epoch_current(expected_epoch)
+            except FenceEpochMismatchError:
+                return False, True, True
+            except Exception:
+                logger.exception("SafetySpineRuntime %s failed; failing closed", action)
+                return False, False, False
+            else:
+                return True, False, False
+
+
+def start_safety_spine_timer(clock: object | None, spine: object | None) -> None:
+    """Register the 1-second `safety_spine_tick` timer on a Nautilus clock."""
+    if spine is None or clock is None or not hasattr(clock, "set_timer_ns"):
+        return
+    if hasattr(clock, "timer_exists") and clock.timer_exists("safety_spine_tick"):
+        return
+    try:
+        clock.set_timer_ns(name="safety_spine_tick", interval_ns=1_000_000_000)
+    except Exception as exc:
+        logger.warning("Safety spine timer registration skipped: %s", exc)
 
 
 class PgConnectionPool:
@@ -350,12 +403,15 @@ def translate_order_event(
 
 __all__ = [
     "DEFAULT_HEARTBEAT_STALE_SECS",
+    "DEFAULT_LEASE_RENEW_INTERVAL_SECS",
     "DEFAULT_POOL_MAXCONN",
     "DEFAULT_POOL_MINCONN",
     "DEFAULT_WORKER_INTERVAL_SECS",
+    "LeaseSyncGate",
     "PgConnectionPool",
     "SafetySpineBackgroundWorker",
     "cache_available_sell_qty",
     "resolve_node_add_strategy",
+    "start_safety_spine_timer",
     "translate_order_event",
 ]

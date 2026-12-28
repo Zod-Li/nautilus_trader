@@ -157,21 +157,34 @@ class ExecutionLeaseGuard(ExecutionLeaseGuardPort):
                 )
             cur.execute(
                 """
-                INSERT INTO system_flags (
-                    flag, active, reason, set_by, lease_valid_until, updated_at
-                )
-                VALUES (
-                    'NAUTILUS_EXECUTION_LEASE', TRUE, 'HEARTBEAT', 'nautilus_live', %s, NOW()
-                )
-                ON CONFLICT (flag) DO UPDATE
+                UPDATE system_flags
                    SET active = TRUE,
                        reason = 'HEARTBEAT',
                        set_by = 'nautilus_live',
-                       lease_valid_until = EXCLUDED.lease_valid_until,
+                       lease_valid_until = %s,
                        updated_at = NOW()
+                 WHERE flag = 'NAUTILUS_EXECUTION_LEASE'
                 """,
                 (lease_until,),
             )
+            if cur.rowcount == 0:
+                cur.execute(
+                    """
+                    INSERT INTO system_flags (
+                        flag, active, reason, set_by, lease_valid_until, updated_at
+                    )
+                    VALUES (
+                        'NAUTILUS_EXECUTION_LEASE', TRUE, 'HEARTBEAT', 'nautilus_live', %s, NOW()
+                    )
+                    ON CONFLICT (flag) DO UPDATE
+                       SET active = TRUE,
+                           reason = 'HEARTBEAT',
+                           set_by = 'nautilus_live',
+                           lease_valid_until = EXCLUDED.lease_valid_until,
+                           updated_at = NOW()
+                    """,
+                    (lease_until,),
+                )
             return actual
 
 
