@@ -65,7 +65,7 @@ use tokio::task::JoinHandle;
 use crate::{
     cancel_coordinator::{AlpacaCancelCoordinator, FallbackCancelOrder},
     common::consts::ALPACA_VENUE,
-    config::{AlpacaConfig, AlpacaWsFaultCallback},
+    config::{AlpacaConfig, AlpacaWsFaultCallback, AlpacaWsRecoveryCallback},
     error::{AlpacaError, AlpacaResult},
     http::{
         client::{ALPACA_ORDERS_PAGE_LIMIT, AlpacaHttpClient},
@@ -109,13 +109,20 @@ pub struct AlpacaExecutionWsObserver {
     pub(crate) clock: &'static AtomicTime,
     pub(crate) reconnecting: AtomicBool,
     pub(crate) ws_fault_callback: Option<AlpacaWsFaultCallback>,
+    pub(crate) ws_recovery_callback: Option<AlpacaWsRecoveryCallback>,
 }
 
 impl AlpacaWsLifecycleObserver for AlpacaExecutionWsObserver {
     fn on_ws_authenticated(&self) {}
 
-    fn on_ws_listening(&self, _streams: &[String]) {
+    fn on_ws_listening(&self, streams: &[String]) {
+        if !streams.is_empty() && !streams.iter().any(|s| s == "trade_updates") {
+            return;
+        }
         if self.reconnecting.swap(false, Ordering::AcqRel) {
+            if let Some(ref cb) = self.ws_recovery_callback {
+                cb.dispatch("Alpaca trade_updates WebSocket reconnected and listening");
+            }
             let http = Arc::clone(&self.http_client);
             let reconciler = AlpacaOrderReconciler::new(self.emitter.clone(), self.tracking.clone(), self.clock);
             spawn_alpaca_order_task(async move {
@@ -140,6 +147,7 @@ impl AlpacaWsLifecycleObserver for AlpacaExecutionWsObserver {
 
     fn on_ws_disconnected(&self, reason: &str) {
         log::error!("Alpaca trade_updates WebSocket disconnected: {reason}");
+        self.reconnecting.store(true, Ordering::Release);
         if let Some(ref cb) = self.ws_fault_callback {
             cb.dispatch("ALPACA_WS_DISCONNECTED", reason);
         }
@@ -203,6 +211,7 @@ impl AlpacaExecutionClient {
             clock,
             reconnecting: AtomicBool::new(false),
             ws_fault_callback: config.ws_fault_callback.clone(),
+            ws_recovery_callback: config.ws_recovery_callback.clone(),
         });
         let ws_client = AlpacaWsClient::new(
             config.clone(), account_id, DEFAULT_EQUITY_PRICE_PRECISION,

@@ -30,7 +30,7 @@ use crate::{
     calendar::CalendarSessionGate,
     calendar_refresh::CalendarRefreshDispatcher,
     clickhouse::{ClickHouseArrowTransport, HttpClickHouseArrowTransport},
-    config::DataInfraConfig,
+    config::{DataInfraConfig, StreamFaultCallback},
     consumer::TracingStreamLifecycleListener,
     data::{DataInfraClientParts, DataInfraDataClient},
     error::DataInfraResult,
@@ -165,8 +165,16 @@ impl DataInfraClientBuilder {
 }
 
 fn default_lifecycle_listener(config: &DataInfraConfig) -> Arc<dyn StreamLifecycleListener> {
-    config.stream_fault_callback.clone().map_or_else(
-        || Arc::new(TracingStreamLifecycleListener) as Arc<dyn StreamLifecycleListener>,
-        |cb| Arc::new(FaultEscalatingStreamListener::new(cb)),
-    )
+    if config.stream_fault_callback.is_none() && config.stream_recovery_callback.is_none() {
+        return Arc::new(TracingStreamLifecycleListener);
+    }
+    let fault_cb = config
+        .stream_fault_callback
+        .clone()
+        .unwrap_or_else(StreamFaultCallback::noop);
+    let mut listener = FaultEscalatingStreamListener::new(fault_cb);
+    if let Some(ref recovery_cb) = config.stream_recovery_callback {
+        listener = listener.with_recovery(recovery_cb.clone());
+    }
+    Arc::new(listener)
 }

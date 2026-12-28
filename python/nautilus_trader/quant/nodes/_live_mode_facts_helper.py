@@ -24,6 +24,7 @@ from quant_kernel.contracts import ModeEvalHistory
 from quant_kernel.contracts import ScopeKind
 from quant_kernel.contracts import SymbolModeOverride
 from quant_kernel.contracts import SystemMode
+from quant_kernel.contracts import clear_health_fact_in_tx
 from quant_kernel.contracts import evaluate_mode
 
 
@@ -89,6 +90,58 @@ def emit_intraday_catalyst_defense_fact(
             observed_at_ns=now_ns,
         )
     )
+
+
+def clear_phantom_intraday_catalyst_defense_fact(dsn: str | None) -> None:
+    """Delete `INTRADAY_CATALYST_DEFENSE` rows lacking any backing intraday defense alert."""
+    if not dsn:
+        return
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=3, options="-c statement_timeout=3000")
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT to_regclass('public.health_facts') IS NOT NULL, "
+                    "to_regclass('public.alert_outbox') IS NOT NULL"
+                )
+                row = cur.fetchone()
+                if not row or not row[0] or not row[1]:
+                    return
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM health_facts hf
+                        WHERE hf.kind = 'INTRADAY_CATALYST_DEFENSE'
+                          AND hf.scope_kind = 'GLOBAL'
+                          AND hf.symbol = ''
+                          AND hf.owner = 'NAUTILUS_DEFENSE'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM alert_outbox ao
+                              WHERE ao.created_at >= (hf.observed_session::timestamp AT TIME ZONE 'America/New_York')
+                                AND ao.event_type IN (
+                                    'INTRADAY_CATALYST_EXIT_TRIGGERED',
+                                    'INTRADAY_NEWS_FEEDER_UNAVAILABLE',
+                                    'INTRADAY_NEWS_CONSUMER_DEGRADED',
+                                    'INTRADAY_MACRO_CALENDAR_UNAVAILABLE'
+                                )
+                          )
+                    )
+                    """
+                )
+                exists_row = cur.fetchone()
+                if exists_row and exists_row[0]:
+                    clear_health_fact_in_tx(
+                        cur,
+                        HealthFactKind.INTRADAY_CATALYST_DEFENSE,
+                        HealthScope(kind=ScopeKind.GLOBAL, symbol=""),
+                        FactOwner.NAUTILUS_DEFENSE,
+                    )
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Failed clearing phantom INTRADAY_CATALYST_DEFENSE fact: %s", exc)
 
 
 def _parse_system_mode(raw: object) -> SystemMode:

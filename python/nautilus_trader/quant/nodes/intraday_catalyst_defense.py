@@ -59,8 +59,7 @@ from nautilus_trader.quant.contracts.execution_seams import FreezeLatchRequest
 from nautilus_trader.quant.contracts.execution_seams import FreezeState
 from nautilus_trader.quant.contracts.execution_seams import FreezeStateSnapshot
 from nautilus_trader.quant.contracts.execution_seams import IntradayDefenseDeps
-from nautilus_trader.quant.nodes._live_mode_facts_helper import LocalModeJoinEvaluator
-from nautilus_trader.quant.nodes._live_mode_facts_helper import record_intraday_defense_fact
+from nautilus_trader.quant.nodes import _live_mode_facts_helper as _mode_facts
 
 
 logger = logging.getLogger(__name__)
@@ -422,7 +421,7 @@ class FreezeReasonCoordinator:
             raise ValueError("FreezeReasonCoordinator requires freeze_port")
         self._freeze_port = freeze_port
         self._dsn = str(dsn or "").strip() or None
-        self._mode_evaluator = LocalModeJoinEvaluator(self._dsn)
+        self._mode_evaluator = _mode_facts.LocalModeJoinEvaluator(self._dsn)
         self._lock = threading.RLock()
         self._reason_counts: Dict[str, int] = {}
         self._preserved_external_reasons: Set[str] = set()
@@ -432,7 +431,7 @@ class FreezeReasonCoordinator:
         """Evaluate active defense facts via `evaluate_mode` and join `max(PG, local)`."""
         with self._lock:
             if self._reason_counts:
-                record_intraday_defense_fact(self._mode_evaluator, self._dsn)
+                _mode_facts.record_intraday_defense_fact(self._mode_evaluator, self._dsn)
         return self._mode_evaluator.evaluate_joined(current_session, now_ns, pg_decision=pg_decision)
 
     @staticmethod
@@ -455,12 +454,15 @@ class FreezeReasonCoordinator:
                 reason="BACKEND_FREEZE_STATE_PROBE_FAILED",
             )
 
-    def _snapshot_external_freeze_locked(self) -> Tuple[FreezeStateSnapshot, bool]:
-        """
-        Inspects backend freeze state, extracting only non-coordinator external reasons.
+    @classmethod
+    def _split_external_and_managed(cls, reason: str) -> Tuple[Set[str], bool]:
+        parts = [p.strip() for p in reason.split("|") if p.strip()]
+        non_mode = [p for p in parts if not p.upper().startswith("SYSTEM_MODE=")]
+        saw_managed = any(cls._is_coordinator_managed_reason(p) for p in non_mode)
+        return {p for p in non_mode if not cls._is_coordinator_managed_reason(p)}, saw_managed
 
-        Returns `(snapshot, backend_had_managed_reasons)`. Fails closed on UNAVAILABLE probe.
-        """
+    def _snapshot_external_freeze_locked(self) -> Tuple[FreezeStateSnapshot, bool]:
+        """Inspects backend freeze state, extracting only non-coordinator external reasons."""
         snap = self._read_backend_state()
         if snap.probe_status is BackendProbeStatus.UNAVAILABLE:
             return snap, False
@@ -472,16 +474,7 @@ class FreezeReasonCoordinator:
             if not self._reason_counts:
                 self._preserved_external_reasons.add("EXTERNAL_ENTRY_FREEZE")
             return snap, False
-
-        parts = [p.strip() for p in reason.split("|") if p.strip()]
-        saw_managed = False
-        current_external: Set[str] = set()
-        for part in parts:
-            if self._is_coordinator_managed_reason(part):
-                saw_managed = True
-            else:
-                current_external.add(part)
-        self._preserved_external_reasons = current_external
+        self._preserved_external_reasons, saw_managed = self._split_external_and_managed(reason)
         return snap, saw_managed
 
     def _format_combined_reason_locked(self) -> str:
@@ -507,18 +500,22 @@ class FreezeReasonCoordinator:
         if not combined or (only_if_changed and combined == self._last_written_reason):
             return
         self._last_written_reason = combined
-        self._freeze_port.latch_entry_freeze(FreezeLatchRequest(reason=combined, updated_by=updated_by))
+        eff_actor = updated_by if self._reason_counts else "nautilus:preserve_external_freeze"
+        self._freeze_port.latch_entry_freeze(FreezeLatchRequest(reason=combined, updated_by=eff_actor))
 
     def reconcile_backend_reasons(self, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> None:
         """Clears stale coordinator-managed DB reasons on startup/recovery while preserving external freezes."""
         with self._lock:
             snap, saw_managed = self._snapshot_external_freeze_locked()
-            if self._reason_counts or self._preserved_external_reasons:
-                self._latch_combined_locked(updated_by, only_if_changed=True)
-                return
+            if self._reason_counts:
+                return self._latch_combined_locked(updated_by, only_if_changed=True)
             if snap.probe_status is not BackendProbeStatus.UNAVAILABLE and snap.is_frozen and saw_managed:
-                self._last_written_reason = ""
-                self._freeze_port.clear_freeze_latch(FreezeClearRequest(reason="Cleared stale intraday defense freeze", updated_by=updated_by))
+                if self._preserved_external_reasons:
+                    self._latch_combined_locked(updated_by, only_if_changed=True)
+                else:
+                    self._last_written_reason = ""
+                    self._freeze_port.clear_freeze_latch(FreezeClearRequest(reason="Cleared stale intraday defense freeze", updated_by=updated_by))
+        _mode_facts.clear_phantom_intraday_catalyst_defense_fact(self._dsn)
 
     def acquire(self, reason: str, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> None:
         norm_reason = str(reason or "").strip()
@@ -528,7 +525,7 @@ class FreezeReasonCoordinator:
             self._snapshot_external_freeze_locked()
             self._reason_counts[norm_reason] = self._reason_counts.get(norm_reason, 0) + 1
             self._latch_combined_locked(updated_by)
-        record_intraday_defense_fact(self._mode_evaluator, self._dsn)
+        _mode_facts.record_intraday_defense_fact(self._mode_evaluator, self._dsn)
 
     def release(self, reason: str, *, updated_by: str = SOURCE_INTRADAY_DEFENSE) -> bool:
         """Releases one ref-count for `reason`. Returns True iff backend was unfrozen."""
@@ -1149,7 +1146,7 @@ class IntradayCatalystDefenseConsumer:
                             self._triggered_dedup_keys.clear()
                         self._triggered_dedup_keys.add(dedup_token)
                     self._exits_triggered += 1
-                record_intraday_defense_fact(self._freeze_coordinator._mode_evaluator, self._dsn)
+                _mode_facts.record_intraday_defense_fact(self._freeze_coordinator._mode_evaluator, self._dsn)
                 alert_dedup = f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{news_id}" if news_id else f"{ALERT_EVENT_CATALYST_EXIT_TRIGGERED}:{sym}:{uuid.uuid4().hex[:12]}"
                 emit_intraday_critical_alert(
                     self._dsn, event_type=ALERT_EVENT_CATALYST_EXIT_TRIGGERED,

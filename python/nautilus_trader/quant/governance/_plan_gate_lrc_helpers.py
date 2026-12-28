@@ -10,6 +10,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Callable
 from typing import Protocol
+from typing import runtime_checkable
 
 import psycopg2
 from quant_kernel.contracts import MODE_RULES_V1
@@ -48,10 +49,13 @@ class LrcSafetyControls:
         symbol_modes=(),
         rules_version=MODE_RULES_V1.rules_version,
     )
+    mode_freeze_reason: str = ""
+    sync_rust_freeze_fn: Callable[[str], None] | None = None
     available_sell_qty_fn: Callable[[str], Decimal | None] = _no_sell_qty_limit
     owner_strategy_by_symbol: dict[str, str] = field(default_factory=dict)
 
 
+@runtime_checkable
 class PlanGateSafetyTarget(Protocol):
     """Minimal private binding interface for `InProcessPlanGate` LRC safety controls."""
 
@@ -87,6 +91,14 @@ def bind_plan_gate_safety_controls(
     """Attach `ModeDecision` and available sell-qty resolver to a `PlanGate` instance."""
     if mode_decision is not None:
         gate._lrc_controls.mode_decision = mode_decision
+        mode_reason = (
+            ""
+            if mode_decision.global_mode is SystemMode.NORMAL
+            else f"SYSTEM_MODE={mode_decision.global_mode.name}"
+        )
+        gate._lrc_controls.mode_freeze_reason = mode_reason
+        if gate._lrc_controls.sync_rust_freeze_fn is not None:
+            gate._lrc_controls.sync_rust_freeze_fn(mode_reason)
     if available_sell_qty_resolver is not None:
         gate._lrc_controls.available_sell_qty_fn = available_sell_qty_resolver
 
@@ -346,6 +358,13 @@ def _classify_plan_gate_health_fact(
 ) -> tuple[str, str, str, str]:
     """Map an automated PlanGate latch to its authoritative SSOT health_fact (NEVER OPERATOR_HOLD)."""
     haystack = f"{alert_event_type} {updated_by} {reason}".upper()
+    if "AUTH_FAILED" in haystack:
+        return (
+            "EXECUTION_GUARD_LATCH",
+            "NAUTILUS_EXIT",
+            "TICKET_TERMINAL_OR_CANCEL_STUCK",
+            "HUMAN_ACK",
+        )
     if any(tok in haystack for tok in ("WS", "FEED", "KAFKA", "STREAM", "DISCONNECT", "GUARD_SYNC")):
         return (
             "LOCAL_FEED_DISCONNECT",
@@ -368,6 +387,32 @@ def _classify_plan_gate_health_fact(
     )
 
 
+def is_non_authoritative_freeze_echo(
+    reason: str,
+    updated_by: str,
+    alert_event_type: str = "",
+) -> bool:
+    """Return True for derived `SYSTEM_MODE=` summaries or external-freeze preservation echoes."""
+    if str(updated_by or "").strip().lower() == "nautilus:preserve_external_freeze":
+        return True
+    if str(alert_event_type or "").strip().upper() not in ("", "PLAN_GATE_ENTRY_FREEZE"):
+        return False
+    parts = [p.strip() for p in str(reason or "").split("|") if p.strip()]
+    return bool(parts) and all(p.upper().startswith("SYSTEM_MODE=") for p in parts)
+
+
+def _cursor_has_health_facts_table(cur: object) -> bool:
+    execute_fn = getattr(cur, "execute", None)
+    fetchone_fn = getattr(cur, "fetchone", None)
+    if not callable(execute_fn) or not callable(fetchone_fn):
+        return False
+    execute_fn("SELECT to_regclass('public.health_facts') IS NOT NULL")
+    row = fetchone_fn()
+    if isinstance(row, tuple):
+        return bool(row and row[0])
+    return bool(row.get("?column?", False)) if isinstance(row, dict) else False
+
+
 def upsert_entry_freeze_health_fact(
     cur: object,
     *,
@@ -376,14 +421,9 @@ def upsert_entry_freeze_health_fact(
     alert_event_type: str = "",
 ) -> None:
     """Persist an authoritative automated `health_facts` row via canonical L0 single-writer."""
-    execute_fn = getattr(cur, "execute", None)
-    fetchone_fn = getattr(cur, "fetchone", None)
-    if not callable(execute_fn) or not callable(fetchone_fn):
+    if is_non_authoritative_freeze_echo(reason, updated_by, alert_event_type):
         return
-    execute_fn("SELECT to_regclass('public.health_facts') IS NOT NULL")
-    row = fetchone_fn()
-    has_table = bool(row[0]) if isinstance(row, tuple) and row else bool(row.get("?column?", False) if isinstance(row, dict) else False)
-    if not has_table:
+    if not _cursor_has_health_facts_table(cur):
         return
     from datetime import datetime
     from zoneinfo import ZoneInfo

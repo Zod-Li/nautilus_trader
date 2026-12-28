@@ -38,6 +38,8 @@ from nautilus_trader.quant.contracts.execution_seams import LifecycleFaultEvent
 from nautilus_trader.quant.contracts.execution_seams import LifecycleFaultSource
 from nautilus_trader.quant.contracts.execution_seams import PdtAccountStateUpdate
 from nautilus_trader.quant.contracts.models import PlanSide
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import PlanGateSafetyTarget
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import bind_plan_gate_safety_controls
 from nautilus_trader.quant.nodes._live_mode_facts_helper import LocalModeJoinEvaluator
 from nautilus_trader.quant.nodes._live_mode_facts_helper import clear_feed_disconnect_fact
 from nautilus_trader.quant.nodes._live_mode_facts_helper import emit_feed_disconnect_fact
@@ -52,6 +54,10 @@ _ALPACA_FAULT_SOURCES: dict[str, LifecycleFaultSource] = {
     "ALPACA_WS_DISCONNECTED": LifecycleFaultSource.ALPACA_WS_DISCONNECTED,
     "ALPACA_WS_RECONNECTING": LifecycleFaultSource.ALPACA_WS_RECONNECTING,
 }
+_ALPACA_WS_TRANSIENT_FAULT_SOURCES: frozenset[LifecycleFaultSource] = frozenset({
+    LifecycleFaultSource.ALPACA_WS_DISCONNECTED,
+    LifecycleFaultSource.ALPACA_WS_RECONNECTING,
+})
 _ALPACA_WS_FAULT_SOURCES: frozenset[LifecycleFaultSource] = frozenset(_ALPACA_FAULT_SOURCES.values())
 
 
@@ -184,6 +190,7 @@ class LiveGuardCoordinator:
         self._freeze_port = freeze_port
         self._dsn = str(dsn).strip() if dsn else None
         self._lock = threading.Lock()
+        self._pg_fact_lock = threading.Lock()
         self._latched_fault_keys: set[tuple[str, str]] = set()
         self._mode_evaluator = LocalModeJoinEvaluator(self._dsn)
 
@@ -226,46 +233,45 @@ class LiveGuardCoordinator:
         self._mode_evaluator.bind_pg_pool(pg_pool)
 
     def sync_pdt_from_account_event(self, event: object) -> bool:
-        """Parses an `AccountState` / mapping event and updates PDT guards; clears ONLY Alpaca WS faults."""
+        """Parses an `AccountState` / mapping event and updates PDT guards; clears transient Alpaca WS faults."""
         update = _parse_pdt_update_from_event(event)
         if update is None:
             return False
         self.sync_pdt_snapshot(update)
-        self.clear_feed_disconnect(sources=_ALPACA_WS_FAULT_SOURCES)
+        self.clear_alpaca_ws_disconnect()
         return True
 
     def handle_lifecycle_fault(self, fault: LifecycleFaultEvent) -> None:
-        """Immediately latches `ENTRY_FREEZE` and emits a deduplicated `CRITICAL` alert row."""
+        """Records `LOCAL_FEED_DISCONNECT` (respecting 15s grace for transient faults; 0ms hard latch on auth fail)."""
         reason = f"{fault.alert_event_type}: [{fault.source.value}] {fault.endpoint} - {fault.reason}"
-        self._freeze_port.latch_entry_freeze(
-            FreezeLatchRequest(
-                reason=reason,
-                updated_by=f"nautilus:lifecycle_fault:{fault.source.value.lower()}",
+        if fault.source is LifecycleFaultSource.ALPACA_WS_AUTH_FAILED:
+            self._freeze_port.latch_entry_freeze(
+                FreezeLatchRequest(
+                    reason=reason,
+                    updated_by=f"nautilus:lifecycle_fault:{fault.source.value.lower()}",
+                    alert_event_type=fault.alert_event_type,
+                )
             )
-        )
         now_ns = time.time_ns()
         session_date = datetime.now(ZoneInfo("America/New_York")).date()
-        self._mode_evaluator.record_local_fact(
-            HealthFact(
-                kind=HealthFactKind.LOCAL_FEED_DISCONNECT,
-                scope=HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
-                owner=FactOwner.NAUTILUS_FEED,
-                detail=HealthDetailCode.DATA_WS_DISCONNECTED,
-                observed_session=session_date,
-                first_observed_ns=now_ns,
-                last_observed_ns=now_ns,
-            )
-        )
-        if self._dsn:
-            try:
-                emit_feed_disconnect_fact(self._dsn, session_date, now_ns)
-            except Exception as exc:
-                logger.warning("Failed publishing LOCAL_FEED_DISCONNECT fact: %s", exc)
         dedup_pair = (fault.source.value, fault.endpoint)
         with self._lock:
-            if dedup_pair in self._latched_fault_keys:
-                return
+            self._mode_evaluator.record_local_fact(
+                HealthFact(
+                    kind=HealthFactKind.LOCAL_FEED_DISCONNECT,
+                    scope=HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
+                    owner=FactOwner.NAUTILUS_FEED,
+                    detail=HealthDetailCode.DATA_WS_DISCONNECTED,
+                    observed_session=session_date,
+                    first_observed_ns=now_ns,
+                    last_observed_ns=now_ns,
+                )
+            )
+            is_new = dedup_pair not in self._latched_fault_keys
             self._latched_fault_keys.add(dedup_pair)
+        self._sync_pg_feed_disconnect(session_date, now_ns)
+        if not is_new:
+            return
         record_critical_alert_outbox(
             self._dsn,
             CriticalAlertRecord(
@@ -281,6 +287,38 @@ class LiveGuardCoordinator:
                 source=f"nautilus:lifecycle_fault:{fault.source.value.lower()}",
             ),
         )
+
+    def _sync_pg_feed_disconnect(self, session_date: date, now_ns: int) -> None:
+        if not self._dsn:
+            return
+        with self._pg_fact_lock:
+            with self._lock:
+                active_now = bool(self._latched_fault_keys)
+            if not active_now:
+                return
+            try:
+                emit_feed_disconnect_fact(self._dsn, session_date, now_ns)
+            except Exception as exc:
+                logger.warning("Failed publishing LOCAL_FEED_DISCONNECT fact: %s", exc)
+            with self._lock:
+                still_active = bool(self._latched_fault_keys)
+            if not still_active:
+                try:
+                    clear_feed_disconnect_fact(self._dsn)
+                except Exception as exc:
+                    logger.warning("Failed compensating clear for LOCAL_FEED_DISCONNECT: %s", exc)
+
+    def _clear_pg_feed_disconnect_if_empty(self) -> None:
+        if not self._dsn:
+            return
+        with self._pg_fact_lock:
+            with self._lock:
+                if self._latched_fault_keys:
+                    return
+            try:
+                clear_feed_disconnect_fact(self._dsn)
+            except Exception as exc:
+                logger.warning("Failed clearing LOCAL_FEED_DISCONNECT fact: %s", exc)
 
     def clear_feed_disconnect(
         self,
@@ -298,17 +336,17 @@ class LiveGuardCoordinator:
                     pair for pair in self._latched_fault_keys if pair[0] not in allowed
                 }
             remaining = bool(self._latched_fault_keys)
-        if remaining:
-            return
-        self._mode_evaluator.clear_local_fact(
-            HealthFactKind.LOCAL_FEED_DISCONNECT,
-            HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
-        )
-        if had_faults and self._dsn:
-            try:
-                clear_feed_disconnect_fact(self._dsn)
-            except Exception as exc:
-                logger.warning("Failed clearing LOCAL_FEED_DISCONNECT fact: %s", exc)
+            if not remaining:
+                self._mode_evaluator.clear_local_fact(
+                    HealthFactKind.LOCAL_FEED_DISCONNECT,
+                    HealthScope(kind=ScopeKind.GLOBAL, symbol=None),
+                )
+        if not remaining and had_faults:
+            self._clear_pg_feed_disconnect_if_empty()
+
+    def clear_alpaca_ws_disconnect(self) -> None:
+        """Clear transient Alpaca WS disconnect/reconnect faults (preserving `ALPACA_WS_AUTH_FAILED`)."""
+        self.clear_feed_disconnect(sources=_ALPACA_WS_TRANSIENT_FAULT_SOURCES)
 
     def clear_datainfra_stream_disconnect(self) -> None:
         """Clear `DATAINFRA_KAFKA_STREAM` fault and release `LOCAL_FEED_DISCONNECT` if no Alpaca faults remain."""
@@ -322,13 +360,14 @@ class LiveGuardCoordinator:
         pg_decision: ModeDecision | None = None,
     ) -> ModeDecision:
         """Evaluate local feed facts via `evaluate_mode` and join `max(PG, local)`."""
+        self._sync_pg_feed_disconnect(current_session, now_ns)
         with self._lock:
-            has_faults = bool(self._latched_fault_keys)
-        if has_faults and self._dsn:
-            emit_feed_disconnect_fact(self._dsn, current_session, now_ns)
-        return self._mode_evaluator.evaluate_joined(
-            current_session, now_ns, pg_decision=pg_decision
-        )
+            decision = self._mode_evaluator.evaluate_joined(
+                current_session, now_ns, pg_decision=pg_decision
+            )
+        if isinstance(self._freeze_port, PlanGateSafetyTarget):
+            bind_plan_gate_safety_controls(self._freeze_port, mode_decision=decision)
+        return decision
 
     def latch_guard_sync_failure(
         self,
@@ -394,7 +433,13 @@ def wire_adapter_fault_callbacks(
                 )
             )
 
-        datainfra_config.set_stream_fault_callback(_on_datainfra_fault)
+        def _on_datainfra_reconnected(_endpoint: str) -> None:
+            coordinator.clear_datainfra_stream_disconnect()
+
+        datainfra_config.set_stream_fault_callback(
+            _on_datainfra_fault,
+            recovery_callback=_on_datainfra_reconnected,
+        )
 
     if alpaca_config is not None:
         endpoint = str(alpaca_config.ws_url or "alpaca:trade_updates")
@@ -411,7 +456,13 @@ def wire_adapter_fault_callbacks(
                 )
             )
 
-        alpaca_config.set_ws_fault_callback(_on_alpaca_ws_fault)
+        def _on_alpaca_ws_recovered(_detail: str) -> None:
+            coordinator.clear_alpaca_ws_disconnect()
+
+        alpaca_config.set_ws_fault_callback(
+            _on_alpaca_ws_fault,
+            recovery_callback=_on_alpaca_ws_recovered,
+        )
 
 
 def extract_catalog_entry_parts(

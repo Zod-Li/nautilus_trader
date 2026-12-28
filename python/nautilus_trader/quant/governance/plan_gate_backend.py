@@ -77,6 +77,7 @@ from nautilus_trader.quant.governance._plan_gate_lrc_helpers import (
     bind_pg_plan_gate_safety_controls,
 )
 from nautilus_trader.quant.governance._plan_gate_lrc_helpers import evaluate_plan_gate_request_lrc
+from nautilus_trader.quant.governance._plan_gate_lrc_helpers import is_non_authoritative_freeze_echo
 from nautilus_trader.quant.governance._plan_gate_lrc_helpers import upsert_entry_freeze_health_fact
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorker
 from nautilus_trader.quant.governance.async_pg_worker import AsyncPgWorkerCallbacks
@@ -384,10 +385,8 @@ class PlanGateMutationApplier:
         reason_val = rec.reason
         updated_by_val = rec.updated_by or "nautilus:plan_gate"
         alert_type = rec.alert_event_type or "PLAN_GATE_ENTRY_FREEZE"
-        if active_val:
-            upsert_entry_freeze_health_fact(
-                cur, reason=reason_val, updated_by=updated_by_val, alert_event_type=alert_type
-            )
+        if active_val and not is_non_authoritative_freeze_echo(reason_val, updated_by_val, rec.alert_event_type or ""):
+            upsert_entry_freeze_health_fact(cur, reason=reason_val, updated_by=updated_by_val, alert_event_type=alert_type)
             payload = json.dumps({"flag": "ENTRY_FREEZE", "active": True, "reason": reason_val, "updated_by": updated_by_val, "event_type": alert_type})
             cur.execute(
                 "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
@@ -499,9 +498,9 @@ def _collect_plan_sync_deltas(
 
 def _persist_monotonic_latch_sql(cur: Any, reason_to_persist: str) -> None:
     latch_source = "nautilus:plan_gate:monotonic_latch"
-    upsert_entry_freeze_health_fact(
-        cur, reason=reason_to_persist, updated_by=latch_source, alert_event_type="PLAN_GATE_ENTRY_FREEZE"
-    )
+    if is_non_authoritative_freeze_echo(reason_to_persist, latch_source):
+        return
+    upsert_entry_freeze_health_fact(cur, reason=reason_to_persist, updated_by=latch_source, alert_event_type="PLAN_GATE_ENTRY_FREEZE")
     cur.execute(
         "INSERT INTO alert_outbox (event_type, severity, source, title, body, payload, dedup_key, status) "
         "VALUES ('PLAN_GATE_ENTRY_FREEZE', 'CRITICAL', %s, 'PlanGate monotonic ENTRY_FREEZE latch persisted', %s, %s::jsonb, %s, 'PENDING') "
@@ -1228,7 +1227,7 @@ class InProcessPlanGate:
         self._released_cap_by_symbol: Dict[str, Decimal] = {}
         self._closed_cycle_locked_symbols: set[str] = set()
         self._backend_unavailable_reason: str = ""
-        self._lrc_controls: LrcSafetyControls = LrcSafetyControls()
+        self._lrc_controls: LrcSafetyControls = LrcSafetyControls(sync_rust_freeze_fn=self._on_mode_freeze_updated)
         self._alerts: deque[Dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BUFFERED_ALERTS)
         for item in cfg.plan_items:
             self.upsert_runtime_plan_item(item, reserved_qty=item.filled_qty)
@@ -1568,20 +1567,26 @@ class InProcessPlanGate:
             self._external_freeze_guard_fn = guard_fn
 
     def _sync_rust_freeze_unlocked(self, unfreeze_reason: str = "") -> None:
-        if self._config_freeze_reason:
-            self._rust_engine.set_entry_freeze(True, self._config_freeze_reason)
+        if active_rsn := (self._config_freeze_reason or self._lrc_controls.mode_freeze_reason):
+            self._rust_engine.set_entry_freeze(True, active_rsn)
         else:
             self._rust_engine.set_entry_freeze(False, unfreeze_reason)
+
+    def _on_mode_freeze_updated(self, mode_reason: str) -> None:
+        with self._freeze_lock:
+            eff_reason = self._config_freeze_reason or self._monotonic_freeze_reason or mode_reason or ("ENTRY_FREEZE_ACTIVE" if self._pg_entry_freeze_active else "")
+            if eff_reason:
+                self._rust_engine.set_entry_freeze(True, eff_reason)
+            else:
+                self._rust_engine.set_entry_freeze(False, "SYSTEM_MODE=NORMAL")
 
     def set_config_freeze(self, reason: str | None) -> None:
         """Updates config-driven `ENTRY_FREEZE` in Rust memory without mutating external storage."""
         clean_reason = str(reason).strip() if reason is not None else ""
         with self._freeze_lock:
             self._config_freeze_reason = clean_reason
-            if clean_reason:
-                self._rust_engine.set_entry_freeze(True, clean_reason)
-            elif self._monotonic_freeze_latched:
-                self._rust_engine.set_entry_freeze(True, self._monotonic_freeze_reason or "ENTRY_FREEZE")
+            if eff_rsn := (clean_reason or (self._monotonic_freeze_reason or "ENTRY_FREEZE" if self._monotonic_freeze_latched else "") or self._lrc_controls.mode_freeze_reason):
+                self._rust_engine.set_entry_freeze(True, eff_rsn)
             elif not self._pg_entry_freeze_active:
                 self._rust_engine.set_entry_freeze(False, "")
 

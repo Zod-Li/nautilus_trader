@@ -44,7 +44,7 @@ use crate::{
         credential::AlpacaCredential,
         enums::AlpacaEnvironment,
     },
-    config::{AlpacaConfig, AlpacaWsFaultCallback},
+    config::{AlpacaConfig, AlpacaWsFaultCallback, AlpacaWsRecoveryCallback},
     error::AlpacaError,
     execution::block_on_alpaca_future,
     factories::AlpacaExecutionClientFactory,
@@ -194,30 +194,48 @@ impl AlpacaConfig {
         self.validate().map_err(to_pyvalue_err)
     }
 
-    /// Registers (or clears with `None`) a Python callable `(fault_kind: str, reason: str) -> None`
-    /// invoked asynchronously on `on_ws_auth_failed`, `on_ws_disconnected`, or `on_ws_reconnecting`.
-    #[pyo3(name = "set_ws_fault_callback", signature = (callback = None))]
+    /// Registers (or clears with `None`) Python callables for WebSocket lifecycle faults
+    /// `(fault_kind: str, reason: str) -> None` and reconnect recovery `(detail: str) -> None`.
+    #[pyo3(
+        name = "set_ws_fault_callback",
+        signature = (callback = None, recovery_callback = None)
+    )]
     fn py_set_ws_fault_callback(
         &mut self,
         py: Python<'_>,
         callback: Option<Py<PyAny>>,
+        recovery_callback: Option<Py<PyAny>>,
     ) -> PyResult<()> {
-        self.ws_fault_callback = match callback {
-            None => None,
-            Some(cb) => {
-                if !cb.bind(py).is_callable() {
-                    return Err(to_pyvalue_err("ws_fault_callback must be callable"));
-                }
-                Some(AlpacaWsFaultCallback(Arc::new(move |fault_kind, reason| {
-                    let (kind, detail) = (fault_kind.to_string(), reason.to_string());
-                    Python::attach(|py| {
-                        if let Err(err) = cb.call1(py, (kind, detail)) {
-                            log::error!("Alpaca ws_fault_callback raised exception: {err}");
-                        }
-                    });
-                })))
-            }
-        };
+        if let Some(ref cb) = callback
+            && !cb.bind(py).is_callable()
+        {
+            return Err(to_pyvalue_err("ws_fault_callback must be callable"));
+        }
+        if let Some(ref rcb) = recovery_callback
+            && !rcb.bind(py).is_callable()
+        {
+            return Err(to_pyvalue_err("ws_recovery_callback must be callable"));
+        }
+        self.ws_fault_callback = callback.map(|cb| {
+            AlpacaWsFaultCallback(Arc::new(move |fault_kind, reason| {
+                let args = (fault_kind.to_string(), reason.to_string());
+                Python::attach(|py| {
+                    if let Err(err) = cb.call1(py, args) {
+                        log::error!("Alpaca ws_fault_callback raised exception: {err}");
+                    }
+                });
+            }))
+        });
+        self.ws_recovery_callback = recovery_callback.map(|rcb| {
+            AlpacaWsRecoveryCallback(Arc::new(move |detail| {
+                let args = (detail.to_string(),);
+                Python::attach(|py| {
+                    if let Err(err) = rcb.call1(py, args) {
+                        log::error!("Alpaca ws_recovery_callback raised exception: {err}");
+                    }
+                });
+            }))
+        });
         Ok(())
     }
 

@@ -38,6 +38,9 @@ pub const MAX_RETRIES: u32 = 10;
 /// Type alias for the WebSocket lifecycle fault handler function.
 pub type WsFaultCallbackFn = dyn Fn(&str, &str) + Send + Sync;
 
+/// Type alias for the WebSocket lifecycle recovery handler function.
+pub type WsRecoveryCallbackFn = dyn Fn(&str) + Send + Sync;
+
 /// Non-blocking callback invoked on Alpaca `trade_updates` WebSocket lifecycle faults
 /// (`"ALPACA_WS_RECONNECTING"`, `"ALPACA_WS_AUTH_FAILED"`, `"ALPACA_WS_DISCONNECTED"`).
 #[derive(Clone)]
@@ -59,6 +62,29 @@ impl AlpacaWsFaultCallback {
             handle.spawn_blocking(move || (cb)(&kind, &detail));
         } else {
             std::thread::spawn(move || (cb)(&kind, &detail));
+        }
+    }
+}
+
+/// Non-blocking callback invoked when Alpaca `trade_updates` WebSocket recovers (`on_ws_listening`).
+#[derive(Clone)]
+pub struct AlpacaWsRecoveryCallback(pub Arc<WsRecoveryCallbackFn>);
+
+impl fmt::Debug for AlpacaWsRecoveryCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AlpacaWsRecoveryCallback(<fn>)")
+    }
+}
+
+impl AlpacaWsRecoveryCallback {
+    /// Dispatches a WebSocket recovery notification off the WebSocket reader/tokio worker thread.
+    pub fn dispatch(&self, detail: &str) {
+        let cb = Arc::clone(&self.0);
+        let msg = detail.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || (cb)(&msg));
+        } else {
+            std::thread::spawn(move || (cb)(&msg));
         }
     }
 }
@@ -96,6 +122,8 @@ pub struct AlpacaConfig {
     pub venue: String,
     /// Optional non-blocking callback for WebSocket lifecycle faults.
     pub ws_fault_callback: Option<AlpacaWsFaultCallback>,
+    /// Optional non-blocking callback for WebSocket reconnect recovery (`on_ws_listening`).
+    pub ws_recovery_callback: Option<AlpacaWsRecoveryCallback>,
 }
 
 impl AlpacaConfig {
@@ -154,6 +182,7 @@ impl AlpacaConfig {
             rate_limit_per_sec,
             venue: venue.into(),
             ws_fault_callback: None,
+            ws_recovery_callback: None,
         };
         cfg.validate()?;
         Ok(cfg)

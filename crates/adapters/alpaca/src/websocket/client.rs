@@ -206,7 +206,7 @@ impl AlpacaWsClient {
             max_frame_size_bytes: None,
             writer_capacity: None,
             backend: TransportBackend::Tungstenite,
-            proxy_url: None,
+            proxy_url: resolve_ws_proxy_from_env(&self.config.ws_url),
         };
 
         let client = WebSocketClient::builder()
@@ -482,4 +482,59 @@ fn current_unix_nanos() -> UnixNanos {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     UnixNanos::from(u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
+}
+
+fn extract_no_proxy_host(token: &str) -> &str {
+    if let Some(rest) = token.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    if token.matches(':').count() > 1 {
+        return token;
+    }
+    token.split(':').next().unwrap_or("")
+}
+
+fn ws_host_bypasses_proxy(host: &str, no_proxy_raw: &str) -> bool {
+    let norm = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if matches!(norm.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    for entry in no_proxy_raw.split(',') {
+        let token = entry.trim().to_ascii_lowercase();
+        let entry_host = extract_no_proxy_host(&token);
+        if entry_host.is_empty() {
+            continue;
+        }
+        if entry_host == "*" || norm == entry_host {
+            return true;
+        }
+        let is_domain = entry_host.starts_with('.') || entry_host.bytes().any(|b| b.is_ascii_alphabetic());
+        let suffix = entry_host.trim_start_matches('.');
+        if is_domain && !suffix.is_empty() && norm.ends_with(&format!(".{suffix}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_ws_proxy_from_env(ws_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(ws_url).ok()?;
+    let host = parsed.host_str()?;
+    let no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok())
+        .unwrap_or_default();
+    if ws_host_bypasses_proxy(host, &no_proxy) {
+        return None;
+    }
+    let keys: &[&str] = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "wss" => &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"],
+        "ws" => &["HTTP_PROXY", "http_proxy"],
+        _ => return None,
+    };
+    keys.iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|val| val.trim().to_string())
+        .find(|val| val.starts_with("http://") || val.starts_with("https://"))
 }

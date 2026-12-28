@@ -26,9 +26,46 @@ use crate::error::{DataInfraError, DataInfraResult};
 #[derive(Clone)]
 pub struct StreamFaultCallback(pub Arc<dyn Fn(&str, &str) + Send + Sync>);
 
+impl StreamFaultCallback {
+    /// Returns a no-op fault callback used when only recovery callbacks are registered.
+    #[must_use]
+    pub fn noop() -> Self {
+        Self(Arc::new(|_, _| {}))
+    }
+}
+
 impl std::fmt::Debug for StreamFaultCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StreamFaultCallback(<fn>)")
+    }
+}
+
+/// Thread-safe callback type invoked when a Kafka stream recovers after a disconnect/fault.
+#[derive(Clone)]
+pub struct StreamRecoveryCallback(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for StreamRecoveryCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamRecoveryCallback(<fn>)")
+    }
+}
+
+impl StreamRecoveryCallback {
+    /// Returns a no-op recovery callback when no recovery handler is attached.
+    #[must_use]
+    pub fn noop() -> Self {
+        Self(Arc::new(|_| {}))
+    }
+
+    /// Dispatches a stream recovery notification off the Tokio I/O thread.
+    pub fn dispatch(&self, endpoint: &str) {
+        let cb = Arc::clone(&self.0);
+        let ep = endpoint.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || (cb)(&ep));
+        } else {
+            std::thread::spawn(move || (cb)(&ep));
+        }
     }
 }
 
@@ -71,6 +108,9 @@ pub struct DataInfraConfig {
     /// Optional non-blocking runtime transport fault callback `(endpoint, reason)`.
     #[serde(skip)]
     pub stream_fault_callback: Option<StreamFaultCallback>,
+    /// Optional non-blocking runtime stream recovery callback `(endpoint)`.
+    #[serde(skip)]
+    pub stream_recovery_callback: Option<StreamRecoveryCallback>,
 }
 
 impl PartialEq for DataInfraConfig {
@@ -100,6 +140,7 @@ impl Default for DataInfraConfig {
             calendar_service_url: "http://127.0.0.1:8012".to_string(),
             default_venue: "XNAS".to_string(),
             stream_fault_callback: None,
+            stream_recovery_callback: None,
         }
     }
 }
@@ -132,6 +173,7 @@ impl DataInfraConfig {
             calendar_service_url: calendar_service_url.into(),
             default_venue: default_venue.into(),
             stream_fault_callback: None,
+            stream_recovery_callback: None,
         };
         cfg.validate()?;
         Ok(cfg)

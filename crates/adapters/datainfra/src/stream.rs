@@ -38,7 +38,7 @@ use crate::{
     arrow_decoder::{
         f64_to_price, f64_to_quantity, map_trading_status_state, normalize_epoch_to_unix_nanos,
     },
-    config::StreamFaultCallback,
+    config::{StreamFaultCallback, StreamRecoveryCallback},
     error::{DataInfraError, DataInfraResult},
     mapping::{
         DataInfraTimeframe, compute_rth_bar_close_ns, parse_datainfra_bar_type,
@@ -420,24 +420,35 @@ pub trait StreamLifecycleListener: Send + Sync + std::fmt::Debug {
     fn on_stream_fault(&self, endpoint: &str, reason: &str);
 }
 
-/// [`StreamLifecycleListener`] forwarding unexpected transport faults without blocking Tokio I/O.
+/// [`StreamLifecycleListener`] forwarding unexpected transport faults and recovery notifications without blocking Tokio I/O.
 #[derive(Debug, Clone)]
 pub struct FaultEscalatingStreamListener {
     fault_callback: StreamFaultCallback,
+    recovery_callback: StreamRecoveryCallback,
 }
 
 impl FaultEscalatingStreamListener {
     /// Creates a new [`FaultEscalatingStreamListener`] backed by `fault_callback`.
     #[must_use]
     pub fn new(fault_callback: StreamFaultCallback) -> Self {
-        Self { fault_callback }
+        Self { fault_callback, recovery_callback: StreamRecoveryCallback::noop() }
+    }
+
+    /// Attaches a non-blocking `recovery_callback` invoked on `on_stream_reconnected`.
+    #[must_use]
+    pub fn with_recovery(mut self, recovery_callback: StreamRecoveryCallback) -> Self {
+        self.recovery_callback = recovery_callback;
+        self
     }
 }
 
 impl StreamLifecycleListener for FaultEscalatingStreamListener {
     fn on_stream_connected(&self, endpoint: &str) { log::info!("DataInfra Kafka stream connected: {endpoint}"); }
     fn on_stream_disconnected(&self, endpoint: &str, reason: &str) { log::warn!("DataInfra Kafka stream disconnected ({endpoint}): {reason}"); }
-    fn on_stream_reconnected(&self, endpoint: &str, attempt: u32) { log::info!("DataInfra Kafka stream reconnected ({endpoint}) on attempt {attempt}"); }
+    fn on_stream_reconnected(&self, endpoint: &str, attempt: u32) {
+        log::info!("DataInfra Kafka stream reconnected ({endpoint}) on attempt {attempt}");
+        self.recovery_callback.dispatch(endpoint);
+    }
     fn on_stream_fault(&self, endpoint: &str, reason: &str) {
         log::error!("DataInfra Kafka stream fault ({endpoint}): {reason}");
         let cb = self.fault_callback.clone();

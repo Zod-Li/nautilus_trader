@@ -43,7 +43,7 @@ use crate::{
     calendar::CalendarSessionGate,
     catalog::{DataInfraCatalog, block_on_catalog_future},
     clickhouse::{BarsQueryRequest, QuotesQueryRequest, StatusesQueryRequest},
-    config::{DataInfraConfig, StreamFaultCallback},
+    config::{DataInfraConfig, StreamFaultCallback, StreamRecoveryCallback},
     data::DATAINFRA,
     factories::DataInfraDataClientFactory,
     instrument::DataInfraEquityMetadata,
@@ -155,31 +155,48 @@ impl DataInfraConfig {
     #[setter]
     fn set_default_venue(&mut self, v: String) { self.default_venue = v; }
 
-    /// Registers (or clears with `None`) a Python callable `(endpoint: str, reason: str) -> None`
-    /// invoked asynchronously on real stream faults.
-    #[pyo3(name = "set_stream_fault_callback")]
+    /// Registers (or clears with `None`) Python callables for unexpected stream faults
+    /// `(endpoint: str, reason: str) -> None` and reconnect recovery `(endpoint: str) -> None`.
+    #[pyo3(
+        name = "set_stream_fault_callback",
+        signature = (callback = None, recovery_callback = None)
+    )]
     fn py_set_stream_fault_callback(
         &mut self,
         py: Python<'_>,
         callback: Option<Py<PyAny>>,
+        recovery_callback: Option<Py<PyAny>>,
     ) -> PyResult<()> {
-        let wrapped = match callback {
-            None => None,
-            Some(cb) => {
-                if !cb.bind(py).is_callable() {
-                    return Err(to_pyvalue_err("stream_fault_callback must be callable"));
-                }
-                Some(StreamFaultCallback(Arc::new(move |endpoint, reason| {
-                    let (ep, rsn) = (endpoint.to_string(), reason.to_string());
-                    Python::attach(|py| {
-                        if let Err(err) = cb.call1(py, (ep, rsn)) {
-                            log::error!("DataInfra stream_fault_callback raised exception: {err}");
-                        }
-                    });
-                })))
-            }
-        };
-        self.stream_fault_callback = wrapped;
+        if let Some(ref cb) = callback
+            && !cb.bind(py).is_callable()
+        {
+            return Err(to_pyvalue_err("stream_fault_callback must be callable"));
+        }
+        if let Some(ref rcb) = recovery_callback
+            && !rcb.bind(py).is_callable()
+        {
+            return Err(to_pyvalue_err("stream_recovery_callback must be callable"));
+        }
+        self.stream_fault_callback = callback.map(|cb| {
+            StreamFaultCallback(Arc::new(move |endpoint, reason| {
+                let args = (endpoint.to_string(), reason.to_string());
+                Python::attach(|py| {
+                    if let Err(err) = cb.call1(py, args) {
+                        log::error!("DataInfra stream_fault_callback raised exception: {err}");
+                    }
+                });
+            }))
+        });
+        self.stream_recovery_callback = recovery_callback.map(|rcb| {
+            StreamRecoveryCallback(Arc::new(move |endpoint| {
+                let args = (endpoint.to_string(),);
+                Python::attach(|py| {
+                    if let Err(err) = rcb.call1(py, args) {
+                        log::error!("DataInfra stream_recovery_callback raised exception: {err}");
+                    }
+                });
+            }))
+        });
         Ok(())
     }
 }
